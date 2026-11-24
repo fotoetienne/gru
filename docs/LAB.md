@@ -137,7 +137,7 @@ How the PR merges depends on whether a Minion is still monitoring it or has a re
 
 Write merge rules in prose in a `MERGE_POLICY.md` file (looked up in `.github/`, then the repo root, then `docs/`), for example "docs-only changes can auto-merge" or "anything touching `migrations/` needs a human". The judge reads it from the default branch, so a PR can't loosen its own rules, and cites the rule it relied on in its verdict. The policy adds to the readiness checks and never overrides them. A PR that changes `MERGE_POLICY.md` always gets `gru:needs-human-review`.
 
-To trial a policy, set `policy_mode = "observe"` under `[merge]` in `~/.gru/config.toml`: the judge then posts the verdict it would have reached, once per head commit, without merging or labeling.
+To trial a policy, set `policy_mode = "observe"` under `[merge]` in `~/.gru/config.toml`: the judge then posts the verdict it would have reached, once per head commit, without merging or labeling, so PRs in that repo wait for you to merge them.
 
 ## When things go wrong
 
