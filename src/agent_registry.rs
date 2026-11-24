@@ -345,6 +345,16 @@ pub(crate) fn resolve_backend(agent_name: &str) -> anyhow::Result<Box<dyn AgentB
     resolve_agent(agent_name).map(|r| r.backend)
 }
 
+/// Like [`resolve_backend`], but takes agent overrides from an already-loaded
+/// config instead of reloading it. Used by the Lab, whose config may come
+/// from `--config <path>` rather than the process default.
+pub(crate) fn resolve_backend_with_config(
+    agent_name: &str,
+    config: Option<&crate::config::LabConfig>,
+) -> anyhow::Result<Box<dyn AgentBackend>> {
+    resolve_agent_with_config(agent_name, config).map(|r| r.backend)
+}
+
 /// Resolves the agent a Minion was recorded with (`MinionInfo.agent_name` /
 /// `agent_profile`), for resume, attach, and `gru do` auto-resume.
 ///
@@ -445,6 +455,20 @@ fn profile_binaries_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_resolve_backend_with_config_uses_given_config() {
+        let mut config = crate::config::LabConfig::default();
+        config.agent.claude.binary = Some("/custom/bin/claude".to_string());
+        let backend = resolve_backend_with_config("claude", Some(&config)).unwrap();
+        let cmd = backend.build_oneshot_command(std::path::Path::new("/tmp"), "-", "github.com");
+        assert_eq!(cmd.as_std().get_program(), "/custom/bin/claude");
+    }
+
+    #[test]
+    fn test_resolve_backend_with_config_rejects_unknown_agent() {
+        assert!(resolve_backend_with_config("nope", None).is_err());
+    }
 
     #[test]
     fn test_resolve_claude() {
