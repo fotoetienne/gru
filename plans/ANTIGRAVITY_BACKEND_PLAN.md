@@ -1,7 +1,7 @@
 # Antigravity (`agy`) Agent Backend Implementation Plan
 
 **Status:** Draft — awaiting PR 0 live CLI capture spike before coding
-**Date:** 2026-11-26
+**Date:** 2026-11-26, revised 2026-11-29
 **Relates to:** `plans/MULTI_AGENT_PRD.md`, `plans/PI_BACKEND_PLAN.md`, `docs/AGENTS.md`
 
 ## Summary
@@ -81,6 +81,16 @@ Read-only checks against `agy --help`, `agy --version`, and flag-parsing probes 
 | `error` (top-level, if it exists) | `{"event":"error", ...}` | `AgentEvent::Error { message }` | **Assumption** | Unknown whether `agy` emits a top-level `error` event or encodes failures in `result` / `stderr`. |
 | Unrecognized event / non-JSON / blank line | — | `Vec::new()` | **Verified** (contract in `src/agent.rs:283-284`) | Silently skip; still counts as liveness in `src/agent_runner.rs:333-337`. |
 
+### Per-Invocation Parser State Reset
+
+`AntigravityBackend` maintains four pieces of per-invocation mutable state:
+- `accumulated_usage: Mutex<TokenUsage>`
+- `seen_tool_steps: Mutex<HashSet<u64>>` (deduplicates repeated `ACTIVE` updates for a given `step_index`)
+- `saw_text_delta: AtomicBool` (gates the `result.response` fallback)
+- `captured_session_id: Mutex<Option<String>>`
+
+Because `src/ci.rs` reuses a single `&dyn AgentBackend` across CI-fix retry attempts—and `run_agent_with_stream_monitoring` resets backend state before every spawn (`src/agent_runner.rs:222`)—**all four fields must be cleared before each invocation**: clear `accumulated_usage`, `seen_tool_steps`, and `saw_text_delta` in `reset_usage()` (or a generalized pre-spawn reset hook), and clear `captured_session_id` in `reset_session()`. Otherwise retry #2+ would silently drop `ToolUse` events at matching `step_index` values (`0`, `1`, `2`, ...) and suppress `result.response` fallback.
+
 ---
 
 ## 3. Unknowns to Resolve Before Coding
@@ -111,7 +121,7 @@ Run these read-only / `/tmp`-scoped capture commands outside the sandbox (live `
    agy --output-format stream-json --effort bogus --print='hi' > /tmp/agy-probe/bad-effort.out 2> /tmp/agy-probe/bad-effort.err; echo "BAD_EFFORT_EXIT=$?"
    agy --output-format stream-json --dangerously-skip-permissions --print-timeout 2s --print='Run `sleep 10` then say done' > /tmp/agy-probe/timeout.out 2> /tmp/agy-probe/timeout.err; echo "TIMEOUT_EXIT=$?"
    ```
-   *Check:* Exact `result.status` values, error JSON fields vs stderr-only errors, and exit codes. (For an interrupted run, run a `sleep 10` prompt and send `SIGTERM`/`SIGINT` after 2s, inspecting stdout/stderr/exit code and whether any child language-server process survives.)
+   *Check:* Exact `result.status` values, error JSON fields vs stderr-only errors, exit codes, and **whether `agy` ever exits `0` while emitting a non-`SUCCESS` `result` event** (since callers gate failure handling on `status.success()`). (For an interrupted run, run a `sleep 10` prompt and send `SIGTERM`/`SIGINT` after 2s, inspecting stdout/stderr/exit code and whether any child language-server process survives.)
 
 4. **Session resume (`--conversation`), unknown ID behavior, and interactive attach:**
    ```bash
@@ -165,26 +175,41 @@ Run these read-only / `/tmp`-scoped capture commands outside the sandbox (live `
      - `fn reset_session(&self) {}` (called alongside `backend.reset_usage()` in `src/agent_runner.rs:222`)
      - `fn assigns_session_id(&self) -> bool { false }`
 
-2. **Propagate immediately during streaming (not only on exit):**
-   - Extend `run_agent_with_stream_monitoring` (`src/agent_runner.rs:198-205`) with an optional `on_session_id: Option<Box<dyn FnOnce(String) + Send>>` callback (or group callbacks into a small `StreamCallbacks` struct to keep the signature clean) — mirroring `on_spawn: Option<Box<dyn FnOnce(u32) + Send>>`.
-   - After `backend.parse_events(trimmed)` in the stream loop (`src/agent_runner.rs:340-355`), if `on_session_id.is_some()` and `let Some(sid) = backend.captured_session_id()`, take and invoke the callback immediately so it fires once.
-   - **Why immediate persistence matters:** If the worker is killed (`SIGKILL`), times out, or hits stuck-detection mid-run, the real `conversation_id` is already saved in `~/.gru/state/minions.json`, so `gru resume` / `gru attach` will still find it.
+2. **Propagate immediately during streaming with awaited persistence (no detached thread):**
+   - **Avoid mirroring `MinionRegistry::pid_callback`:** `pid_callback` (`src/minion_registry.rs:1128-1157`) fires and forgets on a detached `std::thread::spawn`. That is tolerable for PIDs (which `src/commands/fix/agent.rs:272` synchronously overwrites on exit), but for `session_id` + `session_established`, a detached OS thread can race with process exit on short runs (`gru prompt`, fast failures) and be killed before writing `~/.gru/state/minions.json` — and would make async unit tests in `src/agent_runner.rs` flaky.
+   - Instead, because `run_agent_with_stream_monitoring` (`src/agent_runner.rs:198-205`) is already `async` (and awaits `log_event` per event), accept an optional **async** callback (e.g., `on_session_id: Option<Box<dyn FnOnce(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>>` or a small `StreamCallbacks` struct) that awaits `with_registry(...)` directly when `init` is parsed.
+   - After `backend.parse_events(trimmed)` in the stream loop (`src/agent_runner.rs:340-355`), if `on_session_id.is_some()` and `let Some(sid) = backend.captured_session_id()`, take and `.await` the callback immediately so it fires once.
+   - Also return `captured_session_id: Option<String>` on `AgentRunResult` (`src/agent_runner.rs:111-114`) so callers can cleanly update in-memory state without re-querying the backend.
+   - **Why immediate awaited persistence matters:** Even if the worker is killed (`SIGKILL`), times out, or hits stuck-detection mid-run—or exits cleanly milliseconds after `init`—the real `conversation_id` is durably written to `~/.gru/state/minions.json` before execution proceeds.
 
-3. **Update `MinionRegistry` (`src/minion_registry.rs`):**
-   - Add a helper `MinionRegistry::session_id_callback(minion_id: String)` mirroring `MinionRegistry::pid_callback`, updating `info.session_id = captured_id` and setting `info.session_established = Some(true)` in `~/.gru/state/minions.json`.
-   - **Pre-`init` crash guard:** In `src/commands/fix/worker.rs:39-43`, `OrchestrationPhase::RunningAgent` is written *before* the agent starts, and on resume `use_resume = *start_phase > OrchestrationPhase::Setup`. If `agy` crashes before emitting `init` (auth failure, bad model), `info.session_id` still holds Gru's synthetic UUID, which `agy --conversation <uuid>` will reject.
-     - Add `#[serde(default)] pub(crate) session_established: Option<bool>` to `MinionInfo` (`src/minion_registry.rs:591-679`): initialize to `None` for legacy/pre-assigned backends (treated as established for backwards compatibility) and `Some(false)` when `backend.assigns_session_id()` is true, flipping to `Some(true)` inside `session_id_callback`.
-     - In `src/commands/fix/worker.rs:43`, set `let use_resume = *start_phase > OrchestrationPhase::Setup && wt_ctx.session_established != Some(false);` so a pre-`init` crash cleanly retries with a fresh `build_command` instead of passing a bogus UUID to `--conversation`.
+3. **Update `MinionRegistry` (`src/minion_registry.rs`) and pre-`init` crash recovery:**
+   - Add an async helper `persist_captured_session_id(minion_id: String, session_id: String)` (backed by `with_registry(...)`) that updates `info.session_id = session_id` and `info.session_established = Some(true)` in `~/.gru/state/minions.json`.
+   - **Pre-`init` crash guard:** In `src/commands/fix/worker.rs:39-43`, `OrchestrationPhase::RunningAgent` is written *before* the agent starts, and handled pre-`init` failures (non-zero exit, error, timeout) mark `orchestration_phase = OrchestrationPhase::Failed` (`src/commands/fix/worker.rs:84-132`). Because `OrchestrationPhase` derives `Ord` (`Failed > RunningAgent`), both `worker.rs:34-37` (`if *start_phase > OrchestrationPhase::RunningAgent`) and `resume.rs:367-375` (`if start_phase == OrchestrationPhase::Failed`) would skip the agent phase before ever reaching `use_resume`, while an unguarded `RunningAgent` resume would pass Gru's synthetic UUID to `agy --conversation <uuid>`.
+     - Add `#[serde(default)] pub(crate) session_established: Option<bool>` to `MinionInfo` (`src/minion_registry.rs:591-679`): initialize to `None` for legacy/pre-assigned backends (treated as established for backwards compatibility) and `Some(false)` when `backend.assigns_session_id()` is true, flipping to `Some(true)` once `init` is captured.
+     - **Normalize unestablished `Failed` phases before phase-skipping checks:** When `wt_ctx.session_established == Some(false)` and `start_phase` is `RunningAgent` or `Failed`, normalize the effective start phase to `OrchestrationPhase::Setup` *before* the `*start_phase > OrchestrationPhase::RunningAgent` check (`src/commands/fix/worker.rs:34-37`) and `resume.rs:368`'s `Failed` short-circuit, and set `use_resume = *effective_phase > OrchestrationPhase::Setup && wt_ctx.session_established != Some(false)` so both hard-killed (`RunningAgent`) and handled (`Failed`) pre-`init` crashes retry with a fresh `build_command`.
+     - **Command-aware fresh-start retry for `gru prompt`:** For a `gru prompt` Minion (e.g., `gru prompt --issue ...`) that crashed before `init`, falling back blindly to `run_agent_session` (`src/commands/fix/agent.rs:122`) would render the `do` prompt template instead of the original custom prompt and would drop any `gru resume --prompt` instructions. When retrying an unestablished session (`use_resume == false`):
+       - For `command == "prompt"`, reload the original prompt from `wt_ctx.minion_dir.join("prompt.txt")` (written at `src/commands/prompt.rs:862-865`, falling back to `info.prompt` if absent) and append any `resume_prompt` additional instructions.
+       - For `"do"` / `"fix"`, build `build_full_prompt` and append `resume_prompt` if provided.
 
 4. **Update in-memory `WorktreeContext.session_id` for in-process review responses:**
    - **Easy-to-miss trap:** In `gru do`, `src/commands/fix/mod.rs:202-212` constructs `wt_ctx` once before `run_agent_phase`, and later passes the same `&wt_ctx.session_id` into `monitor_pr_phase` -> `invoke_agent_for_reviews` (`src/commands/fix/monitor.rs:1146,1243`).
    - If `wt_ctx.session_id` is not updated in memory when `init` arrives, in-process PR review responses during the same `gru do` run will pass the stale pre-generated UUID to `agy --conversation`.
-   - **Fix:** Either return `captured_session_id: Option<Uuid>` on `AgentResult` (`src/commands/fix/types.rs:72-74`) and mutate `wt_ctx.session_id` in `src/commands/fix/mod.rs:225` and `src/commands/resume.rs:329`, or pass `&mut WorktreeContext` into `run_agent_phase`.
+   - **Fix:** Propagate `AgentRunResult.captured_session_id` through `AgentResult` (`src/commands/fix/types.rs:72-74`) and update `wt_ctx.session_id` (and `wt_ctx.session_established = Some(true)`) in `src/commands/fix/mod.rs:225` and `src/commands/resume.rs:329` (or pass `&mut WorktreeContext` into `run_agent_phase`).
 
-5. **Impact on `src/commands/resume.rs`, `src/commands/attach.rs`, and `src/commands/prompt.rs`:**
+5. **Complete call-site inventory (`session_established` init, propagation, and persistence):**
    - Provided `agy`'s `conversation_id` is always a valid UUID (verify in Section 3 #4), `Uuid::parse_str(&info.session_id)` in `src/commands/resume.rs:184`, `src/commands/attach.rs:158`, and `src/commands/fix/mod.rs:202,485` works unchanged.
-   - `src/commands/resume.rs` only needs to propagate `info.session_established` into `WorktreeContext` (for the pre-`init` crash guard) and accept updated `session_id` from `run_agent_phase` if a pre-`init` retry establishes one.
-   - `src/commands/prompt.rs:807` should also wire `on_session_id` because `src/commands/prompt.rs:746` advertises `gru resume <minion_id>`.
+   - **Initialize `session_established` when constructing `MinionInfo`:**
+     - `src/commands/fix/worktree.rs:22-118`: `setup_worktree` currently accepts `agent_name: &str`, not `&dyn AgentBackend`; pass `&dyn AgentBackend` (or a `session_established: Option<bool>` flag derived from `backend.assigns_session_id()`).
+     - `src/commands/prompt.rs:675-701, 771`: `build_minion_registry_info` (`register_and_run_agent` resolves `backend` right above it at L771).
+     - `src/commands/review.rs:143-182`: `handle_review` resolves `backend` at L29 and registers a Minion with a synthetic UUID.
+   - **Wire awaited `on_session_id` persistence into every Minion-creating stream runner call:**
+     - `src/commands/fix/agent.rs:223` (`run_agent_session_inner`)
+     - `src/commands/prompt.rs:807` (`register_and_run_agent`, which advertises `gru resume <minion_id>` at L746)
+     - `src/commands/review.rs:235` (`handle_review` — required so `gru attach <review-minion>` passes the real `agy` conversation ID rather than the synthetic UUID once attach support ships)
+   - **Propagate `info.session_established` into `WorktreeContext`:**
+     - `src/commands/resume.rs:265-271`
+     - `src/commands/fix/mod.rs:206-212` (`run_worker`, which executes phases 3–5 for `gru do`)
+     - `src/commands/fix/mod.rs:489-495` (`gru do` auto-resume path)
    - *(Contingency: if `agy` ever emits non-UUID conversation IDs, `session_id` in `WorktreeContext` and `AgentBackend` would need widening from `&Uuid` to `&str`.)*
 
 ---
@@ -266,7 +291,7 @@ Gru separates interactive mode into **two distinct trait methods**, and Antigrav
 | `src/agent.rs` | Add defaulted `config_key()` (used by `spawn_error_context` at L223). In session-capture PR, add defaulted `captured_session_id()`, `reset_session()`, and `assigns_session_id()`. |
 | `src/agent_registry.rs` | Import `AntigravityBackend`. Add `"antigravity"` to `AVAILABLE_AGENTS` (L12). Extend `AgentOverrides` (L22-31), `construct_backend()` (L39-57), and `resolve_backend()` (L172-188 — load config for all backends). Add `configured_antigravity_binary()`. |
 | `src/config.rs` | Add `ANTIGRAVITY_EFFORT_LEVELS`, `AntigravityAgentConfig`, `AgentConfig.antigravity`, `validate_agent()` checks, and `default_config_toml()` section. |
-| `src/commands/stop.rs` | Add `&crate::agent_registry::configured_antigravity_binary()` to `agent_process_match_names()` (L177-183). Update hardcoded `vec!["claude", "codex", "pi", "gru"]` assertions in tests (L329-398). |
+| `src/commands/stop.rs` | Add `&crate::agent_registry::configured_antigravity_binary()` to `agent_process_match_names()` (L177-183). Update hardcoded `vec!["claude", "codex", "pi", "gru"]` assertions and `assert_eq!(names.len(), 5)` checks in tests (L329-398; note `all_process_names()` sorts alphabetically, so `"agy"` / `"antigravity"` appear before `"claude"`). |
 | `src/commands/init.rs` | Check `configured_antigravity_binary()` in `check_prerequisites()` (L143-166), print `✓ <bin> (Antigravity CLI)`, and include it in the "No agent backend found" warning. |
 | `src/commands/fix/agent.rs` | Add verified `agy` edit/command tool names to `is_edit_tool()` (L394-399) and `is_command_tool()` (L403-405) (unless normalized in `antigravity_backend.rs`). |
 | `docs/config.example.toml` | Add `"antigravity"` to `[agent] default` comment and add `[agent.antigravity]` section (required by `CLAUDE.md:239` & CI test). |
@@ -301,17 +326,18 @@ Mirror `src/pi_backend.rs:652-1631` and `src/codex_backend.rs:504-1237`:
   - Defensive parsing: malformed `usage` object does not drop `MessageComplete` / `Finished`; blank lines, non-JSON lines, and unknown `event`/`step_type` values return empty vec.
 - **Usage accounting & lifecycle:**
   - Full pipeline test feeding recorded multi-step NDJSON through `parse_events()` -> `agent_runner::accumulate_token_usage()`, asserting exact totals with **zero double-counting**.
-  - `reset_usage()` / `reset_session()` clears prior totals and captured `conversation_id` across reused backend instances (including when a second invocation crashes before emitting `init`).
+  - `reset_usage()` / `reset_session()` clears **all** per-invocation state (`accumulated_usage`, `seen_tool_steps`, `saw_text_delta`, and `captured_session_id`) across reused backend instances — including a dedicated test verifying that retry #2+ reusing the same `AntigravityBackend` still emits `ToolUse` for repeated `step_index` values (`0`, `1`, `2`, ...) and still allows `result.response` fallback, as well as when a second invocation crashes before emitting `init`.
   - `final_usage()` recovers accumulated step usage when the stream hits EOF without a `result` event.
 
 ### Registry, Config, Runner & Integration Unit Tests
 
 - **`src/agent_registry.rs`:** `test_resolve_antigravity`, update `test_resolve_unknown_fails` (L228), `test_resolve_backend_forwards_configured_antigravity_settings` (binary + model + effort), `configured_antigravity_binary()` fallback & override.
-- **`src/config.rs`:** `[agent.antigravity]` absent defaults to `None`, valid section parses, empty `binary`/`model` rejected, invalid `effort` rejected, `[agent] default = "antigravity"` accepted, and `config_example_parses()` passes.
+- **`src/config.rs`:** `[agent.antigravity]` absent defaults to `None`, valid section parses, empty `binary`/`model` rejected, invalid `effort` rejected, and `config_example_parses()` passes (PR 1); `[agent] default = "antigravity"` accepted (PR 3, once `"antigravity"` is added to `AVAILABLE_AGENTS`, which `validate_agent()` checks at `src/config.rs:1009`).
 - **`src/agent.rs`:** `spawn_error_context` on `AntigravityBackend` cites `[agent.antigravity] binary` (not `[agent.agy]`) and includes `install_url`.
-- **`src/commands/stop.rs`:** update default process-name tests to include `agy` (+ custom `[agent.antigravity] binary` basename test).
+- **`src/commands/stop.rs`:** update default process-name tests (including alphabetical ordering with `"agy"`/`"antigravity"` before `"claude"` and `names.len()` assertions at L365, L372) + custom `[agent.antigravity] binary` basename test.
 - **`src/commands/fix/agent.rs`:** `is_edit_tool` / `is_command_tool` / `detect_phase_transition` tests for `agy`'s tool names.
-- **`src/agent_runner.rs`:** async test with a stub backend emitting a captured session ID on `init`, verifying `on_session_id` fires once during streaming and persists even if the process exits non-zero.
+- **`src/agent_runner.rs`:** async test with a stub backend emitting a captured session ID on `init`, verifying the awaited `on_session_id` callback completes deterministically before `run_agent_with_stream_monitoring` returns (even on fast non-zero exits) and populates `AgentRunResult.captured_session_id`.
+- **`src/commands/fix/worker.rs` / `src/commands/resume.rs`:** regression tests for pre-`init` crash recovery from both `OrchestrationPhase::RunningAgent` and `OrchestrationPhase::Failed` when `session_established == Some(false)`, plus a regression test verifying that a pre-`init` `gru prompt` retry reloads `prompt.txt` and preserves any additional `--prompt` resume instructions.
 
 ---
 
@@ -334,28 +360,30 @@ Mirror `src/pi_backend.rs:652-1631` and `src/codex_backend.rs:504-1237`:
 1. **PR 0 — Protocol & CLI Capture Spike *(no repo code; prerequisite for PR 2+)*:**
    - Run the commands in Section 3 against live `agy`, record sanitized NDJSON fixtures, and settle the 8 unknown groups (especially tool-call schemas, usage semantics, stdin oneshot behavior, and `--conversation` behavior).
 2. **PR 1 — Config Schema & Helpers *(can ship independently)*:**
-   - Add `ANTIGRAVITY_EFFORT_LEVELS`, `AntigravityAgentConfig`, `AgentConfig.antigravity`, validation, `default_config_toml()`, `docs/config.example.toml` update, `configured_antigravity_binary()` in `src/agent_registry.rs`, and unit tests (`config.rs`, `config_example_parses`).
+   - Add `ANTIGRAVITY_EFFORT_LEVELS`, `AntigravityAgentConfig`, `AgentConfig.antigravity`, validation, `default_config_toml()`, `docs/config.example.toml` update, `configured_antigravity_binary()` in `src/agent_registry.rs`, and unit tests (`config.rs`, `config_example_parses`; defer testing `agent.default = "antigravity"` to PR 3 since `validate_agent()` checks `AVAILABLE_AGENTS`).
    - *Independent because:* adding an unused optional TOML table + helper does not register `"antigravity"` in `AVAILABLE_AGENTS` yet and breaks nothing.
 3. **PR 2 — `AgentBackend::config_key()` & `src/antigravity_backend.rs` MVP *(depends on PR 0)*:**
    - Add defaulted `config_key()` to `AgentBackend` and use it in `spawn_error_context` (`src/agent.rs:223`).
-   - Implement `src/antigravity_backend.rs` with command builders (`build_command`, `build_oneshot_command`, `build_ci_fix_command`), verified NDJSON parser, tool summaries, `TokenUsage` accumulation, `reset_usage`/`final_usage`, and fixture-backed unit tests. Return `None` from `build_resume_command`, `build_interactive_resume_command`, and `build_interactive_command` in this PR.
-4. **PR 3 — Registration, CLI, `stop`/`init`, Phase Detection & Docs *(depends on PR 1 + PR 2; first end-to-end shippable milestone)*:**
-   - Register `"antigravity"` in `src/agent_registry.rs` (`AVAILABLE_AGENTS`, `AgentOverrides`, `construct_backend`, `resolve_backend`) + registry tests.
+   - Implement `src/antigravity_backend.rs` with command builders (`build_command`, `build_oneshot_command`, `build_ci_fix_command`), verified NDJSON parser, tool summaries, `TokenUsage` accumulation, full per-invocation state reset (`accumulated_usage`, `seen_tool_steps`, `saw_text_delta`) in `reset_usage()`, `final_usage()`, and fixture-backed unit tests (including reused-instance `step_index` reset). Return `None` from `build_resume_command`, `build_interactive_resume_command`, and `build_interactive_command` in this PR.
+4. **PR 3 — Registration, CLI, `stop`/`init`, Phase Detection & Docs *(depends on PR 1 + PR 2; initial single-turn / no-watch milestone)*:**
+   - Register `"antigravity"` in `src/agent_registry.rs` (`AVAILABLE_AGENTS`, `AgentOverrides`, `construct_backend`, `resolve_backend`) + registry & `agent.default = "antigravity"` config tests.
    - Add `mod antigravity_backend;` and update `--agent` help strings in `src/main.rs`.
-   - Wire `configured_antigravity_binary()` into `src/commands/stop.rs` and `src/commands/init.rs` (+ tests).
+   - Wire `configured_antigravity_binary()` into `src/commands/stop.rs` and `src/commands/init.rs` (+ tests, including alphabetical ordering and `names.len()` updates in `stop.rs`).
    - Add `agy` edit/command tool names to `is_edit_tool`/`is_command_tool` in `src/commands/fix/agent.rs` (+ tests).
-   - Update `docs/AGENTS.md`, `README.md`, `CLAUDE.md`, `docs/introduction.md`, and `docs/GETTING_STARTED.md`.
-   - *Milestone:* `gru do`, `gru review`, `gru prompt`, `gru lab`, CI auto-fix, and merge judge all work with `--agent antigravity`.
+   - Update `docs/AGENTS.md`, `README.md`, `CLAUDE.md`, `docs/introduction.md`, and `docs/GETTING_STARTED.md` (explicitly noting in `docs/AGENTS.md` that resume/attach/review responses are pending until PR 5 if PR 3 ships first).
+   - *Milestone (scoped):* Fresh / non-resuming runs (`gru do --no-watch` for initial implementation and PR creation, `gru review`, `gru prompt`, CI auto-fix, and merge judge) work with `--agent antigravity`. Watched `gru do` PR review responses (including automated self-review), `gru lab` interruption/review resumes, `gru resume`, and `gru attach` require `build_resume_command` and land in PR 5.
 5. **PR 4 — Backend-Assigned Session ID Capture Infrastructure *(can ship independently of PR 1-3)*:**
    - Add defaulted `captured_session_id()`, `reset_session()`, and `assigns_session_id()` to `AgentBackend` (`src/agent.rs`).
-   - Wire `on_session_id` callback into `run_agent_with_stream_monitoring` (`src/agent_runner.rs`).
-   - Add `#[serde(default)] session_established: Option<bool>` and `MinionRegistry::session_id_callback` in `src/minion_registry.rs`.
-   - Persist captured session ID on `init` in `src/commands/fix/agent.rs` and `src/commands/prompt.rs`, refresh in-memory `WorktreeContext.session_id` (so `monitor_pr_phase` review responses use the real ID), and guard pre-`init` resume in `src/commands/fix/worker.rs` + `src/commands/resume.rs`.
-   - Add runner/registry unit tests.
-6. **PR 5 — Antigravity Resume & Interactive Attach *(depends on PR 3 + PR 4)*:**
+   - Wire an **awaited** async `on_session_id` callback into `run_agent_with_stream_monitoring` and return `captured_session_id: Option<String>` on `AgentRunResult` (`src/agent_runner.rs`).
+   - Add `#[serde(default)] session_established: Option<bool>` and an async `persist_captured_session_id` helper (via `with_registry(...)`, not a detached thread) in `src/minion_registry.rs`.
+   - Initialize `session_established` in `src/commands/fix/worktree.rs`, `src/commands/prompt.rs`, and `src/commands/review.rs`.
+   - Persist captured session ID on `init` in `src/commands/fix/agent.rs`, `src/commands/prompt.rs`, and `src/commands/review.rs`; propagate `session_established` into `WorktreeContext` in `src/commands/fix/mod.rs` (`run_worker` + auto-resume) and `src/commands/resume.rs`; refresh in-memory `WorktreeContext.session_id` so `monitor_pr_phase` review responses use the real ID.
+   - Normalize unestablished `Failed` phases before phase-skipping checks in `src/commands/fix/worker.rs` + `src/commands/resume.rs`, and make pre-`init` fresh-start retries command-aware (reloading `prompt.txt` and preserving `--prompt` resume instructions for `gru prompt` Minions).
+   - Add runner, registry, and pre-`init` crash recovery (`RunningAgent`, `Failed`, custom `gru prompt`) unit tests.
+6. **PR 5 — Antigravity Resume & Interactive Attach *(depends on PR 3 + PR 4; full lifecycle milestone)*:**
    - Implement `captured_session_id()` / `reset_session()` / `assigns_session_id() -> true`, `build_resume_command` (`--conversation <id>` + `--print=<prompt>`), `build_interactive_resume_command` (`--conversation <id>`), and `yolo_args()` (`["--dangerously-skip-permissions"]`) in `src/antigravity_backend.rs`.
    - Guard `src/commands/attach.rs` against `session_established == Some(false)`.
-   - Add unit tests and update `docs/AGENTS.md` Feature Comparison table.
+   - Add unit tests and update `docs/AGENTS.md` Feature Comparison table to reflect full lifecycle support (`gru do` with PR monitoring/review responses, `gru lab`, `gru resume`, and `gru attach`).
 7. **PR 6 *(Optional / Deferred)* — Interactive `gru chat`/`pm`/`tpm`:**
    - Only if `agy` exposes a system-prompt mechanism (`--system-prompt` or `--settings` key): implement `build_interactive_command`, update `interactive_unsupported_error()` (`src/agent_registry.rs:152-159`), and update `src/main.rs` help text for `chat`/`pm`/`tpm`.
 
