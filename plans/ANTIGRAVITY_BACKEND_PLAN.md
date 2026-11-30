@@ -1,12 +1,16 @@
 # Antigravity (`agy`) Agent Backend Implementation Plan
 
-**Status:** Draft — awaiting PR 0 live CLI capture spike before coding
-**Date:** 2026-11-26, revised 2026-11-29
+**Status:** Ready for implementation — PR 0 live CLI capture spike complete (2026-11-29)
+**Date:** 2026-11-26, revised 2026-11-29 (PR 0 verified)
 **Relates to:** `plans/MULTI_AGENT_PRD.md`, `plans/PI_BACKEND_PLAN.md`, `docs/AGENTS.md`
 
 ## Summary
 
 Add Google Antigravity CLI (`agy`, verified against v1.5.18) as a fourth `AgentBackend` alongside `claude`, `codex`, and `pi`, so Minions can run with `--agent antigravity` or `[agent] default = "antigravity"`.
+
+### Decision: Direct CLI + `stream-json`, Not `agy acp`
+
+Unlike Pi (`plans/PI_BACKEND_PLAN.md`), `agy` ships an ACP stdio server (`agy acp`). This plan deliberately integrates with `agy`'s native headless `--output-format stream-json` CLI rather than ACP because Gru's V1 `AgentBackend` trait is built around single-binary subprocess spawning and line-delimited JSON parsing (`src/agent_runner.rs`) with no ACP client runtime yet (ACP is slated for V2). Direct CLI integration matches `ClaudeBackend`, `CodexBackend`, and `PiBackend`, supports `gru attach` natively via `agy --conversation <id>`, and avoids introducing a new protocol stack before V2.
 
 ---
 
@@ -49,120 +53,137 @@ Add Google Antigravity CLI (`agy`, verified against v1.5.18) as a fourth `AgentB
 - **`PiBackend` (`src/pi_backend.rs`):** Closest config/structure analogue (`binary`, `model`, `thinking` validated against `PI_THINKING_LEVELS`). Pre-assigns `--session-id <uuid>`, parses `usage` defensively via `serde_json::Value` (`src/pi_backend.rs:458-467`), accumulates per-turn input/cache/cost in `Mutex<TokenUsage>` and emits totals on `Finished` with `output_tokens: 0`, emits `ModelInfo`, supports `gru attach` and `gru chat`/`pm`/`tpm`.
 - **`CodexBackend` (`src/codex_backend.rs`):** Closest behavioral analogue for session ID and interactive limits: ignores Gru's pre-generated `session_id`, returns `None` from both `build_interactive_resume_command` and `build_interactive_command`, uses `--dangerously-bypass-approvals-and-sandbox` because its sandbox blocks `~/.gru/repos/` gitdir writes and `gh` network calls (`src/codex_backend.rs:182-190`).
 
-### Verified `agy` CLI Facts (local `agy` v1.5.18)
+### Verified `agy` CLI Facts (local `agy` v1.5.18 + official CLI docs)
 
-Read-only checks against `agy --help`, `agy --version`, and flag-parsing probes in `/tmp` established:
+Live probes against `agy` v1.5.18 and official docs (`antigravity.google/docs/cli/{reference,headless}.md`) established:
 
-- **`-p` / `--print` takes a string value**, NOT a boolean flag (`agy -p --model ... "hi"` fails with exit code 2: `Error: -p took "--model" as its prompt... Attach the prompt to the flag (-p='your prompt') and move --model elsewhere on the command line.`). Passing `--print=<prompt>` (or `-p=<prompt>`) avoids ambiguity when prompts start with `-` (e.g., YAML frontmatter `---` or `-h`).
+- **`-p` / `--print` takes a string value**, NOT a boolean flag (`agy -p --model ... "hi"` fails with exit code 2). Passing `--print=<prompt>` avoids ambiguity when prompts start with `-` (e.g., YAML frontmatter `---` or `-h`).
+- **Stdin in oneshot text mode:** `agy -p -` treats `"-"` as a literal prompt string, and `agy -p ""` exits `1` (`empty prompt`). **Passing `--input-format text` with NO `-p` flag** reads the prompt from stdin and outputs clean plain text on stdout (exit `0`).
 - **`--effort`** accepts `low|medium|high|xhigh|max`.
-- **`--mode`** accepts `accept-edits|auto|plan`.
+- **`--mode`** accepts `accept-edits|auto|plan` (`"auto"` is default on v1.5.7+ where available and enables the terminal sandbox).
 - **`--conversation`** (aliases `-r`, `--resume`) resumes by ID; `--continue` (`-c`) continues most recent.
 - **`--print-timeout`** defaults to `0s` (waits until turn completes).
-- **`--disable-slash-commands`** disables slash-command/skill expansion in print mode.
-- **No `--system-prompt` flag exists** in `agy --help` (v1.5.18).
-- **Stderr vs stdout:** Startup/error diagnostics go to `stderr` (`STDOUT: 0` on startup failure), keeping `stdout` clean for NDJSON/text.
-- **Wrapper & subprocesses:** `/opt/homebrew/bin/agy` symlinks to a Homebrew wrapper script (`Usage of antigravity:`) and spawns an embedded language server (`Starting language server process with pid ...`).
+- **`--disable-slash-commands`** is **required** on headless runs: without it, prompts starting with `/` (e.g., `/help`) are intercepted by the CLI (`command_result` event, `num_turns: 0`, empty `conversation_id`) and never reach the model.
+- **`--settings '{"enableTerminalSandbox":false}'`** overrides a user's global `enableTerminalSandbox: true` (or `agentMode: "auto"`) for the session only (never saved), preventing sandbox blocks on `~/.config/gh/config.yml` and external bare-repo gitdirs (`~/.gru/repos/`).
+- **No `--system-prompt` flag and no system-prompt `settings.json` key exist** (verified in `agy --help` and `docs/cli/reference.md`).
+- **Stderr vs stdout:** Startup/error diagnostics go to `stderr`, keeping `stdout` clean for NDJSON/text.
+- **Process name & cleanup:** `/opt/homebrew/bin/agy` symlinks to `/opt/homebrew/Caskroom/antigravity-cli/<ver>/antigravity` (so `ps` `args` shows `.../antigravity`, not `agy`). The embedded language server runs in-process and shuts down cleanly on `SIGTERM` with zero orphaned child processes.
 
 ---
 
 ## 2. Event Mapping (`agy` NDJSON -> `AgentEvent`)
 
+All event shapes below were verified live against `agy` v1.5.18 and `docs/cli/headless.md`:
+
 | `agy` event | `step_type` / `state` / fields | Target `AgentEvent` | Status | Notes |
 |---|---|---|---|---|
-| `init` | `conversation_id`, `init.{cwd, tools, permission_mode}` | `AgentEvent::Started { usage: None }` | **Verified** (envelope) / **Assumption** (no usage/model on init) | Capture `conversation_id` internally (see Section 4). If `init` also exposes a `model` field, emit `AgentEvent::ModelInfo { provider: None, model }` too. |
-| `step_update` | `step_type == "user_input"` (any `state`) | *(none — ignore)* | **Verified** (`step_type` name) | Echo of the user prompt; must not emit `TextDelta`. |
-| `step_update` | `step_type == "agent_response"`, `state == "ACTIVE"`, non-empty `text_delta` | `AgentEvent::TextDelta { text }` | **Verified** | Stream incremental assistant text. Ignore empty `text_delta`. |
-| `step_update` | `step_type == "agent_response"`, `state == "DONE"` | `AgentEvent::MessageComplete { stop_reason: Some("end_turn"), usage: None }` (plus `TextDelta` only if `text_delta` is a final unstreamed chunk) | **Verified** (`state`/`step_type`) / **Assumption** (`text_delta` on `DONE` & usage semantics) | **Important:** Must verify whether `DONE` repeats full text in `text_delta`. Keep `usage: None` here if `result.usage` provides aggregate session totals (avoids double-counting in `accumulate_token_usage`); still fold per-step usage into `accumulated_usage` for `final_usage()` EOF fallback. |
-| `step_update` | Thinking / reasoning step (e.g., `step_type` in `"thinking" \| "thought" \| "planner_thought"`) | `AgentEvent::Thinking { text }` | **Assumption** | Exact `step_type` and delta field name unknown; update status spinner without spamming text output. |
-| `step_update` | Tool-call step, `state == "ACTIVE"` (first seen for `step_index`) | `AgentEvent::ToolUse { tool_name, tool_use_id: step_index.to_string(), input_summary }` | **Assumption** | Emit once per `step_index` (dedup via `HashSet<u64>` if multiple `ACTIVE` updates arrive for a running command). Format summaries like `Run: <cmd>`, `Read: <path>`, `Edit: <path>`, `Write: <path>`. |
-| `step_update` | Tool-call step, `state == "DONE"` (or error/failed state) | `AgentEvent::ToolResult { tool_use_id: step_index.to_string(), content, is_error }` | **Assumption** | Exact payload keys for tool output and error/exit-code flag must be verified from captured samples. |
-| `result` | `result.status == "SUCCESS"`, `result.usage` | `AgentEvent::Finished { usage: Some(TokenUsage) }` | **Verified** (`status == "SUCCESS"`, `usage` present) / **Assumption** (exact field rollup & `thinking_tokens`) | Do **not** re-emit `result.response` as `TextDelta` if `agent_response` deltas already streamed it (fallback to emitting it only if zero `TextDelta`s were seen). |
-| `result` | `result.status != "SUCCESS"` (e.g., `"ERROR"`, `"TIMEOUT"`, `"CANCELLED"`, `"RATE_LIMITED"`) | `[AgentEvent::Error { message }, AgentEvent::Finished { usage }]` | **Assumption** | Emit `Error` with best available error message from `result`, followed by `Finished` if `usage` is present so token accounting is preserved. |
-| `error` (top-level, if it exists) | `{"event":"error", ...}` | `AgentEvent::Error { message }` | **Assumption** | Unknown whether `agy` emits a top-level `error` event or encodes failures in `result` / `stderr`. |
-| Unrecognized event / non-JSON (non-empty line) | — | `Vec::new()` | **Verified** (contract in `src/agent.rs:283-284`) | Silently skip; non-empty lines still count as liveness in `src/agent_runner.rs:333-337`. |
-| Blank / whitespace-only line | — | `Vec::new()` | **Verified** (`src/agent_runner.rs:329-331`) | Skipped by the runner before updating `last_event_time` (`src/agent_runner.rs:336`), so blank lines do **not** reset inactivity detection. |
+| `init` | `conversation_id`, `init.{cwd, tools, permission_mode, model?, agent?}` | `AgentEvent::Started { usage: None }` (+ `AgentEvent::ModelInfo { provider: None, model }` when `init.model` is present) | **Verified** | Capture `conversation_id` (UUID v4) internally (see Section 4). `init.model` is emitted only when `--model` was passed. |
+| `step_update` | `step_type` in `"user_input" \| "system_message" \| "checkpoint"` | *(none — ignore display)* | **Verified** | Echo/internal steps; must not emit `TextDelta`. Still fold `step_update.usage` into `accumulated_usage` if present (`checkpoint` steps carry usage). |
+| `step_update` | `step_type == "agent_response"`, `state == "ACTIVE"`, non-empty `text_delta` | `AgentEvent::TextDelta { text }` | **Verified** | Stream incremental assistant text; set `saw_text_delta = true`. Ignore empty/missing `text_delta`. |
+| `step_update` | `step_type == "agent_response"`, `state == "DONE"` | `[TextDelta { text }]` (if `text_delta` non-empty) + `AgentEvent::MessageComplete { stop_reason: Some("end_turn"), usage: None }` | **Verified** | **Verified:** `DONE`'s `text_delta` is the final unstreamed chunk (NOT a repeat of prior chunks). Tool-calling turns emit `agent_response` `DONE` with no `text_delta` and only `usage`. Always fold `step_update.usage` into `accumulated_usage`; keep `MessageComplete.usage = None` so runner accounting happens once on `Finished`. |
+| `step_update` | `step_type == "tool"`, `state == "ACTIVE"` (first seen for `step_index`) | `AgentEvent::ToolUse { tool_name, tool_use_id: step_index.to_string(), input_summary }` | **Verified** | Dedup via `seen_tool_steps: HashSet<u64>`. Read `tool_name` from `step_update.tool_name` (fallback `tool_info.name`) and args from `tool_info.parameters`. Format summaries: `Run: <CommandLine>`, `Read: <Path\|AbsolutePath>`, `Edit: <Path\|TargetFile>`, `Write: <Path\|TargetFile>`. |
+| `step_update` | `step_type == "tool"`, `state == "DONE"` | `AgentEvent::ToolResult { tool_use_id: step_index.to_string(), content, is_error }` | **Verified** | `content` = `tool_info.output` (often omitted on `edit_file`/`write_file`, default `""`); `is_error = tool_info.error.is_some() \|\| is_nonzero_command_exit(tool_name, &content)`. Because `agy` reports non-zero shell exit codes via `state == "DONE"` with `"Command exited with code N."` in the CLI-generated header (no `tool_info.error`), checking that header (strictly before the `"Command output:"` / `"No output from the command."` delimiter so user stdout cannot spoof it) ensures `ProgressDisplay` (`src/progress.rs:196-210`) displays failed commands/tests as errors. |
+| `step_update` | `step_type == "tool"`, `state == "ERROR"` | `AgentEvent::ToolResult { tool_use_id: step_index.to_string(), content, is_error: true }` | **Verified** | Tool failures (e.g., missing file) emit `state == "ERROR"` with `tool_info.error: { "type": "TOOL_ERROR", "message": "..." }`. Extract `error.message` (fallback `tool_info.output` / `"tool error"`). |
+| `result` | `result.status == "SUCCESS"` | `[TextDelta { text: response }]` (only if `!saw_text_delta` & non-empty) + `AgentEvent::Finished { usage }` | **Verified** | **Critical usage rule:** `result.usage` is **cumulative across the entire conversation** (all prior turns included on `--conversation` resume). Emit `Some(accumulated_usage)` when `saw_step_usage` is true; fall back to `result.usage` **only for fresh conversations** (`!command_is_resume && !saw_nonzero_step_index && result.num_turns <= 1`). On resumed runs that end before any `step_update.usage` arrives, emit `usage: None` so prior-turn tokens are never double-counted. |
+| `result` | `result.status != "SUCCESS"` (`ERROR`, `CANCELED`, `INTERRUPTED`, `INVALID`, `WAITING`, `RUNNING`) | `[AgentEvent::Error { message }, AgentEvent::Finished { usage }]` | **Verified** | Extract `message` from `result.error` (fallback `result.finished_reason` / `result.status`). Emit `Finished` using the same delta/fresh-only rule so partial usage from the current invocation is preserved (e.g., on `SIGTERM` or `--print-timeout`) without re-emitting prior-turn usage on resumed failures. |
+| Unrecognized event / non-JSON (non-empty line) | — | `Vec::new()` | **Verified** | Silently skip (`command_result` if ever seen, unknown `step_type`, etc.); non-empty lines still count as liveness in `src/agent_runner.rs:333-337`. No separate top-level `error` event exists. |
+| Blank / whitespace-only line | — | `Vec::new()` | **Verified** | Skipped by the runner before updating `last_event_time` (`src/agent_runner.rs:336`), so blank lines do **not** reset inactivity detection. |
+
+### Token Usage Semantics (Verified)
+
+Verified to the exact token across fresh and resumed (`--conversation`) multi-step runs:
+- **Per-step vs cumulative:** Each `step_update.usage` is per-step; `result.usage` is cumulative across the **entire conversation** (Turn 1 `25063 in / 890 out / 60878 cache_read` + Turn 2 steps `16855 in / 241 out / 12655 cache_read` = Turn 2 `result.usage` `41918 in / 1131 out / 73533 cache_read`). Using `accumulated_usage` (this invocation's step sum) on `Finished`—and restricting the `result.usage` fallback to fresh conversations (`!command_is_resume && !saw_nonzero_step_index && result.num_turns <= 1`)—prevents double-counting prior turns on `gru resume` and PR review responses, even when a resumed run ends before any `step_update` arrives.
+- **`thinking_tokens`:** Subset of `output_tokens` (`total_tokens == input_tokens + output_tokens`). Do **not** add `thinking_tokens` to `output_tokens`.
+- **`cache_read_tokens`:** Excluded from `input_tokens` (matches Anthropic's convention). Map `input_tokens -> input_tokens`, `output_tokens -> output_tokens`, `cache_read_tokens -> Some(cache_read_input_tokens)` (when > 0 or present), `cache_creation_input_tokens: None`, `cost: None`.
+- **No separate thinking step:** Reasoning occurs inside `agent_response` steps and is accounted in `usage.thinking_tokens`; `agy` does not emit a separate `thinking` `step_type`.
 
 ### Per-Invocation Parser State Reset
 
-`AntigravityBackend` maintains four pieces of per-invocation mutable state:
-- `accumulated_usage: Mutex<TokenUsage>`
-- `seen_tool_steps: Mutex<HashSet<u64>>` (deduplicates repeated `ACTIVE` updates for a given `step_index`)
-- `saw_text_delta: AtomicBool` (gates the `result.response` fallback)
-- `captured_session_id: Mutex<Option<String>>`
+`AntigravityBackend` maintains two categories of mutable state with distinct lifetimes (because callers invoke `build_command` / `build_resume_command` *before* `run_agent_with_stream_monitoring` calls `backend.reset_usage()` at `src/agent_runner.rs:222`):
 
-Because `src/ci.rs` reuses a single `&dyn AgentBackend` across CI-fix retry attempts—and `run_agent_with_stream_monitoring` resets backend state before every spawn (`src/agent_runner.rs:222`)—**all four fields must be cleared before each invocation**: clear `accumulated_usage`, `seen_tool_steps`, and `saw_text_delta` in `reset_usage()` (or a generalized pre-spawn reset hook), and clear `captured_session_id` in `reset_session()`. Otherwise retry #2+ would silently drop `ToolUse` events at matching `step_index` values (`0`, `1`, `2`, ...) and suppress `result.response` fallback.
+1. **Command-builder metadata (owned by command builders, NOT cleared by `reset_usage()`):**
+   - `command_is_resume: AtomicBool` — set to `true` in `build_resume_command` and reset to `false` in `build_command` and `build_ci_fix_command`. Preserving this flag across `reset_usage()` ensures a resumed invocation that exits with only a `result` event (no `step_update` and `num_turns <= 1`) still suppresses the cumulative `result.usage` fallback, while a subsequent fresh invocation (`build_command` / `build_ci_fix_command`) on the same reused backend instance cleanly clears it.
+
+2. **Per-stream accumulated state (cleared before every spawn in `reset_usage()` / `reset_session()`):**
+   - `accumulated_usage: Mutex<TokenUsage>`
+   - `saw_step_usage: AtomicBool` (selects per-invocation `accumulated_usage` over `result.usage`)
+   - `saw_nonzero_step_index: AtomicBool` (stream-derived secondary resume detector: set if the first observed `step_update` has `step_index > 0`)
+   - `seen_tool_steps: Mutex<HashSet<u64>>` (deduplicates repeated `ACTIVE` updates for a given `step_index`)
+   - `saw_text_delta: AtomicBool` (gates the `result.response` fallback)
+   - `captured_session_id: Mutex<Option<String>>`
+
+Because `src/ci.rs` reuses a single `&dyn AgentBackend` across CI-fix retry attempts—and `run_agent_with_stream_monitoring` resets stream state before every spawn (`src/agent_runner.rs:222`)—clear `accumulated_usage`, `saw_step_usage`, `saw_nonzero_step_index`, `seen_tool_steps`, and `saw_text_delta` in `reset_usage()` (leaving `command_is_resume` intact), and clear `captured_session_id` in `reset_session()`. Otherwise retry #2+ would leak prior usage, misclassify stream-derived resume state, drop `ToolUse` events at matching `step_index` values, or suppress `result.response` fallback.
 
 ---
 
-## 3. Unknowns to Resolve Before Coding
+## 3. PR 0 Verified Probe Results & Command Shapes
 
-Run these read-only / `/tmp`-scoped capture commands outside the sandbox (live `agy` calls require network + `~/.gemini/antigravity-cli/` access, which could not be exercised inside the read-only sandbox):
+All 8 probe groups were executed against live `agy` v1.5.18 on 2026-11-29:
 
-1. **Tool call & tool result shapes (read, write, edit, bash success, bash failure) + multi-turn usage rollup:**
-   ```bash
-   mkdir -p /tmp/agy-probe && cd /tmp/agy-probe && printf 'hello\n' > sample.txt
-   agy --output-format stream-json --dangerously-skip-permissions --effort high \
-     --print='1) Read sample.txt. 2) Edit sample.txt to replace hello with world. 3) Run `echo ok`. 4) Run `false` (expect exit 1). 5) Summarize in one sentence.' \
-     > /tmp/agy-probe/tools.ndjson 2> /tmp/agy-probe/tools.stderr
-   echo "EXIT=$?"
-   ```
-   *Check:* Every distinct `step_type` and `state`; whether `step_update` fires multiple `ACTIVE` events per `step_index`; tool name/args/output/error fields; whether thinking steps exist; whether `DONE` repeats `text_delta`; whether `step_update.usage` is per-step or cumulative; whether `result.usage` equals the sum of steps; whether `thinking_tokens` is included in `output_tokens` or separate; whether `init` or `result` exposes the resolved model name.
+1. **Tool calls, tool results & multi-turn usage (Resolved):**
+   - `init.tools` advertises `view_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `notebook_edit`, `sed_file`, `run_command`, while Gemini 4 / 3.8 emitted `read_file`, `edit_file`, `write_file`, `run_command`, `update_steps`. Both naming sets must be recognized in `format_tool_summary()` and `is_edit_tool()` / `is_command_tool()`.
+   - Real tool step shapes:
+     - `{"event":"step_update","step_update":{"conversation_id":"...","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/tmp/sample.txt"}}}}`
+     - `{"event":"step_update","step_update":{"conversation_id":"...","step_index":4,"state":"DONE","step_type":"tool","tool_name":"edit_file","duration_seconds":0.71,"tool_info":{"name":"edit_file","parameters":{"Path":"/tmp/sample.txt"}}}}` *(note: `output` omitted)*
+     - `{"event":"step_update","step_update":{"conversation_id":"...","step_index":8,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.05,"tool_info":{"name":"run_command","parameters":{"CommandLine":"echo ok"},"output":"...\nCommand exited with code 0.\n\nCommand output:\nok\r\n"}}}`
+     - `{"event":"step_update","step_update":{"conversation_id":"...","step_index":15,"state":"ERROR","step_type":"tool","tool_name":"read_file","duration_seconds":0.02,"tool_info":{"name":"read_file","parameters":{"Path":"/tmp/missing.txt"},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}`
+2. **Stdin for `build_oneshot_command` (`"-"` sentinel) (Resolved):**
+   - `agy -p -` sent literal `"-"` as the prompt (exit `0`); `agy -p ""` failed (exit `1`, `empty prompt`).
+   - `printf '...' | agy --output-format text --dangerously-skip-permissions --disable-slash-commands --settings '{"enableTerminalSandbox":false}' --input-format text` read stdin and printed clean plain text (`{"ok":true}`) with exit `0`.
+   - **Command shape:** When `prompt_arg == "-"`, pass `--input-format text` (no `-p` flag) with `stdin(Stdio::piped())`. Otherwise pass `--print=<prompt_arg>` with `stdin(Stdio::null())`. No changes needed to `src/merge_judge.rs`.
+3. **Error, timeout & signal shapes (Resolved):**
+   - Invalid `--model` -> exit `1`, `result` event with `status: "ERROR"`, `conversation_id: ""`, `finished_reason: "error"`, `error: "invalid model selection..."` (no `init`).
+   - Invalid `--effort` -> exit `1`, `result` event with `status: "ERROR"`, `conversation_id: ""`, `finished_reason: "error"`, `error: "invalid --effort..."` (no `init`).
+   - `--print-timeout 2s` -> exit `3`, `init` + `user_input` + `result` with `status: "ERROR"`, `finished_reason: "print_timeout"`, stderr includes `AGY_ERROR: {...}`.
+   - `SIGTERM` mid-tool -> exit `1`, gracefully emits `result` with `status: "ERROR"`, `error: "interrupted"`, `finished_reason: "interrupted"`, and partial `usage`, with zero surviving child processes.
+4. **Session resume (`--conversation`) & unknown ID behavior (Resolved):**
+   - Every live session emitted a standard UUID v4 `conversation_id` (so `Uuid::parse_str` across Gru works unchanged).
+   - `--conversation <valid-uuid>` preserves `conversation_id`, retains full prior context, and continues `step_index` sequentially.
+   - **Important:** `--conversation <unknown-uuid>` does **NOT** exit non-zero — it writes `warning: conversation "<uuid>" not found` to stderr, exits `0`, and silently starts a brand-new conversation with a new UUID. This makes the `session_established` guard in Section 4 critical (preventing silent fresh sessions on stale synthetic UUIDs) and means persisting `captured_session_id` on resumed runs too keeps the registry in sync if a conversation was ever pruned.
+5. **Process names & signal cleanup (Resolved):**
+   - `ps -eo pid,ppid,comm,args` during a live run shows `/opt/homebrew/Caskroom/antigravity-cli/1.5.18,.../antigravity --model ...`.
+   - `process_names()` must return `&["antigravity", "agy"]` so `gru stop`'s `pgrep -f` matches both the resolved Caskroom binary and direct `agy` wrappers.
+   - Embedded language server exits cleanly on `SIGTERM` (zero orphan processes).
+6. **Sandbox & git worktree / `gh` compatibility (Resolved):**
+   - Under default settings, `git commit` in a linked worktree pointing to an external bare repo and `gh auth status` both succeeded on attempt 1.
+   - Under `--settings '{"enableTerminalSandbox":true}'`, `gh auth status` failed on attempt 1 (`open ~/.config/gh/config.yml: operation not permitted`) before retrying with sandbox bypass; external `~/.gru/repos/` gitdirs would similarly hit sandbox denials.
+   - Passing `--settings '{"enableTerminalSandbox":false}'` on every headless command cleanly overrides user-global sandbox settings so `git commit` and `gh` succeed on attempt 1.
+7. **Slash command expansion & `--settings` system prompt (Resolved):**
+   - Confirmed via `docs/cli/reference.md`: no system-prompt key exists in `settings.json` -> `build_interactive_command` stays `None`.
+   - Without `--disable-slash-commands`, `--print='/help'` was intercepted locally (`command_result` event, `num_turns: 0`). With `--disable-slash-commands`, it was delivered to the model as normal prompt text. Always pass `--disable-slash-commands` on headless invocations.
+8. **Model list format (`agy models`) (Resolved):**
+   - Slugs follow kebab-case: e.g. `gemini-4-neon-high`, `gemini-4-neon-xhigh`, `gemini-4-carbon-medium`, `gemini-3.8-flash-medium`, `claude-sonnet-5-5-high`, `claude-opus-5-5-high`, `gpt-oss-120b-medium`.
 
-2. **Stdin handling for `build_oneshot_command` (`"-"` sentinel used by `src/merge_judge.rs:828`):**
-   ```bash
-   printf 'Reply with only: {"ok":true}\n' | agy --output-format text --dangerously-skip-permissions -p - > /tmp/agy-probe/stdin-dash.out 2> /tmp/agy-probe/stdin-dash.err; echo "DASH_EXIT=$?"
-   printf 'Reply with only: {"ok":true}\n' | agy --output-format text --dangerously-skip-permissions -p "" > /tmp/agy-probe/stdin-empty.out 2> /tmp/agy-probe/stdin-empty.err; echo "EMPTY_EXIT=$?"
-   printf '{"type":"user","content":"Reply with only: OK"}\n' | agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions -p "" > /tmp/agy-probe/stdin-stream.out 2> /tmp/agy-probe/stdin-stream.err; echo "STREAM_EXIT=$?"
-   ```
-   *Check:* Which invocation reads a large prompt from stdin without hitting OS `ARG_MAX` and returns clean plain text on stdout. If `-p` cannot read stdin at all, document whether `build_oneshot_command` must use a different flag (or `--input-format`) or if `src/merge_judge.rs` needs a fallback.
+### Verified Headless Command Shapes (`src/antigravity_backend.rs`)
 
-3. **Error shapes (bad model, invalid effort, timeout, interrupted run):**
-   ```bash
-   agy --output-format stream-json --model nonexistent-model-xyz --print='hi' > /tmp/agy-probe/bad-model.out 2> /tmp/agy-probe/bad-model.err; echo "BAD_MODEL_EXIT=$?"
-   agy --output-format stream-json --effort bogus --print='hi' > /tmp/agy-probe/bad-effort.out 2> /tmp/agy-probe/bad-effort.err; echo "BAD_EFFORT_EXIT=$?"
-   agy --output-format stream-json --dangerously-skip-permissions --print-timeout 2s --print='Run `sleep 10` then say done' > /tmp/agy-probe/timeout.out 2> /tmp/agy-probe/timeout.err; echo "TIMEOUT_EXIT=$?"
-   ```
-   *Check:* Exact `result.status` values, error JSON fields vs stderr-only errors, exit codes, and **whether `agy` ever exits `0` while emitting a non-`SUCCESS` `result` event** (since callers gate failure handling on `status.success()`). (For an interrupted run, run a `sleep 10` prompt and send `SIGTERM`/`SIGINT` after 2s, inspecting stdout/stderr/exit code and whether any child language-server process survives.)
-
-4. **Session resume (`--conversation`), unknown ID behavior, and interactive attach:**
-   ```bash
-   CID=$(jq -r 'select(.event=="init") | .conversation_id' /tmp/agy-probe/tools.ndjson)
-   agy --conversation "$CID" --output-format stream-json --dangerously-skip-permissions --print='What word did we write into sample.txt?' > /tmp/agy-probe/resume.ndjson 2> /tmp/agy-probe/resume.err; echo "RESUME_EXIT=$?"
-   agy --conversation 00000000-0000-0000-0000-000000000000 --output-format stream-json --dangerously-skip-permissions --print='hi' > /tmp/agy-probe/bad-cid.out 2> /tmp/agy-probe/bad-cid.err; echo "BAD_CID_EXIT=$?"
-   ```
-   *Check:* Confirm `CID` is always a UUID; confirm resumed `init` keeps the same `conversation_id` and remembers prior context; confirm whether an unknown UUID fails loudly (critical for pre-`init` crash recovery); test `agy --conversation "$CID"` interactively in a TTY to verify `gru attach`.
-
-5. **Process names & signal cleanup during a live run:**
-   ```bash
-   agy --output-format stream-json --dangerously-skip-permissions --print='Run `sleep 5`' >/dev/null 2>&1 &
-   PID=$!; sleep 2; ps -eo pid,ppid,comm,args | grep -E 'agy|antigravity'; kill -TERM $PID; wait $PID; sleep 1
-   ps -eo pid,ppid,comm,args | grep -E 'agy|antigravity'
-   ```
-   *Check:* Exact `comm` and `args` strings (for `process_names()` and `src/commands/stop.rs`'s `pgrep -f`), and whether `SIGTERM` on the parent cleanly tears down the spawned language server.
-
-6. **Sandbox & git worktree / `gh` compatibility:**
-   ```bash
-   # Disposable bare repo + linked worktree so .git points to an external gitdir (like ~/.gru/repos/ + ~/.gru/work/):
-   rm -rf /tmp/agy-wt-probe && mkdir -p /tmp/agy-wt-probe
-   git init --bare /tmp/agy-wt-probe/origin.git
-   git init /tmp/agy-wt-probe/seed && (cd /tmp/agy-wt-probe/seed && git commit --allow-empty -m "init" && git push /tmp/agy-wt-probe/origin.git HEAD:main)
-   git --git-dir=/tmp/agy-wt-probe/origin.git worktree add /tmp/agy-wt-probe/checkout -b test-branch main
-   cd /tmp/agy-wt-probe/checkout
-   agy --output-format stream-json --dangerously-skip-permissions \
-     --print='Create probe.txt with "ok", run `git add probe.txt && git commit -m "probe"`, and run `gh auth status`.'
-   git log -n 2 --oneline
-   ```
-   *Check:* Verify `--dangerously-skip-permissions` (without `--sandbox`) permits actual `git commit` writes to an external bare-repo gitdir and outbound `gh` network calls — test both with default settings and with sandbox explicitly enabled in `~/.gemini/antigravity-cli/settings.json` (so we know whether `--settings` must override it).
-
-7. **Slash command expansion & `--settings` system prompt check:**
-   - Run `agy --output-format stream-json --disable-slash-commands --print='/do 42'` vs without `--disable-slash-commands` to verify whether `/do` / `/pr_review` fallback strings or issue bodies with `/foo` trigger unintended slash-command expansion.
-   - Check `https://antigravity.google/docs/cli/reference.md` for whether `--settings` supports any system-prompt key (could not fetch inside sandbox).
-
-8. **Model list format:**
-   ```bash
-   agy models
-   ```
-   *Check:* Exact model ID format to document in `docs/config.example.toml` and `docs/AGENTS.md`.
+- **Fresh autonomous (`build_command` & `build_ci_fix_command`):**
+  ```text
+  agy --output-format stream-json --dangerously-skip-permissions --disable-slash-commands \
+    --settings '{"enableTerminalSandbox":false}' [--model <m>] [--effort <e>] --print=<prompt>
+  ```
+- **Autonomous resume (`build_resume_command`):**
+  ```text
+  agy --conversation <uuid> --output-format stream-json --dangerously-skip-permissions --disable-slash-commands \
+    --settings '{"enableTerminalSandbox":false}' [--model <m>] [--effort <e>] --print=<prompt>
+  ```
+- **Oneshot (`build_oneshot_command`):**
+  - If `prompt_arg == "-"`:
+    ```text
+    agy --output-format text --dangerously-skip-permissions --disable-slash-commands \
+      --settings '{"enableTerminalSandbox":false}' [--model <m>] [--effort <e>] --input-format text
+    ```
+    (with `stdin(Stdio::piped())`)
+  - Otherwise:
+    ```text
+    agy --output-format text --dangerously-skip-permissions --disable-slash-commands \
+      --settings '{"enableTerminalSandbox":false}' [--model <m>] [--effort <e>] --print=<prompt_arg>
+    ```
+    (with `stdin(Stdio::null())`)
+- **Interactive attach (`build_interactive_resume_command`):**
+  ```text
+  agy --conversation <uuid> [--model <m>] [--effort <e>]
+  ```
+  (with inherited stdio, `yolo_args() = vec!["--dangerously-skip-permissions"]`)
 
 ---
 
@@ -170,8 +191,8 @@ Run these read-only / `/tmp`-scoped capture commands outside the sandbox (live `
 
 ### Why Antigravity Differs from Claude and Pi
 
-- Gru currently generates `let session_id = Uuid::new_v4()` **before** spawning the agent in `src/commands/fix/worktree.rs:74,103`, `src/commands/prompt.rs:902,685`, `src/commands/review.rs:143,167`, and `src/commands/rebase.rs:822`.
-- `agy` ignores pre-assigned IDs on fresh sessions and assigns its own `conversation_id` in the `init` NDJSON event, then accepts `--conversation <id>` on resume.
+- Gru currently generates `let session_id = Uuid::new_v4()` **before** spawning the agent in `src/commands/fix/worktree.rs:74,103`, `src/commands/prompt.rs:902,685`, `src/commands/review.rs:143,167`, and `src/commands/rebase.rs:822` (note: `rebase.rs` is stateless and currently hardcodes `DEFAULT_AGENT`, so PR 4 does not need to touch it).
+- `agy` ignores pre-assigned IDs on fresh sessions and assigns its own UUID v4 `conversation_id` in the `init` NDJSON event, then accepts `--conversation <id>` on resume. Because `agy --conversation <unknown-uuid>` silently starts a brand-new conversation with exit `0` instead of failing loudly (verified in PR 0), tracking whether a real `conversation_id` was established is essential.
 
 ### Recommended Architecture
 
@@ -198,31 +219,31 @@ Run these read-only / `/tmp`-scoped capture commands outside the sandbox (live `
        - When `backend.assigns_session_id()` is `false` (Claude, Codex, Pi): established iff `session_established != Some(false)` (preserving backwards compatibility with legacy `None` entries).
        - When `backend.assigns_session_id()` is `true` (Antigravity): established iff `session_established == Some(true)`. This ensures that any pre-PR-4 Antigravity registry entries created if PR 3 ships ahead of PR 4/5 (which hold synthetic UUIDs with `session_established: None`) are treated as unestablished rather than passed to `agy --conversation`.
      - **Reject unestablished `review` resumes before normalization:** `review` Minions are ephemeral (`src/commands/review.rs:246-248`) and only store a 200-char prompt preview in `MinionInfo.prompt`, so they cannot be cleanly retried from scratch via `gru resume`. If `command == "review"` and `!is_session_established(backend, wt_ctx.session_established)`, fail fast in `resume.rs` *before* phase normalization with a clear error telling the user to re-run `gru review`.
-     - **Normalize unestablished `Failed` phases before phase-skipping checks (for `do`/`fix` and `prompt`):** When `!is_session_established(backend, wt_ctx.session_established)` and `start_phase` is `RunningAgent` or `Failed`, normalize the effective start phase to `OrchestrationPhase::Setup` *before* the `*start_phase > OrchestrationPhase::RunningAgent` check (`src/commands/fix/worker.rs:34-37`) and `resume.rs:368`'s `Failed` short-circuit, and set `use_resume = *effective_phase > OrchestrationPhase::Setup && is_session_established(backend, wt_ctx.session_established)` so both hard-killed (`RunningAgent`) and handled (`Failed`) pre-`init` crashes retry with a fresh `build_command`.
-     - **Command-aware fresh-start retry for `gru prompt` vs `do`/`fix`:** For a `gru prompt` Minion (e.g., `gru prompt --issue ...`) that crashed before `init`, falling back blindly to `run_agent_session` (`src/commands/fix/agent.rs:122`) would render the `do` prompt template instead of the original custom prompt and would drop any `gru resume --prompt` instructions. When retrying an unestablished session (`use_resume == false`):
+     - **Normalize unestablished `Failed` phases before phase-skipping checks (for `do`/`fix` and `prompt`):** When `!is_session_established(backend, wt_ctx.session_established)` and `start_phase` is `RunningAgent` or `Failed`, compute `effective_phase = OrchestrationPhase::Setup` in the callers (`run_worker` in `src/commands/fix/mod.rs:222` and `run_resume_pipeline` in `src/commands/resume.rs:328`) and pass `&effective_phase` to **both** `run_agent_phase` (`src/commands/fix/worker.rs:34-37`) and `create_pr_phase` (`src/commands/fix/worker.rs:149`), as well as `resume.rs:368`'s `Failed` short-circuit (so PR creation is not skipped after a recovered `Failed` run). Set `use_resume = *effective_phase > OrchestrationPhase::Setup && is_session_established(backend, wt_ctx.session_established)` so both hard-killed (`RunningAgent`) and handled (`Failed`) pre-`init` crashes retry with a fresh `build_command`.
+     - **Command-aware fresh-start retry for `gru prompt` vs `do`/`fix`:** Extend `run_agent_phase` / `run_agent_session` (currently `worker.rs:25-33`, `agent.rs:114-132`) to accept `command: &str` (or a fresh-start prompt override from `resume.rs`) and `resume_prompt: Option<&str>`. Falling back blindly to `run_agent_session` (`src/commands/fix/agent.rs:122`) on a crashed `gru prompt` Minion would render the `do` prompt template instead of the original custom prompt and would drop any `gru resume --prompt` instructions. When retrying an unestablished session (`use_resume == false`):
        - For `command == "prompt"`, reload the original prompt from `wt_ctx.minion_dir.join("prompt.txt")` (written at `src/commands/prompt.rs:862-865`, falling back to `info.prompt` if absent) and append any `resume_prompt` additional instructions.
        - For `"do"` / `"fix"`, build `build_full_prompt` and append `resume_prompt` if provided.
 
 4. **Update in-memory `WorktreeContext.session_id` for in-process review responses:**
    - **Easy-to-miss trap:** In `gru do`, `src/commands/fix/mod.rs:202-212` constructs `wt_ctx` once before `run_agent_phase`, and later passes the same `&wt_ctx.session_id` into `monitor_pr_phase` -> `invoke_agent_for_reviews` (`src/commands/fix/monitor.rs:1146,1243`).
    - If `wt_ctx.session_id` is not updated in memory when `init` arrives, in-process PR review responses during the same `gru do` run will pass the stale pre-generated UUID to `agy --conversation`.
-   - **Fix:** Propagate `AgentRunResult.captured_session_id` through `AgentResult` (`src/commands/fix/types.rs:72-74`) and update `wt_ctx.session_id` (and `wt_ctx.session_established = Some(true)`) in `src/commands/fix/mod.rs:225` and `src/commands/resume.rs:329` (or pass `&mut WorktreeContext` into `run_agent_phase`).
+   - **Fix:** Propagate `AgentRunResult.captured_session_id` through `AgentResult` (`src/commands/fix/types.rs:72-74`) and update `wt_ctx.session_id` (and `wt_ctx.session_established = Some(true)`) in `src/commands/fix/mod.rs:225` and `src/commands/resume.rs:329` (or pass `&mut WorktreeContext` into `run_agent_phase`). Also guard `invoke_agent_for_reviews` (`src/commands/fix/agent.rs:475-503`) with `is_session_established` so any pre-PR-4 `MonitoringPr` entry woken after upgrading to PR 5 fails clearly instead of passing a synthetic UUID to `agy --conversation`. Finally, because `invoke_agent_for_reviews` has its own `run_agent_with_stream_monitoring` call (L488) and currently returns only `Result<()>`, wire awaited `on_session_id` persistence into it and return `Result<Option<Uuid>>` (or mutate `&mut Uuid`) so `monitor.rs` (`handle_new_reviews` / `handle_new_issue_comments`) updates its active session ID before the next response if a pruned conversation silently receives a replacement UUID.
 
 5. **Complete call-site inventory (`session_established` init, propagation, and persistence):**
-   - Provided `agy`'s `conversation_id` is always a valid UUID (verify in Section 3 #4), `Uuid::parse_str(&info.session_id)` in `src/commands/resume.rs:184`, `src/commands/attach.rs:158`, and `src/commands/fix/mod.rs:202,485` works unchanged.
+   - Verified in PR 0 that `agy`'s `conversation_id` is always a valid UUID v4, so `Uuid::parse_str(&info.session_id)` in `src/commands/resume.rs:184`, `src/commands/attach.rs:158`, and `src/commands/fix/mod.rs:202,485` works unchanged.
    - **Initialize `session_established` when constructing `MinionInfo`:**
      - `src/commands/fix/worktree.rs:22-118`: `setup_worktree` currently accepts `agent_name: &str`, not `&dyn AgentBackend`; pass `&dyn AgentBackend` (or a `session_established: Option<bool>` flag derived from `backend.assigns_session_id()`).
      - `src/commands/prompt.rs:675-701, 771`: `build_minion_registry_info` (`register_and_run_agent` resolves `backend` right above it at L771).
      - `src/commands/review.rs:143-182`: `handle_review` resolves `backend` at L29 and registers a Minion with a synthetic UUID.
-   - **Wire awaited `on_session_id` persistence into every Minion-creating stream runner call:**
-     - `src/commands/fix/agent.rs:223` (`run_agent_session_inner`)
+   - **Wire awaited `on_session_id` persistence into every Minion-backed stream runner call:**
+     - `src/commands/fix/agent.rs:223` (`run_agent_session_inner` — covers both fresh and resumed sessions, keeping the registry updated if `agy` ever assigns a new conversation ID)
+     - `src/commands/fix/agent.rs:488` (`invoke_agent_for_reviews` — persists any replacement conversation ID assigned when resuming a pruned conversation, and propagates it back to `monitor.rs` before the next review/comment round)
      - `src/commands/prompt.rs:807` (`register_and_run_agent`, which advertises `gru resume <minion_id>` at L746)
      - `src/commands/review.rs:235` (`handle_review` — required so `gru attach <review-minion>` passes the real `agy` conversation ID rather than the synthetic UUID once attach support ships)
    - **Propagate `info.session_established` into `WorktreeContext`:**
      - `src/commands/resume.rs:265-271`
      - `src/commands/fix/mod.rs:206-212` (`run_worker`, which executes phases 3–5 for `gru do`)
      - `src/commands/fix/mod.rs:489-495` (`gru do` auto-resume path)
-   - *(Contingency: if `agy` ever emits non-UUID conversation IDs, `session_id` in `WorktreeContext` and `AgentBackend` would need widening from `&Uuid` to `&str`.)*
 
 ---
 
@@ -280,7 +301,7 @@ Gru separates interactive mode into **two distinct trait methods**, and Antigrav
 
 1. **`gru chat` / `gru pm` / `gru tpm` (`build_interactive_command`, `src/agent.rs:336-342`):**
    - **Recommendation: Return `None`** (same as Codex), causing `src/commands/chat.rs:60` and `src/commands/pm.rs:69` to return `interactive_unsupported_error()`.
-   - **Rationale:** Verified from `agy --help` (v1.5.18) that `agy` has **no `--system-prompt` flag**. Passing the role/project prompt via `-i`/`--prompt-interactive` is not equivalent — it submits a user turn immediately on startup (breaking `gru chat` when `initial_prompt` is `None`) and does not establish a system prompt. Revisit only if Unknown #7 finds a `--settings` system-prompt key or `agy` adds `--system-prompt`.
+   - **Rationale:** Confirmed in PR 0 (`agy --help` v1.5.18 and `docs/cli/reference.md`) that `agy` has **no `--system-prompt` flag and no system-prompt `settings.json` key**. Passing the role/project prompt via `-i`/`--prompt-interactive` is not equivalent — it submits a user turn immediately on startup (breaking `gru chat` when `initial_prompt` is `None`) and does not establish a system prompt. Revisit only if `agy` adds `--system-prompt` in a future release.
 
 2. **`gru attach` (`build_interactive_resume_command`, `src/agent.rs:306-311`):**
    - **Recommendation: Return `None` in the initial MVP PR; implement `Some(...)` in the session-resume PR** once `conversation_id` capture is verified.
@@ -290,7 +311,7 @@ Gru separates interactive mode into **two distinct trait methods**, and Antigrav
      ```
      with inherited stdio, `current_dir(worktree_path)`, `GH_HOST`, and `env_remove` of `GRU_RETRY_PARENT` / `GRU_CONFIG_PATH`.
    - **`yolo_args()`:** Return `vec!["--dangerously-skip-permissions"]` (verified in `agy --help`) so `gru attach --yolo` works seamlessly.
-   - Note: In `src/commands/attach.rs:156-183`, if `!is_session_established(&*backend, info.session_established)` (covers both `Some(false)` pre-`init` crashes and pre-PR-4 `None` Antigravity entries), `attach` should fail with a clear message rather than launching `agy --conversation <synthetic-uuid>`.
+   - Note: In `src/commands/attach.rs:156-183`, if `!is_session_established(&*backend, info.session_established)` (covers both `Some(false)` pre-`init` crashes and pre-PR-4 `None` Antigravity entries), `attach` must call `revert_if_claimed().await` (matching L161 and L174, or check before `check_and_claim_session`) and fail with a clear message rather than launching `agy --conversation <synthetic-uuid>` (or leaving the registry stuck in `MinionMode::Interactive`).
 
 ---
 
@@ -305,7 +326,7 @@ Gru separates interactive mode into **two distinct trait methods**, and Antigrav
 | `src/config.rs` | Add `ANTIGRAVITY_EFFORT_LEVELS`, `AntigravityAgentConfig`, `AgentConfig.antigravity`, `validate_agent()` checks, and `default_config_toml()` section. |
 | `src/commands/stop.rs` | Add `&crate::agent_registry::configured_antigravity_binary()` to `agent_process_match_names()` (L177-183). Update hardcoded `vec!["claude", "codex", "pi", "gru"]` assertions and `assert_eq!(names.len(), 5)` checks in tests (L329-398; note `all_process_names()` sorts alphabetically, so `"agy"` / `"antigravity"` appear before `"claude"`). |
 | `src/commands/init.rs` | Check `configured_antigravity_binary()` in `check_prerequisites()` (L143-166), print `✓ <bin> (Antigravity CLI)`, and include it in the "No agent backend found" warning. |
-| `src/commands/fix/agent.rs` | Add verified `agy` edit/command tool names to `is_edit_tool()` (L394-399) and `is_command_tool()` (L403-405) (unless normalized in `antigravity_backend.rs`). |
+| `src/commands/fix/agent.rs` | Add verified `agy` edit/command tool names to `is_edit_tool()` (`edit_file`, `write_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `notebook_edit`, `sed_file`) and `is_command_tool()` (`run_command`) (L394-405). |
 | `docs/config.example.toml` | Add `"antigravity"` to `[agent] default` comment and add `[agent.antigravity]` section (required by `CLAUDE.md:239` & CI test). |
 | `docs/AGENTS.md` | Add Antigravity to Available Backends table, full Antigravity setup/usage/flags section, and Feature Comparison table. |
 | `README.md` | Add Antigravity to intro (L13), Prerequisites (L137-140), Multi-Agent Support examples (L222-246), and Related Projects. |
@@ -320,25 +341,25 @@ Gru separates interactive mode into **two distinct trait methods**, and Antigrav
 
 Mirror `src/pi_backend.rs:652-1631` and `src/codex_backend.rs:504-1237`:
 
-- **Metadata:** `name() == "antigravity"`, `config_key() == "antigravity"`, `process_names()` contains `"agy"` (and `"antigravity"` if confirmed), `install_url()`, `yolo_args()`.
+- **Metadata:** `name() == "antigravity"`, `config_key() == "antigravity"`, `process_names() == &["antigravity", "agy"]`, `install_url()`, `yolo_args()`.
 - **Command builders:**
-  - `build_command`: verifies binary, `--output-format stream-json`, `--dangerously-skip-permissions`, `--print=<prompt>` (including a prompt starting with `-` / `---`), `--model` and `--effort` present when configured and omitted when `None`, `GH_HOST` (both `github.com` and GHE), and `env_remove` for `GRU_RETRY_PARENT` and `GRU_CONFIG_PATH`.
-  - `build_ci_fix_command`: verifies statelessness (no `--conversation` flag) and stream-json flags.
-  - `build_oneshot_command`: verifies plain-text output format and the `"-"` stdin sentinel behavior (verified against Unknown #2).
-  - `build_resume_command`: verifies `--conversation <uuid>` + `--output-format stream-json` + `--print=<prompt>`.
+  - `build_command`: verifies binary, `--output-format stream-json`, `--dangerously-skip-permissions`, `--disable-slash-commands`, `--settings '{"enableTerminalSandbox":false}'`, `--print=<prompt>` (including a prompt starting with `-` / `---` / `/`), `--model` and `--effort` present when configured and omitted when `None`, `GH_HOST` (both `github.com` and GHE), and `env_remove` for `GRU_RETRY_PARENT` and `GRU_CONFIG_PATH`.
+  - `build_ci_fix_command`: verifies statelessness (no `--conversation` flag) and stream-json / sandbox-override / disable-slash-commands flags.
+  - `build_oneshot_command`: verifies plain-text output format (`--output-format text`), `--disable-slash-commands`, `--settings '{"enableTerminalSandbox":false}'`, `--input-format text` (with no `--print`) when `prompt_arg == "-"`, and `--print=<prompt>` when `prompt_arg != "-"`.
+  - `build_resume_command`: verifies `--conversation <uuid>` + `--output-format stream-json` + `--disable-slash-commands` + `--settings '{"enableTerminalSandbox":false}'` + `--print=<prompt>`.
   - `build_interactive_resume_command`: verifies `--conversation <uuid>` with no `-p` / `--output-format`.
   - `build_interactive_command`: verifies `None`.
-- **Recorded NDJSON fixture tests** (using real captured lines from Section 3):
-  - `init` -> `Started { usage: None }` and `captured_session_id() == Some(<uuid>)`.
-  - `step_update` (`user_input`) -> empty vec.
-  - `step_update` (`agent_response` `ACTIVE` deltas + `DONE`) -> `TextDelta` per chunk, no duplicated text on `DONE`, `MessageComplete` on `DONE`.
-  - `step_update` (tool calls: read/edit/write/command success & failure) -> single `ToolUse` with formatted `input_summary` (no duplicate on repeated `ACTIVE` updates for same `step_index`) and `ToolResult { is_error }`.
-  - `step_update` (thinking/reasoning, if present) -> `Thinking`.
-  - `result` (`SUCCESS`) -> `Finished { usage: Some(...) }`; non-success -> `Error` (+ `Finished` if usage present).
-  - Defensive parsing: malformed `usage` object does not drop `MessageComplete` / `Finished`; blank lines, non-JSON lines, and unknown `event`/`step_type` values return empty vec.
+- **Recorded NDJSON fixture tests** (using real captured shapes from Section 3):
+  - `init` -> `Started { usage: None }`, `captured_session_id() == Some(<uuid>)`, and `ModelInfo` when `init.model` is present (and absent when omitted).
+  - `step_update` (`user_input`, `system_message`, `checkpoint`) -> no display events; `checkpoint` usage still folded into `accumulated_usage`.
+  - `step_update` (`agent_response` `ACTIVE` deltas + `DONE`) -> `TextDelta` per chunk including final incremental `text_delta` on `DONE`, `MessageComplete { usage: None }` on `DONE`, and tool-calling `agent_response` `DONE` with no `text_delta`.
+  - `step_update` (`tool`: `read_file`/`view_file`, `edit_file`/`write_file`/`write_to_file`, `run_command` success, `run_command` exit 1, and `state == "ERROR"` with `tool_info.error`) -> single `ToolUse` with formatted `input_summary` (no duplicate on repeated `ACTIVE` updates for same `step_index`) and `ToolResult { is_error }` — asserting `is_error: true` for **both** `state == "ERROR"` and `run_command` exit 1 (detected from the CLI-generated `"Command exited with code 1."` header), `is_error: false` when `"Command exited with code 1."` appears only in command stdout after `"Command output:"`, and empty content when `output` is omitted on `edit_file`/`write_file`.
+  - `result` (`SUCCESS`) -> `Finished { usage }` with per-invocation delta (and `result.response` emitted as `TextDelta` only when zero prior `TextDelta`s were seen); non-success (`ERROR`, `print_timeout`, `interrupted`) -> `Error` (+ `Finished` if current-invocation usage is present).
+  - Defensive parsing: malformed `usage` object does not drop `MessageComplete` / `Finished`; blank lines, non-JSON lines, and unknown `event`/`step_type` values (`command_result`, etc.) return empty vec.
 - **Usage accounting & lifecycle:**
-  - Full pipeline test feeding recorded multi-step NDJSON through `parse_events()` -> `agent_runner::accumulate_token_usage()`, asserting exact totals with **zero double-counting**.
-  - `reset_usage()` / `reset_session()` clears **all** per-invocation state (`accumulated_usage`, `seen_tool_steps`, `saw_text_delta`, and `captured_session_id`) across reused backend instances — including a dedicated test verifying that retry #2+ reusing the same `AntigravityBackend` still emits `ToolUse` for repeated `step_index` values (`0`, `1`, `2`, ...) and still allows `result.response` fallback, as well as when a second invocation crashes before emitting `init`.
+  - Full pipeline test feeding recorded multi-step NDJSON through `parse_events()` -> `agent_runner::accumulate_token_usage()`, asserting exact totals with **zero double-counting** (and verifying `thinking_tokens` is not added on top of `output_tokens`).
+  - Resumed-session usage delta tests: (a) feed Turn 2 NDJSON where `step_update.usage` sums to Turn 2 only (`16855 in / 241 out / 12655 cache_read`) while `result.usage` reports cumulative Turn 1 + Turn 2 (`41918 in / 1131 out / 73533 cache_read`), asserting `Finished` emits only the Turn 2 delta (`16855 / 241 / 12655`); (b) feed a resumed run that emits zero `step_update.usage` objects before `result` (`num_turns == 2` / `step_index > 0`, with cumulative prior-turn `result.usage`), asserting `Finished { usage: None }` so historical tokens are never re-emitted; (c) exercise the exact `build_resume_command(...)` → `reset_usage()` → result-only exit (`num_turns <= 1`, no `step_update`) sequence, asserting `command_is_resume` survives `reset_usage()` and emits `Finished { usage: None }`, followed by `build_command(...)` / `build_ci_fix_command(...)` → `reset_usage()` restoring fresh-run fallback behavior.
+  - `reset_usage()` / `reset_session()` clears all per-stream state (`accumulated_usage`, `saw_step_usage`, `saw_nonzero_step_index`, `seen_tool_steps`, `saw_text_delta`, and `captured_session_id`) across reused backend instances while preserving builder-owned `command_is_resume` — including a dedicated test verifying that retry #2+ reusing the same `AntigravityBackend` still emits `ToolUse` for repeated `step_index` values (`0`, `1`, `2`, ...) and still allows `result.response` fallback, as well as when a second invocation crashes before emitting `init`.
   - `final_usage()` recovers accumulated step usage when the stream hits EOF without a `result` event.
 
 ### Registry, Config, Runner & Integration Unit Tests
@@ -357,53 +378,52 @@ Mirror `src/pi_backend.rs:652-1631` and `src/codex_backend.rs:504-1237`:
 
 | Risk | Details | Mitigation |
 |---|---|---|
-| **Stuck detection on silent runs** | `src/agent_runner.rs` enforces `STREAM_TIMEOUT_SECS = 300` (5m per stdout line) (L19, L310-320). If `agy` executes a long shell command (e.g., `cargo test`) or high-effort reasoning (`--effort xhigh\|max`) without emitting periodic `step_update` lines for >5m, Gru kills the process with `StreamTimeout` and marks the issue `gru:blocked`. | Verify `agy`'s heartbeat / `step_update` cadence during a long `sleep` / compile command in Section 3. If `agy` is silent during long tool calls, document the caveat in `docs/AGENTS.md` (and consider a backend-configurable or raised stream timeout in a follow-up if needed). Keep `--print-timeout` at `0s` so `agy` doesn't race Gru's `--timeout`. |
-| **Token usage double-counting & `thinking_tokens`** | `accumulate_token_usage` (`src/agent_runner.rs:401-439`) adds `MessageComplete.usage.output_tokens` AND all fields of `Finished.usage`. Also `agy` reports `thinking_tokens` and `total_tokens`, while `TokenUsage` only has `input_tokens`, `output_tokens`, `cache_*`, `cost`. | Verify from captured multi-step samples whether `result.usage` is cumulative and whether `thinking_tokens` is a subset of `output_tokens`. Emit `MessageComplete { usage: None }` and surface totals once in `Finished { usage: Some(...) }`, reserving per-step accumulation solely for `final_usage()` EOF fallback. |
-| **Sandbox & git worktree writes** | Like Codex (`src/codex_backend.rs:182-190`), a Gru worktree's `.git` gitdir lives in `~/.gru/repos/owner/repo.git` (outside `checkout/`), and Minions must call `gh` over the network. Passing `--sandbox` (or inheriting sandbox enabled in `~/.gemini/antigravity-cli/settings.json`) will break commits and `gh`. | Never pass `--sandbox`; always pass `--dangerously-skip-permissions`. Verify in Section 3 #6 whether `--settings` is needed to explicitly disable sandbox if a user enabled it globally. |
-| **Shared `~/.gemini/antigravity-cli/` state & language server concurrency** | Observed during probing: `agy` reads/writes `~/.gemini/antigravity-cli/` (`log/`, `installation_id`, `crashes/`) and spawns a language server process per CLI invocation. Under `gru lab` with `max_slots > 1`, concurrent `agy` processes may contend on state files or leak language-server processes on `SIGKILL`. | Test signal cleanup in Section 3 #5; note concurrency behavior in `docs/AGENTS.md` if any contention or orphan processes appear. |
-| **`-p` flag parsing footgun** | Verified that `-p` consumes the next argv token even if it looks like a flag (`-p --model ...` fails with exit 2). Prompts starting with `-` (e.g., `---`) can trigger flag-parsing heuristics. | Always pass `--print=<prompt>` (attached with `=`) and place all other flags before it. |
+| **Stuck detection on silent runs** | `src/agent_runner.rs` enforces `STREAM_TIMEOUT_SECS = 300` (5m per stdout line) (L19, L310-320). During a long shell command (`sleep 8`), `agy` emits one `ACTIVE` line when starting the tool and no intermediate heartbeats until `DONE`. Commands or `--effort xhigh\|max` reasoning exceeding 5m without output will trip `StreamTimeout`. | Document the 5m per-step silence caveat in `docs/AGENTS.md` (and consider a backend-configurable or raised stream timeout in a follow-up if needed). Keep `--print-timeout` at `0s` so `agy` doesn't race Gru's `--timeout`. |
+| **Token usage double-counting & resumed cumulative totals** | `accumulate_token_usage` (`src/agent_runner.rs:401-439`) adds `MessageComplete.usage.output_tokens` AND all fields of `Finished.usage`. Furthermore, PR 0 proved `agy`'s `result.usage` is **cumulative across the entire conversation** (all prior turns included on `--conversation` resume), and `thinking_tokens` is a subset of `output_tokens`. | Emit `MessageComplete { usage: None }`, accumulate per-step `step_update.usage` for the current invocation, and emit that per-invocation delta on `Finished`—restricting the `result.usage` fallback to fresh conversations (`!command_is_resume && !saw_nonzero_step_index && result.num_turns <= 1`, with builder-owned `command_is_resume` preserved across `reset_usage()`) so zero-step resumed exits emit `usage: None`. Do not add `thinking_tokens` to `output_tokens`. |
+| **Sandbox & git worktree writes** | Like Codex (`src/codex_backend.rs:182-190`), a Gru worktree's `.git` gitdir lives in `~/.gru/repos/owner/repo.git` (outside `checkout/`), and Minions must call `gh` over the network. PR 0 confirmed that user-global `enableTerminalSandbox: true` (or `agentMode: "auto"`) blocks `~/.config/gh/config.yml`. | Never pass `--sandbox`; always pass `--dangerously-skip-permissions` and `--settings '{"enableTerminalSandbox":false}'` (verified session-only, never saved) on headless invocations. |
+| **Silent fallback on unknown `--conversation` ID** | PR 0 proved `agy --conversation <unknown-uuid>` exits `0` (printing only a stderr warning) and starts a brand-new conversation with a new UUID instead of failing loudly. | Enforce the `session_established` guard in `resume.rs`, `worker.rs`, `attach.rs`, and `invoke_agent_for_reviews`; persist `captured_session_id` from `init` on all resumed runs including `invoke_agent_for_reviews`, and propagate any replacement UUID back to `monitor.rs`. |
+| **Shared `~/.gemini/antigravity-cli/` state & signal cleanup** | `agy` reads/writes `~/.gemini/antigravity-cli/` (`log/`, `installation_id`, `crashes/`) and runs an embedded language server in-process. PR 0 confirmed `SIGTERM` exits cleanly with zero orphaned processes. Under `gru lab` with `max_slots > 1`, concurrent `agy` processes share `~/.gemini/antigravity-cli/`. | Verified clean `SIGTERM` teardown; note multi-slot state sharing in `docs/AGENTS.md` if contention appears under `gru lab`. |
+| **`-p` flag parsing & slash-command interception** | `-p` consumes the next argv token even if it looks like a flag (`-p --model ...` fails with exit 2); `-p -` sends literal `"-"`; without `--disable-slash-commands`, prompts starting with `/` are intercepted locally (`command_result`). | Always pass `--disable-slash-commands`, pass `--print=<prompt>` (attached with `=`) after all other flags, and use `--input-format text` (no `-p`) for the `"-"` stdin sentinel. |
 | **Schema drift in `agy` NDJSON** | `agy` is actively evolving (v1.5.18). Strict deserialization of nested objects could drop terminal events (`DONE`, `result`). | Mirror `PiBackend`'s defensive pattern (`src/pi_backend.rs:363-368, 458-467`): deserialize optional nested `usage` / tool args via `serde_json::Value` and ignore unknown fields. |
-| **`spawn_error_context` config-key mismatch** | `src/agent.rs:223-227` assumes `process_names()[0]` equals the TOML section name; `agy` != `antigravity`. | Add defaulted `AgentBackend::config_key()` before registering `AntigravityBackend`. |
+| **`spawn_error_context` config-key mismatch** | `src/agent.rs:223-227` assumes `process_names()[0]` equals the TOML section name; `antigravity`/`agy` ordering shouldn't implicitly dictate config section naming. | Add defaulted `AgentBackend::config_key()` before registering `AntigravityBackend`. |
 
 ---
 
 ## 10. Step-by-Step PR Plan
 
-1. **PR 0 — Protocol & CLI Capture Spike *(no repo code; prerequisite for PR 2+)*:**
-   - Run the commands in Section 3 against live `agy`, record sanitized NDJSON fixtures, and settle the 8 unknown groups (especially tool-call schemas, usage semantics, stdin oneshot behavior, and `--conversation` behavior).
-2. **PR 1 — Config Schema *(can ship independently)*:**
-   - Add `ANTIGRAVITY_EFFORT_LEVELS`, `AntigravityAgentConfig`, `AgentConfig.antigravity`, validation, `default_config_toml()`, `docs/config.example.toml` update, and unit tests (`config.rs`, `config_example_parses`; defer testing `agent.default = "antigravity"` to PR 3 since `validate_agent()` checks `AVAILABLE_AGENTS`).
+1. **PR 0 — Protocol & CLI Capture Spike *(Completed 2026-11-29)*:**
+   - Executed all 8 probe groups against live `agy` v1.5.18 and fetched `docs/cli/{reference,headless}.md`. Resolved tool schemas, `state == "ERROR"`, cumulative `result.usage` on resume, `--input-format text` stdin oneshot, `--disable-slash-commands`, `--settings '{"enableTerminalSandbox":false}'`, `process_names() = ["antigravity", "agy"]`, and UUID v4 `conversation_id` guarantees (see Sections 2 & 3).
+2. **PR 1 — Config Schema *(can ship independently; ready now)*:**
+   - Add `ANTIGRAVITY_EFFORT_LEVELS`, `AntigravityAgentConfig`, `AgentConfig.antigravity`, validation, `default_config_toml()`, `docs/config.example.toml` update (using verified `agy models` slug examples), and unit tests (`config.rs`, `config_example_parses`; defer testing `agent.default = "antigravity"` to PR 3 since `validate_agent()` checks `AVAILABLE_AGENTS`).
    - *Independent because:* adding an optional TOML table validated by `validate_agent()` compiles cleanly under `just lint` (`-D warnings`) without registering `"antigravity"` in `AVAILABLE_AGENTS` yet, and does not introduce any unused helpers.
-3. **PR 2 — `AgentBackend::config_key()` & `src/antigravity_backend.rs` MVP *(depends on PR 0)*:**
+3. **PR 2 — `AgentBackend::config_key()` & `src/antigravity_backend.rs` MVP *(ready now)*:**
    - Add defaulted `config_key()` to `AgentBackend` and use it in `spawn_error_context` (`src/agent.rs:223`).
-   - Implement `src/antigravity_backend.rs` and declare `#[cfg(test)] mod antigravity_backend;` in `src/main.rs` so PR 2 compiles and executes all fixture-backed unit tests under `cargo test` (without triggering dead-code warnings on non-test builds). Include command builders (`build_command`, `build_oneshot_command`, `build_ci_fix_command`), verified NDJSON parser, tool summaries, `TokenUsage` accumulation, full per-invocation state reset (`accumulated_usage`, `seen_tool_steps`, `saw_text_delta`) in `reset_usage()`, `final_usage()`, and fixture-backed unit tests (including reused-instance `step_index` reset). Return `None` from `build_resume_command`, `build_interactive_resume_command`, and `build_interactive_command` in this PR.
+   - Implement `src/antigravity_backend.rs` and declare `#[cfg(test)] mod antigravity_backend;` in `src/main.rs` so PR 2 compiles and executes all fixture-backed unit tests under `cargo test` (without triggering dead-code warnings on non-test builds). Include command builders (`build_command`, `build_oneshot_command` with `--input-format text` for `"-"`, `build_ci_fix_command`, each clearing `command_is_resume`), verified NDJSON parser (`init`/`step_update`/`result`, `state == "ERROR"`, non-zero `run_command` exit header -> `is_error: true`, `init.model`), tool summaries, per-invocation `TokenUsage` delta accumulation (with fresh-only `result.usage` fallback), per-stream state reset (`accumulated_usage`, `saw_step_usage`, `saw_nonzero_step_index`, `seen_tool_steps`, `saw_text_delta`) in `reset_usage()` (preserving builder-owned `command_is_resume`), `final_usage()`, and fixture-backed unit tests (including reused-instance `step_index` reset, `run_command` exit-1 `is_error: true`, and resumed-session delta + zero-step-usage tests). Return `None` from `build_resume_command`, `build_interactive_resume_command`, and `build_interactive_command` in this PR.
 4. **PR 3 — Registration, CLI, `stop`/`init`, Phase Detection & Docs *(depends on PR 1 + PR 2; initial single-turn / no-watch milestone)*:**
    - Register `"antigravity"` in `src/agent_registry.rs` (`AVAILABLE_AGENTS`, `AgentOverrides`, `construct_backend`, `resolve_backend`) and add `configured_antigravity_binary()` (+ registry, binary-helper, and `agent.default = "antigravity"` config tests).
    - Change `#[cfg(test)] mod antigravity_backend;` to an unconditional `mod antigravity_backend;` and update `--agent` help strings in `src/main.rs`.
-   - Wire `configured_antigravity_binary()` into `src/commands/stop.rs` and `src/commands/init.rs` (+ tests, including alphabetical ordering and `names.len()` updates in `stop.rs`).
-   - Add `agy` edit/command tool names to `is_edit_tool`/`is_command_tool` in `src/commands/fix/agent.rs` (+ tests).
+   - Wire `configured_antigravity_binary()` into `src/commands/stop.rs` and `src/commands/init.rs` (+ tests, including alphabetical ordering with `"agy"`, `"antigravity"` before `"claude"` and `names.len()` updates in `stop.rs`).
+   - Add verified `agy` edit/command tool names (`edit_file`, `write_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `notebook_edit`, `sed_file`; `run_command`) to `is_edit_tool`/`is_command_tool` in `src/commands/fix/agent.rs` (+ tests).
    - Update `docs/AGENTS.md`, `README.md`, `CLAUDE.md`, `docs/introduction.md`, and `docs/GETTING_STARTED.md` (explicitly noting in `docs/AGENTS.md` that resume/attach/review responses are pending until PR 5 if PR 3 ships first).
    - *Milestone (scoped):* Fresh / non-resuming runs (`gru do --no-watch` for initial implementation and PR creation, `gru review`, `gru prompt`, CI auto-fix, and merge judge) work with `--agent antigravity`. Watched `gru do` PR review responses (including automated self-review), `gru lab` interruption/review resumes, `gru resume`, and `gru attach` require `build_resume_command` and land in PR 5.
-5. **PR 4 — Backend-Assigned Session ID Capture Infrastructure *(can ship independently of PR 1-3)*:**
+5. **PR 4 — Backend-Assigned Session ID Capture Infrastructure *(can ship independently of PR 1-3; ready now)*:**
    - Add defaulted `captured_session_id()`, `reset_session()`, and `assigns_session_id()` to `AgentBackend` (`src/agent.rs`).
    - Wire an **awaited, fallible** (`Result<()>`) async `on_session_id` callback into `run_agent_with_stream_monitoring` (routing errors through stream-error cleanup) and return `captured_session_id: Option<String>` on `AgentRunResult` (`src/agent_runner.rs`).
    - Add `#[serde(default)] session_established: Option<bool>`, a backend-aware `is_session_established(backend, session_established)` helper (treating `None` as unestablished for `assigns_session_id()` backends so pre-PR-4 entries cannot pass synthetic UUIDs), and an async `persist_captured_session_id(...) -> Result<()>` helper (via `with_registry(...)`, not a detached thread) in `src/minion_registry.rs`.
    - Initialize `session_established` in `src/commands/fix/worktree.rs`, `src/commands/prompt.rs`, and `src/commands/review.rs`.
-   - Persist captured session ID on `init` in `src/commands/fix/agent.rs`, `src/commands/prompt.rs`, and `src/commands/review.rs`; propagate `session_established` into `WorktreeContext` in `src/commands/fix/mod.rs` (`run_worker` + auto-resume) and `src/commands/resume.rs`; refresh in-memory `WorktreeContext.session_id` so `monitor_pr_phase` review responses use the real ID.
-   - Reject unestablished `review` Minion resumes before normalization; normalize unestablished `Failed` phases before phase-skipping checks for `do`/`fix` and `prompt` in `src/commands/fix/worker.rs` + `src/commands/resume.rs`; make pre-`init` fresh-start retries command-aware (reloading `prompt.txt` and preserving `--prompt` resume instructions for `gru prompt` Minions).
-   - Add runner (success + callback-error cleanup), registry, backend-aware establishment, unestablished `review` rejection, and pre-`init` crash recovery (`RunningAgent`, `Failed`, custom `gru prompt`) unit tests.
+   - Persist captured session ID on `init` in `src/commands/fix/agent.rs` (`run_agent_session_inner` and `invoke_agent_for_reviews`), `src/commands/prompt.rs`, and `src/commands/review.rs`; propagate `session_established` into `WorktreeContext` in `src/commands/fix/mod.rs` (`run_worker` + auto-resume) and `src/commands/resume.rs`; refresh in-memory `WorktreeContext.session_id` after `run_agent_phase` and propagate any replacement UUID returned by `invoke_agent_for_reviews` back to `monitor.rs` before subsequent review/comment rounds; guard `invoke_agent_for_reviews` against unestablished sessions.
+   - Reject unestablished `review` Minion resumes before normalization; compute `effective_phase` in `run_worker` and `run_resume_pipeline` and pass it to **both** `run_agent_phase` and `create_pr_phase` (plus `resume.rs:368`'s `Failed` check); extend `run_agent_phase` / `run_agent_session` so pre-`init` fresh-start retries are command-aware (reloading `prompt.txt` and preserving `--prompt` resume instructions for `gru prompt` Minions).
+   - Add runner (success + callback-error cleanup), registry, backend-aware establishment, unestablished `review` rejection, `invoke_agent_for_reviews` replacement-UUID persistence/propagation, and pre-`init` crash recovery (`RunningAgent`, `Failed` including PR creation continuation, custom `gru prompt`) unit tests.
 6. **PR 5 — Antigravity Resume & Interactive Attach *(depends on PR 3 + PR 4; full lifecycle milestone)*:**
-   - Implement `captured_session_id()` / `reset_session()` / `assigns_session_id() -> true`, `build_resume_command` (`--conversation <id>` + `--print=<prompt>`), `build_interactive_resume_command` (`--conversation <id>`), and `yolo_args()` (`["--dangerously-skip-permissions"]`) in `src/antigravity_backend.rs`.
-   - Guard `src/commands/attach.rs` using `!is_session_established(&*backend, info.session_established)` (covering both `Some(false)` pre-`init` crashes and any pre-PR-4 `None` Antigravity entries).
-   - Add unit tests and update `docs/AGENTS.md` Feature Comparison table to reflect full lifecycle support (`gru do` with PR monitoring/review responses, `gru lab`, `gru resume`, and `gru attach`).
+   - Implement `captured_session_id()` / `reset_session()` / `assigns_session_id() -> true`, `build_resume_command` (`--conversation <id>` + `--output-format stream-json` + `--disable-slash-commands` + `--settings '{"enableTerminalSandbox":false}'` + `--print=<prompt>`, setting `command_is_resume = true`), `build_interactive_resume_command` (`--conversation <id>`), and `yolo_args()` (`["--dangerously-skip-permissions"]`) in `src/antigravity_backend.rs`.
+   - Guard `src/commands/attach.rs` using `!is_session_established(&*backend, info.session_established)` — calling `revert_if_claimed().await` (or checking before `check_and_claim_session`) so failed attaches don't leave the Minion stuck in `MinionMode::Interactive`.
+   - Perform a quick manual TTY smoke test of `gru attach` against a live Antigravity Minion.
+   - Add unit tests (including the `build_resume_command` → `reset_usage()` → result-only exit sequence and subsequent fresh builder reset) and update `docs/AGENTS.md` Feature Comparison table to reflect full lifecycle support (`gru do` with PR monitoring/review responses, `gru lab`, `gru resume`, and `gru attach`).
 7. **PR 6 *(Optional / Deferred)* — Interactive `gru chat`/`pm`/`tpm`:**
-   - Only if `agy` exposes a system-prompt mechanism (`--system-prompt` or `--settings` key): implement `build_interactive_command`, update `interactive_unsupported_error()` (`src/agent_registry.rs:152-159`), and update `src/main.rs` help text for `chat`/`pm`/`tpm`.
+   - Only if `agy` adds a `--system-prompt` flag or `settings.json` system-prompt key in a future release: implement `build_interactive_command`, update `interactive_unsupported_error()` (`src/agent_registry.rs:152-159`), and update `src/main.rs` help text for `chat`/`pm`/`tpm`.
 
 ---
 
-## Unverified Items
+## Remaining Manual Smoke Test
 
-- Live `agy` NDJSON schemas for tool calls/results, thinking steps, errors, timeouts, rate limits, `result.usage` vs `step_update.usage`, and `thinking_tokens` (could not run live LLM calls inside the sandbox due to restricted `~/.gemini/antigravity-cli/` and network access).
-- Exact stdin mechanism for `agy` print mode (`-p -` vs `-p ""` vs `--input-format stream-json`).
-- Whether `agy` `--settings` supports a system-prompt key (`https://antigravity.google/docs/cli/reference.md` could not be fetched).
-- Runtime process `comm`/`args` and signal cleanup of `agy`'s spawned language server (`ps` was blocked by sandbox permissions).
+- Interactive TTY smoke test of `agy --conversation <uuid>` via `gru attach` (deferred to PR 5, since interactive TUI rendering requires a real TTY). All headless protocol, stdin, error, timeout, signal, resume, worktree, and sandbox behaviors are verified.
