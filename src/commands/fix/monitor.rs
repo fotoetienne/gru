@@ -970,7 +970,7 @@ async fn handle_ready_to_merge(
             log::debug!("Judge invocation skipped — PR state unchanged");
             // Retry an approved merge GitHub didn't accept yet. The PR is
             // unchanged, so the approval still covers this head.
-            if let Some(pending) = state.judge_state.pending_merge().cloned() {
+            if let Some(pending) = state.judge_state.due_pending_merge().cloned() {
                 if try_judged_merge(state, ctx, pending).await {
                     return LoopAction::Break;
                 }
