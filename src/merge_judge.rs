@@ -494,6 +494,14 @@ async fn fetch_head_sha(host: &str, owner: &str, repo: &str, pr_number: &str) ->
     Ok(fetch_head_and_base(host, owner, repo, pr_number).await?.0)
 }
 
+/// Live PR state checked right before merging, fetched uncached.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct PrGate {
+    head: String,
+    base: String,
+    labels: Vec<String>,
+}
+
 /// Current head SHA and base branch of a PR, uncached.
 async fn fetch_head_and_base(
     host: &str,
@@ -501,22 +509,60 @@ async fn fetch_head_and_base(
     repo: &str,
     pr_number: &str,
 ) -> Result<(String, String)> {
+    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
+    Ok((gate.head, gate.base))
+}
+
+/// Current head, base, and labels of a PR, uncached.
+async fn fetch_pr_gate(host: &str, owner: &str, repo: &str, pr_number: &str) -> Result<PrGate> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/pulls/{pr_number}");
     let out = github::run_gh(
         host,
-        &["api", &endpoint, "--jq", ".head.sha + \" \" + .base.ref"],
+        &[
+            "api",
+            &endpoint,
+            "--jq",
+            "{head: .head.sha, base: .base.ref, labels: [.labels[].name]}",
+        ],
     )
     .await
-    .with_context(|| format!("Failed to fetch head and base for PR #{pr_number}"))?;
-    parse_head_and_base(&out)
-        .with_context(|| format!("Unexpected head/base output for PR #{pr_number}: {out:?}"))
+    .with_context(|| format!("Failed to fetch state of PR #{pr_number}"))?;
+    let gate: PrGate = serde_json::from_str(out.trim())
+        .with_context(|| format!("Unexpected PR state output for PR #{pr_number}: {out:?}"))?;
+    if gate.head.is_empty() || gate.base.is_empty() {
+        anyhow::bail!("PR #{pr_number} state is missing head or base");
+    }
+    Ok(gate)
 }
 
-/// Parse `"<head sha> <base ref>"`. Git ref names can't contain spaces.
-fn parse_head_and_base(out: &str) -> Option<(String, String)> {
-    let (head, base) = out.trim().split_once(' ')?;
-    (!head.is_empty() && !base.is_empty()).then(|| (head.to_string(), base.to_string()))
+/// Decide whether a judge-approved merge may proceed, given live PR state
+/// and a readiness result. Returns the reason to hold off, if any.
+fn merge_gate_failure(
+    pending: &PendingMerge,
+    gate: &PrGate,
+    readiness_head: &str,
+    ready: bool,
+) -> Option<String> {
+    if !approval_matches(pending, &gate.head, &gate.base) {
+        return Some(format!(
+            "PR is now {}@{}, approval was for {}@{}",
+            gate.head, gate.base, pending.head_sha, pending.base_ref
+        ));
+    }
+    if gate.labels.iter().any(|l| l == NEEDS_HUMAN_REVIEW_LABEL) {
+        return Some(format!("PR has {NEEDS_HUMAN_REVIEW_LABEL}"));
+    }
+    if readiness_head != pending.head_sha {
+        return Some(format!(
+            "readiness is for {readiness_head}, approval is for {}",
+            pending.head_sha
+        ));
+    }
+    if !ready {
+        return Some("merge readiness checks no longer pass".to_string());
+    }
+    None
 }
 
 /// Lightweight snapshot fetch: fingerprint + authoritative current facts.
@@ -2219,15 +2265,21 @@ pub(crate) async fn merge_pr(
     pending: &PendingMerge,
 ) -> Result<()> {
     let repo_full = github::repo_slug(owner, repo);
-    // The SHA pin covers the head; nothing pins the base. Confirm both
-    // still match the approval right before merging or enqueueing.
-    let (head, base) = fetch_head_and_base(host, owner, repo, pr_number).await?;
-    if !approval_matches(pending, &head, &base) {
-        anyhow::bail!(
-            "PR #{pr_number} is now {head}@{base}, approval was for {}@{}; not merging",
-            pending.head_sha,
-            pending.base_ref
-        );
+    // Final gate, right before merging or enqueueing. The judge can run for
+    // minutes after the caller's readiness check, so re-check everything
+    // live: the SHA pin covers the head but not the base; a human may have
+    // added a hold; CI or an approval may have changed.
+    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
+    let pr_num: u64 = pr_number
+        .parse()
+        .with_context(|| format!("Invalid PR number {pr_number}"))?;
+    let (readiness, readiness_head) =
+        crate::merge_readiness::check_merge_readiness_with_head(host, owner, repo, pr_num)
+            .await
+            .context("Failed to re-check merge readiness")?;
+    if let Some(reason) = merge_gate_failure(pending, &gate, &readiness_head, readiness.is_ready())
+    {
+        anyhow::bail!("Not merging PR #{pr_number}: {reason}");
     }
     if pending.direct {
         return direct_merge(host, &repo_full, pr_number, &pending.head_sha).await;
@@ -3729,21 +3781,6 @@ That's my verdict."#;
     }
 
     #[test]
-    fn test_parse_head_and_base() {
-        assert_eq!(
-            parse_head_and_base("abc123 main\n"),
-            Some(("abc123".to_string(), "main".to_string()))
-        );
-        assert_eq!(
-            parse_head_and_base("abc release/1.2"),
-            Some(("abc".to_string(), "release/1.2".to_string()))
-        );
-        assert_eq!(parse_head_and_base("abc"), None);
-        assert_eq!(parse_head_and_base(" main"), None);
-        assert_eq!(parse_head_and_base(""), None);
-    }
-
-    #[test]
     fn test_approval_matches_requires_head_and_base() {
         let pending = PendingMerge {
             head_sha: "abc".to_string(),
@@ -3754,5 +3791,37 @@ That's my verdict."#;
         // Retargeted: same head, different base.
         assert!(!approval_matches(&pending, "abc", "release"));
         assert!(!approval_matches(&pending, "def", "main"));
+    }
+    fn gate(head: &str, base: &str, labels: &[&str]) -> PrGate {
+        PrGate {
+            head: head.to_string(),
+            base: base.to_string(),
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn test_merge_gate() {
+        let pending = PendingMerge {
+            head_sha: "abc".to_string(),
+            base_ref: "main".to_string(),
+            direct: true,
+        };
+        let ok = gate("abc", "main", &["gru:auto-merge"]);
+        assert_eq!(merge_gate_failure(&pending, &ok, "abc", true), None);
+        // Retargeted, pushed, held, stale readiness, or no longer ready.
+        assert!(merge_gate_failure(&pending, &gate("abc", "rel", &[]), "abc", true).is_some());
+        assert!(merge_gate_failure(&pending, &gate("def", "main", &[]), "abc", true).is_some());
+        let held = gate("abc", "main", &[NEEDS_HUMAN_REVIEW_LABEL]);
+        assert!(merge_gate_failure(&pending, &held, "abc", true).is_some());
+        assert!(merge_gate_failure(&pending, &ok, "old", true).is_some());
+        assert!(merge_gate_failure(&pending, &ok, "abc", false).is_some());
+    }
+
+    #[test]
+    fn test_pr_gate_parses_jq_output() {
+        let out = r#"{"head":"abc","base":"main","labels":["gru:auto-merge","needs review"]}"#;
+        let g: PrGate = serde_json::from_str(out).unwrap();
+        assert_eq!(g, gate("abc", "main", &["gru:auto-merge", "needs review"]));
     }
 }

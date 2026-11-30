@@ -1127,55 +1127,10 @@ async fn try_judged_merge(
     ctx: &MonitorContext<'_>,
     pending: merge_judge::PendingMerge,
 ) -> bool {
-    // pr_monitor's ReadyToMerge came from its own poll, which doesn't name
-    // a commit. Re-check readiness now and require it to be for the head
-    // the judge approved, so a push in between can't merge unchecked.
-    let pr_num: u64 = match ctx.pr_number.parse() {
-        Ok(n) => n,
-        Err(_) => return false,
-    };
-    match crate::merge_readiness::check_merge_readiness_with_head(
-        &ctx.issue_ctx.host,
-        &ctx.issue_ctx.owner,
-        &ctx.issue_ctx.repo,
-        pr_num,
-    )
-    .await
-    {
-        Ok((readiness, head)) if head == pending.head_sha && readiness.is_ready() => {}
-        Ok((_, head)) if head != pending.head_sha => {
-            // Either readiness is briefly cached at an older head, or the PR
-            // really moved. Keep the SHA-pinned approval: if the head did
-            // move, the next snapshot changes the fingerprint and the new
-            // evaluation replaces it; the merge itself stays pinned.
-            log::info!(
-                "PR #{} readiness is for {}, approval is for {}; will re-check",
-                ctx.pr_number,
-                head,
-                pending.head_sha
-            );
-            state.judge_state.set_pending_merge(pending);
-            return false;
-        }
-        Ok((readiness, _)) => {
-            println!(
-                "⏳ PR #{} not ready to merge yet ({}); will retry",
-                ctx.pr_number, readiness
-            );
-            state.judge_state.set_pending_merge(pending);
-            return false;
-        }
-        Err(e) => {
-            log::warn!(
-                "⚠️  Readiness re-check failed for PR #{}: {:#}",
-                ctx.pr_number,
-                e
-            );
-            state.judge_state.set_pending_merge(pending);
-            return false;
-        }
-    }
-
+    // merge_pr re-checks head, base, the human-review hold, and readiness
+    // for the approved head right before merging. On any mismatch it fails
+    // and the approval stays pending (a real change triggers a new
+    // evaluation that replaces it).
     match merge_judge::merge_pr(
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
