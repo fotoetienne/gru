@@ -79,7 +79,8 @@ Read-only checks against `agy --help`, `agy --version`, and flag-parsing probes 
 | `result` | `result.status == "SUCCESS"`, `result.usage` | `AgentEvent::Finished { usage: Some(TokenUsage) }` | **Verified** (`status == "SUCCESS"`, `usage` present) / **Assumption** (exact field rollup & `thinking_tokens`) | Do **not** re-emit `result.response` as `TextDelta` if `agent_response` deltas already streamed it (fallback to emitting it only if zero `TextDelta`s were seen). |
 | `result` | `result.status != "SUCCESS"` (e.g., `"ERROR"`, `"TIMEOUT"`, `"CANCELLED"`, `"RATE_LIMITED"`) | `[AgentEvent::Error { message }, AgentEvent::Finished { usage }]` | **Assumption** | Emit `Error` with best available error message from `result`, followed by `Finished` if `usage` is present so token accounting is preserved. |
 | `error` (top-level, if it exists) | `{"event":"error", ...}` | `AgentEvent::Error { message }` | **Assumption** | Unknown whether `agy` emits a top-level `error` event or encodes failures in `result` / `stderr`. |
-| Unrecognized event / non-JSON / blank line | — | `Vec::new()` | **Verified** (contract in `src/agent.rs:283-284`) | Silently skip; still counts as liveness in `src/agent_runner.rs:333-337`. |
+| Unrecognized event / non-JSON (non-empty line) | — | `Vec::new()` | **Verified** (contract in `src/agent.rs:283-284`) | Silently skip; non-empty lines still count as liveness in `src/agent_runner.rs:333-337`. |
+| Blank / whitespace-only line | — | `Vec::new()` | **Verified** (`src/agent_runner.rs:329-331`) | Skipped by the runner before updating `last_event_time` (`src/agent_runner.rs:336`), so blank lines do **not** reset inactivity detection. |
 
 ### Per-Invocation Parser State Reset
 
@@ -370,14 +371,14 @@ Mirror `src/pi_backend.rs:652-1631` and `src/codex_backend.rs:504-1237`:
 
 1. **PR 0 — Protocol & CLI Capture Spike *(no repo code; prerequisite for PR 2+)*:**
    - Run the commands in Section 3 against live `agy`, record sanitized NDJSON fixtures, and settle the 8 unknown groups (especially tool-call schemas, usage semantics, stdin oneshot behavior, and `--conversation` behavior).
-2. **PR 1 — Config Schema & Helpers *(can ship independently)*:**
-   - Add `ANTIGRAVITY_EFFORT_LEVELS`, `AntigravityAgentConfig`, `AgentConfig.antigravity`, validation, `default_config_toml()`, `docs/config.example.toml` update, `configured_antigravity_binary()` in `src/agent_registry.rs`, and unit tests (`config.rs`, `config_example_parses`; defer testing `agent.default = "antigravity"` to PR 3 since `validate_agent()` checks `AVAILABLE_AGENTS`).
-   - *Independent because:* adding an unused optional TOML table + helper does not register `"antigravity"` in `AVAILABLE_AGENTS` yet and breaks nothing.
+2. **PR 1 — Config Schema *(can ship independently)*:**
+   - Add `ANTIGRAVITY_EFFORT_LEVELS`, `AntigravityAgentConfig`, `AgentConfig.antigravity`, validation, `default_config_toml()`, `docs/config.example.toml` update, and unit tests (`config.rs`, `config_example_parses`; defer testing `agent.default = "antigravity"` to PR 3 since `validate_agent()` checks `AVAILABLE_AGENTS`).
+   - *Independent because:* adding an optional TOML table validated by `validate_agent()` compiles cleanly under `just lint` (`-D warnings`) without registering `"antigravity"` in `AVAILABLE_AGENTS` yet, and does not introduce any unused helpers.
 3. **PR 2 — `AgentBackend::config_key()` & `src/antigravity_backend.rs` MVP *(depends on PR 0)*:**
    - Add defaulted `config_key()` to `AgentBackend` and use it in `spawn_error_context` (`src/agent.rs:223`).
    - Implement `src/antigravity_backend.rs` and declare `#[cfg(test)] mod antigravity_backend;` in `src/main.rs` so PR 2 compiles and executes all fixture-backed unit tests under `cargo test` (without triggering dead-code warnings on non-test builds). Include command builders (`build_command`, `build_oneshot_command`, `build_ci_fix_command`), verified NDJSON parser, tool summaries, `TokenUsage` accumulation, full per-invocation state reset (`accumulated_usage`, `seen_tool_steps`, `saw_text_delta`) in `reset_usage()`, `final_usage()`, and fixture-backed unit tests (including reused-instance `step_index` reset). Return `None` from `build_resume_command`, `build_interactive_resume_command`, and `build_interactive_command` in this PR.
 4. **PR 3 — Registration, CLI, `stop`/`init`, Phase Detection & Docs *(depends on PR 1 + PR 2; initial single-turn / no-watch milestone)*:**
-   - Register `"antigravity"` in `src/agent_registry.rs` (`AVAILABLE_AGENTS`, `AgentOverrides`, `construct_backend`, `resolve_backend`) + registry & `agent.default = "antigravity"` config tests.
+   - Register `"antigravity"` in `src/agent_registry.rs` (`AVAILABLE_AGENTS`, `AgentOverrides`, `construct_backend`, `resolve_backend`) and add `configured_antigravity_binary()` (+ registry, binary-helper, and `agent.default = "antigravity"` config tests).
    - Change `#[cfg(test)] mod antigravity_backend;` to an unconditional `mod antigravity_backend;` and update `--agent` help strings in `src/main.rs`.
    - Wire `configured_antigravity_binary()` into `src/commands/stop.rs` and `src/commands/init.rs` (+ tests, including alphabetical ordering and `names.len()` updates in `stop.rs`).
    - Add `agy` edit/command tool names to `is_edit_tool`/`is_command_tool` in `src/commands/fix/agent.rs` (+ tests).
