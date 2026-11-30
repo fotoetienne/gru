@@ -553,6 +553,11 @@ fn merge_gate_failure(
     if gate.labels.iter().any(|l| l == NEEDS_HUMAN_REVIEW_LABEL) {
         return Some(format!("PR has {NEEDS_HUMAN_REVIEW_LABEL}"));
     }
+    // Both the monitor and the sweeper only act on PRs that opted in with
+    // this label; if someone withdrew it since, don't merge.
+    if !gate.labels.iter().any(|l| l == labels::AUTO_MERGE) {
+        return Some(format!("PR no longer has {}", labels::AUTO_MERGE));
+    }
     if readiness_head != pending.head_sha {
         return Some(format!(
             "readiness is for {readiness_head}, approval is for {}",
@@ -3809,10 +3814,12 @@ That's my verdict."#;
         };
         let ok = gate("abc", "main", &["gru:auto-merge"]);
         assert_eq!(merge_gate_failure(&pending, &ok, "abc", true), None);
+        // Auto-merge opt-in withdrawn.
+        assert!(merge_gate_failure(&pending, &gate("abc", "main", &[]), "abc", true).is_some());
         // Retargeted, pushed, held, stale readiness, or no longer ready.
         assert!(merge_gate_failure(&pending, &gate("abc", "rel", &[]), "abc", true).is_some());
         assert!(merge_gate_failure(&pending, &gate("def", "main", &[]), "abc", true).is_some());
-        let held = gate("abc", "main", &[NEEDS_HUMAN_REVIEW_LABEL]);
+        let held = gate("abc", "main", &["gru:auto-merge", NEEDS_HUMAN_REVIEW_LABEL]);
         assert!(merge_gate_failure(&pending, &held, "abc", true).is_some());
         assert!(merge_gate_failure(&pending, &ok, "old", true).is_some());
         assert!(merge_gate_failure(&pending, &ok, "abc", false).is_some());
