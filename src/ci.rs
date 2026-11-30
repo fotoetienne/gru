@@ -1192,7 +1192,14 @@ pub(crate) async fn monitor_and_fix_ci(
         // A sync that fails now (dirty worktree, or the author's commits
         // conflict with an earlier unpushed fix) would fail again on every
         // poll, so escalate once instead of retrying silently.
+        //
+        // A fetch that keeps failing (network, GitHub outage) says nothing
+        // about the branch: return the error so the monitor retries on a
+        // later poll instead of escalating.
         if let Err(e) = crate::git::sync_with_remote_branch(worktree_path, branch).await {
+            if crate::git::is_remote_fetch_error(&e) {
+                return Err(e.context("Could not reach origin before CI check"));
+            }
             let msg = format!("{:#}", e);
             eprintln!(
                 "🚨 Could not sync with origin/{} before CI check: {}",

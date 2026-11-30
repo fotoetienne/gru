@@ -1440,20 +1440,64 @@ async fn is_ancestor(worktree_path: &Path, ancestor: &str, descendant: &str) -> 
 async fn fetch_remote_branch(worktree_path: &Path, branch: &str) -> Result<Option<String>> {
     validate_branch_name(branch)?;
     let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-    let fetch =
-        run_git_remote_in(worktree_path, &["fetch", "origin", "--refmap=", &refspec]).await?;
-    if !fetch.status.success() {
+    let mut last_error = String::new();
+    for (attempt, delay) in FETCH_RETRY_DELAYS.iter().enumerate() {
+        if attempt > 0 {
+            tokio::time::sleep(*delay).await;
+        }
+        let fetch =
+            run_git_remote_in(worktree_path, &["fetch", "origin", "--refmap=", &refspec]).await?;
+        if fetch.status.success() {
+            return resolve_ref(worktree_path, &format!("refs/remotes/origin/{branch}")).await;
+        }
         let stderr = String::from_utf8_lossy(&fetch.stderr);
         if stderr.contains("couldn't find remote ref") {
             return Ok(None);
         }
-        anyhow::bail!(
-            "git fetch of origin/{} failed: {}",
-            branch,
-            redact_credentials(stderr.trim())
-        );
+        last_error = redact_credentials(stderr.trim());
     }
-    resolve_ref(worktree_path, &format!("refs/remotes/origin/{branch}")).await
+    Err(RemoteFetchError {
+        branch: branch.to_string(),
+        detail: last_error,
+    }
+    .into())
+}
+
+/// Delay before each fetch attempt in [`fetch_remote_branch`] (first is
+/// immediate), to ride out brief network or GitHub hiccups.
+const FETCH_RETRY_DELAYS: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(0),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+];
+
+/// `git fetch` of a PR branch kept failing (network, auth, GitHub outage).
+///
+/// Unlike an integration refusal (conflict, rewrite under local commits),
+/// this says nothing about the branch, so callers can retry later instead of
+/// escalating. Detect with [`is_remote_fetch_error`].
+#[derive(Debug)]
+pub(crate) struct RemoteFetchError {
+    branch: String,
+    detail: String,
+}
+
+impl std::fmt::Display for RemoteFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "git fetch of origin/{} failed: {}",
+            self.branch, self.detail
+        )
+    }
+}
+
+impl std::error::Error for RemoteFetchError {}
+
+/// Whether `err` (anywhere in its chain) is a [`RemoteFetchError`].
+pub(crate) fn is_remote_fetch_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<RemoteFetchError>().is_some())
 }
 
 /// Per-worktree ref holding the remote tip this worktree last integrated.
@@ -3174,6 +3218,31 @@ mod tests {
             sync_with_remote_branch(&mine, "feature").await.unwrap(),
             RemoteSync::UpToDate
         );
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_remote_is_a_fetch_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        git_ok(
+            &mine,
+            &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+        );
+        let err = sync_with_remote_branch(&mine, "feature").await.unwrap_err();
+        assert!(is_remote_fetch_error(&err), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_refusal_is_not_a_fetch_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        std::fs::write(mine.join("mine.txt"), "mine").unwrap();
+        git_ok(&mine, &["add", "."]);
+        git_ok(&mine, &["commit", "-m", "minion fix"]);
+        force_push_rewrite(&theirs);
+        let err = sync_with_remote_branch(&mine, "feature").await.unwrap_err();
+        assert!(!is_remote_fetch_error(&err), "{err:#}");
     }
 
     #[tokio::test]
