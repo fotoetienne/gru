@@ -108,6 +108,10 @@ const PR_META_FIELDS: &str = "number,title,body,state,url,headRefName,isCrossRep
 /// review but pushed after it makes that review look new. That errs toward
 /// re-reading feedback rather than skipping it. `None` (no commits) falls
 /// back to "from now on".
+///
+/// `gh pr view --json commits` may not return every commit on a very long
+/// PR. If the newest ones are missing, the max is too early and the Minion
+/// re-reads more feedback than needed, which is the safe direction.
 fn initial_review_baseline(meta: &PrMeta) -> Option<chrono::DateTime<Utc>> {
     meta.commits.iter().map(|c| c.committed_date).max()
 }
@@ -353,7 +357,12 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         ("--monitor-timeout", &opts.monitor_timeout),
     ] {
         if let Some(v) = value {
-            parse_timeout(v).with_context(|| format!("Invalid {} value", flag))?;
+            let d = parse_timeout(v).with_context(|| format!("Invalid {} value", flag))?;
+            // The worker rejects a zero monitor timeout; catch it here, before
+            // the worktree, registry entry and issue claim exist.
+            if flag == "--monitor-timeout" && d.is_zero() {
+                bail!("--monitor-timeout must be greater than zero");
+            }
         }
     }
 

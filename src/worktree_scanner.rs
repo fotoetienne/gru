@@ -22,6 +22,10 @@ pub(crate) struct Worktree {
     /// too, so PR state checks query this PR directly instead of matching by
     /// head branch name.
     pub(crate) pr_number: Option<String>,
+    /// Linked issue from the registry, set alongside `pr_number` for adopted
+    /// Minions. Display only (see `display_issue_number`); state checks
+    /// don't use it.
+    pub(crate) registry_issue: Option<u64>,
 }
 
 /// Status of a worktree indicating whether it can be cleaned
@@ -63,6 +67,13 @@ impl Worktree {
                 .and_then(|rest| rest.split('-').next())
                 .and_then(|num_str| num_str.parse().ok())
         })
+    }
+
+    /// Issue number for display: the registry's linked issue for adopted
+    /// Minions, otherwise the one parsed from the branch name.
+    pub(crate) fn display_issue_number(&self) -> Option<u64> {
+        self.registry_issue
+            .or_else(|| self.extract_issue_number().map(u64::from))
     }
 
     /// Check if the worktree's branch has been merged into the base branch
@@ -524,6 +535,7 @@ fn parse_worktree_list(
                 host: host.to_string(),
                 bare_repo_path: bare_repo_path.to_path_buf(),
                 pr_number: None,
+                registry_issue: None,
             })
         })
         .collect()
@@ -542,6 +554,7 @@ mod tests {
             host: "github.com".to_string(),
             bare_repo_path: PathBuf::from("/tmp/repo.git"),
             pr_number: None,
+            registry_issue: None,
         };
         assert_eq!(wt.extract_issue_number(), Some(36));
 
@@ -552,6 +565,7 @@ mod tests {
             host: "github.com".to_string(),
             bare_repo_path: PathBuf::from("/tmp/repo.git"),
             pr_number: None,
+            registry_issue: None,
         };
         assert_eq!(wt.extract_issue_number(), Some(42));
 
@@ -562,6 +576,7 @@ mod tests {
             host: "github.com".to_string(),
             bare_repo_path: PathBuf::from("/tmp/repo.git"),
             pr_number: None,
+            registry_issue: None,
         };
         assert_eq!(wt.extract_issue_number(), Some(123));
 
@@ -572,6 +587,7 @@ mod tests {
             host: "github.com".to_string(),
             bare_repo_path: PathBuf::from("/tmp/repo.git"),
             pr_number: None,
+            registry_issue: None,
         };
         assert_eq!(wt.extract_issue_number(), None);
 
@@ -583,6 +599,7 @@ mod tests {
             host: "github.com".to_string(),
             bare_repo_path: PathBuf::from("/tmp/repo.git"),
             pr_number: None,
+            registry_issue: None,
         };
         assert_eq!(wt.extract_issue_number(), Some(42));
 
@@ -594,6 +611,7 @@ mod tests {
             host: "github.com".to_string(),
             bare_repo_path: PathBuf::from("/tmp/repo.git"),
             pr_number: None,
+            registry_issue: None,
         };
         assert_eq!(wt.extract_issue_number(), None);
 
@@ -606,8 +624,17 @@ mod tests {
             host: "github.com".to_string(),
             bare_repo_path: PathBuf::from("/tmp/repo.git"),
             pr_number: Some("12".to_string()),
+            registry_issue: None,
         };
         assert_eq!(wt.extract_issue_number(), None);
+
+        // Display uses the registry's linked issue for adopted Minions.
+        let wt = Worktree {
+            registry_issue: Some(7),
+            ..wt
+        };
+        assert_eq!(wt.extract_issue_number(), None);
+        assert_eq!(wt.display_issue_number(), Some(7));
     }
 
     /// Creates a git Command with GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE cleared
@@ -688,6 +715,7 @@ mod tests {
             host: "github.com".to_string(),
             bare_repo_path: bare_path,
             pr_number: None,
+            registry_issue: None,
         };
 
         // A fresh branch with no diverging commits IS "merged" by git's definition
@@ -719,6 +747,7 @@ mod tests {
             host: "github.com".to_string(),
             bare_repo_path: bare_path,
             pr_number: None,
+            registry_issue: None,
         };
 
         let merged = wt.check_merged("main").await.unwrap();

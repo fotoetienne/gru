@@ -88,7 +88,7 @@ fn worktree_label(wt: &worktree_scanner::Worktree) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "unknown".to_string());
     let minion_id = extract_minion_id_from_dir(&lossy_name);
-    match wt.extract_issue_number() {
+    match wt.display_issue_number() {
         Some(num) => format!("{} (issue #{})", minion_id, num),
         None => minion_id.to_string(),
     }
@@ -285,7 +285,7 @@ async fn scan_worktrees(
             // Track stopped minions by ID for orphan cleanup (registry entries with no git worktree)
             let mut stopped_ids: Vec<(String, std::path::PathBuf)> = Vec::new();
             // Adopted Minions' checkout path → PR number (see Worktree::pr_number)
-            let mut adopted: HashMap<PathBuf, String> = HashMap::new();
+            let mut adopted: HashMap<PathBuf, (String, Option<u64>)> = HashMap::new();
 
             for (minion_id, info) in registry.list() {
                 let is_alive = match info.pid {
@@ -325,7 +325,7 @@ async fn scan_worktrees(
 
                 if info.command == crate::commands::fix::ADOPT_COMMAND {
                     if let Some(pr) = &info.pr {
-                        adopted.insert(canonical.clone(), pr.clone());
+                        adopted.insert(canonical.clone(), (pr.clone(), info.issue));
                     }
                 }
 
@@ -352,7 +352,10 @@ async fn scan_worktrees(
 
     for wt in &mut worktrees {
         let canonical = wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone());
-        wt.pr_number = adopted_prs.get(&canonical).cloned();
+        if let Some((pr, issue)) = adopted_prs.get(&canonical) {
+            wt.pr_number = Some(pr.clone());
+            wt.registry_issue = *issue;
+        }
     }
 
     let mut stale_bare_repos = HashSet::new();

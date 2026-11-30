@@ -1188,9 +1188,31 @@ pub(crate) async fn monitor_and_fix_ci(
         // checkout still sits on an older, passing one. If the sync fails,
         // stop here: fixing a stale checkout would be wasted work and its
         // push would be rejected anyway.
-        crate::git::sync_with_remote_branch(worktree_path, branch)
+        //
+        // A sync that fails now (dirty worktree, or the author's commits
+        // conflict with an earlier unpushed fix) would fail again on every
+        // poll, so escalate once instead of retrying silently.
+        if let Err(e) = crate::git::sync_with_remote_branch(worktree_path, branch).await {
+            let msg = format!("{:#}", e);
+            eprintln!(
+                "🚨 Could not sync with origin/{} before CI check: {}",
+                branch, msg
+            );
+            let reason = format!(
+                "Could not integrate the latest commits on `{}` before checking CI (attempt \
+                 {}/{}), so no CI fix was attempted.\n\n```\n{}\n```",
+                branch,
+                attempt,
+                MAX_CI_FIX_ATTEMPTS,
+                sanitize_push_failure_stderr(&msg)
+            );
+            post_exhaustion_escalation_comment(
+                host, owner, repo, pr_number, &reason, attempt, minion_id,
+            )
             .await
-            .with_context(|| format!("Failed to sync with origin/{} before CI check", branch))?;
+            .unwrap_or_else(|e| eprintln!("⚠️  Failed to post escalation: {}", e));
+            return Ok(false);
+        }
 
         // Get the current HEAD SHA
         let head_sha = get_head_sha(worktree_path).await?;
