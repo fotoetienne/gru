@@ -19,6 +19,12 @@ use chrono::{DateTime, Utc};
 use tokio::time::Duration;
 use uuid::Uuid;
 
+/// PR monitoring budget for a resumed Minion. `gru resume` has no
+/// `--monitor-timeout` / `--review-timeout` flags and the original values
+/// aren't persisted, so every resume (`do` and `adopt` alike) uses the same
+/// defaults as a fresh `gru do`: 24 hours of monitoring, no review timeout.
+const RESUME_MONITOR_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+
 /// Context produced by `check_resumption_preconditions`, consumed by `run_resume_pipeline`.
 struct ResumeContext {
     wt_ctx: WorktreeContext,
@@ -330,8 +336,8 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
             &start_phase,
             quiet,
             effective_timeout.as_deref(),
-            None,
-            Duration::from_secs(24 * 3600),
+            None, // review_timeout: same default as the `do` resume path
+            RESUME_MONITOR_TIMEOUT,
         )
         .await;
     }
@@ -428,7 +434,7 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
     // Phase: Monitor PR lifecycle (reviews, CI, merge).
     // When no PR exists, monitor_pr_phase falls back to standalone CI monitoring —
     // aligning resume behavior with `gru do`.
-    let monitor_timeout = Duration::from_secs(24 * 3600);
+    let monitor_timeout = RESUME_MONITOR_TIMEOUT;
     let monitor_result = monitor_pr_phase(
         &*backend,
         &issue_ctx,

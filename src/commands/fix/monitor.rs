@@ -1199,6 +1199,11 @@ async fn handle_new_reviews(
         Err(e) => log::warn!("⚠️  Duplicate inline reply sweep failed: {:#}", e),
     }
 
+    // Push even if the agent run failed (e.g. timed out): its commits are
+    // complete units it chose to make, and before Gru took over pushing the
+    // agent would already have pushed them itself. Holding them back would
+    // only defer them to the next monitor entry, which pushes leftovers.
+    // `sync_and_push` still refuses anything that would drop others' work.
     let pushed = push_agent_commits(ctx).await;
 
     match agent_result {
@@ -1353,6 +1358,11 @@ async fn handle_new_issue_comments(
         &ctx.issue_ctx.host,
     )
     .await;
+    // Push even if the agent run failed (e.g. timed out): its commits are
+    // complete units it chose to make, and before Gru took over pushing the
+    // agent would already have pushed them itself. Holding them back would
+    // only defer them to the next monitor entry, which pushes leftovers.
+    // `sync_and_push` still refuses anything that would drop others' work.
     let pushed = push_agent_commits(ctx).await;
 
     match agent_result {

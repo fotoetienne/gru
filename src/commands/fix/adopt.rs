@@ -457,6 +457,10 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         .arg("-C")
         .arg(&checkout_path)
         .args(["branch", "--set-upstream-to", &upstream])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .output()
         .await
     {
@@ -532,6 +536,10 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
             .arg(ws.repos().join(&owner).join(format!("{}.git", repo)))
             .args(["worktree", "remove", "--force"])
             .arg(&checkout_path)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
             .output()
             .await;
         let _ = tokio::fs::remove_dir_all(&minion_dir).await;
