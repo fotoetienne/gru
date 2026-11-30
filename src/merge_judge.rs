@@ -176,6 +176,8 @@ pub(crate) struct JudgeState {
     /// Head for which the sweeper already escalated a policy-file change
     /// without running the judge, so later sweeps don't re-escalate it.
     protected_escalated_head: Option<String>,
+    /// Base branch of the PR state most recently evaluated.
+    last_base_ref: Option<String>,
 }
 
 /// An escalation that is not fully applied yet.
@@ -194,6 +196,9 @@ pub(crate) struct PendingEscalation {
 pub(crate) struct PendingMerge {
     /// Head SHA the judge approved; the merge is pinned to it.
     pub(crate) head_sha: String,
+    /// Base branch the approval was for. Retargeting changes the diff
+    /// without changing the head, so the merge re-checks this too.
+    pub(crate) base_ref: String,
     /// Merge immediately instead of enabling auto-merge. See [`merge_pr`].
     pub(crate) direct: bool,
 }
@@ -221,7 +226,18 @@ impl JudgeState {
             pending_merge: None,
             pending_escalation: None,
             protected_escalated_head: None,
+            last_base_ref: None,
         }
+    }
+
+    /// True if an escalation's label or comment is still to be applied.
+    pub(crate) fn has_pending_escalation(&self) -> bool {
+        self.pending_escalation.is_some()
+    }
+
+    /// Base branch of the most recently evaluated PR state, if any.
+    pub(crate) fn last_base_ref(&self) -> Option<&str> {
+        self.last_base_ref.as_deref()
     }
 
     /// Record that a policy-file change on `head_sha` was escalated.
@@ -475,12 +491,32 @@ async fn run_gh_parallel(host: &str, arg_sets: Vec<Vec<String>>) -> Result<Vec<S
 
 /// Current head SHA of a PR, uncached.
 async fn fetch_head_sha(host: &str, owner: &str, repo: &str, pr_number: &str) -> Result<String> {
+    Ok(fetch_head_and_base(host, owner, repo, pr_number).await?.0)
+}
+
+/// Current head SHA and base branch of a PR, uncached.
+async fn fetch_head_and_base(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<(String, String)> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/pulls/{pr_number}");
-    let sha = github::run_gh(host, &["api", &endpoint, "--jq", ".head.sha"])
-        .await
-        .with_context(|| format!("Failed to fetch head SHA for PR #{pr_number}"))?;
-    Ok(sha.trim().to_string())
+    let out = github::run_gh(
+        host,
+        &["api", &endpoint, "--jq", ".head.sha + \" \" + .base.ref"],
+    )
+    .await
+    .with_context(|| format!("Failed to fetch head and base for PR #{pr_number}"))?;
+    parse_head_and_base(&out)
+        .with_context(|| format!("Unexpected head/base output for PR #{pr_number}: {out:?}"))
+}
+
+/// Parse `"<head sha> <base ref>"`. Git ref names can't contain spaces.
+fn parse_head_and_base(out: &str) -> Option<(String, String)> {
+    let (head, base) = out.trim().split_once(' ')?;
+    (!head.is_empty() && !base.is_empty()).then(|| (head.to_string(), base.to_string()))
 }
 
 /// Lightweight snapshot fetch: fingerprint + authoritative current facts.
@@ -1253,6 +1289,7 @@ pub(crate) async fn evaluate(
     if !state.should_invoke(&fingerprint) {
         return Ok(None);
     }
+    state.last_base_ref = Some(facts.base_ref.clone());
 
     println!("🧑‍⚖️ Invoking merge-readiness judge for PR #{}...", pr_number);
 
@@ -1312,16 +1349,18 @@ pub(crate) async fn evaluate(
     };
 
     // The changed files and diff were fetched after the snapshot. If the PR
-    // head moved in between, they may describe a different commit than the
-    // one a Merge verdict would be pinned to, so don't judge this round.
-    match fetch_head_sha(host, owner, repo, pr_number).await {
-        Ok(sha) if sha == fingerprint.head_sha => {}
-        Ok(sha) => {
+    // head moved or the PR was retargeted in between, they may not describe
+    // what a Merge verdict would merge, so don't judge this round.
+    match fetch_head_and_base(host, owner, repo, pr_number).await {
+        Ok((sha, base)) if sha == fingerprint.head_sha && base == facts.base_ref => {}
+        Ok((sha, base)) => {
             log::info!(
-                "PR #{} head moved from {} to {} while gathering judge context; re-evaluating next poll",
+                "PR #{} changed from {}@{} to {}@{} while gathering judge context; re-evaluating next poll",
                 pr_number,
                 fingerprint.head_sha,
-                sha
+                facts.base_ref,
+                sha,
+                base
             );
             return Ok(None);
         }
@@ -1675,6 +1714,11 @@ async fn run_escalation(
             minion_id,
         )
         .await;
+        if pending.comment_done {
+            // Our own comment raises the PR's comment count; don't let that
+            // alone re-run the judge (and drop this pending escalation).
+            state.note_own_comment();
+        }
     }
     state.pending_escalation = (!(pending.label_done && pending.comment_done)).then_some(pending);
 }
@@ -2135,6 +2179,11 @@ pub(crate) async fn retry_pending_observe(
     }
 }
 
+/// True if the PR's current head and base are what the approval covered.
+fn approval_matches(pending: &PendingMerge, head: &str, base: &str) -> bool {
+    pending.head_sha == head && pending.base_ref == base
+}
+
 /// Build `gh pr merge --auto` arguments for a judge-approved merge in a repo
 /// without a merge policy (the pre-policy behavior), pinned to `head_sha`.
 fn auto_merge_command_args(pr_number: &str, repo_full: &str, head_sha: &str) -> Vec<String> {
@@ -2170,6 +2219,16 @@ pub(crate) async fn merge_pr(
     pending: &PendingMerge,
 ) -> Result<()> {
     let repo_full = github::repo_slug(owner, repo);
+    // The SHA pin covers the head; nothing pins the base. Confirm both
+    // still match the approval right before merging or enqueueing.
+    let (head, base) = fetch_head_and_base(host, owner, repo, pr_number).await?;
+    if !approval_matches(pending, &head, &base) {
+        anyhow::bail!(
+            "PR #{pr_number} is now {head}@{base}, approval was for {}@{}; not merging",
+            pending.head_sha,
+            pending.base_ref
+        );
+    }
     if pending.direct {
         return direct_merge(host, &repo_full, pr_number, &pending.head_sha).await;
     }
@@ -3608,6 +3667,7 @@ That's my verdict."#;
         state.record_response(fp("abc", 1), &resp);
         state.set_pending_merge(PendingMerge {
             head_sha: "abc".to_string(),
+            base_ref: "main".to_string(),
             direct: true,
         });
         // Unchanged state: the judge is skipped and the merge stays pending.
@@ -3617,6 +3677,7 @@ That's my verdict."#;
         assert!(state.pending_merge().is_none());
         state.set_pending_merge(PendingMerge {
             head_sha: "def".to_string(),
+            base_ref: "main".to_string(),
             direct: false,
         });
         state.record_failure(fp("ghi", 1));
@@ -3665,5 +3726,33 @@ That's my verdict."#;
         state.mark_protected_escalated("abc");
         assert!(state.protected_escalated_for("abc"));
         assert!(!state.protected_escalated_for("def"));
+    }
+
+    #[test]
+    fn test_parse_head_and_base() {
+        assert_eq!(
+            parse_head_and_base("abc123 main\n"),
+            Some(("abc123".to_string(), "main".to_string()))
+        );
+        assert_eq!(
+            parse_head_and_base("abc release/1.2"),
+            Some(("abc".to_string(), "release/1.2".to_string()))
+        );
+        assert_eq!(parse_head_and_base("abc"), None);
+        assert_eq!(parse_head_and_base(" main"), None);
+        assert_eq!(parse_head_and_base(""), None);
+    }
+
+    #[test]
+    fn test_approval_matches_requires_head_and_base() {
+        let pending = PendingMerge {
+            head_sha: "abc".to_string(),
+            base_ref: "main".to_string(),
+            direct: true,
+        };
+        assert!(approval_matches(&pending, "abc", "main"));
+        // Retargeted: same head, different base.
+        assert!(!approval_matches(&pending, "abc", "release"));
+        assert!(!approval_matches(&pending, "def", "main"));
     }
 }

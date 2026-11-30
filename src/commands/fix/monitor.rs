@@ -906,13 +906,17 @@ async fn handle_ready_to_merge(
                     "🚀 Judge approved merge for PR #{} (confidence: {}/10)",
                     ctx.pr_number, response.confidence
                 );
-                let Some(head_sha) = state.judge_state.last_head_sha().map(str::to_string) else {
+                let (Some(head_sha), Some(base_ref)) = (
+                    state.judge_state.last_head_sha().map(str::to_string),
+                    state.judge_state.last_base_ref().map(str::to_string),
+                ) else {
                     return LoopAction::Continue;
                 };
                 // Policy-governed PRs merge directly, never via a pending
                 // auto-merge that would also take later, unjudged pushes.
                 let pending = merge_judge::PendingMerge {
                     head_sha,
+                    base_ref,
                     direct: response.policy_applied,
                 };
                 if try_judged_merge(state, ctx, pending).await {
