@@ -3114,29 +3114,42 @@ async fn sweep_orphaned_auto_merge_prs(
             // Finish an escalation whose label or comment failed on an
             // earlier sweep, before the label check below skips the PR.
             if let Some(state) = judge_states.get_mut(&judge_key) {
-                merge_judge::retry_pending_escalation(
-                    &host,
-                    &owner,
-                    &repo,
-                    &pr_num_str,
-                    merge_judge::minion_id_from_branch(&pr.head_ref_name),
-                    state,
-                )
-                .await;
+                if state.has_pending_escalation() {
+                    merge_judge::retry_pending_escalation(
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num_str,
+                        merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                        state,
+                    )
+                    .await;
+                    // `pr.labels` predates the retry, which may just have
+                    // applied gru:needs-human-review. Don't act on stale
+                    // labels: the next sweep lists them fresh.
+                    continue;
+                }
             }
 
             // Skip if gru:needs-human-review is present.
-            if pr
+            let has_hold = pr
                 .labels
                 .iter()
-                .any(|l| l.name == labels::NEEDS_HUMAN_REVIEW)
-            {
+                .any(|l| l.name == labels::NEEDS_HUMAN_REVIEW);
+            if has_hold {
                 log::debug!(
                     "Auto-merge sweep: skipping PR #{} in {} — has gru:needs-human-review",
                     pr.number,
                     repo_spec,
                 );
                 continue;
+            }
+            // The judge labeled this PR earlier and a human has since removed
+            // the hold: reset so the judge re-evaluates with a fresh budget.
+            if let Some(state) = judge_states.get_mut(&judge_key) {
+                if state.label_was_applied() {
+                    state.mark_escalation_cleared();
+                }
             }
 
             // Check deterministic merge readiness.
@@ -3190,6 +3203,7 @@ async fn sweep_orphaned_auto_merge_prs(
                 &repo,
                 &pr_num_str,
                 &pr.head_ref_oid,
+                &pr.base_ref_name,
                 merge_judge::minion_id_from_branch(&pr.head_ref_name),
                 judge_state,
             )
@@ -3275,6 +3289,7 @@ async fn sweep_policy_allows_merge(
     repo: &str,
     pr_number: &str,
     listed_head_sha: &str,
+    listed_base_ref: &str,
     minion_id: Option<&str>,
     judge_state: &mut JudgeState,
 ) -> Option<merge_judge::PendingMerge> {
@@ -3317,6 +3332,7 @@ async fn sweep_policy_allows_merge(
     if !sweep_needs_judge(policy.as_ref(), &changed_files) {
         return Some(merge_judge::PendingMerge {
             head_sha: listed_head_sha.to_string(),
+            base_ref: listed_base_ref.to_string(),
             direct: false,
         });
     }
@@ -3406,18 +3422,22 @@ async fn sweep_policy_allows_merge(
     {
         Ok(response) => match classify_sweep_verdict(response.as_ref(), observe) {
             SweepVerdict::Merge => {
-                // The readiness checks ran against the head listed at the
-                // start of this sweep. Only merge if the judge evaluated that
-                // same head; otherwise the new head never passed readiness.
-                if judge_state.last_head_sha() == Some(listed_head_sha) {
+                // The readiness checks ran against the head and base listed
+                // at the start of this sweep. Only merge if the judge
+                // evaluated that same head and base; otherwise what would be
+                // merged never passed readiness or the policy check.
+                if judge_state.last_head_sha() == Some(listed_head_sha)
+                    && judge_state.last_base_ref() == Some(listed_base_ref)
+                {
                     Some(merge_judge::PendingMerge {
                         head_sha: listed_head_sha.to_string(),
+                        base_ref: listed_base_ref.to_string(),
                         // A pending auto-merge would also take later pushes.
                         direct: response.as_ref().is_some_and(|r| r.policy_applied),
                     })
                 } else {
                     log::info!(
-                        "Auto-merge sweep: PR #{} in {}/{} moved to a new head during the sweep; re-checking next sweep",
+                        "Auto-merge sweep: PR #{} in {}/{} changed head or base during the sweep; re-checking next sweep",
                         pr_number,
                         owner,
                         repo
@@ -3443,7 +3463,9 @@ async fn sweep_policy_allows_merge(
                     // Retry an approved merge GitHub didn't accept yet, as
                     // long as the head is still the one the judge approved.
                     if let Some(pending) = judge_state.pending_merge() {
-                        if pending.head_sha == listed_head_sha {
+                        if pending.head_sha == listed_head_sha
+                            && pending.base_ref == listed_base_ref
+                        {
                             return Some(pending.clone());
                         }
                     }
