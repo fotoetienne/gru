@@ -1485,6 +1485,13 @@ async fn handle_failed_checks(
             );
             println!("🔄 Continuing to monitor PR for other events...\n");
         }
+        Err(e) if ci::is_ci_push_refused(&e) => {
+            // Escalated on the PR already. Stop like any refused push, so the
+            // Minion is marked Failed/blocked and nothing merges without the fix.
+            println!("❌ CI fix could not be pushed; stopping monitoring (see PR comment)");
+            state.terminal_result = Some(MonitorResult::PushRefused);
+            return LoopAction::Break;
+        }
         Err(e) => {
             println!("⚠️  CI auto-fix error: {:#}", e);
             println!(

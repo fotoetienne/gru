@@ -1229,7 +1229,7 @@ pub(crate) async fn monitor_and_fix_ci(
             )
             .await
             .unwrap_or_else(|e| eprintln!("⚠️  Failed to post escalation: {}", e));
-            return Ok(false);
+            return Err(CiPushRefused.into());
         }
 
         // Get the current HEAD SHA
@@ -1317,6 +1317,7 @@ pub(crate) async fn monitor_and_fix_ci(
                     // pushed, so post_push stays unchanged.
                     CiFixLoopAction::ContinueNoPush => continue,
                     CiFixLoopAction::Return(val) => return Ok(val),
+                    CiFixLoopAction::PushRefused => return Err(CiPushRefused.into()),
                 }
             }
             // NoCommits escalation is only returned by decide_after_no_commits
@@ -1347,6 +1348,32 @@ enum CiFixLoopAction {
     ContinueNoPush,
     /// Escalated to human: return this value immediately.
     Return(bool),
+    /// The fix couldn't be pushed (already escalated on the PR): stop with
+    /// [`CiPushRefused`] so the monitor stops instead of carrying on.
+    PushRefused,
+}
+
+/// Returned (as an error) by [`monitor_and_fix_ci`] when local commits
+/// couldn't be put on the PR: a refused CI-fix push, or a refused sync or
+/// push of earlier commits before checking CI. The PR has an escalation
+/// comment. Unlike CI exhaustion, monitoring must stop: remote checks may
+/// later pass and merge readiness would then judge a PR missing the fix.
+/// Detect with [`is_ci_push_refused`].
+#[derive(Debug)]
+pub(crate) struct CiPushRefused;
+
+impl fmt::Display for CiPushRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "local commits could not be pushed to the PR")
+    }
+}
+
+impl std::error::Error for CiPushRefused {}
+
+/// Whether `err` (anywhere in its chain) is a [`CiPushRefused`].
+pub(crate) fn is_ci_push_refused(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<CiPushRefused>().is_some())
 }
 
 /// Enrich failed checks with detailed logs when output is missing.
@@ -1709,9 +1736,8 @@ async fn run_ci_fix_attempt(
         eprintln!("⚠️  Push failed: {}", sanitize_push_failure_stderr(&msg));
         eprintln!("🚨 Escalating to human due to push failure");
         let reason = format_push_failure_reason(attempt, MAX_CI_FIX_ATTEMPTS, &msg);
-        return Ok(
-            escalate_exhaustion(host, owner, repo, pr_number, &reason, attempt, minion_id).await,
-        );
+        escalate_exhaustion(host, owner, repo, pr_number, &reason, attempt, minion_id).await;
+        return Ok(CiFixLoopAction::PushRefused);
     }
 
     // Wait for GitHub to register checks for the new commit
@@ -1753,6 +1779,13 @@ fn compute_duration(started_at: Option<&str>, completed_at: Option<&str>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_ci_push_refused_survives_context() {
+        let err: anyhow::Error = CiPushRefused.into();
+        assert!(is_ci_push_refused(&err.context("while monitoring")));
+        assert!(!is_ci_push_refused(&anyhow::anyhow!("other failure")));
+    }
 
     #[test]
     fn test_classify_test_failure_by_output() {
