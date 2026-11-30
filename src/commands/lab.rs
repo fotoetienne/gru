@@ -3462,7 +3462,7 @@ async fn sweep_policy_allows_merge(
                     .await;
                     // Retry an approved merge GitHub didn't accept yet, as
                     // long as the head is still the one the judge approved.
-                    if let Some(pending) = judge_state.pending_merge() {
+                    if let Some(pending) = judge_state.due_pending_merge() {
                         if pending.head_sha == listed_head_sha
                             && pending.base_ref == listed_base_ref
                         {

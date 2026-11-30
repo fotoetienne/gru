@@ -170,6 +170,10 @@ pub(crate) struct JudgeState {
     /// a branch rule still pending). Retried while the PR state is
     /// unchanged; any new evaluation clears it.
     pending_merge: Option<PendingMerge>,
+    /// Failed attempts at the current pending merge, for retry backoff.
+    pending_merge_attempts: u32,
+    /// Earliest time to retry the pending merge.
+    pending_merge_retry_after: Option<DateTime<Utc>>,
     /// Escalation whose label or comment failed to land; retried on later
     /// polls (an unchanged PR never re-runs the judge to escalate again).
     pending_escalation: Option<PendingEscalation>,
@@ -189,6 +193,11 @@ pub(crate) struct PendingEscalation {
     response: JudgeResponse,
     label_done: bool,
     comment_done: bool,
+}
+
+/// Minutes to wait before retry `attempts` of a pending merge.
+fn pending_merge_backoff_minutes(attempts: u32) -> i64 {
+    2i64.saturating_pow(attempts.saturating_sub(1)).min(15)
 }
 
 /// A judge-approved merge awaiting a successful merge call.
@@ -224,6 +233,8 @@ impl JudgeState {
             policy_applies: None,
             pending_observe: None,
             pending_merge: None,
+            pending_merge_attempts: 0,
+            pending_merge_retry_after: None,
             pending_escalation: None,
             protected_escalated_head: None,
             last_base_ref: None,
@@ -250,19 +261,39 @@ impl JudgeState {
         self.protected_escalated_head.as_deref() == Some(head_sha)
     }
 
-    /// Remember an approved merge that GitHub didn't accept yet.
+    /// Remember an approved merge that GitHub (or the final gate) didn't
+    /// accept yet, and back off before the next attempt: 1, 2, 4, 8, then
+    /// 15 minutes. A blocked merge isn't retried on every 30s poll.
     pub(crate) fn set_pending_merge(&mut self, pending: PendingMerge) {
+        if self.pending_merge.as_ref() == Some(&pending) {
+            self.pending_merge_attempts = self.pending_merge_attempts.saturating_add(1);
+        } else {
+            self.pending_merge_attempts = 1;
+        }
+        let mins = pending_merge_backoff_minutes(self.pending_merge_attempts);
+        self.pending_merge_retry_after = Some(Utc::now() + chrono::Duration::minutes(mins));
         self.pending_merge = Some(pending);
     }
 
-    /// The approved merge to retry, if any. Only valid while the PR state
-    /// matches the evaluated one; new evaluations clear it.
+    /// The approved merge to retry, if any, ignoring backoff. Only valid
+    /// while the PR state matches the evaluated one; new evaluations clear it.
+    #[cfg(test)]
     pub(crate) fn pending_merge(&self) -> Option<&PendingMerge> {
         self.pending_merge.as_ref()
     }
 
+    /// The pending merge, if its backoff has expired.
+    pub(crate) fn due_pending_merge(&self) -> Option<&PendingMerge> {
+        match self.pending_merge_retry_after {
+            Some(after) if Utc::now() < after => None,
+            _ => self.pending_merge.as_ref(),
+        }
+    }
+
     pub(crate) fn clear_pending_merge(&mut self) {
         self.pending_merge = None;
+        self.pending_merge_attempts = 0;
+        self.pending_merge_retry_after = None;
     }
 
     /// True unless the last policy check found the repo has no policy.
@@ -343,7 +374,7 @@ impl JudgeState {
         self.last_fingerprint = Some(fingerprint);
         self.own_comments = 0;
         self.pending_observe = None;
-        self.pending_merge = None;
+        self.clear_pending_merge();
         self.pending_escalation = None;
     }
 
@@ -394,7 +425,7 @@ impl JudgeState {
         self.last_fingerprint = Some(fingerprint);
         self.own_comments = 0;
         self.pending_observe = None;
-        self.pending_merge = None;
+        self.clear_pending_merge();
         self.pending_escalation = None;
 
         match &response.action {
@@ -2357,13 +2388,28 @@ async fn enqueue_pr(host: &str, repo_full: &str, pr_number: &str, head_sha: &str
     let query = format!("query={ENQUEUE_MUTATION}");
     let id = format!("id={}", node_id.trim());
     let oid = format!("oid={head_sha}");
-    github::run_gh(
+    match github::run_gh(
         host,
         &["api", "graphql", "-f", &query, "-f", &id, "-f", &oid],
     )
     .await
-    .with_context(|| format!("Failed to add PR #{pr_number} to the merge queue"))?;
-    Ok(())
+    {
+        Ok(_) => Ok(()),
+        // A retry after an earlier enqueue (whose result we didn't see)
+        // lands here. Already queued at the pinned head is success, not a
+        // reason to keep retrying.
+        Err(e) if is_already_queued(&format!("{e:#}")) => {
+            log::info!("PR #{pr_number} is already in the merge queue");
+            Ok(())
+        }
+        Err(e) => Err(e.context(format!("Failed to add PR #{pr_number} to the merge queue"))),
+    }
+}
+
+/// True if an enqueue error says the PR is already in the merge queue.
+fn is_already_queued(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("already") && (e.contains("merge queue") || e.contains("queued"))
 }
 
 /// Extract the Minion ID from a Minion branch name
@@ -3833,5 +3879,46 @@ That's my verdict."#;
         let out = r#"{"head":"abc","base":"main","labels":["gru:auto-merge","needs review"]}"#;
         let g: PrGate = serde_json::from_str(out).unwrap();
         assert_eq!(g, gate("abc", "main", &["gru:auto-merge", "needs review"]));
+    }
+
+    #[test]
+    fn test_pending_merge_backoff() {
+        assert_eq!(pending_merge_backoff_minutes(1), 1);
+        assert_eq!(pending_merge_backoff_minutes(2), 2);
+        assert_eq!(pending_merge_backoff_minutes(4), 8);
+        assert_eq!(pending_merge_backoff_minutes(5), 15);
+        assert_eq!(pending_merge_backoff_minutes(99), 15);
+    }
+
+    #[test]
+    fn test_pending_merge_waits_for_backoff() {
+        let mut state = JudgeState::new();
+        let pending = PendingMerge {
+            head_sha: "abc".to_string(),
+            base_ref: "main".to_string(),
+            direct: true,
+        };
+        state.set_pending_merge(pending.clone());
+        // Just failed: not due yet, but still pending.
+        assert!(state.due_pending_merge().is_none());
+        assert!(state.pending_merge().is_some());
+        // Same merge failing again grows the backoff.
+        state.set_pending_merge(pending.clone());
+        assert_eq!(state.pending_merge_attempts, 2);
+        // Once the backoff expires it's due.
+        state.pending_merge_retry_after = Some(Utc::now() - chrono::Duration::seconds(1));
+        assert_eq!(state.due_pending_merge(), Some(&pending));
+        state.clear_pending_merge();
+        assert!(state.due_pending_merge().is_none());
+        assert_eq!(state.pending_merge_attempts, 0);
+    }
+
+    #[test]
+    fn test_is_already_queued() {
+        assert!(is_already_queued(
+            "GraphQL: Pull request is already in the merge queue"
+        ));
+        assert!(is_already_queued("Pull request is already queued to merge"));
+        assert!(!is_already_queued("Pull request is not mergeable"));
     }
 }
