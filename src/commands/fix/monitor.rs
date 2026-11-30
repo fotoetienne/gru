@@ -1231,6 +1231,11 @@ async fn handle_new_reviews(
         Err(e) => {
             log::warn!("⚠️  Failed to address review comments: {:#}", e);
             log::warn!("   You can address them manually");
+            if !pushed {
+                // Its commits are stranded too: report it like any refused
+                // push so the Minion isn't marked Completed.
+                state.terminal_result = Some(MonitorResult::PushRefused);
+            }
             LoopAction::Break
         }
     }
@@ -1383,6 +1388,11 @@ async fn handle_new_issue_comments(
         Err(e) => {
             log::warn!("⚠️  Failed to address PR comments: {:#}", e);
             log::warn!("   You can address them manually");
+            if !pushed {
+                // Its commits are stranded too: report it like any refused
+                // push so the Minion isn't marked Completed.
+                state.terminal_result = Some(MonitorResult::PushRefused);
+            }
             LoopAction::Break
         }
     }

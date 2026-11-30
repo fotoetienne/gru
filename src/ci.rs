@@ -1196,7 +1196,18 @@ pub(crate) async fn monitor_and_fix_ci(
         // A fetch that keeps failing (network, GitHub outage) says nothing
         // about the branch: return the error so the monitor retries on a
         // later poll instead of escalating.
-        if let Err(e) = crate::git::sync_with_remote_branch(worktree_path, branch).await {
+        //
+        // `sync_and_push` also publishes commits left unpushed by an earlier
+        // refused push. Otherwise CI would be awaited on a SHA GitHub has
+        // never seen, find no checks, and report success while the fix
+        // isn't on the PR.
+        let synced = crate::git::sync_and_push(worktree_path, branch).await;
+        if let Ok(crate::git::SyncedPush::Pushed) = synced {
+            eprintln!("📤 Pushed local commits that weren't on the PR yet");
+            post_push = true;
+            sleep(Duration::from_secs(POST_PUSH_DELAY_SECS)).await;
+        }
+        if let Err(e) = synced {
             if crate::git::is_remote_fetch_error(&e) {
                 return Err(e.context("Could not reach origin before CI check"));
             }
@@ -1206,8 +1217,8 @@ pub(crate) async fn monitor_and_fix_ci(
                 branch, msg
             );
             let reason = format!(
-                "Could not integrate the latest commits on `{}` before checking CI (attempt \
-                 {}/{}), so no CI fix was attempted.\n\n```\n{}\n```",
+                "Could not integrate the latest commits on `{}` (or push local ones) before \
+                 checking CI (attempt {}/{}), so no CI fix was attempted.\n\n```\n{}\n```",
                 branch,
                 attempt,
                 MAX_CI_FIX_ATTEMPTS,
