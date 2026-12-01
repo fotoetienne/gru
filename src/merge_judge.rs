@@ -2357,7 +2357,7 @@ pub(crate) async fn merge_pr(
     repo: &str,
     pr_number: &str,
     pending: &PendingMerge,
-) -> Result<()> {
+) -> Result<MergeOutcome> {
     let repo_full = github::repo_slug(owner, repo);
     // Final gate, right before merging or enqueueing. The judge can run for
     // minutes after the caller's readiness check, so re-check everything
@@ -2390,10 +2390,28 @@ pub(crate) async fn merge_pr(
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(())
+    Ok(MergeOutcome::AutoMergeQueued)
 }
 
-async fn direct_merge(host: &str, repo_full: &str, pr_number: &str, head_sha: &str) -> Result<()> {
+/// What a successful [`merge_pr`] call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeOutcome {
+    /// The PR merged.
+    Merged,
+    /// The PR was added to (or is already in) the merge queue. It isn't
+    /// merged yet: GitHub can drop it (failing queue CI, a push), so callers
+    /// keep the approval pending and re-queue it while the head is unchanged.
+    Queued,
+    /// GitHub auto-merge was enabled (repos without a merge policy).
+    AutoMergeQueued,
+}
+
+async fn direct_merge(
+    host: &str,
+    repo_full: &str,
+    pr_number: &str,
+    head_sha: &str,
+) -> Result<MergeOutcome> {
     let endpoint = format!("repos/{repo_full}/pulls/{pr_number}/merge");
     let sha_field = format!("sha={head_sha}");
     match github::run_gh(
@@ -2411,9 +2429,10 @@ async fn direct_merge(host: &str, repo_full: &str, pr_number: &str, head_sha: &s
     )
     .await
     {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(MergeOutcome::Merged),
         Err(e) if is_merge_queue_required(&format!("{e:#}")) => {
-            enqueue_pr(host, repo_full, pr_number, head_sha).await
+            enqueue_pr(host, repo_full, pr_number, head_sha).await?;
+            Ok(MergeOutcome::Queued)
         }
         Err(e) => Err(e.context(format!("Failed to merge PR #{pr_number}"))),
     }
