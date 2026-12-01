@@ -804,7 +804,6 @@ impl LabConfig {
 # binary = "/usr/local/bin/codex"
 #
 # # Model to pass via -m (defaults to Codex's own ~/.codex/config.toml setting)
-# # Model to pass via -m (defaults to Codex's own ~/.codex/config.toml setting)
 # model = "gpt-6-sol"
 
 # [agent.antigravity]
@@ -817,6 +816,7 @@ impl LabConfig {
 # # Reasoning effort to pass via --effort: low, medium, high, xhigh, max
 # effort = "high"
 
+# [merge]
 # # Confidence threshold (1-10) for the merge-readiness judge (default: 8)
 # confidence_threshold = 8
 "#
@@ -2113,6 +2113,15 @@ repos = ["owner/repo"]
         assert_eq!(config.daemon.label, "gru:todo");
         assert_eq!(config.agent.default, "claude");
         assert_eq!(config.merge.confidence_threshold, 8);
+        assert_eq!(
+            config.agent.antigravity.binary.as_deref(),
+            Some("/usr/local/bin/agy")
+        );
+        assert_eq!(
+            config.agent.antigravity.model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(config.agent.antigravity.effort.as_deref(), Some("high"));
     }
 
     #[test]
