@@ -3497,9 +3497,9 @@ async fn sweep_policy_allows_merge(
                     judge_state,
                 )
                 .await;
-                if judge_state.label_was_applied() {
-                    judge_state.mark_failure_escalated();
-                }
+                // Failed steps stay pending in escalate_pr and are retried
+                // (head-checked); don't escalate this failure cap again.
+                judge_state.mark_failure_escalated();
             }
             None
         }
