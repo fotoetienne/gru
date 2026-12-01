@@ -36,21 +36,29 @@ pub(crate) struct AgentPhasePrompts<'a> {
 /// force a fresh start. Callers must use the result for every phase check
 /// (agent, PR creation, and failed short-circuits) so a recovered run
 /// continues into PR creation.
+///
+/// `Failed` is also written by post-agent phases (PR creation errors, CI
+/// escalation), and the registry doesn't record which phase failed. A
+/// session can be unestablished yet past the agent phase (the CLI exited 0
+/// without reporting an ID, or the entry predates session tracking), so a
+/// `Failed` minion that already has a PR (`has_pr`) is left alone rather
+/// than rerunning the whole task on a branch with an open PR. A `Failed`
+/// minion that failed during PR creation before any PR existed is still
+/// rewound; that rerun is accepted, since the fresh agent starts from the
+/// existing branch and its commits.
 pub(crate) fn effective_start_phase(
     backend: &dyn AgentBackend,
     start_phase: &OrchestrationPhase,
     session_established: Option<bool>,
+    has_pr: bool,
 ) -> OrchestrationPhase {
-    let unestablished = !is_session_established(backend, session_established);
-    if unestablished
-        && matches!(
-            start_phase,
-            OrchestrationPhase::RunningAgent | OrchestrationPhase::Failed
-        )
-    {
-        OrchestrationPhase::Setup
-    } else {
-        start_phase.clone()
+    if is_session_established(backend, session_established) {
+        return start_phase.clone();
+    }
+    match start_phase {
+        OrchestrationPhase::RunningAgent => OrchestrationPhase::Setup,
+        OrchestrationPhase::Failed if !has_pr => OrchestrationPhase::Setup,
+        _ => start_phase.clone(),
     }
 }
 
@@ -514,8 +522,12 @@ mod tests {
     #[test]
     fn test_effective_phase_rewinds_unestablished_running_agent() {
         // Hard-killed before the backend reported its session ID.
-        let phase =
-            effective_start_phase(&assigning(), &OrchestrationPhase::RunningAgent, Some(false));
+        let phase = effective_start_phase(
+            &assigning(),
+            &OrchestrationPhase::RunningAgent,
+            Some(false),
+            false,
+        );
         assert_eq!(phase, OrchestrationPhase::Setup);
         assert!(!should_resume_session(&assigning(), &phase, Some(false)));
     }
@@ -525,7 +537,12 @@ mod tests {
         // Handled pre-init failure (non-zero exit / timeout) marks Failed.
         // Without normalization, Failed > RunningAgent would skip the agent
         // phase and Failed > CreatingPr would skip PR creation.
-        let phase = effective_start_phase(&assigning(), &OrchestrationPhase::Failed, Some(false));
+        let phase = effective_start_phase(
+            &assigning(),
+            &OrchestrationPhase::Failed,
+            Some(false),
+            false,
+        );
         assert_eq!(phase, OrchestrationPhase::Setup);
         assert!(
             phase <= OrchestrationPhase::RunningAgent,
@@ -539,8 +556,31 @@ mod tests {
     }
 
     #[test]
+    fn test_effective_phase_keeps_failed_with_pr() {
+        // `Failed` after PR creation/CI escalation: the agent phase already
+        // finished, so don't rerun the task from scratch on a branch with an
+        // open PR, even if the session ID was never captured.
+        for established in [None, Some(false)] {
+            let phase =
+                effective_start_phase(&assigning(), &OrchestrationPhase::Failed, established, true);
+            assert_eq!(phase, OrchestrationPhase::Failed);
+        }
+        // A hard kill mid-agent is still rewound regardless of a PR.
+        assert_eq!(
+            effective_start_phase(
+                &assigning(),
+                &OrchestrationPhase::RunningAgent,
+                Some(false),
+                true
+            ),
+            OrchestrationPhase::Setup
+        );
+    }
+
+    #[test]
     fn test_effective_phase_treats_legacy_none_as_unestablished_for_assigning_backend() {
-        let phase = effective_start_phase(&assigning(), &OrchestrationPhase::RunningAgent, None);
+        let phase =
+            effective_start_phase(&assigning(), &OrchestrationPhase::RunningAgent, None, false);
         assert_eq!(phase, OrchestrationPhase::Setup);
     }
 
@@ -549,7 +589,7 @@ mod tests {
         for backend in [assigning(), preassigned()] {
             for phase in [OrchestrationPhase::RunningAgent, OrchestrationPhase::Failed] {
                 assert_eq!(
-                    effective_start_phase(&backend, &phase, Some(true)),
+                    effective_start_phase(&backend, &phase, Some(true), false),
                     phase,
                     "established {:?} must not be rewound",
                     phase
@@ -566,7 +606,12 @@ mod tests {
     #[test]
     fn test_effective_phase_keeps_legacy_preassigned_entries() {
         // Claude/Codex/Pi entries written before session tracking existed.
-        let phase = effective_start_phase(&preassigned(), &OrchestrationPhase::RunningAgent, None);
+        let phase = effective_start_phase(
+            &preassigned(),
+            &OrchestrationPhase::RunningAgent,
+            None,
+            false,
+        );
         assert_eq!(phase, OrchestrationPhase::RunningAgent);
         assert!(should_resume_session(&preassigned(), &phase, None));
     }
@@ -582,7 +627,7 @@ mod tests {
             OrchestrationPhase::Completed,
         ] {
             assert_eq!(
-                effective_start_phase(&assigning(), &phase, Some(false)),
+                effective_start_phase(&assigning(), &phase, Some(false), false),
                 phase
             );
         }

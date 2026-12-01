@@ -10,6 +10,7 @@ mod worktree;
 
 // Re-export public API used by other modules (e.g., resume.rs)
 pub(crate) use adopt::{handle_adopt, run_adopted_pipeline, AdoptOptions, ADOPT_COMMAND};
+pub(crate) use agent::PROMPT_FILENAME;
 pub(crate) use helpers::update_orchestration_phase;
 pub(crate) use resolve::fetch_issue_details;
 use resolve::{check_existing_minions, claim_issue, resolve_issue};
@@ -225,11 +226,13 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
     let issue_ctx = resolve_issue(issue, &host_registry).await?;
 
     // Determine resume phase from registry, rewinding to Setup if a prior run
-    // crashed before the backend reported its session ID.
+    // crashed before the backend reported its session ID (see
+    // `effective_start_phase` for why an existing PR blocks the rewind).
     let start_phase = worker::effective_start_phase(
         &*backend,
         &info.orchestration_phase,
         wt_ctx.session_established,
+        info.pr.is_some(),
     );
 
     // Adopted PRs (`gru adopt`) skip implementation and PR creation.

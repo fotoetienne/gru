@@ -2,11 +2,11 @@ use super::helpers::try_post_progress_comment;
 use super::types::{AgentResult, IssueContext, WorktreeContext};
 use crate::agent::{AgentBackend, AgentEvent};
 use crate::agent_runner::{
-    run_agent_with_stream_monitoring, SessionIdCallback, EXIT_CODE_SIGNAL_TERMINATED,
+    run_agent_with_stream_monitoring, session_id_persister, SessionIdCallback,
+    EXIT_CODE_SIGNAL_TERMINATED,
 };
 use crate::minion_registry::{
-    get_process_start_time, is_session_established, session_id_persister, with_registry,
-    MinionMode, MinionRegistry,
+    get_process_start_time, is_session_established, with_registry, MinionMode, MinionRegistry,
 };
 use crate::progress::{ProgressConfig, ProgressDisplay};
 use crate::progress_comments::{MinionPhase, ProgressCommentTracker};

@@ -7,7 +7,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::agent::{AgentBackend, TokenUsage};
-use crate::agent_runner::SessionIdCallback;
 use crate::file_lock::lock_with_timeout;
 use crate::github::{
     infer_github_host, is_issue_closed_via_cli, is_pr_merged_via_cli, is_pr_open_via_cli,
@@ -754,12 +753,6 @@ pub(crate) async fn persist_captured_session_id(
 ) -> Result<()> {
     with_registry(move |registry| apply_captured_session_id(registry, &minion_id, &session_id))
         .await
-}
-
-/// Builds the `on_session_id` callback for `run_agent_with_stream_monitoring`
-/// that persists a captured session ID onto `minion_id`'s registry entry.
-pub(crate) fn session_id_persister(minion_id: String) -> SessionIdCallback {
-    Box::new(move |sid: String| Box::pin(persist_captured_session_id(minion_id, sid)))
 }
 
 /// Default agent name for backwards compatibility with existing registry entries

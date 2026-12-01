@@ -40,6 +40,9 @@ struct ResumeContext {
     /// The registry's stored prompt; fallback for rebuilding a `prompt`
     /// minion's original prompt on a fresh-start retry.
     stored_prompt: String,
+    /// Whether the registry already records a PR for this minion; blocks
+    /// rewinding a `Failed` phase (see `effective_start_phase`).
+    has_pr: bool,
     /// Advisory lock held for the lifetime of the resume pipeline. Prevents
     /// concurrent `gru resume` / `gru attach` from spawning a second agent
     /// against the same minion (issue #865). Released on drop.
@@ -155,6 +158,7 @@ async fn check_resumption_preconditions(
     let agent_name = info.agent_name;
     let command = info.command;
     let stored_prompt = info.prompt;
+    let has_pr = info.pr.is_some();
     let session_established = info.session_established;
     let timeout_deadline: Option<DateTime<Utc>> = info.timeout_deadline;
     let no_watch = info.no_watch;
@@ -314,6 +318,7 @@ async fn check_resumption_preconditions(
         no_watch,
         command,
         stored_prompt,
+        has_pr,
         _minion_lock: minion_lock,
     })
 }
@@ -353,12 +358,14 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
         no_watch,
         command,
         stored_prompt,
+        has_pr,
         _minion_lock,
     } = ctx;
 
     // Rewind to Setup if a prior run crashed before the backend reported its
     // session ID; every phase check below uses the normalized phase.
-    let start_phase = effective_start_phase(&*backend, &start_phase, wt_ctx.session_established);
+    let start_phase =
+        effective_start_phase(&*backend, &start_phase, wt_ctx.session_established, has_pr);
 
     // Adopted PRs have their own pipeline: no implementation, no PR creation,
     // and no failure-path branch rescue (which force-pushes).

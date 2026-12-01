@@ -1,13 +1,15 @@
 use crate::agent::AgentEvent;
 use crate::agent_registry;
-use crate::agent_runner::{run_agent_with_stream_monitoring, EXIT_CODE_SIGNAL_TERMINATED};
+use crate::agent_runner::{
+    run_agent_with_stream_monitoring, session_id_persister, EXIT_CODE_SIGNAL_TERMINATED,
+};
 use crate::ci;
 use crate::git;
 use crate::github;
 use crate::minion;
 use crate::minion_registry::{
-    initial_session_established, session_id_persister, with_registry,
-    MinionInfo as RegistryMinionInfo, MinionMode, MinionRegistry, OrchestrationPhase,
+    initial_session_established, with_registry, MinionInfo as RegistryMinionInfo, MinionMode,
+    MinionRegistry, OrchestrationPhase,
 };
 use crate::minion_resolver;
 use crate::pr_state::PrState;

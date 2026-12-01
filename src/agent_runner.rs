@@ -39,6 +39,17 @@ pub(crate) const EXIT_CODE_SIGNAL_TERMINATED: i32 = 128;
 pub(crate) type SessionIdCallback =
     Box<dyn FnOnce(String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send>;
 
+/// Builds the `on_session_id` callback that persists a captured session ID
+/// onto `minion_id`'s registry entry (see
+/// `minion_registry::persist_captured_session_id`).
+pub(crate) fn session_id_persister(minion_id: String) -> SessionIdCallback {
+    Box::new(move |sid: String| {
+        Box::pin(crate::minion_registry::persist_captured_session_id(
+            minion_id, sid,
+        ))
+    })
+}
+
 /// Internal CLI contract: exit code returned by `gru do` when it detects that
 /// another live Minion is already working on the same issue. Lab uses this to
 /// short-circuit label restoration and retry handling for duplicate detection —
