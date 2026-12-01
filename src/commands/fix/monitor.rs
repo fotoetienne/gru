@@ -713,7 +713,10 @@ impl MonitorLoopState {
         }
     }
 
-    /// Records the session ID a backend reported during a re-invocation.
+    /// Records the session ID a backend reported during a successful
+    /// re-invocation. Failed re-invocations end the monitor loop, so a
+    /// replacement ID captured on a failed run (already persisted by the
+    /// stream runner) is picked up from the registry by the next process.
     fn record_session_id(&mut self, wt_ctx: &WorktreeContext, captured: Option<Uuid>) {
         if let Some(id) = captured {
             if id != self.active_session(wt_ctx).0 {

@@ -288,6 +288,9 @@ where
     // totals aren't silently lost.
     let mut got_finished_usage = false;
 
+    // First session ID the backend reported during this invocation.
+    let mut captured_session_id: Option<String> = None;
+
     // Process stream output asynchronously with timeout and error handling
     let stream_result: Result<()> = async {
         let mut last_event_time = Instant::now();
@@ -364,19 +367,6 @@ where
             // Parse the line through the backend
             let events = backend.parse_events(trimmed);
 
-            // Persist a backend-assigned session ID the moment it appears,
-            // before handling any further output, so a later crash or kill
-            // still leaves the real ID on disk.
-            if on_session_id.is_some() {
-                if let Some(sid) = backend.captured_session_id() {
-                    if let Some(callback) = on_session_id.take() {
-                        callback(sid)
-                            .await
-                            .context("Failed to persist backend-assigned session ID")?;
-                    }
-                }
-            }
-
             for event in events {
                 // Log the event to events.jsonl
                 log_event(events_dir, &event).await?;
@@ -391,6 +381,23 @@ where
                 // Call custom callback if provided
                 if let Some(ref mut callback) = output_callback {
                     callback(&event);
+                }
+            }
+
+            // Persist a backend-assigned session ID the moment it appears,
+            // before reading any further output, so a later crash or kill
+            // still leaves the real ID on disk. Runs after the line's events
+            // are logged so the `init` event reaches events.jsonl even if
+            // persisting fails. Only the first reported ID is kept, so the
+            // returned ID always matches what was persisted.
+            if captured_session_id.is_none() {
+                if let Some(sid) = backend.captured_session_id() {
+                    captured_session_id = Some(sid.clone());
+                    if let Some(callback) = on_session_id.take() {
+                        callback(sid)
+                            .await
+                            .context("Failed to persist backend-assigned session ID")?;
+                    }
                 }
             }
         }
@@ -434,7 +441,7 @@ where
     Ok(AgentRunResult {
         status,
         token_usage,
-        captured_session_id: backend.captured_session_id(),
+        captured_session_id,
     })
 }
 
@@ -1065,6 +1072,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_captured_session_id_matches_persisted_first_id() {
+        // If a backend reports a second, different ID, the returned ID must
+        // still be the one handed to the callback, so in-memory state never
+        // diverges from the registry.
+        let backend = ScriptBackend::new("", true);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let events_dir = tempfile::tempdir().unwrap();
+
+        let result = run_agent_with_stream_monitoring(
+            sh("printf 'init:first\\ninit:second\\n'"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            Some(recording_callback(&calls, || Ok(()))),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.captured_session_id.as_deref(), Some("first"));
+        assert_eq!(*calls.lock().unwrap(), vec!["first".to_string()]);
+    }
+
+    #[tokio::test]
     async fn test_on_session_id_error_kills_child_and_returns_err() {
         // A failed persist must abort the run instead of letting the agent
         // keep working with a stale placeholder ID on disk.
@@ -1096,6 +1128,11 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "child should be killed rather than waited on"
+        );
+        let logged = std::fs::read_to_string(events_dir.path().join("events.jsonl")).unwrap();
+        assert!(
+            !logged.is_empty(),
+            "the init line's events must be logged before persisting"
         );
     }
 
