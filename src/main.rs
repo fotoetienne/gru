@@ -1,6 +1,10 @@
 mod agent;
 mod agent_registry;
 mod agent_runner;
+// Not yet registered in agent_registry; compiled for tests only until the
+// registration PR makes it unconditional.
+#[cfg(test)]
+mod antigravity_backend;
 mod ci;
 mod claude_backend;
 mod claude_runner;
