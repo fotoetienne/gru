@@ -62,6 +62,10 @@ struct StreamState {
     saw_nonzero_step_index: bool,
     /// `step_index` values already announced via `ToolUse`.
     seen_tool_steps: HashSet<u64>,
+    /// `step_index` values whose `ToolResult` has already been emitted.
+    finished_tool_steps: HashSet<u64>,
+    /// `step_index` values whose usage has already been folded in.
+    usage_steps: HashSet<u64>,
     /// Whether any non-empty `TextDelta` has been emitted (gates the
     /// `result.response` fallback).
     saw_text_delta: bool,
@@ -177,13 +181,16 @@ impl AntigravityBackend {
         }
 
         // Silent steps account usage in any state (checkpoints carry usage);
-        // other steps only once they reach a terminal state, so a repeated
-        // ACTIVE update can never be counted twice.
+        // other steps only once they reach a terminal state. Each step's
+        // usage is counted at most once, so repeated updates for the same
+        // `step_index` can't inflate the total.
         let fold_usage = SILENT_STEP_TYPES.contains(&step_type) || step_state != "ACTIVE";
         if fold_usage {
             if let Some(usage) = parse_usage(step.get("usage")) {
-                add_usage(&mut state.accumulated_usage, &usage);
-                state.saw_step_usage = true;
+                if step_index.is_none_or(|i| state.usage_steps.insert(i)) {
+                    add_usage(&mut state.accumulated_usage, &usage);
+                    state.saw_step_usage = true;
+                }
             }
         }
 
@@ -219,10 +226,12 @@ impl AntigravityBackend {
         let usage = if state.saw_step_usage {
             Some(state.accumulated_usage.clone())
         } else {
-            let num_turns = result.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
+            // A missing `num_turns` can't prove the conversation is new, so
+            // it suppresses the fallback rather than risk double-counting.
+            let num_turns = result.get("num_turns").and_then(Value::as_u64);
             let fresh = !self.command_is_resume.load(Ordering::SeqCst)
                 && !state.saw_nonzero_step_index
-                && num_turns <= 1;
+                && num_turns.is_some_and(|n| n <= 1);
             // `result.usage` is cumulative across the whole conversation, so
             // it is only this invocation's usage when the conversation is new.
             if fresh {
@@ -395,28 +404,32 @@ fn parse_init(init: Option<&Value>) -> Vec<AgentEvent> {
     events
 }
 
+/// Maps a `tool` step update to `ToolUse` / `ToolResult` events.
+///
+/// Steps without a `step_index` are skipped: it is the only identifier that
+/// ties a tool's `ACTIVE` and `DONE` updates together.
 fn parse_tool_step(
     state: &mut StreamState,
     step: &Value,
     step_index: Option<u64>,
     step_state: &str,
 ) -> Vec<AgentEvent> {
+    let Some(step_index) = step_index else {
+        return Vec::new();
+    };
     let tool_info = step.get("tool_info");
     let tool_name = non_empty_str(step.get("tool_name"))
         .or_else(|| tool_info.and_then(|t| non_empty_str(t.get("name"))))
         .unwrap_or("unknown")
         .to_string();
-    let tool_use_id = step_index
-        .map(|i| i.to_string())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let tool_use_id = step_index.to_string();
 
     let mut events = Vec::with_capacity(2);
     let terminal = step_state == "DONE" || step_state == "ERROR";
     if step_state == "ACTIVE" || terminal {
         // Fast tools may skip ACTIVE and only report DONE, so announce the
         // tool the first time any update for its step is seen.
-        let first_seen = step_index.is_none_or(|i| state.seen_tool_steps.insert(i));
-        if first_seen {
+        if state.seen_tool_steps.insert(step_index) {
             let params = tool_info.and_then(|t| t.get("parameters"));
             events.push(AgentEvent::ToolUse {
                 tool_name: tool_name.clone(),
@@ -432,6 +445,10 @@ fn parse_tool_step(
     let error = tool_info
         .and_then(|t| t.get("error"))
         .filter(|e| !e.is_null());
+    if terminal && !state.finished_tool_steps.insert(step_index) {
+        // Replayed terminal update: the result was already reported.
+        return events;
+    }
     match step_state {
         "DONE" => {
             let content = output.unwrap_or_default().to_string();
@@ -1068,6 +1085,63 @@ mod tests {
         assert!(tool_result_is_error(
             &b.parse_events(&run_command_done(12, exit2_with_output))
         ));
+    }
+
+    #[test]
+    fn test_exit_header_without_delimiter_is_checked() {
+        assert!(is_nonzero_command_exit(
+            "run_command",
+            "Created At: x\nCommand exited with code 127."
+        ));
+        assert!(!is_nonzero_command_exit(
+            "run_command",
+            "Command exited with code 0."
+        ));
+    }
+
+    #[test]
+    fn test_tool_step_without_index_ignored() {
+        let b = backend();
+        let line = step(r#""state":"ACTIVE","step_type":"tool","tool_name":"run_command""#);
+        assert!(b.parse_events(&line).is_empty());
+    }
+
+    #[test]
+    fn test_replayed_tool_done_emits_single_result() {
+        let b = backend();
+        let done = run_command_done(7, "Command exited with code 0.\n\nCommand output:\nok\n");
+        assert_eq!(b.parse_events(&done).len(), 2);
+        assert!(b.parse_events(&done).is_empty());
+    }
+
+    #[test]
+    fn test_repeated_step_usage_counted_once() {
+        let b = backend();
+        let checkpoint = |state: &str| {
+            step(&format!(
+                r#""step_index":3,"state":"{state}","step_type":"checkpoint","usage":{}"#,
+                usage_json(100, 20, 0, 300)
+            ))
+        };
+        b.parse_events(&checkpoint("ACTIVE"));
+        b.parse_events(&checkpoint("DONE"));
+        let done = step(&format!(
+            r#""step_index":4,"state":"DONE","step_type":"agent_response","usage":{}"#,
+            usage_json(10, 1, 0, 0)
+        ));
+        b.parse_events(&done);
+        b.parse_events(&done);
+        assert_eq!(b.final_usage(), Some(usage(110, 21, 300)));
+    }
+
+    #[test]
+    fn test_missing_num_turns_suppresses_result_usage_fallback() {
+        let b = backend();
+        let events = b.parse_events(&format!(
+            r#"{{"event":"result","result":{{"status":"SUCCESS","usage":{}}}}}"#,
+            usage_json(5, 5, 0, 0)
+        ));
+        assert_eq!(finished_usage(&events), None);
     }
 
     #[test]
