@@ -207,9 +207,9 @@ fn format_token_count(count: u64) -> String {
 /// is appended to the failure headline (e.g. `"for merge judge"`); pass `""`
 /// for the plain "Failed to start ... agent binary '...'." form.
 ///
-/// `process_names()[0]` doubles as the config section name for every
-/// built-in backend (claude/pi/codex) — unlike `backend.name()`, which for
-/// Claude is the display name "claude-code", not the config key "claude".
+/// The section name comes from `AgentBackend::config_key()` — unlike
+/// `backend.name()`, which for Claude is the display name "claude-code", not
+/// the config key "claude".
 ///
 /// When the backend supplies an `install_url()`, it is appended as an install
 /// pointer: the most likely reason a first-run user hits this is that the CLI
@@ -220,11 +220,7 @@ pub(crate) fn spawn_error_context(
     context_suffix: &str,
 ) -> String {
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
-    let config_key = backend
-        .process_names()
-        .first()
-        .copied()
-        .unwrap_or(backend.name());
+    let config_key = backend.config_key();
     let suffix = if context_suffix.is_empty() {
         String::new()
     } else {
@@ -262,6 +258,19 @@ pub(crate) trait AgentBackend: Send + Sync {
     /// Used by `gru stop`'s process-scan fallback to build a `pgrep -f` pattern
     /// that covers every registered backend rather than a hardcoded alternation.
     fn process_names(&self) -> &[&str];
+
+    /// Returns the `[agent.<key>]` section name in `config.toml` that
+    /// configures this backend (e.g. `"claude"` for `[agent.claude]`).
+    ///
+    /// Used by `spawn_error_context` to point users at the right config
+    /// section. Defaults to `process_names()[0]` (falling back to `name()`),
+    /// which matches the config key for Claude, Codex, and Pi. Backends whose
+    /// first process name differs from their config key (Antigravity runs as
+    /// `antigravity`/`agy` but is configured under `[agent.antigravity]`)
+    /// should override this.
+    fn config_key(&self) -> &str {
+        self.process_names().first().copied().unwrap_or(self.name())
+    }
 
     /// Build the command to start a new agent session.
     ///
@@ -511,6 +520,41 @@ mod tests {
         );
         let msg = spawn_error_context(&codex, &cmd, "");
         assert!(msg.contains("https://github.com/openai/codex"), "{msg}");
+    }
+
+    #[test]
+    fn test_config_key_defaults_to_first_process_name() {
+        let claude = crate::claude_backend::ClaudeBackend::new(None, None, None);
+        assert_eq!(claude.config_key(), "claude");
+        let codex = crate::codex_backend::CodexBackend::new(None, None);
+        assert_eq!(codex.config_key(), "codex");
+        let pi = crate::pi_backend::PiBackend::new(None, None, None);
+        assert_eq!(pi.config_key(), "pi");
+    }
+
+    #[test]
+    fn test_spawn_error_context_antigravity_uses_config_key() {
+        // process_names()[0] is "antigravity" today, but the message must come
+        // from config_key() so reordering process names (e.g. putting "agy"
+        // first) can't silently point users at a nonexistent [agent.agy].
+        let backend = crate::antigravity_backend::AntigravityBackend::new(
+            Some("/opt/tools/agy".to_string()),
+            None,
+            None,
+        );
+        let cmd = backend.build_oneshot_command(
+            std::path::Path::new("/tmp/worktree"),
+            "prompt",
+            "github.com",
+        );
+        let msg = spawn_error_context(&backend, &cmd, "");
+        assert!(msg.contains("/opt/tools/agy"), "{msg}");
+        assert!(msg.contains("[agent.antigravity] binary"), "{msg}");
+        assert!(!msg.contains("[agent.agy]"), "{msg}");
+        assert!(
+            msg.contains("https://antigravity.google/docs/install"),
+            "{msg}"
+        );
     }
 
     #[test]

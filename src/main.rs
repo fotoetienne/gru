@@ -1,6 +1,8 @@
 mod agent;
 mod agent_registry;
 mod agent_runner;
+#[cfg(test)]
+mod antigravity_backend;
 mod ci;
 mod claude_backend;
 mod claude_runner;
