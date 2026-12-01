@@ -100,7 +100,7 @@
 # Configure which AI agent Gru delegates coding work to.
 
 # [agent]
-# Which backend to use by default. Options: "claude", "codex", "pi"
+# Which backend to use by default. Options: "claude", "codex", "pi", "antigravity"
 # Can be overridden per-run with `gru do 42 --agent codex`.
 # For codex setup details, see docs/AGENTS.md.
 # default = "claude"
@@ -145,6 +145,20 @@
 # Model to pass via `-m` (e.g. "gpt-6-sol"). When unset (the default),
 # Codex uses the model from its own ~/.codex/config.toml.
 # model = "gpt-6-sol"
+
+# [agent.antigravity]
+# Override the Antigravity CLI binary path. When unset (the default),
+# Gru runs `agy` resolved via $PATH.
+# binary = "/usr/local/bin/agy"
+#
+# Model slug to pass via `--model`. Run `agy models` to list available
+# slugs (e.g. "gemini-4-neon-high", "gemini-3.8-flash-medium"). When unset,
+# agy uses the default from ~/.gemini/antigravity-cli/settings.json.
+# model = "gemini-4-neon-high"
+#
+# Reasoning effort to pass via `--effort`. One of: low, medium, high,
+# xhigh, max. When unset, agy uses its own default.
+# effort = "high"
 
 # ─────────────────────────────────────────────────────────────────────
 # Merge readiness
