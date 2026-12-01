@@ -3235,11 +3235,21 @@ async fn sweep_orphaned_auto_merge_prs(
             );
 
             match merge_judge::merge_pr(&host, &owner, &repo, &pr_num_str, &pending).await {
-                Ok(()) => {
+                Ok(merge_judge::MergeOutcome::Queued) => {
+                    // Keep the approval so a later sweep re-queues the PR
+                    // (same head and base) if GitHub drops it from the queue.
+                    tprintln!(
+                        "📥 Orphaned PR #{} in {} is in the merge queue",
+                        pr.number,
+                        repo_spec,
+                    );
+                    judge_state.set_pending_merge(pending);
+                }
+                Ok(outcome) => {
                     judge_state.clear_pending_merge();
                     tprintln!(
                         "✅ {} orphaned PR #{} in {}",
-                        if pending.direct {
+                        if outcome == merge_judge::MergeOutcome::Merged {
                             "Merged"
                         } else {
                             "Auto-merge queued for"

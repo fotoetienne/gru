@@ -1140,9 +1140,20 @@ async fn try_judged_merge(
     )
     .await
     {
-        Ok(()) => {
+        Ok(merge_judge::MergeOutcome::Queued) => {
+            // Not merged yet: GitHub may drop it from the queue. Keep the
+            // approval pending (with backoff) and keep monitoring; a retry
+            // re-queues it if dropped, and the merge itself ends the loop.
+            println!(
+                "📥 PR #{} is in the merge queue; monitoring until it merges",
+                ctx.pr_number
+            );
+            state.judge_state.set_pending_merge(pending);
+            false
+        }
+        Ok(outcome) => {
             state.judge_state.clear_pending_merge();
-            if pending.direct {
+            if outcome == merge_judge::MergeOutcome::Merged {
                 println!("✅ Merged PR #{}!", ctx.pr_number);
             } else {
                 println!("✅ Auto-merge queued for PR #{}!", ctx.pr_number);
