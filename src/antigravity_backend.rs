@@ -66,6 +66,8 @@ struct StreamState {
     finished_tool_steps: HashSet<u64>,
     /// `step_index` values whose usage has already been folded in.
     usage_steps: HashSet<u64>,
+    /// `agent_response` `step_index` values that already reached `DONE`.
+    finished_response_steps: HashSet<u64>,
     /// Whether any non-empty `TextDelta` has been emitted (gates the
     /// `result.response` fallback).
     saw_text_delta: bool,
@@ -187,7 +189,11 @@ impl AntigravityBackend {
         let fold_usage = SILENT_STEP_TYPES.contains(&step_type) || step_state != "ACTIVE";
         if fold_usage {
             if let Some(usage) = parse_usage(step.get("usage")) {
-                if step_index.is_none_or(|i| state.usage_steps.insert(i)) {
+                // `map_or(true, ..)` rather than `is_none_or`, which needs
+                // Rust 1.82; the crate's minimum is 1.73.
+                #[allow(clippy::unnecessary_map_or)]
+                let first_usage = step_index.map_or(true, |i| state.usage_steps.insert(i));
+                if first_usage {
                     add_usage(&mut state.accumulated_usage, &usage);
                     state.saw_step_usage = true;
                 }
@@ -196,6 +202,15 @@ impl AntigravityBackend {
 
         match step_type {
             "agent_response" => {
+                // A replayed DONE would repeat its final text chunk and
+                // MessageComplete, so only the first DONE per step counts.
+                if step_state == "DONE" {
+                    if let Some(i) = step_index {
+                        if !state.finished_response_steps.insert(i) {
+                            return Vec::new();
+                        }
+                    }
+                }
                 let mut events = Vec::with_capacity(2);
                 if step_state == "ACTIVE" || step_state == "DONE" {
                     if let Some(text) = non_empty_str(step.get("text_delta")) {
@@ -896,6 +911,18 @@ mod tests {
         );
         // thinking_tokens (62) is a subset of output_tokens, not added on top.
         assert_eq!(b.final_usage(), Some(usage(2197, 138, 12613)));
+    }
+
+    #[test]
+    fn test_replayed_agent_response_done_ignored() {
+        let b = backend();
+        let done = step(
+            r#""step_index":6,"state":"DONE","step_type":"agent_response","text_delta":"bye""#,
+        );
+        assert_eq!(b.parse_events(&done).len(), 2);
+        assert!(b.parse_events(&done).is_empty());
+        b.reset_usage();
+        assert_eq!(b.parse_events(&done).len(), 2, "reset clears dedup");
     }
 
     #[test]
