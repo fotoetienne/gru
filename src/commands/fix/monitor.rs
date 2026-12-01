@@ -1065,38 +1065,29 @@ async fn handle_ready_to_merge(
                     "🚨 Judge failed {} times on same PR state — escalating for human review",
                     state.judge_state.consecutive_failures()
                 );
-                match merge_judge::add_needs_human_review_label(
+                let failure_response = JudgeResponse {
+                    confidence: 0,
+                    action: JudgeAction::Escalate,
+                    reasoning: format!(
+                        "Merge judge failed {} consecutive times. \
+                         Unable to evaluate merge readiness automatically.\n\n\
+                         Last error:\n\n{}",
+                        state.judge_state.consecutive_failures(),
+                        merge_judge::markdown_code_fence(&format!("{e:#}"))
+                    ),
+                    policy_rule: None,
+                    policy_applied: false,
+                };
+                // Cancels any GitHub auto-merge/queue entry, labels, and
+                // comments; whatever fails is retried on later polls.
+                merge_judge::escalate_pr(
                     &ctx.issue_ctx.host,
                     &ctx.issue_ctx.owner,
                     &ctx.issue_ctx.repo,
                     ctx.pr_number,
-                )
-                .await
-                {
-                    Ok(()) => state.judge_state.mark_label_applied(),
-                    Err(label_err) => {
-                        log::warn!("Failed to add needs-human-review label: {}", label_err);
-                    }
-                }
-                merge_judge::post_judge_escalation_comment(
-                    &ctx.issue_ctx.host,
-                    &ctx.issue_ctx.owner,
-                    &ctx.issue_ctx.repo,
-                    ctx.pr_number,
-                    &JudgeResponse {
-                        confidence: 0,
-                        action: JudgeAction::Escalate,
-                        reasoning: format!(
-                            "Merge judge failed {} consecutive times. \
-                             Unable to evaluate merge readiness automatically.\n\n\
-                             Last error:\n\n{}",
-                            state.judge_state.consecutive_failures(),
-                            merge_judge::markdown_code_fence(&format!("{e:#}"))
-                        ),
-                        policy_rule: None,
-                        policy_applied: false,
-                    },
+                    &failure_response,
                     Some(&ctx.wt_ctx.minion_id),
+                    &mut state.judge_state,
                 )
                 .await;
                 // Only mark escalation complete if the label was applied.

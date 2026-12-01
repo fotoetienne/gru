@@ -191,6 +191,8 @@ pub(crate) struct PendingEscalation {
     /// PR moves past it, so a stale label can't block judging the new head.
     head_sha: Option<String>,
     response: JudgeResponse,
+    /// Any GitHub auto-merge request or merge-queue entry was cancelled.
+    cancel_done: bool,
     label_done: bool,
     comment_done: bool,
 }
@@ -1722,10 +1724,78 @@ pub(crate) async fn escalate_pr_at(
     let pending = PendingEscalation {
         head_sha,
         response: response.clone(),
+        cancel_done: false,
         label_done: false,
         comment_done: false,
     };
     run_escalation(host, owner, repo, pr_number, pending, minion_id, state).await;
+}
+
+/// Query a PR's node ID, auto-merge request, and merge-queue membership.
+const MERGE_STATE_QUERY: &str = "query($owner: String!, $repo: String!, $n: Int!) { \
+     repository(owner: $owner, name: $repo) { pullRequest(number: $n) { \
+     id isInMergeQueue autoMergeRequest { enabledAt } } } }";
+
+/// What has to be cancelled on a PR before escalating it.
+#[derive(Debug, PartialEq, Eq)]
+struct MergeCancellations {
+    pr_id: String,
+    disable_auto_merge: bool,
+    dequeue: bool,
+}
+
+fn parse_merge_cancellations(json: &str) -> Result<MergeCancellations> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).context("Failed to parse PR merge state")?;
+    let pr = val
+        .pointer("/data/repository/pullRequest")
+        .filter(|v| !v.is_null())
+        .context("PR merge state query returned no pull request")?;
+    let pr_id = pr
+        .get("id")
+        .and_then(|v| v.as_str())
+        .context("PR merge state has no id")?
+        .to_string();
+    Ok(MergeCancellations {
+        pr_id,
+        disable_auto_merge: pr.get("autoMergeRequest").is_some_and(|a| !a.is_null()),
+        dequeue: pr.get("isInMergeQueue").and_then(|q| q.as_bool()) == Some(true),
+    })
+}
+
+/// Cancel any GitHub auto-merge request and remove the PR from the merge
+/// queue, so an escalated PR can't merge on GitHub's side regardless of
+/// labels. No-op when neither is active.
+async fn cancel_github_merge(host: &str, owner: &str, repo: &str, pr_number: &str) -> Result<()> {
+    let query = format!("query={MERGE_STATE_QUERY}");
+    let owner_arg = format!("owner={owner}");
+    let repo_arg = format!("repo={repo}");
+    let n_arg = format!("n={pr_number}");
+    let out = github::run_gh(
+        host,
+        &[
+            "api", "graphql", "-f", &query, "-f", &owner_arg, "-f", &repo_arg, "-F", &n_arg,
+        ],
+    )
+    .await
+    .context("Failed to read PR auto-merge / merge-queue state")?;
+    let todo = parse_merge_cancellations(&out)?;
+    let id_arg = format!("id={}", todo.pr_id);
+    if todo.disable_auto_merge {
+        let m = "query=mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
+        github::run_gh(host, &["api", "graphql", "-f", m, "-f", &id_arg])
+            .await
+            .context("Failed to disable auto-merge")?;
+        log::info!("Disabled GitHub auto-merge on PR #{pr_number} before escalating");
+    }
+    if todo.dequeue {
+        let m = "query=mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }";
+        github::run_gh(host, &["api", "graphql", "-f", m, "-f", &id_arg])
+            .await
+            .context("Failed to remove PR from the merge queue")?;
+        log::info!("Removed PR #{pr_number} from the merge queue before escalating");
+    }
+    Ok(())
 }
 
 /// Retry an escalation whose label or comment failed earlier. No-op if
@@ -1782,6 +1852,19 @@ async fn run_escalation(
     minion_id: Option<&str>,
     state: &mut JudgeState,
 ) {
+    // The label alone doesn't stop GitHub: an auto-merge request (enabled
+    // earlier by anyone) or a merge-queue entry would still merge the PR.
+    // Cancel those first; this is the part that actually holds the merge.
+    if !pending.cancel_done {
+        match cancel_github_merge(host, owner, repo, pr_number).await {
+            Ok(()) => pending.cancel_done = true,
+            Err(e) => log::warn!(
+                "Failed to cancel auto-merge/merge queue for PR #{}: {:#}",
+                pr_number,
+                e
+            ),
+        }
+    }
     if !pending.label_done {
         if let Err(e) = ensure_needs_human_review_label(host, owner, repo).await {
             log::warn!(
@@ -1819,7 +1902,8 @@ async fn run_escalation(
             state.note_own_comment();
         }
     }
-    state.pending_escalation = (!(pending.label_done && pending.comment_done)).then_some(pending);
+    let done = pending.cancel_done && pending.label_done && pending.comment_done;
+    state.pending_escalation = (!done).then_some(pending);
 }
 
 /// Optional trailing signature. The bookkeeping filter only drops comments
@@ -3873,6 +3957,7 @@ That's my verdict."#;
         state.pending_escalation = Some(PendingEscalation {
             head_sha: Some("abc".to_string()),
             response: resp.clone(),
+            cancel_done: true,
             label_done: false,
             comment_done: true,
         });
@@ -4043,6 +4128,25 @@ That's my verdict."#;
         assert_eq!(
             select_policy(&json).unwrap().unwrap().path,
             "MERGE_POLICY.md"
+        );
+    }
+
+    #[test]
+    fn test_parse_merge_cancellations() {
+        let json = r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":true,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"}}}}}"#;
+        assert_eq!(
+            parse_merge_cancellations(json).unwrap(),
+            MergeCancellations {
+                pr_id: "PR_1".to_string(),
+                disable_auto_merge: true,
+                dequeue: true,
+            }
+        );
+        let json = r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":null}}}}"#;
+        let c = parse_merge_cancellations(json).unwrap();
+        assert!(!c.disable_auto_merge && !c.dequeue);
+        assert!(
+            parse_merge_cancellations(r#"{"data":{"repository":{"pullRequest":null}}}"#).is_err()
         );
     }
 }
