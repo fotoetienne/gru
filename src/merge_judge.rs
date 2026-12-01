@@ -1368,12 +1368,24 @@ pub(crate) async fn evaluate(
     preloaded: PolicyInputs,
 ) -> Result<Option<JudgeResponse>> {
     // Lightweight snapshot check first to avoid fetching full context.
-    let (fingerprint, facts) = get_pr_snapshot(host, owner, repo, pr_number).await?;
+    let (fingerprint, facts) = match get_pr_snapshot(host, owner, repo, pr_number).await {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            // We can't tell which head we're on, so an earlier head's
+            // "no policy" result must not stand (observe mode would label).
+            state.policy_applies = None;
+            return Err(e);
+        }
+    };
 
     if !state.should_invoke(&fingerprint) {
         return Ok(None);
     }
     state.last_base_ref = Some(facts.base_ref.clone());
+    // Policy applicability is per head (the new head may add a policy file).
+    // Unknown until this evaluation determines it, so any failure before
+    // then keeps observe mode from labeling.
+    state.policy_applies = None;
 
     println!("🧑‍⚖️ Invoking merge-readiness judge for PR #{}...", pr_number);
 
