@@ -563,7 +563,7 @@ pub(crate) fn build_ci_fix_prompt(
         prompt.push(' ');
         prompt.push_str(&hints);
     }
-    prompt.push_str("\n\nAfter fixing, commit and push the changes.\n");
+    prompt.push_str("\n\nAfter fixing, commit the changes.\n");
 
     prompt
 }
@@ -956,10 +956,12 @@ pub(crate) async fn invoke_ci_fix(
     worktree_path: &Path,
     events_dir: &Path,
     github_host: &str,
+    branch: &str,
     failed_checks: &[CheckRun],
     attempt: u32,
 ) -> Result<i32> {
-    let prompt = build_ci_fix_prompt(failed_checks, attempt, worktree_path);
+    let mut prompt = build_ci_fix_prompt(failed_checks, attempt, worktree_path);
+    prompt.push_str(&crate::pr_monitor::format_push_safety_note(branch));
     let cmd = backend.build_ci_fix_command(worktree_path, &prompt, github_host);
     let timeout_str = format!("{}s", CI_FIX_TIMEOUT_SECS);
 
@@ -1180,6 +1182,56 @@ pub(crate) async fn monitor_and_fix_ci(
     let mut post_push = false;
 
     for attempt in 1..=MAX_CI_FIX_ATTEMPTS {
+        // Pick up commits others pushed to the PR branch (e.g. the author of
+        // an adopted PR) before choosing which commit's CI to check. Without
+        // this, a failing commit on the remote is missed while the local
+        // checkout still sits on an older, passing one. If the sync fails,
+        // stop here: fixing a stale checkout would be wasted work and its
+        // push would be rejected anyway.
+        //
+        // A sync that fails now (dirty worktree, or the author's commits
+        // conflict with an earlier unpushed fix) would fail again on every
+        // poll, so escalate once instead of retrying silently.
+        //
+        // A fetch that keeps failing (network, GitHub outage) says nothing
+        // about the branch: return the error so the monitor retries on a
+        // later poll instead of escalating.
+        //
+        // `sync_and_push` also publishes commits left unpushed by an earlier
+        // refused push. Otherwise CI would be awaited on a SHA GitHub has
+        // never seen, find no checks, and report success while the fix
+        // isn't on the PR.
+        let synced = crate::git::sync_and_push(worktree_path, branch).await;
+        if let Ok(crate::git::SyncedPush::Pushed) = synced {
+            eprintln!("📤 Pushed local commits that weren't on the PR yet");
+            post_push = true;
+            sleep(Duration::from_secs(POST_PUSH_DELAY_SECS)).await;
+        }
+        if let Err(e) = synced {
+            if crate::git::is_remote_fetch_error(&e) {
+                return Err(e.context("Could not reach origin before CI check"));
+            }
+            let msg = format!("{:#}", e);
+            eprintln!(
+                "🚨 Could not sync with origin/{} before CI check: {}",
+                branch, msg
+            );
+            let reason = format!(
+                "Could not integrate the latest commits on `{}` (or push local ones) before \
+                 checking CI (attempt {}/{}), so no CI fix was attempted.\n\n```\n{}\n```",
+                branch,
+                attempt,
+                MAX_CI_FIX_ATTEMPTS,
+                sanitize_push_failure_stderr(&msg)
+            );
+            post_exhaustion_escalation_comment(
+                host, owner, repo, pr_number, &reason, attempt, minion_id,
+            )
+            .await
+            .unwrap_or_else(|e| eprintln!("⚠️  Failed to post escalation: {}", e));
+            return Err(CiPushRefused.into());
+        }
+
         // Get the current HEAD SHA
         let head_sha = get_head_sha(worktree_path).await?;
 
@@ -1265,6 +1317,7 @@ pub(crate) async fn monitor_and_fix_ci(
                     // pushed, so post_push stays unchanged.
                     CiFixLoopAction::ContinueNoPush => continue,
                     CiFixLoopAction::Return(val) => return Ok(val),
+                    CiFixLoopAction::PushRefused => return Err(CiPushRefused.into()),
                 }
             }
             // NoCommits escalation is only returned by decide_after_no_commits
@@ -1295,6 +1348,32 @@ enum CiFixLoopAction {
     ContinueNoPush,
     /// Escalated to human: return this value immediately.
     Return(bool),
+    /// The fix couldn't be pushed (already escalated on the PR): stop with
+    /// [`CiPushRefused`] so the monitor stops instead of carrying on.
+    PushRefused,
+}
+
+/// Returned (as an error) by [`monitor_and_fix_ci`] when local commits
+/// couldn't be put on the PR: a refused CI-fix push, or a refused sync or
+/// push of earlier commits before checking CI. The PR has an escalation
+/// comment. Unlike CI exhaustion, monitoring must stop: remote checks may
+/// later pass and merge readiness would then judge a PR missing the fix.
+/// Detect with [`is_ci_push_refused`].
+#[derive(Debug)]
+pub(crate) struct CiPushRefused;
+
+impl fmt::Display for CiPushRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "local commits could not be pushed to the PR")
+    }
+}
+
+impl std::error::Error for CiPushRefused {}
+
+/// Whether `err` (anywhere in its chain) is a [`CiPushRefused`].
+pub(crate) fn is_ci_push_refused(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<CiPushRefused>().is_some())
 }
 
 /// Enrich failed checks with detailed logs when output is missing.
@@ -1573,6 +1652,7 @@ async fn run_ci_fix_attempt(
         worktree_path,
         events_dir,
         host,
+        branch,
         &failed_checks,
         attempt,
     )
@@ -1638,28 +1718,26 @@ async fn run_ci_fix_attempt(
         }
     }
 
-    // Push the fix
+    // Push through Gru: integrate commits others pushed meanwhile (e.g. the
+    // author of an adopted PR), then push with a lease on what was
+    // integrated. If that fails (conflict, or the author rewound the branch
+    // under our fix) nothing is pushed and the attempt escalates.
     eprintln!("📤 Pushing CI fix...");
-    let push_output = Command::new("git")
-        .args(["push", "origin", branch])
-        .current_dir(worktree_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .context("Failed to push CI fix")?;
-
-    if !push_output.status.success() {
-        let stderr = String::from_utf8_lossy(&push_output.stderr);
-        eprintln!(
-            "⚠️  Push failed: {}",
-            sanitize_push_failure_stderr(stderr.trim())
-        );
+    let pushed = match crate::git::sync_and_push(worktree_path, branch).await {
+        Ok(crate::git::SyncedPush::RemoteBranchMissing) => Err(anyhow::anyhow!(
+            "origin/{} no longer exists (deleted, e.g. after merge); not recreating it",
+            branch
+        )),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = pushed {
+        let msg = format!("{:#}", e);
+        eprintln!("⚠️  Push failed: {}", sanitize_push_failure_stderr(&msg));
         eprintln!("🚨 Escalating to human due to push failure");
-        let reason = format_push_failure_reason(attempt, MAX_CI_FIX_ATTEMPTS, stderr.trim());
-        return Ok(
-            escalate_exhaustion(host, owner, repo, pr_number, &reason, attempt, minion_id).await,
-        );
+        let reason = format_push_failure_reason(attempt, MAX_CI_FIX_ATTEMPTS, &msg);
+        escalate_exhaustion(host, owner, repo, pr_number, &reason, attempt, minion_id).await;
+        return Ok(CiFixLoopAction::PushRefused);
     }
 
     // Wait for GitHub to register checks for the new commit
@@ -1701,6 +1779,13 @@ fn compute_duration(started_at: Option<&str>, completed_at: Option<&str>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_ci_push_refused_survives_context() {
+        let err: anyhow::Error = CiPushRefused.into();
+        assert!(is_ci_push_refused(&err.context("while monitoring")));
+        assert!(!is_ci_push_refused(&anyhow::anyhow!("other failure")));
+    }
 
     #[test]
     fn test_classify_test_failure_by_output() {
@@ -1915,7 +2000,7 @@ mod tests {
         assert!(!prompt.contains("cargo"));
         assert!(!prompt.contains("npm"));
         assert!(prompt.contains("Please fix the failing checks."));
-        assert!(prompt.contains("After fixing, commit and push"));
+        assert!(prompt.contains("After fixing, commit the changes"));
     }
 
     #[test]

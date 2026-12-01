@@ -19,6 +19,12 @@ use chrono::{DateTime, Utc};
 use tokio::time::Duration;
 use uuid::Uuid;
 
+/// PR monitoring budget for a resumed Minion. `gru resume` has no
+/// `--monitor-timeout` / `--review-timeout` flags and the original values
+/// aren't persisted, so every resume (`do` and `adopt` alike) uses the same
+/// defaults as a fresh `gru do`: 24 hours of monitoring, no review timeout.
+const RESUME_MONITOR_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+
 /// Context produced by `check_resumption_preconditions`, consumed by `run_resume_pipeline`.
 struct ResumeContext {
     wt_ctx: WorktreeContext,
@@ -312,6 +318,30 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
         _minion_lock,
     } = ctx;
 
+    // Adopted PRs have their own pipeline: no implementation, no PR creation,
+    // and no failure-path branch rescue (which force-pushes).
+    if command == crate::commands::fix::ADOPT_COMMAND {
+        let _tmux_guard = TmuxGuard::new(&format!("gru:{}", wt_ctx.minion_id));
+        println!(
+            "🔄 Resuming adopted Minion {} in autonomous mode...",
+            wt_ctx.minion_id
+        );
+        if resume_prompt.is_some() {
+            println!("   (extra instructions are ignored for adopted PRs)");
+        }
+        return crate::commands::fix::run_adopted_pipeline(
+            &*backend,
+            &issue_ctx,
+            &wt_ctx,
+            &start_phase,
+            quiet,
+            effective_timeout.as_deref(),
+            None, // review_timeout: same default as the `do` resume path
+            RESUME_MONITOR_TIMEOUT,
+        )
+        .await;
+    }
+
     // Non-"do" minions (e.g., "prompt", "review") only run the agent phase —
     // they should not create PRs or enter the monitoring lifecycle.
     let agent_only = !crate::minion_registry::is_pr_monitoring_command(&command);
@@ -404,7 +434,7 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
     // Phase: Monitor PR lifecycle (reviews, CI, merge).
     // When no PR exists, monitor_pr_phase falls back to standalone CI monitoring —
     // aligning resume behavior with `gru do`.
-    let monitor_timeout = Duration::from_secs(24 * 3600);
+    let monitor_timeout = RESUME_MONITOR_TIMEOUT;
     let monitor_result = monitor_pr_phase(
         &*backend,
         &issue_ctx,
@@ -595,6 +625,11 @@ mod tests {
     #[test]
     fn test_is_pr_monitoring_command_legacy_fix() {
         assert!(crate::minion_registry::is_pr_monitoring_command("fix"));
+    }
+
+    #[test]
+    fn test_is_pr_monitoring_command_adopt() {
+        assert!(crate::minion_registry::is_pr_monitoring_command("adopt"));
     }
 
     #[test]
