@@ -68,7 +68,8 @@ pub(crate) struct AntigravityBackend {
     /// Whether the most recently built streaming command resumes an existing
     /// conversation. Set by the command builders, which run *before*
     /// `run_agent_with_stream_monitoring` calls `reset_usage()`, so it is
-    /// deliberately not cleared there.
+    /// deliberately not cleared there. Like the rest of the per-instance
+    /// state, this assumes one invocation at a time per backend instance.
     command_is_resume: AtomicBool,
     /// Per-stream parser state, cleared by `reset_usage()`.
     stream: Mutex<StreamState>,
@@ -82,7 +83,7 @@ struct StreamState {
     /// Whether any `step_update` carried usage (selects `accumulated_usage`
     /// over the cumulative `result.usage`).
     saw_step_usage: bool,
-    /// Whether any `step_update` has been observed yet.
+    /// Whether a `step_update` with a `step_index` has been observed yet.
     saw_first_step: bool,
     /// Set when the first observed `step_update` has `step_index > 0` — a
     /// stream-derived signal that this is a resumed conversation.
@@ -90,6 +91,9 @@ struct StreamState {
     /// Tool `step_index` values already announced via `ToolUse`; `agy` may
     /// send several `ACTIVE` updates for one tool step.
     seen_tool_steps: HashSet<u64>,
+    /// Tool `step_index` values whose `ToolResult` was already emitted, so a
+    /// repeated `DONE`/`ERROR` update doesn't report the result twice.
+    finished_tool_steps: HashSet<u64>,
     /// Whether any `agent_response` text was streamed (gates the
     /// `result.response` fallback so text isn't printed twice).
     saw_text_delta: bool,
@@ -331,9 +335,9 @@ fn parse_init(init: Option<&Value>) -> Vec<AgentEvent> {
 
 fn parse_step_update(step: &Value, state: &mut StreamState) -> Vec<AgentEvent> {
     let step_index = step.get("step_index").and_then(Value::as_u64);
-    if !state.saw_first_step {
+    if let (Some(index), false) = (step_index, state.saw_first_step) {
         state.saw_first_step = true;
-        state.saw_nonzero_step_index = step_index.is_some_and(|i| i > 0);
+        state.saw_nonzero_step_index = index > 0;
     }
 
     let step_type = step.get("step_type").and_then(Value::as_str).unwrap_or("");
@@ -429,11 +433,18 @@ fn parse_tool_step(
     let error = tool_info
         .and_then(|t| t.get("error"))
         .filter(|e| !e.is_null());
+    let error_message = error.and_then(|e| e.get("message").and_then(Value::as_str).or(e.as_str()));
+
+    if step_state == "ACTIVE" {
+        return tool_use(state).into_iter().collect();
+    }
+    if !matches!(step_state, "DONE" | "ERROR") || !state.finished_tool_steps.insert(index) {
+        return Vec::new();
+    }
 
     let result = match step_state {
-        "ACTIVE" => return tool_use(state).into_iter().collect(),
         "DONE" => {
-            let content = output.unwrap_or_default().to_string();
+            let content = output.or(error_message).unwrap_or_default().to_string();
             let is_error = error.is_some() || is_nonzero_command_exit(tool_name, &content);
             AgentEvent::ToolResult {
                 tool_use_id: tool_use_id.clone(),
@@ -441,18 +452,11 @@ fn parse_tool_step(
                 is_error,
             }
         }
-        "ERROR" => {
-            let message = error
-                .and_then(|e| e.get("message").and_then(Value::as_str).or(e.as_str()))
-                .or(output)
-                .unwrap_or("tool error");
-            AgentEvent::ToolResult {
-                tool_use_id: tool_use_id.clone(),
-                content: message.to_string(),
-                is_error: true,
-            }
-        }
-        _ => return Vec::new(),
+        _ => AgentEvent::ToolResult {
+            tool_use_id: tool_use_id.clone(),
+            content: error_message.or(output).unwrap_or("tool error").to_string(),
+            is_error: true,
+        },
     };
 
     // A fast tool can finish without an ACTIVE update ever being emitted;
@@ -510,11 +514,18 @@ fn parse_result(result: &Value, state: &StreamState, command_is_resume: bool) ->
 }
 
 /// Converts an `agy` usage object into `TokenUsage`. Returns `None` when the
-/// value isn't an object. `thinking_tokens` is already part of
-/// `output_tokens` and is ignored.
+/// value isn't an object or carries none of the known token fields, so an
+/// empty or schema-drifted object can't masquerade as real (zero) usage.
+/// `thinking_tokens` is already part of `output_tokens` and is ignored.
 fn parse_usage(usage: &Value) -> Option<TokenUsage> {
     let obj = usage.as_object()?;
     let field = |key: &str| obj.get(key).and_then(Value::as_u64);
+    if ["input_tokens", "output_tokens", "cache_read_tokens"]
+        .iter()
+        .all(|k| field(k).is_none())
+    {
+        return None;
+    }
     Some(TokenUsage {
         input_tokens: field("input_tokens").unwrap_or(0),
         output_tokens: field("output_tokens").unwrap_or(0),
@@ -543,13 +554,14 @@ fn fold_step_usage(step: &Value, state: &mut StreamState) {
 /// `agy` reports a failed shell command as `state == "DONE"` with no
 /// `tool_info.error`; the only signal is a CLI-generated
 /// `Command exited with code N.` header line. Only the header — the text
-/// before the `Command output:` / `No output from the command.` delimiter —
-/// is inspected, so command stdout can't spoof (or mask) the exit status.
+/// before the `Command output:` / `No output from the command.` delimiter,
+/// or before the first blank line if neither delimiter is present — is
+/// inspected, so command stdout can't spoof (or mask) the exit status.
 fn is_nonzero_command_exit(tool_name: &str, content: &str) -> bool {
     if tool_name != "run_command" {
         return false;
     }
-    let header_end = ["Command output:", "No output from the command."]
+    let header_end = ["Command output:", "No output from the command.", "\n\n"]
         .iter()
         .filter_map(|delim| content.find(delim))
         .min()
@@ -1033,6 +1045,16 @@ mod tests {
             "Command exited with code 1.\n"
         ));
         assert!(!is_nonzero_command_exit("run_command", ""));
+        // Without the usual delimiters, only the text before the first blank
+        // line counts as header.
+        assert!(!is_nonzero_command_exit(
+            "run_command",
+            "Command exited with code 0.\n\nCommand exited with code 1."
+        ));
+        assert!(is_nonzero_command_exit(
+            "run_command",
+            "Created At: x\nCommand exited with code 3."
+        ));
     }
 
     #[test]
@@ -1062,11 +1084,51 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_done_with_error_object_is_error() {
-        let (_, is_error) = tool_result(backend().parse_events(&step(
+    fn test_tool_done_with_error_and_no_output_uses_error_message() {
+        let (content, is_error) = tool_result(backend().parse_events(&step(
             r#"{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"error":{"message":"denied"}}}"#,
         )));
-        assert!(is_error);
+        assert_eq!((content.as_str(), is_error), ("denied", true));
+    }
+
+    #[test]
+    fn test_repeated_tool_done_emits_one_result() {
+        let b = backend();
+        assert_eq!(b.parse_events(TOOL_EDIT_DONE).len(), 2);
+        assert!(b.parse_events(TOOL_EDIT_DONE).is_empty());
+        assert_eq!(b.parse_events(TOOL_READ_ERROR).len(), 2);
+        assert!(b.parse_events(TOOL_READ_ERROR).is_empty());
+    }
+
+    #[test]
+    fn test_first_step_without_index_does_not_mask_resume_detection() {
+        let b = backend();
+        b.parse_events(&step(r#"{"state":"DONE","step_type":"user_input"}"#));
+        b.parse_events(&step(
+            r#"{"step_index":12,"state":"DONE","step_type":"user_input"}"#,
+        ));
+        let multi = r#"{"event":"result","result":{"status":"SUCCESS","num_turns":1,"usage":{"input_tokens":41918,"output_tokens":1131}}}"#;
+        assert_eq!(
+            b.parse_events(multi).last(),
+            Some(&AgentEvent::Finished { usage: None })
+        );
+    }
+
+    #[test]
+    fn test_empty_step_usage_does_not_suppress_fresh_fallback() {
+        let empty =
+            step(r#"{"step_index":3,"state":"DONE","step_type":"agent_response","usage":{}}"#);
+        let (_, total) = run_pipeline(&backend(), &[USER_INPUT, &empty, RESULT_SUCCESS]);
+        assert_eq!(total, usage(25063, 890, Some(60878)));
+    }
+
+    #[test]
+    fn test_agent_response_active_usage_is_ignored() {
+        let b = backend();
+        b.parse_events(&step(
+            r#"{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"x","usage":{"input_tokens":9}}"#,
+        ));
+        assert_eq!(b.final_usage(), None);
     }
 
     #[test]
