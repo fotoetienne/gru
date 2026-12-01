@@ -70,6 +70,10 @@ pub(crate) struct AgentConfig {
     /// Codex-specific configuration ([agent.codex] in TOML)
     #[serde(default)]
     pub(crate) codex: CodexAgentConfig,
+
+    /// Antigravity-specific configuration ([agent.antigravity] in TOML)
+    #[serde(default)]
+    pub(crate) antigravity: AntigravityAgentConfig,
 }
 
 impl Default for AgentConfig {
@@ -79,6 +83,7 @@ impl Default for AgentConfig {
             claude: ClaudeAgentConfig::default(),
             pi: PiAgentConfig::default(),
             codex: CodexAgentConfig::default(),
+            antigravity: AntigravityAgentConfig::default(),
         }
     }
 }
@@ -143,6 +148,30 @@ pub(crate) struct CodexAgentConfig {
     /// lets Codex use the default from its own `~/.codex/config.toml`.
     #[serde(default)]
     pub(crate) model: Option<String>,
+}
+
+/// Effort levels accepted by the Antigravity CLI's `--effort` flag.
+pub(crate) const ANTIGRAVITY_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Antigravity-specific agent configuration (`agy` CLI).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct AntigravityAgentConfig {
+    /// Override the binary path for the Antigravity CLI. `None` (the
+    /// default) resolves `agy` via `$PATH`.
+    #[serde(default)]
+    pub(crate) binary: Option<String>,
+
+    /// Model slug to pass via `--model` (see `agy models`, e.g.
+    /// `"gemini-4-neon-high"`). `None` (the default) lets `agy` use its own
+    /// default from `~/.gemini/antigravity-cli/settings.json`.
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+
+    /// Reasoning effort to pass via `--effort`. One of
+    /// `ANTIGRAVITY_EFFORT_LEVELS`. `None` (the default) lets `agy` use its
+    /// own default.
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
 }
 
 /// Daemon configuration
@@ -778,6 +807,16 @@ impl LabConfig {
 # # Model to pass via -m (defaults to Codex's own ~/.codex/config.toml setting)
 # model = "gpt-6-sol"
 
+# [agent.antigravity]
+# # Override the Antigravity CLI binary path (defaults to "agy" on $PATH)
+# binary = "/usr/local/bin/agy"
+#
+# # Model slug to pass via --model (see `agy models`; defaults to agy's own setting)
+# model = "gemini-4-neon-high"
+#
+# # Reasoning effort to pass via --effort: low, medium, high, xhigh, max
+# effort = "high"
+
 # [merge]
 # # Confidence threshold (1-10) for the merge-readiness judge (default: 8)
 # confidence_threshold = 8
@@ -1103,6 +1142,35 @@ impl LabConfig {
                         thinking
                     );
                 }
+            }
+        }
+
+        if let Some(binary) = &self.agent.antigravity.binary {
+            if binary.trim().is_empty() {
+                anyhow::bail!(
+                    "agent.antigravity.binary must not be empty. Remove the field to use \
+                     \"agy\" (resolved via $PATH), or set it to a valid binary path."
+                );
+            }
+        }
+
+        if let Some(model) = &self.agent.antigravity.model {
+            if model.trim().is_empty() {
+                anyhow::bail!(
+                    "agent.antigravity.model must not be empty. Remove the field to let \
+                     agy use its own configured default, or set it to a valid model \
+                     slug (see `agy models`)."
+                );
+            }
+        }
+
+        if let Some(effort) = &self.agent.antigravity.effort {
+            if !ANTIGRAVITY_EFFORT_LEVELS.contains(&effort.as_str()) {
+                anyhow::bail!(
+                    "agent.antigravity.effort must be one of: {}. Got '{}'.",
+                    ANTIGRAVITY_EFFORT_LEVELS.join(", "),
+                    effort
+                );
             }
         }
         Ok(())
@@ -1673,6 +1741,110 @@ model = "gpt-6-sol"
         assert!(result.is_err());
         let msg = format!("{}", result.err().unwrap());
         assert!(msg.contains("agent.codex.model"), "{}", msg);
+    }
+
+    #[test]
+    fn test_agent_config_antigravity_section_absent() {
+        let config_toml = "[daemon]\nrepos = [\"owner/repo\"]\n";
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(config_toml.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+
+        let config = LabConfig::load(temp_file.path()).unwrap();
+        assert!(config.agent.antigravity.binary.is_none());
+        assert!(config.agent.antigravity.model.is_none());
+        assert!(config.agent.antigravity.effort.is_none());
+    }
+
+    #[test]
+    fn test_agent_config_antigravity_section_parses() {
+        let config_toml = r#"
+[daemon]
+repos = ["owner/repo"]
+
+[agent.antigravity]
+binary = "/opt/tools/agy"
+model = "gemini-4-neon-high"
+effort = "xhigh"
+"#;
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(config_toml.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+
+        let config = LabConfig::load(temp_file.path()).unwrap();
+        assert_eq!(
+            config.agent.antigravity.binary.as_deref(),
+            Some("/opt/tools/agy")
+        );
+        assert_eq!(
+            config.agent.antigravity.model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(config.agent.antigravity.effort.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn test_agent_antigravity_blank_fields_rejected() {
+        for (field, value) in [
+            ("binary", ""),
+            ("binary", "   "),
+            ("model", ""),
+            ("model", " \t "),
+        ] {
+            let config_toml = format!("[agent.antigravity]\n{} = \"{}\"\n", field, value);
+            let mut temp_file = NamedTempFile::new().unwrap();
+            temp_file.write_all(config_toml.as_bytes()).unwrap();
+            temp_file.flush().unwrap();
+
+            let result = LabConfig::load_partial(temp_file.path());
+            let msg = format!(
+                "{}",
+                result.expect_err(&format!("{} = {:?} should be rejected", field, value))
+            );
+            assert!(
+                msg.contains(&format!("agent.antigravity.{}", field)),
+                "{}",
+                msg
+            );
+            if field == "binary" {
+                assert!(msg.contains("\"agy\""), "{}", msg);
+            }
+        }
+    }
+
+    #[test]
+    fn test_agent_antigravity_effort_invalid_is_rejected() {
+        for effort in ["extreme", "off", "minimal", "HIGH", ""] {
+            let config_toml = format!("[agent.antigravity]\neffort = \"{}\"\n", effort);
+            let mut temp_file = NamedTempFile::new().unwrap();
+            temp_file.write_all(config_toml.as_bytes()).unwrap();
+            temp_file.flush().unwrap();
+
+            let result = LabConfig::load_partial(temp_file.path());
+            let msg = format!(
+                "{}",
+                result.expect_err(&format!("effort {:?} should be rejected", effort))
+            );
+            assert!(msg.contains("agent.antigravity.effort"), "{}", msg);
+        }
+    }
+
+    #[test]
+    fn test_agent_antigravity_effort_valid_levels_accepted() {
+        for level in ANTIGRAVITY_EFFORT_LEVELS {
+            let config_toml = format!("[agent.antigravity]\neffort = \"{}\"\n", level);
+            let mut temp_file = NamedTempFile::new().unwrap();
+            temp_file.write_all(config_toml.as_bytes()).unwrap();
+            temp_file.flush().unwrap();
+
+            let result = LabConfig::load_partial(temp_file.path());
+            assert!(
+                result.is_ok(),
+                "level {} should be accepted: {:?}",
+                level,
+                result.err()
+            );
+        }
     }
 
     #[test]
