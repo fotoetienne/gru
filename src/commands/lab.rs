@@ -3092,6 +3092,9 @@ async fn sweep_orphaned_auto_merge_prs(
                     .any(|pr| *key == sweep_judge_key(&host, &full_repo, pr.number))
         });
 
+        // Loaded lazily by the first ready PR that needs it, then reused.
+        let mut repo_policy: Option<Result<Option<merge_judge::MergePolicy>, String>> = None;
+
         for pr in &prs {
             if shutting_down() {
                 log::info!("Auto-merge sweep: shutdown requested, stopping");
@@ -3204,6 +3207,7 @@ async fn sweep_orphaned_auto_merge_prs(
                 &pr_num_str,
                 &pr.head_ref_oid,
                 &pr.base_ref_name,
+                &mut repo_policy,
                 merge_judge::minion_id_from_branch(&pr.head_ref_name),
                 judge_state,
             )
@@ -3290,6 +3294,7 @@ async fn sweep_policy_allows_merge(
     pr_number: &str,
     listed_head_sha: &str,
     listed_base_ref: &str,
+    repo_policy: &mut Option<Result<Option<merge_judge::MergePolicy>, String>>,
     minion_id: Option<&str>,
     judge_state: &mut JudgeState,
 ) -> Option<merge_judge::PendingMerge> {
@@ -3302,11 +3307,21 @@ async fn sweep_policy_allows_merge(
         );
         return None;
     }
-    let policy = match merge_judge::load_merge_policy(host, owner, repo).await {
-        Ok(p) => p,
+    // The policy depends only on the repo's default branch: load it once
+    // per repo per sweep. A failed lookup is cached too (as an error), so
+    // every PR in the repo is skipped this sweep.
+    if repo_policy.is_none() {
+        *repo_policy = Some(
+            merge_judge::load_merge_policy(host, owner, repo)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        );
+    }
+    let policy = match repo_policy.as_ref().expect("loaded above") {
+        Ok(p) => p.clone(),
         Err(e) => {
             log::warn!(
-                "⚠️  Auto-merge sweep: could not check merge policy for PR #{} in {}/{}: {:#}",
+                "⚠️  Auto-merge sweep: could not check merge policy for PR #{} in {}/{}: {}",
                 pr_number,
                 owner,
                 repo,
@@ -3414,7 +3429,7 @@ async fn sweep_policy_allows_merge(
         config.merge.confidence_threshold.clamp(1, 10),
         // Reuse what was fetched above instead of fetching it again.
         merge_judge::PolicyInputs {
-            changed_files: Some(changed_files),
+            changed_files: Some((listed_head_sha.to_string(), changed_files)),
             policy: Some(policy),
         },
     )

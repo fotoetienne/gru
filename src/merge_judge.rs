@@ -1380,7 +1380,10 @@ pub(crate) async fn evaluate(
     // The policy file is protected: a PR that changes it always escalates,
     // whatever the policy (old or new) says. Checked before loading the
     // policy so it holds even when the PR is the one adding the file.
-    let changed_files = match preloaded.changed_files {
+    let preloaded_files = preloaded
+        .changed_files
+        .and_then(|(head, files)| preloaded_files_for(&head, &fingerprint.head_sha, files));
+    let changed_files = match preloaded_files {
         Some(files) => files,
         None => match fetch_pr_changed_files(host, owner, repo, pr_number).await {
             Ok(files) => files,
@@ -1869,9 +1872,21 @@ const OBSERVE_MARKER_PREFIX: &str = "<!-- gru-merge-policy-observe sha=";
 /// again. `None` fields are fetched by `evaluate`.
 #[derive(Debug, Default)]
 pub(crate) struct PolicyInputs {
-    pub(crate) changed_files: Option<Vec<String>>,
+    /// Changed files and the head SHA they were fetched for. Ignored (and
+    /// re-fetched) if the head `evaluate` snapshots is different, so the
+    /// protected-file check and the prompt always describe the judged head.
+    pub(crate) changed_files: Option<(String, Vec<String>)>,
     /// `Some(None)` means "looked up, repo has no policy".
     pub(crate) policy: Option<Option<MergePolicy>>,
+}
+
+/// Use preloaded changed files only if they were fetched for `judged_head`.
+fn preloaded_files_for(
+    files_head: &str,
+    judged_head: &str,
+    files: Vec<String>,
+) -> Option<Vec<String>> {
+    (files_head == judged_head).then_some(files)
 }
 
 /// A repo merge policy loaded from the default branch.
@@ -1886,18 +1901,44 @@ pub(crate) struct MergePolicy {
 /// `HEAD:<path>` expression resolves against the repository's default
 /// branch, never the PR head, so a PR cannot loosen its own merge rules.
 fn policy_lookup_query() -> String {
+    // d{i} lists the parent directory so the file's mode is visible: a
+    // symlink resolves to a Blob holding the link target path, which must
+    // not be mistaken for policy text.
     let fields: String = MERGE_POLICY_PATHS
         .iter()
         .enumerate()
         .map(|(i, path)| {
+            let parent = policy_parent_dir(path);
             format!(
-                " p{i}: object(expression: \"HEAD:{path}\") {{ ... on Blob {{ text isBinary isTruncated byteSize }} }}"
+                " p{i}: object(expression: \"HEAD:{path}\") {{ ... on Blob {{ text isBinary isTruncated byteSize }} }}\
+                 d{i}: object(expression: \"HEAD:{parent}\") {{ ... on Tree {{ entries {{ name mode }} }} }}"
             )
         })
         .collect();
     format!(
         "query($owner: String!, $repo: String!) {{ repository(owner: $owner, name: $repo) {{{fields} }} }}"
     )
+}
+
+/// Git file mode of a symbolic link (0o120000).
+const GIT_MODE_SYMLINK: i64 = 0o120000;
+
+/// Directory containing a policy path ("" for the repo root).
+fn policy_parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// True if the parent-directory listing `tree` shows `path` as a symlink.
+fn policy_is_symlink(tree: Option<&serde_json::Value>, path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    tree.and_then(|t| t.get("entries"))
+        .and_then(|e| e.as_array())
+        .is_some_and(|entries| {
+            entries.iter().any(|e| {
+                e.get("name").and_then(|n| n.as_str()) == Some(name)
+                    && e.get("mode").and_then(|m| m.as_i64()) == Some(GIT_MODE_SYMLINK)
+            })
+        })
 }
 
 /// Pick the policy from a `policy_lookup_query` response, honoring the
@@ -1924,6 +1965,9 @@ fn select_policy(json: &str) -> Result<Option<MergePolicy>> {
         // A tree (directory) at the path matches none of the Blob fields.
         if blob.get("isBinary").is_none() {
             continue;
+        }
+        if policy_is_symlink(repository.get(format!("d{i}")), path) {
+            anyhow::bail!("Merge policy {path} is a symlink; it must be a regular file");
         }
         if blob.get("isBinary").and_then(|b| b.as_bool()) == Some(true) {
             anyhow::bail!("Merge policy {path} is a binary file; it must be plain text");
@@ -1989,7 +2033,7 @@ pub(crate) async fn fetch_pr_changed_files(
     pr_number: &str,
 ) -> Result<Vec<String>> {
     let repo_full = github::repo_slug(owner, repo);
-    let endpoint = format!("repos/{repo_full}/pulls/{pr_number}/files");
+    let endpoint = format!("repos/{repo_full}/pulls/{pr_number}/files?per_page=100");
     let output = github::run_gh(
         host,
         &[
@@ -2184,7 +2228,7 @@ pub(crate) async fn post_observe_verdict_at(
     // Check the PR itself so restarts (and the lab sweeper, which may pick
     // up the PR later) don't post a second comment for the same head.
     let repo_full = github::repo_slug(owner, repo);
-    let endpoint = format!("repos/{repo_full}/issues/{pr_number}/comments");
+    let endpoint = format!("repos/{repo_full}/issues/{pr_number}/comments?per_page=100");
     let existing = async {
         let bot_login = github::get_authenticated_user(host).await?;
         let comments = github::run_gh(
@@ -3920,5 +3964,54 @@ That's my verdict."#;
         ));
         assert!(is_already_queued("Pull request is already queued to merge"));
         assert!(!is_already_queued("Pull request is not mergeable"));
+    }
+
+    #[test]
+    fn test_preloaded_files_only_for_judged_head() {
+        let files = vec!["MERGE_POLICY.md".to_string()];
+        assert_eq!(
+            preloaded_files_for("abc", "abc", files.clone()),
+            Some(files.clone())
+        );
+        // A push landed between the sweeper's fetch and the snapshot.
+        assert_eq!(preloaded_files_for("abc", "def", files), None);
+    }
+
+    #[test]
+    fn test_policy_parent_dir() {
+        assert_eq!(policy_parent_dir(".github/MERGE_POLICY.md"), ".github");
+        assert_eq!(policy_parent_dir("MERGE_POLICY.md"), "");
+        assert_eq!(policy_parent_dir("docs/MERGE_POLICY.md"), "docs");
+        let q = policy_lookup_query();
+        assert!(q.contains("d1: object(expression: \"HEAD:\")"));
+        assert!(q.contains("d0: object(expression: \"HEAD:.github\")"));
+    }
+
+    #[test]
+    fn test_select_policy_rejects_symlink() {
+        let json = serde_json::json!({ "data": { "repository": {
+            "p0": blob("../secrets/real-policy.md"),
+            "d0": { "entries": [ { "name": "MERGE_POLICY.md", "mode": 40960 } ] },
+            "p1": blob("root rules"),
+            "d1": { "entries": [ { "name": "MERGE_POLICY.md", "mode": 33188 } ] },
+            "p2": null, "d2": null
+        } } })
+        .to_string();
+        assert!(select_policy(&json).is_err());
+    }
+
+    #[test]
+    fn test_select_policy_regular_file_with_tree() {
+        let json = serde_json::json!({ "data": { "repository": {
+            "p0": null, "d0": null,
+            "p1": blob("root rules"),
+            "d1": { "entries": [ { "name": "MERGE_POLICY.md", "mode": 33188 } ] },
+            "p2": null, "d2": null
+        } } })
+        .to_string();
+        assert_eq!(
+            select_policy(&json).unwrap().unwrap().path,
+            "MERGE_POLICY.md"
+        );
     }
 }
