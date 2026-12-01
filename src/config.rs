@@ -1167,7 +1167,8 @@ impl LabConfig {
         if let Some(effort) = &self.agent.antigravity.effort {
             if !ANTIGRAVITY_EFFORT_LEVELS.contains(&effort.as_str()) {
                 anyhow::bail!(
-                    "agent.antigravity.effort must be one of: {}. Got '{}'.",
+                    "agent.antigravity.effort must be one of: {}. Got '{}'. Remove the \
+                     field to let agy use its own default.",
                     ANTIGRAVITY_EFFORT_LEVELS.join(", "),
                     effort
                 );
