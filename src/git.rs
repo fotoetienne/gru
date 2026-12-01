@@ -1416,6 +1416,32 @@ async fn resolve_ref(worktree_path: &Path, refname: &str) -> Result<Option<Strin
     Ok((!sha.is_empty()).then_some(sha))
 }
 
+/// Returns the git operation in progress in the worktree (rebase, merge,
+/// cherry-pick, revert), if any.
+async fn operation_in_progress(worktree_path: &Path) -> Result<Option<&'static str>> {
+    for (path, op) in [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ] {
+        let out = run_git_in(worktree_path, &["rev-parse", "--git-path", path]).await?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "git rev-parse --git-path {} failed: {}",
+                path,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if worktree_path.join(&rel).exists() {
+            return Ok(Some(op));
+        }
+    }
+    Ok(None)
+}
+
 /// Returns whether `ancestor` is an ancestor of (or equal to) `descendant`.
 async fn is_ancestor(worktree_path: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     let out = run_git_in(
@@ -1628,6 +1654,16 @@ pub(crate) async fn sync_with_remote_branch(
     worktree_path: &Path,
     branch: &str,
 ) -> Result<RemoteSync> {
+    // Never touch a worktree mid-rebase/merge/cherry-pick (e.g. an agent
+    // resolving conflicts): our rebase would fail, and the `rebase --abort`
+    // below would then throw away that operation and its resolution work.
+    if let Some(op) = operation_in_progress(worktree_path).await? {
+        anyhow::bail!(
+            "A {} is in progress in the worktree; not syncing with origin/{}",
+            op,
+            branch
+        );
+    }
     let remote_ref = format!("refs/remotes/origin/{branch}");
     let previous = match resolve_ref(worktree_path, &synced_ref(branch)).await? {
         Some(sha) => Some(sha),
@@ -2917,6 +2953,9 @@ mod tests {
             .args(["log", "--format=%s"])
             .current_dir(dir)
             .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout)
@@ -3243,6 +3282,46 @@ mod tests {
         force_push_rewrite(&theirs);
         let err = sync_with_remote_branch(&mine, "feature").await.unwrap_err();
         assert!(!is_remote_fetch_error(&err), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_sync_leaves_in_progress_rebase_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        author_adds_commit(&theirs, "b");
+
+        // Start a conflicting rebase in `mine` and leave it half-done, as an
+        // agent resolving conflicts would.
+        git_ok(&mine, &["checkout", "-b", "side", "HEAD"]);
+        std::fs::write(mine.join("base.txt"), "side").unwrap();
+        git_ok(&mine, &["commit", "-am", "side edit"]);
+        git_ok(&mine, &["checkout", "feature"]);
+        std::fs::write(mine.join("base.txt"), "feature").unwrap();
+        git_ok(&mine, &["commit", "-am", "feature edit"]);
+        let status = std::process::Command::new("git")
+            .args(["rebase", "side"])
+            .current_dir(&mine)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .output()
+            .unwrap();
+        assert!(!status.status.success(), "rebase should stop on a conflict");
+        std::fs::write(mine.join("base.txt"), "resolved by agent").unwrap();
+
+        let err = sync_with_remote_branch(&mine, "feature").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("rebase is in progress"),
+            "{err:#}"
+        );
+        // The in-progress rebase and the resolution edit survive.
+        assert_eq!(operation_in_progress(&mine).await.unwrap(), Some("rebase"));
+        assert_eq!(
+            std::fs::read_to_string(mine.join("base.txt")).unwrap(),
+            "resolved by agent"
+        );
     }
 
     #[tokio::test]
