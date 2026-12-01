@@ -264,6 +264,7 @@ mod tests {
             wake_reason: None,
             archived_at: None,
             pending_review_sha: None,
+            session_established: None,
         }
     }
 

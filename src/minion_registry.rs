@@ -6,7 +6,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::agent::TokenUsage;
+use crate::agent::{AgentBackend, TokenUsage};
+use crate::agent_runner::SessionIdCallback;
 use crate::file_lock::lock_with_timeout;
 use crate::github::{
     infer_github_host, is_issue_closed_via_cli, is_pr_merged_via_cli, is_pr_open_via_cli,
@@ -676,6 +677,89 @@ pub(crate) struct MinionInfo {
     /// a duplicate.  Cleared after `trigger_pr_review` returns (success or error).
     #[serde(default)]
     pub(crate) pending_review_sha: Option<String>,
+    /// Whether `session_id` refers to a conversation the agent CLI actually
+    /// created.
+    ///
+    /// - `None`: legacy entries, and backends that honor Gru's pre-generated
+    ///   ID (Claude, Codex, Pi). Interpretation is backend-dependent — see
+    ///   [`is_session_established`].
+    /// - `Some(false)`: the backend assigns its own ID
+    ///   ([`AgentBackend::assigns_session_id`]) and it hasn't been captured
+    ///   yet, so `session_id` is still Gru's placeholder UUID.
+    /// - `Some(true)`: the backend-assigned ID was captured and persisted
+    ///   via [`persist_captured_session_id`].
+    ///
+    /// [`AgentBackend::assigns_session_id`]: crate::agent::AgentBackend::assigns_session_id
+    #[serde(default)]
+    pub(crate) session_established: Option<bool>,
+}
+
+/// Initial `session_established` value for a newly registered minion.
+///
+/// `Some(false)` when the backend assigns its own session ID (the
+/// pre-generated `session_id` is a placeholder until captured), `None`
+/// otherwise.
+pub(crate) fn initial_session_established(backend: &dyn AgentBackend) -> Option<bool> {
+    if backend.assigns_session_id() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether a minion's stored `session_id` refers to a real agent conversation
+/// that resume/attach can safely continue.
+///
+/// - For backends that honor Gru's pre-generated ID, only an explicit
+///   `Some(false)` means unestablished, so legacy `None` entries keep working.
+/// - For backends that assign their own ID, only `Some(true)` counts. Entries
+///   written before capture support existed (`None`) hold a synthetic UUID
+///   and must not be passed to the CLI.
+pub(crate) fn is_session_established(
+    backend: &dyn AgentBackend,
+    session_established: Option<bool>,
+) -> bool {
+    if backend.assigns_session_id() {
+        session_established == Some(true)
+    } else {
+        session_established != Some(false)
+    }
+}
+
+/// Records a backend-assigned session ID on a minion's registry entry and
+/// marks the session as established.
+///
+/// Rejects IDs that aren't valid UUIDs, since every resume path parses
+/// `session_id` as one.
+fn apply_captured_session_id(
+    registry: &mut MinionRegistry,
+    minion_id: &str,
+    session_id: &str,
+) -> Result<()> {
+    uuid::Uuid::parse_str(session_id).with_context(|| {
+        format!("Backend-assigned session ID '{session_id}' is not a valid UUID")
+    })?;
+    registry.update(minion_id, |info| {
+        info.session_id = session_id.to_string();
+        info.session_established = Some(true);
+    })
+}
+
+/// Persists a backend-assigned session ID to the registry. Errors (invalid
+/// ID, lock timeout, I/O) are propagated so the caller can abort the run
+/// rather than continue with a stale placeholder on disk.
+pub(crate) async fn persist_captured_session_id(
+    minion_id: String,
+    session_id: String,
+) -> Result<()> {
+    with_registry(move |registry| apply_captured_session_id(registry, &minion_id, &session_id))
+        .await
+}
+
+/// Builds the `on_session_id` callback for `run_agent_with_stream_monitoring`
+/// that persists a captured session ID onto `minion_id`'s registry entry.
+pub(crate) fn session_id_persister(minion_id: String) -> SessionIdCallback {
+    Box::new(move |sid: String| Box::pin(persist_captured_session_id(minion_id, sid)))
 }
 
 /// Default agent name for backwards compatibility with existing registry entries
@@ -1297,6 +1381,7 @@ mod tests {
             wake_reason: None,
             archived_at: None,
             pending_review_sha: None,
+            session_established: None,
         }
     }
 
@@ -2305,5 +2390,86 @@ mod tests {
 
         let updated = registry.get("M001").unwrap();
         assert!(updated.archived_at.is_some());
+    }
+
+    // --- Backend-assigned session ID tracking ---
+
+    #[test]
+    fn test_session_established_serde_default_is_none() {
+        let mut value = serde_json::to_value(test_minion_info()).unwrap();
+        value.as_object_mut().unwrap().remove("session_established");
+        let info: MinionInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(info.session_established, None);
+    }
+
+    #[test]
+    fn test_session_established_roundtrip() {
+        let mut info = test_minion_info();
+        info.session_established = Some(false);
+        let json = serde_json::to_string(&info).unwrap();
+        let back: MinionInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.session_established, Some(false));
+    }
+
+    #[test]
+    fn test_is_session_established_preassigned_backend() {
+        // Claude/Codex/Pi: legacy `None` entries stay resumable.
+        let backend = crate::agent::test_support::ScriptBackend::new("", false);
+        assert!(is_session_established(&backend, None));
+        assert!(is_session_established(&backend, Some(true)));
+        assert!(!is_session_established(&backend, Some(false)));
+        assert_eq!(initial_session_established(&backend), None);
+    }
+
+    #[test]
+    fn test_is_session_established_backend_assigned() {
+        // Backends that assign their own ID: only an explicitly captured ID
+        // counts, so pre-capture `None` entries (synthetic UUIDs) don't.
+        let backend = crate::agent::test_support::ScriptBackend::new("", true);
+        assert!(!is_session_established(&backend, None));
+        assert!(!is_session_established(&backend, Some(false)));
+        assert!(is_session_established(&backend, Some(true)));
+        assert_eq!(initial_session_established(&backend), Some(false));
+    }
+
+    #[test]
+    fn test_apply_captured_session_id_persists_id_and_flag() {
+        let temp_dir = tempdir().unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let mut info = test_minion_info();
+        info.session_established = Some(false);
+        registry.register("M001".to_string(), info).unwrap();
+
+        let real_id = uuid::Uuid::new_v4().to_string();
+        apply_captured_session_id(&mut registry, "M001", &real_id).unwrap();
+
+        // Reload from disk to confirm the write was saved (release the lock first).
+        drop(registry);
+        let reloaded = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let stored = reloaded.get("M001").unwrap();
+        assert_eq!(stored.session_id, real_id);
+        assert_eq!(stored.session_established, Some(true));
+    }
+
+    #[test]
+    fn test_apply_captured_session_id_rejects_non_uuid() {
+        let temp_dir = tempdir().unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let info = test_minion_info();
+        let original_id = info.session_id.clone();
+        registry.register("M001".to_string(), info).unwrap();
+
+        assert!(apply_captured_session_id(&mut registry, "M001", "not-a-uuid").is_err());
+        let stored = registry.get("M001").unwrap();
+        assert_eq!(stored.session_id, original_id);
+        assert_eq!(stored.session_established, None);
+    }
+
+    #[test]
+    fn test_apply_captured_session_id_errors_for_unknown_minion() {
+        let temp_dir = tempdir().unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let sid = uuid::Uuid::new_v4().to_string();
+        assert!(apply_captured_session_id(&mut registry, "M404", &sid).is_err());
     }
 }

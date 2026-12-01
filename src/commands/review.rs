@@ -6,7 +6,8 @@ use crate::git;
 use crate::github;
 use crate::minion;
 use crate::minion_registry::{
-    with_registry, MinionInfo as RegistryMinionInfo, MinionMode, MinionRegistry, OrchestrationPhase,
+    initial_session_established, session_id_persister, with_registry,
+    MinionInfo as RegistryMinionInfo, MinionMode, MinionRegistry, OrchestrationPhase,
 };
 use crate::minion_resolver;
 use crate::pr_state::PrState;
@@ -179,6 +180,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
         wake_reason: None,
         archived_at: None,
         pending_review_sha: None,
+        session_established: initial_session_established(&*backend),
     };
 
     // Register the Minion (spawn_blocking to avoid holding lock during review)
@@ -239,6 +241,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
         None,
         Some(output_callback),
         Some(on_spawn),
+        Some(session_id_persister(minion_id.clone())),
     )
     .await;
 

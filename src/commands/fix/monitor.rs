@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use std::path::Path;
 use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
+use uuid::Uuid;
 
 /// Format a duration in seconds into a human-readable string (e.g. "2h15m", "5m", "30s").
 fn format_duration(secs: u64) -> String {
@@ -649,6 +650,11 @@ struct MonitorLoopState {
     /// rebase + force-push. GitHub takes time to recompute the `mergeable` field,
     /// so stale `mergeable: false` would otherwise trigger redundant rebase cycles.
     rebase_cooldown_cycles: u32,
+    /// Backend-assigned session ID reported by a review/comment response
+    /// that differs from `wt_ctx.session_id` (e.g. the backend pruned the
+    /// old conversation and silently started a new one). Already persisted
+    /// to the registry; used for all later rounds in this monitor loop.
+    replacement_session_id: Option<Uuid>,
 }
 
 /// How many poll cycles to suppress merge-conflict detection after a successful
@@ -694,6 +700,29 @@ impl MonitorLoopState {
             monitor_start: tokio::time::Instant::now(),
             confidence_threshold,
             rebase_cooldown_cycles: 0,
+            replacement_session_id: None,
+        }
+    }
+
+    /// Session ID and establishment state to use for the next agent
+    /// re-invocation.
+    fn active_session(&self, wt_ctx: &WorktreeContext) -> (Uuid, Option<bool>) {
+        match self.replacement_session_id {
+            Some(id) => (id, Some(true)),
+            None => (wt_ctx.session_id, wt_ctx.session_established),
+        }
+    }
+
+    /// Records the session ID a backend reported during a re-invocation.
+    fn record_session_id(&mut self, wt_ctx: &WorktreeContext, captured: Option<Uuid>) {
+        if let Some(id) = captured {
+            if id != self.active_session(wt_ctx).0 {
+                log::info!(
+                    "🔁 Backend reported a new session ID for {} — using it for later rounds",
+                    wt_ctx.minion_id
+                );
+            }
+            self.replacement_session_id = Some(id);
         }
     }
 }
@@ -1168,11 +1197,12 @@ async fn handle_new_reviews(
     // (which would be minutes to hours older).
     let session_start = Utc::now() - chrono::Duration::minutes(1);
 
+    let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
-        &ctx.wt_ctx.checkout_path,
-        &ctx.wt_ctx.minion_dir,
-        &ctx.wt_ctx.session_id,
+        ctx.wt_ctx,
+        &session_id,
+        session_established,
         &review_prompt,
         ctx.timeout_opt,
         &ctx.issue_ctx.host,
@@ -1207,13 +1237,15 @@ async fn handle_new_reviews(
     let pushed = push_agent_commits(ctx).await;
 
     match agent_result {
-        Ok(()) if !pushed => {
+        Ok(captured) if !pushed => {
+            state.record_session_id(ctx.wt_ctx, captured);
             // Keep the baseline: the feedback isn't handled until the fix is on the PR.
             println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
             state.terminal_result = Some(MonitorResult::PushRefused);
             LoopAction::Break
         }
-        Ok(()) => {
+        Ok(captured) => {
+            state.record_session_id(ctx.wt_ctx, captured);
             println!("\n✅ Finished addressing review comments");
             println!("🔄 Continuing to monitor PR...\n");
             // Use the check_time returned by monitor_pr, which was
@@ -1396,11 +1428,12 @@ async fn handle_new_issue_comments(
 
     println!("🔄 Re-invoking to address PR comments...\n");
 
+    let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
-        &ctx.wt_ctx.checkout_path,
-        &ctx.wt_ctx.minion_dir,
-        &ctx.wt_ctx.session_id,
+        ctx.wt_ctx,
+        &session_id,
+        session_established,
         &prompt,
         ctx.timeout_opt,
         &ctx.issue_ctx.host,
@@ -1414,13 +1447,15 @@ async fn handle_new_issue_comments(
     let pushed = push_agent_commits(ctx).await;
 
     match agent_result {
-        Ok(()) if !pushed => {
+        Ok(captured) if !pushed => {
+            state.record_session_id(ctx.wt_ctx, captured);
             // Keep the baseline: the feedback isn't handled until the fix is on the PR.
             println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
             state.terminal_result = Some(MonitorResult::PushRefused);
             LoopAction::Break
         }
-        Ok(()) => {
+        Ok(captured) => {
+            state.record_session_id(ctx.wt_ctx, captured);
             println!("\n✅ Finished addressing PR comments");
             println!("🔄 Continuing to monitor PR...\n");
             state.review_baseline = Some(check_time);
@@ -2312,6 +2347,7 @@ mod tests {
             minion_dir: PathBuf::from("/tmp/test"),
             checkout_path: PathBuf::from("/tmp/test/checkout"),
             session_id: Uuid::new_v4(),
+            session_established: None,
         };
         (issue_ctx, wt_ctx)
     }
@@ -2792,5 +2828,25 @@ mod tests {
         state.rebase_cooldown_cycles = REBASE_COOLDOWN_CYCLES;
         assert_eq!(state.rebase_attempts, 0);
         assert_eq!(state.rebase_cooldown_cycles, REBASE_COOLDOWN_CYCLES);
+    }
+
+    #[test]
+    fn test_monitor_state_adopts_replacement_session_id() {
+        let (_issue_ctx, mut wt_ctx) = make_test_fixtures();
+        wt_ctx.session_established = Some(false);
+        let mut state = MonitorLoopState::new(Utc::now(), 0);
+
+        assert_eq!(
+            state.active_session(&wt_ctx),
+            (wt_ctx.session_id, Some(false))
+        );
+
+        // Backend reported nothing: keep using the original session.
+        state.record_session_id(&wt_ctx, None);
+        assert_eq!(state.active_session(&wt_ctx).0, wt_ctx.session_id);
+
+        let replacement = Uuid::new_v4();
+        state.record_session_id(&wt_ctx, Some(replacement));
+        assert_eq!(state.active_session(&wt_ctx), (replacement, Some(true)));
     }
 }

@@ -442,6 +442,41 @@ pub(crate) trait AgentBackend: Send + Sync {
     /// Claude Code) don't need to override this.
     fn reset_usage(&self) {}
 
+    /// Returns the conversation/session ID the backend's CLI assigned to the
+    /// current invocation, once it has been observed in the event stream.
+    ///
+    /// Backends whose CLI ignores the caller's pre-generated session ID and
+    /// assigns its own on startup (e.g. Antigravity's `agy`, which reports a
+    /// `conversation_id` in its `init` event) record that ID while parsing
+    /// events and expose it here. `run_agent_with_stream_monitoring` polls
+    /// this after each parsed line and persists the first value it sees, so
+    /// resume/attach use the real ID rather than Gru's synthetic UUID.
+    ///
+    /// Returns `None` by default; backends that honor the pre-generated ID
+    /// (Claude, Codex, Pi) don't need to override this.
+    fn captured_session_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Clears any session ID captured from a prior invocation.
+    ///
+    /// Called alongside [`AgentBackend::reset_usage`] before each spawn so a
+    /// reused backend instance never reports a previous run's session ID.
+    /// No-op by default.
+    fn reset_session(&self) {}
+
+    /// Whether this backend's CLI assigns its own session ID instead of
+    /// honoring the one Gru pre-generates and passes to `build_command`.
+    ///
+    /// When `true`, the registry's pre-generated `session_id` is only a
+    /// placeholder until the real ID is captured (see
+    /// [`AgentBackend::captured_session_id`]), and resume paths must not
+    /// pass it to the CLI. See `minion_registry::is_session_established`.
+    /// Defaults to `false`.
+    fn assigns_session_id(&self) -> bool {
+        false
+    }
+
     /// Sanitizes raw stdout from `build_oneshot_command` before a consumer
     /// (e.g. `merge_judge.rs`) treats it as the agent's plain-text answer.
     ///
@@ -452,6 +487,127 @@ pub(crate) trait AgentBackend: Send + Sync {
     /// directly and their stdout is already clean.
     fn sanitize_oneshot_output(&self, raw: &str) -> String {
         raw.to_string()
+    }
+}
+
+/// Shared test doubles for code that drives an `AgentBackend`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{AgentBackend, AgentEvent};
+    use std::path::Path;
+    use std::sync::Mutex;
+    use tokio::process::Command as TokioCommand;
+    use uuid::Uuid;
+
+    /// Scriptable backend: every command it builds runs `sh -c <script>`, and
+    /// a stdout line `init:<id>` is treated as the CLI reporting its own
+    /// session ID (as Antigravity's `init` event does).
+    pub(crate) struct ScriptBackend {
+        pub(crate) script: String,
+        pub(crate) assigns_session_id: bool,
+        pub(crate) captured: Mutex<Option<String>>,
+    }
+
+    impl ScriptBackend {
+        pub(crate) fn new(script: &str, assigns_session_id: bool) -> Self {
+            Self {
+                script: script.to_string(),
+                assigns_session_id,
+                captured: Mutex::new(None),
+            }
+        }
+
+        fn sh(&self) -> TokioCommand {
+            let mut cmd = TokioCommand::new("sh");
+            cmd.arg("-c").arg(&self.script);
+            cmd
+        }
+    }
+
+    impl AgentBackend for ScriptBackend {
+        fn name(&self) -> &str {
+            "script"
+        }
+
+        fn process_names(&self) -> &[&str] {
+            &[]
+        }
+
+        fn build_command(
+            &self,
+            _worktree_path: &Path,
+            _session_id: &Uuid,
+            _prompt: &str,
+            _github_host: &str,
+        ) -> TokioCommand {
+            self.sh()
+        }
+
+        fn parse_events(&self, line: &str) -> Vec<AgentEvent> {
+            if let Some(id) = line.strip_prefix("init:") {
+                *self.captured.lock().unwrap() = Some(id.to_string());
+            }
+            vec![AgentEvent::Ping]
+        }
+
+        fn build_resume_command(
+            &self,
+            _worktree_path: &Path,
+            _session_id: &Uuid,
+            _prompt: &str,
+            _github_host: &str,
+        ) -> Option<TokioCommand> {
+            Some(self.sh())
+        }
+
+        fn build_interactive_resume_command(
+            &self,
+            _worktree_path: &Path,
+            _session_id: &Uuid,
+            _github_host: &str,
+        ) -> Option<TokioCommand> {
+            None
+        }
+
+        fn build_interactive_command(
+            &self,
+            _cwd: &Path,
+            _system_prompt: &str,
+            _initial_prompt: Option<&str>,
+            _github_host: Option<&str>,
+        ) -> Option<TokioCommand> {
+            None
+        }
+
+        fn build_oneshot_command(
+            &self,
+            _worktree_path: &Path,
+            _prompt_arg: &str,
+            _github_host: &str,
+        ) -> TokioCommand {
+            self.sh()
+        }
+
+        fn build_ci_fix_command(
+            &self,
+            _worktree_path: &Path,
+            _prompt: &str,
+            _github_host: &str,
+        ) -> TokioCommand {
+            self.sh()
+        }
+
+        fn captured_session_id(&self) -> Option<String> {
+            self.captured.lock().unwrap().clone()
+        }
+
+        fn reset_session(&self) {
+            *self.captured.lock().unwrap() = None;
+        }
+
+        fn assigns_session_id(&self) -> bool {
+            self.assigns_session_id
+        }
     }
 }
 
@@ -886,5 +1042,79 @@ mod tests {
                 input_summary: None,
             }
         );
+    }
+
+    #[test]
+    fn test_session_capture_hooks_default_to_preassigned_behavior() {
+        // Backends that don't override the hooks (Claude, Codex, Pi) report
+        // no captured ID and honor Gru's pre-generated session ID.
+        struct Minimal;
+        impl AgentBackend for Minimal {
+            fn name(&self) -> &str {
+                "minimal"
+            }
+            fn process_names(&self) -> &[&str] {
+                &[]
+            }
+            fn build_command(
+                &self,
+                _: &std::path::Path,
+                _: &uuid::Uuid,
+                _: &str,
+                _: &str,
+            ) -> tokio::process::Command {
+                unimplemented!()
+            }
+            fn parse_events(&self, _: &str) -> Vec<AgentEvent> {
+                vec![]
+            }
+            fn build_resume_command(
+                &self,
+                _: &std::path::Path,
+                _: &uuid::Uuid,
+                _: &str,
+                _: &str,
+            ) -> Option<tokio::process::Command> {
+                None
+            }
+            fn build_interactive_resume_command(
+                &self,
+                _: &std::path::Path,
+                _: &uuid::Uuid,
+                _: &str,
+            ) -> Option<tokio::process::Command> {
+                None
+            }
+            fn build_interactive_command(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Option<tokio::process::Command> {
+                None
+            }
+            fn build_oneshot_command(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: &str,
+            ) -> tokio::process::Command {
+                unimplemented!()
+            }
+            fn build_ci_fix_command(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: &str,
+            ) -> tokio::process::Command {
+                unimplemented!()
+            }
+        }
+
+        let backend = Minimal;
+        assert_eq!(backend.captured_session_id(), None);
+        assert!(!backend.assigns_session_id());
+        backend.reset_session(); // no-op, must not panic
     }
 }

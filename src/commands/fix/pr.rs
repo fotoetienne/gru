@@ -806,6 +806,7 @@ mod tests {
             minion_dir,
             checkout_path,
             session_id: Uuid::new_v4(),
+            session_established: None,
         };
 
         // finalize_pr should return Ok even though:

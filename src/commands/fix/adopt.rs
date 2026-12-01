@@ -25,7 +25,9 @@ use crate::config::HostRegistry;
 use crate::git;
 use crate::github;
 use crate::minion;
-use crate::minion_registry::{with_registry, MinionInfo, MinionMode, OrchestrationPhase};
+use crate::minion_registry::{
+    initial_session_established, with_registry, MinionInfo, MinionMode, OrchestrationPhase,
+};
 use crate::pr_monitor;
 use crate::pr_state::PrState;
 use crate::tmux::TmuxGuard;
@@ -350,7 +352,7 @@ fn orientation_resume_prompt(pr: &str) -> String {
 /// Minion at the PR monitoring stage, and spawns a background worker.
 pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32> {
     // Fail fast on unknown agents and bad durations, before any side effects.
-    agent_registry::resolve_backend(&opts.agent_name)?;
+    let backend = agent_registry::resolve_backend(&opts.agent_name)?;
     for (flag, value) in [
         ("--timeout", &opts.timeout),
         ("--review-timeout", &opts.review_timeout),
@@ -512,6 +514,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         wake_reason: None,
         archived_at: None,
         pending_review_sha: None,
+        session_established: initial_session_established(&*backend),
     };
     let mid = minion_id.clone();
     let repo_for_register = repo_name.clone();
@@ -924,6 +927,7 @@ mod tests {
             wake_reason: None,
             archived_at: None,
             pending_review_sha: None,
+            session_established: None,
         }
     }
 
@@ -979,6 +983,7 @@ mod tests {
             minion_dir: tmp.path().to_path_buf(),
             checkout_path: tmp.path().join("checkout"),
             session_id: Uuid::new_v4(),
+            session_established: None,
         };
         let issue_ctx = IssueContext {
             owner: "octo".to_string(),

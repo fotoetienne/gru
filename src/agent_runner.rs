@@ -7,7 +7,9 @@
 
 use crate::agent::{AgentBackend, AgentEvent, TimestampedEventRef, TokenUsage};
 use anyhow::{Context, Result};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::time::Instant;
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -26,6 +28,16 @@ pub(crate) const INACTIVITY_STUCK_SECS: u64 = 900; // 15 minutes
 
 /// Exit code returned when a process is terminated by a signal (shell convention).
 pub(crate) const EXIT_CODE_SIGNAL_TERMINATED: i32 = 128;
+
+/// Awaited, fallible callback invoked once with the session ID a backend
+/// assigned to the current invocation (see `AgentBackend::captured_session_id`).
+///
+/// Unlike `on_spawn`, this is awaited inline by the stream loop so the write
+/// completes before Gru reads further events or returns, even when the child
+/// exits immediately. An `Err` aborts the run: the child is killed and the
+/// error is returned from `run_agent_with_stream_monitoring`.
+pub(crate) type SessionIdCallback =
+    Box<dyn FnOnce(String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send>;
 
 /// Internal CLI contract: exit code returned by `gru do` when it detects that
 /// another live Minion is already working on the same issue. Lab uses this to
@@ -111,6 +123,10 @@ pub(crate) fn is_stuck_or_timeout_error(err: &anyhow::Error) -> bool {
 pub(crate) struct AgentRunResult {
     pub(crate) status: std::process::ExitStatus,
     pub(crate) token_usage: TokenUsage,
+    /// Session ID the backend assigned to this invocation, if it reported one
+    /// (see `AgentBackend::captured_session_id`). Always `None` for backends
+    /// that honor Gru's pre-generated session ID.
+    pub(crate) captured_session_id: Option<String>,
 }
 
 /// Parses a timeout string into a Duration.
@@ -195,6 +211,10 @@ async fn log_event(dir: &Path, event: &AgentEvent) -> Result<()> {
 /// `on_spawn` is called synchronously with the child PID immediately after the
 /// process is spawned, before stream processing begins. This ensures the PID
 /// is recorded before the process can exit.
+///
+/// `on_session_id` is awaited at most once, as soon as
+/// `backend.captured_session_id()` first returns `Some` after parsing a line.
+/// If it returns `Err`, the child is killed and the error is returned.
 pub(crate) async fn run_agent_with_stream_monitoring<F>(
     mut cmd: TokioCommand,
     backend: &dyn AgentBackend,
@@ -202,6 +222,7 @@ pub(crate) async fn run_agent_with_stream_monitoring<F>(
     timeout_opt: Option<&str>,
     mut output_callback: Option<F>,
     on_spawn: Option<Box<dyn FnOnce(u32) + Send>>,
+    mut on_session_id: Option<SessionIdCallback>,
 ) -> Result<AgentRunResult>
 where
     F: FnMut(&AgentEvent),
@@ -220,6 +241,10 @@ where
     // auth failure with no JSON stdout — the previous invocation's totals
     // would otherwise leak into this one's `final_usage()` result below.
     backend.reset_usage();
+    // Same reasoning for any session ID captured by a prior invocation: a
+    // process that dies before reporting its own ID must not inherit the
+    // previous run's.
+    backend.reset_session();
 
     // Spawn the command. Error context captured before spawn() consumes any
     // borrow of `cmd` — see `agent::spawn_error_context` for why this names
@@ -337,7 +362,22 @@ where
             inactivity_warning_shown = false;
 
             // Parse the line through the backend
-            for event in backend.parse_events(trimmed) {
+            let events = backend.parse_events(trimmed);
+
+            // Persist a backend-assigned session ID the moment it appears,
+            // before handling any further output, so a later crash or kill
+            // still leaves the real ID on disk.
+            if on_session_id.is_some() {
+                if let Some(sid) = backend.captured_session_id() {
+                    if let Some(callback) = on_session_id.take() {
+                        callback(sid)
+                            .await
+                            .context("Failed to persist backend-assigned session ID")?;
+                    }
+                }
+            }
+
+            for event in events {
                 // Log the event to events.jsonl
                 log_event(events_dir, &event).await?;
 
@@ -394,6 +434,7 @@ where
     Ok(AgentRunResult {
         status,
         token_usage,
+        captured_session_id: backend.captured_session_id(),
     })
 }
 
@@ -908,6 +949,7 @@ mod tests {
             None,
             None::<fn(&AgentEvent)>,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -942,6 +984,7 @@ mod tests {
             None,
             None::<fn(&AgentEvent)>,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -958,6 +1001,7 @@ mod tests {
             None,
             None::<fn(&AgentEvent)>,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -966,5 +1010,139 @@ mod tests {
             second.token_usage.input_tokens, 0,
             "must not inherit the first invocation's totals"
         );
+    }
+
+    use crate::agent::test_support::ScriptBackend;
+    use std::sync::{Arc, Mutex};
+
+    /// Builds an `on_session_id` callback that records each call and then
+    /// returns `result`.
+    fn recording_callback(
+        calls: &Arc<Mutex<Vec<String>>>,
+        result: fn() -> Result<()>,
+    ) -> SessionIdCallback {
+        let calls = Arc::clone(calls);
+        Box::new(move |sid: String| {
+            Box::pin(async move {
+                // Yield so a non-awaited implementation would observably race.
+                tokio::task::yield_now().await;
+                calls.lock().unwrap().push(sid);
+                result()
+            })
+        })
+    }
+
+    fn sh(script: &str) -> TokioCommand {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.arg("-c").arg(script);
+        cmd
+    }
+
+    #[tokio::test]
+    async fn test_on_session_id_awaited_once_before_return_on_fast_failure() {
+        // The CLI reports its session ID and then exits non-zero immediately.
+        // The callback must have completed by the time the runner returns, and
+        // must fire only once even if the ID is reported again.
+        let backend = ScriptBackend::new("", true);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let events_dir = tempfile::tempdir().unwrap();
+
+        let result = run_agent_with_stream_monitoring(
+            sh("printf 'init:abc\\ninit:abc\\n'; exit 3"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            Some(recording_callback(&calls, || Ok(()))),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.status.code(), Some(3));
+        assert_eq!(result.captured_session_id.as_deref(), Some("abc"));
+        assert_eq!(*calls.lock().unwrap(), vec!["abc".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_on_session_id_error_kills_child_and_returns_err() {
+        // A failed persist must abort the run instead of letting the agent
+        // keep working with a stale placeholder ID on disk.
+        let backend = ScriptBackend::new("", true);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let events_dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+
+        let err = run_agent_with_stream_monitoring(
+            sh("printf 'init:abc\\n'; exec sleep 30"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            Some(recording_callback(&calls, || {
+                Err(anyhow::anyhow!("registry locked"))
+            })),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            format!("{:#}", err).contains("registry locked"),
+            "unexpected error: {:#}",
+            err
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "child should be killed rather than waited on"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_no_captured_session_id_when_backend_reports_none() {
+        let backend = ScriptBackend::new("", false);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let events_dir = tempfile::tempdir().unwrap();
+
+        let result = run_agent_with_stream_monitoring(
+            sh("printf 'hello\\n'"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            Some(recording_callback(&calls, || Ok(()))),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.captured_session_id, None);
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_run_agent_resets_captured_session_before_spawn() {
+        // A reused backend must not report the previous invocation's ID when
+        // the next process dies before reporting its own.
+        let backend = ScriptBackend::new("", true);
+        *backend.captured.lock().unwrap() = Some("stale".to_string());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let events_dir = tempfile::tempdir().unwrap();
+
+        let result = run_agent_with_stream_monitoring(
+            sh("exit 1"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            Some(recording_callback(&calls, || Ok(()))),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.captured_session_id, None);
+        assert!(calls.lock().unwrap().is_empty());
     }
 }
