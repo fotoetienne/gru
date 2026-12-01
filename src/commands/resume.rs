@@ -381,7 +381,7 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
         return crate::commands::fix::run_adopted_pipeline(
             &*backend,
             &issue_ctx,
-            &wt_ctx,
+            &mut wt_ctx,
             &start_phase,
             quiet,
             effective_timeout.as_deref(),

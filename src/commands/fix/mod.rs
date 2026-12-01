@@ -240,7 +240,7 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
         return run_adopted_pipeline(
             &*backend,
             &issue_ctx,
-            &wt_ctx,
+            &mut wt_ctx,
             &start_phase,
             quiet,
             timeout_opt.as_deref(),
