@@ -1245,6 +1245,10 @@ async fn handle_new_reviews(
 /// (`git::sync_and_push`): integrate anything others pushed, push with a
 /// lease, and record what was pushed.
 ///
+/// If origin is unreachable, this doesn't count as a refusal: with nothing
+/// pending it returns `true`, and with commits pending it retries for up to
+/// `PUSH_OUTAGE_RETRY_LIMIT` before giving up.
+///
 /// Returns `false` if that failed; nothing was pushed and the PR has an
 /// escalation comment. Callers must then stop monitoring without advancing
 /// the review baseline (the PR on GitHub doesn't contain the fix, so the
@@ -1258,7 +1262,39 @@ async fn push_pending_commits(
     pr_number: &str,
     what: &str,
 ) -> bool {
-    match crate::git::sync_and_push(&wt_ctx.checkout_path, &wt_ctx.branch_name).await {
+    let mut outage_waited = Duration::ZERO;
+    let result = loop {
+        let result = crate::git::sync_and_push(&wt_ctx.checkout_path, &wt_ctx.branch_name).await;
+        let Err(e) = &result else { break result };
+        if !crate::git::is_remote_fetch_error(e) {
+            break result;
+        }
+        // The remote is unreachable (network, GitHub outage). That says
+        // nothing about the branch, so don't fail the Minion for it.
+        match crate::git::has_unpushed_commits(&wt_ctx.checkout_path, &wt_ctx.branch_name).await {
+            Ok(false) => {
+                log::warn!(
+                    "⚠️  Could not reach origin ({:#}); nothing to push, continuing",
+                    e
+                );
+                return true;
+            }
+            Ok(true) | Err(_) if outage_waited < PUSH_OUTAGE_RETRY_LIMIT => {
+                // Commits are pending: stay alive (so the lab's auto-merge
+                // sweep keeps skipping this PR) and retry for a while.
+                log::warn!(
+                    "⚠️  Could not reach origin to push {} ({:#}); retrying in {}s",
+                    what,
+                    e,
+                    PUSH_OUTAGE_RETRY_INTERVAL.as_secs()
+                );
+                tokio::time::sleep(PUSH_OUTAGE_RETRY_INTERVAL).await;
+                outage_waited += PUSH_OUTAGE_RETRY_INTERVAL;
+            }
+            _ => break result,
+        }
+    };
+    match result {
         Ok(crate::git::SyncedPush::Pushed) => {
             println!("📤 Pushed {}", what);
             true
@@ -1283,7 +1319,8 @@ async fn push_pending_commits(
                 pr_number,
                 &format!(
                     "Could not push {} to `{}`: the branch changed in a way Gru won't merge \
-                     automatically (for example a force-push), or the push was rejected. The \
+                     automatically (for example a force-push), the push was rejected, or origin \
+                     stayed unreachable for over 10 minutes. The \
                      commits are in the Minion's worktree, and the Minion has stopped monitoring \
                      this PR. Resolve the branch, then run `gru resume {}` to retry the push.",
                     what, wt_ctx.branch_name, wt_ctx.minion_id
@@ -1295,6 +1332,12 @@ async fn push_pending_commits(
         }
     }
 }
+
+/// How long `push_pending_commits` keeps retrying while origin is
+/// unreachable and commits are pending, before giving up and escalating.
+const PUSH_OUTAGE_RETRY_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// Wait between those retries.
+const PUSH_OUTAGE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// After a review/comment agent round, pushes the agent's commits (agents
 /// are told not to push). See [`push_pending_commits`].

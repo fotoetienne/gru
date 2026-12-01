@@ -1618,6 +1618,22 @@ pub(crate) async fn integrated_tip(worktree_path: &Path, branch: &str) -> Result
     resolve_ref(worktree_path, &synced_ref(branch)).await
 }
 
+/// Whether HEAD has commits beyond the last tip this worktree integrated or
+/// pushed for `branch`, without contacting the remote. Falls back to the
+/// remote-tracking ref when there is no checkpoint yet, and to `true` (assume
+/// pending) when neither exists.
+pub(crate) async fn has_unpushed_commits(worktree_path: &Path, branch: &str) -> Result<bool> {
+    validate_branch_name(branch)?;
+    let base = match resolve_ref(worktree_path, &synced_ref(branch)).await? {
+        Some(sha) => Some(sha),
+        None => resolve_ref(worktree_path, &format!("refs/remotes/origin/{branch}")).await?,
+    };
+    match base {
+        Some(b) => Ok(!is_ancestor(worktree_path, "HEAD", &b).await?),
+        None => Ok(true),
+    }
+}
+
 /// Fetches `origin/<branch>` and returns its tip, or `None` if it doesn't exist.
 #[cfg(test)]
 async fn fetch_remote_tip(worktree_path: &Path, branch: &str) -> Result<Option<String>> {
@@ -3322,6 +3338,20 @@ mod tests {
             std::fs::read_to_string(mine.join("base.txt")).unwrap(),
             "resolved by agent"
         );
+    }
+
+    #[tokio::test]
+    async fn test_has_unpushed_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        assert!(!has_unpushed_commits(&mine, "feature").await.unwrap());
+        std::fs::write(mine.join("c.txt"), "c").unwrap();
+        git_ok(&mine, &["add", "."]);
+        git_ok(&mine, &["commit", "-m", "local"]);
+        assert!(has_unpushed_commits(&mine, "feature").await.unwrap());
+        sync_and_push(&mine, "feature").await.unwrap();
+        assert!(!has_unpushed_commits(&mine, "feature").await.unwrap());
     }
 
     #[tokio::test]
