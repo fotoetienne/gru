@@ -1900,6 +1900,24 @@ async fn handle_pr_event(
         state.consecutive_errors = 0;
     }
 
+    // A queued merge keeps going on GitHub's side even if a human adds the
+    // review hold or removes the opt-in (and pr_monitor stops reporting
+    // ReadyToMerge without the opt-in). Check on every poll while one is
+    // pending, and pull it from the queue if authorization was withdrawn.
+    if !matches!(
+        event,
+        Ok((MonitorResult::Merged, _)) | Ok((MonitorResult::Closed, _))
+    ) {
+        merge_judge::revoke_pending_merge_if_withdrawn(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            &mut state.judge_state,
+        )
+        .await;
+    }
+
     match event {
         Ok((MonitorResult::Merged, _)) => handle_merged(state, ctx),
         Ok((MonitorResult::Closed, _)) => handle_closed(state, ctx),

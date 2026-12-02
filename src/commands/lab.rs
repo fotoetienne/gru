@@ -2990,10 +2990,40 @@ async fn sweep_orphaned_auto_merge_prs(
 
         let full_repo = github::repo_slug(&owner, &repo);
 
+        // A PR that dropped out of this list lost its gru:auto-merge opt-in
+        // (or closed). If Gru had queued it, take it out of the merge queue
+        // before forgetting it; a no-op for closed PRs.
+        let withdrawn: Vec<String> = judge_states
+            .iter()
+            .filter(|(key, state)| {
+                key.starts_with(&format!("{host}/{full_repo}#"))
+                    && state.has_pending_merge()
+                    && !prs
+                        .iter()
+                        .any(|pr| **key == sweep_judge_key(&host, &full_repo, pr.number))
+            })
+            .filter_map(|(key, _)| key.rsplit('#').next().map(str::to_string))
+            .collect();
+        // Keys whose cancel failed keep their state so the next sweep retries.
+        let mut cancel_failed: HashSet<String> = HashSet::new();
+        for pr_number in withdrawn {
+            if let Err(e) = merge_judge::cancel_github_merge(&host, &owner, &repo, &pr_number).await
+            {
+                cancel_failed.insert(format!("{host}/{full_repo}#{pr_number}"));
+                log::warn!(
+                    "⚠️  Auto-merge sweep: failed to cancel queued merge for PR #{} in {}: {:#}",
+                    pr_number,
+                    repo_spec,
+                    e
+                );
+            }
+        }
+
         // Drop judge state for PRs that are no longer open auto-merge PRs.
         let repo_key_prefix = format!("{host}/{full_repo}#");
         judge_states.retain(|key, _| {
-            !key.starts_with(&repo_key_prefix)
+            cancel_failed.contains(key)
+                || !key.starts_with(&repo_key_prefix)
                 || prs
                     .iter()
                     .any(|pr| *key == sweep_judge_key(&host, &full_repo, pr.number))
@@ -3047,6 +3077,17 @@ async fn sweep_orphaned_auto_merge_prs(
                 .iter()
                 .any(|l| l.name == labels::NEEDS_HUMAN_REVIEW);
             if has_hold {
+                // A human hold must also stop a merge Gru already queued.
+                if let Some(state) = judge_states.get_mut(&judge_key) {
+                    merge_judge::revoke_pending_merge_if_withdrawn(
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num_str,
+                        state,
+                    )
+                    .await;
+                }
                 log::debug!(
                     "Auto-merge sweep: skipping PR #{} in {} — has gru:needs-human-review",
                     pr.number,
