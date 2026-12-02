@@ -179,7 +179,7 @@ pub(crate) struct JudgeState {
     pending_escalation: Option<PendingEscalation>,
     /// Head for which the sweeper already escalated a policy-file change
     /// without running the judge, so later sweeps don't re-escalate it.
-    protected_escalated_head: Option<String>,
+    protected_escalated_head: Option<(String, String)>,
     /// Base branch of the PR state most recently evaluated.
     last_base_ref: Option<String>,
 }
@@ -259,13 +259,15 @@ impl JudgeState {
     /// Record that a policy-file change on `head_sha` targeting `base_ref`
     /// was escalated.
     pub(crate) fn mark_protected_escalated(&mut self, head_sha: &str, base_ref: &str) {
-        self.protected_escalated_head = Some(format!("{head_sha}@{base_ref}"));
+        self.protected_escalated_head = Some((head_sha.to_string(), base_ref.to_string()));
     }
 
     /// True if that exact head and base were already escalated. A retarget
     /// is a different diff and gets its own escalation.
     pub(crate) fn protected_escalated_for(&self, head_sha: &str, base_ref: &str) -> bool {
-        self.protected_escalated_head.as_deref() == Some(format!("{head_sha}@{base_ref}").as_str())
+        self.protected_escalated_head
+            .as_ref()
+            .is_some_and(|(head, base)| head == head_sha && base == base_ref)
     }
 
     /// Remember an approved merge that GitHub (or the final gate) didn't
@@ -2696,10 +2698,12 @@ pub(crate) async fn merge_pr(
     let pr_num: u64 = pr_number
         .parse()
         .with_context(|| format!("Invalid PR number {pr_number}"))?;
-    let (readiness, readiness_head) =
-        crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num)
-            .await
-            .context("Failed to re-check merge readiness")?;
+    let crate::merge_readiness::ReadinessAtHead {
+        readiness,
+        head_sha: readiness_head,
+    } = crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num)
+        .await
+        .context("Failed to re-check merge readiness")?;
     // Fetched after readiness (which can retry and fall back to several REST
     // calls), immediately before validating, so a retarget or hold added in
     // the meantime is seen.
