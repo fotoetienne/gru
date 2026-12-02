@@ -146,11 +146,11 @@ The issue gets `gru:blocked` and a comment when:
 - The agent finishes without making any commits.
 - Gru can't push the Minion's commits to the PR. The PR also gets `gru:needs-human-review`, so the auto-merge sweep won't merge it without the fix.
 - The Minion process exits with an error more than `daemon.max_retry_attempts` times (default 3). The Lab retries with backoff before giving up.
-- The issue sits in `gru:in-progress` with no live Minion. Once the issue hasn't been updated for `daemon.recovery_threshold_mins` (default 30), the Lab resets it to `daemon.label` (`gru:todo` by default). The clock runs from the issue's last update on GitHub, so any activity on it, including a comment, starts the wait over. The Lab checks every 5 minutes and skips the first check after it starts, so a reset can come several minutes after the threshold. After `daemon.auto_recovery.max_resets` resets (default 2) within `window_hours` (default 2), the next one marks it `gru:blocked` instead.
+- The issue sits in `gru:in-progress` with no live Minion. Once the issue hasn't been updated for `daemon.recovery_threshold_mins` (default 30), the Lab resets it to `daemon.label` (`gru:todo` by default). The clock runs from the issue's last update on GitHub, so any activity on it, including a comment, starts the wait over. The Lab checks every 5 minutes and skips the first check after it starts, so a reset can come several minutes after the threshold. After `daemon.auto_recovery.max_resets` resets (default 2) within `window_hours` (default 2), the next one marks it `gru:blocked` instead. The Lab keeps this reset count in memory, so restarting the Lab starts the count over.
 
 To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out.
 
-The Minion removes `gru:blocked` on its own in two cases: its own CI auto-fix succeeds, or the PR has `gru:auto-merge` and passes every merge-readiness check. If you fix CI yourself on a PR without `gru:auto-merge`, the label stays, so remove it by hand.
+The Minion removes `gru:blocked` on its own in two cases: its own CI auto-fix succeeds, or the PR has `gru:auto-merge` and passes every merge-readiness check. If you fix CI yourself on a PR without `gru:auto-merge`, the label stays, so remove it by hand. The Minion only remembers that it applied the label for the rest of that run. If it is resumed or woken up later, it won't remove the label in either case.
 
 ### `gru:failed`
 

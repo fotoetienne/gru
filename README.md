@@ -53,7 +53,7 @@ gru lab
 
 `gru init` adds the repo to `daemon.repos` in `~/.gru/config.toml`, so `gru lab` with no arguments watches every repo you've initialized. Set `max_slots` in the `[daemon]` section to run more than 2 Minions at once.
 
-While it runs, the Lab skips issues with open blockers, wakes Minions up when their PR gets a new review or a merge conflict, merges PRs labeled `gru:auto-merge` once an LLM merge judge clears them, and resumes interrupted Minions after a restart. When a Minion can't make progress, it labels the issue `gru:blocked` or `gru:failed` and leaves a comment instead of looping.
+While it runs, the Lab skips issues with open blockers, wakes Minions up when their PR gets a new review or a merge conflict, merges `gru:auto-merge` PRs once they're ready (with an LLM merge judge while a Minion is monitoring the PR), and resumes interrupted Minions after a restart. When a Minion can't make progress, it labels the issue `gru:blocked` or `gru:failed` and leaves a comment instead of looping.
 
 [docs/LAB.md](docs/LAB.md) covers the configuration and flags, dependencies, the label reference, both auto-merge paths, the failure paths, restart behavior, and example prompts for filing issues from an agent session.
 
