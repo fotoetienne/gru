@@ -34,6 +34,9 @@ pub(crate) const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 /// Maximum wait duration the LLM can request (in minutes).
 const MAX_WAIT_MINUTES: u64 = 120;
 
+/// Maximum stdout preview size in a judge failure report.
+const MAX_JUDGE_FAILURE_STDOUT_BYTES: usize = 2_000;
+
 /// Label applied when the judge escalates for human review.
 const NEEDS_HUMAN_REVIEW_LABEL: &str = labels::NEEDS_HUMAN_REVIEW;
 
@@ -848,11 +851,27 @@ async fn invoke_judge_cli_raw(
         .with_context(|| format!("Failed to wait for agent backend '{}'", backend.name()))?;
 
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "Agent backend '{}' exited with error: {}",
+        log::debug!(
+            "Agent backend '{}' failed ({})\nstdout:\n{}\nstderr:\n{}",
             backend.name(),
-            stderr.trim()
+            output.status,
+            stdout,
+            stderr,
+        );
+
+        let stdout = stdout.trim();
+        let mut start = stdout.len().saturating_sub(MAX_JUDGE_FAILURE_STDOUT_BYTES);
+        while !stdout.is_char_boundary(start) {
+            start += 1;
+        }
+        anyhow::bail!(
+            "Agent backend '{}' failed ({})\nstderr: {}\nstdout (tail): {}",
+            backend.name(),
+            output.status,
+            stderr.trim(),
+            &stdout[start..],
         );
     }
 
@@ -1163,6 +1182,59 @@ pub(crate) async fn post_judge_escalation_comment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    async fn failed_judge_cli(script: &str) -> String {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let worktree = tempfile::tempdir().unwrap();
+        let binary = worktree.path().join("judge-test-backend");
+        fs::write(&binary, format!("#!/bin/sh\ncat >/dev/null\n{script}\n")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = crate::claude_backend::ClaudeBackend::new(
+            None,
+            Some(binary.to_str().unwrap().to_owned()),
+            None,
+        );
+
+        invoke_judge_cli_raw(&backend, worktree.path(), "test prompt", "github.com")
+            .await
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_judge_cli_failure_preserves_exit_status_and_both_streams() {
+        let error = failed_judge_cli(
+            "printf '%s\\n' 'maximum turns reached'\n\
+             printf '%s\\n' 'workspace warning' >&2\n\
+             exit 42",
+        )
+        .await;
+
+        assert!(error.contains("exit status: 42"), "{error}");
+        assert!(error.contains("stderr: workspace warning"), "{error}");
+        assert!(
+            error.contains("stdout (tail): maximum turns reached"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_judge_cli_failure_bounds_stdout_tail_at_utf8_boundary() {
+        let stdout = format!("old output {}final detail!", "é".repeat(1_100));
+        let error = failed_judge_cli(&format!("printf '%s\\n' '{stdout}'\nexit 42")).await;
+        let (_, tail) = error.split_once("stdout (tail): ").expect(&error);
+
+        assert!(tail.ends_with("final detail!"), "{error}");
+        assert!(tail.len() <= 2_000, "stdout tail: {} bytes", tail.len());
+        assert!(tail.starts_with('é'), "{error}");
+        assert!(!tail.contains('�'), "{error}");
+        assert!(!tail.contains("old output"), "{error}");
+    }
 
     #[test]
     fn test_parse_judge_response_merge() {
