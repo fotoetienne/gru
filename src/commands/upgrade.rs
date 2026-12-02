@@ -147,7 +147,7 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
         latest, CURRENT_VERSION
     );
     match method {
-        InstallMethod::Cargo => install_with_cargo(&tag, latest, &exe).await?,
+        InstallMethod::Cargo => install_with_cargo(Path::new("cargo"), &tag, latest, &exe).await?,
         InstallMethod::Prebuilt => install_prebuilt(&tag, latest, &exe).await?,
         InstallMethod::LocalBuild => unreachable!("rejected above"),
     }
@@ -218,13 +218,15 @@ fn detect_install_method(exe: &Path, cargo_bins: &[PathBuf]) -> InstallMethod {
 ///    its own lock, so `cargo install --list` reports the new version.
 /// 3. Re-verify the running path. If promotion failed or produced a bad binary,
 ///    fall back to swapping in the binary verified in step 1.
-async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> {
+///
+/// `cargo` is the cargo executable (injectable for tests).
+async fn install_with_cargo(cargo: &Path, tag: &str, version: &str, exe: &Path) -> Result<()> {
     let tmp = tempfile::tempdir().context("Failed to create a temporary directory")?;
     let target_dir = tmp.path().join("target");
     let staged_root = tmp.path().join("staged");
 
     // Throwaway root, so skip cargo's install-tracking metadata.
-    let status = cargo_install(tag, &staged_root, &target_dir, &["--no-track"]).await?;
+    let status = cargo_install(cargo, tag, &staged_root, &target_dir, &["--no-track"]).await?;
     if !status.success() {
         bail!(
             "cargo install failed ({}). Your existing gru installation is unchanged.",
@@ -241,7 +243,7 @@ async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> 
     verify_binary(&new_bin, version).await?;
 
     if let Some(root) = exe.parent().and_then(Path::parent) {
-        let promoted = cargo_install(tag, root, &target_dir, &["--force"])
+        let promoted = cargo_install(cargo, tag, root, &target_dir, &["--force"])
             .await
             .is_ok_and(|s| s.success());
         if promoted && reports_version(&binary_version(exe).await.unwrap_or_default(), version) {
@@ -259,13 +261,14 @@ async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> 
 /// Runs `cargo install` for the release `tag` into `root`. stdio is inherited
 /// so the user sees cargo's build progress.
 async fn cargo_install(
+    cargo: &Path,
     tag: &str,
     root: &Path,
     target_dir: &Path,
     extra: &[&str],
 ) -> Result<std::process::ExitStatus> {
     let repo_url = format!("https://github.com/{}", RELEASE_REPO);
-    Command::new("cargo")
+    Command::new(cargo)
         .args(["install", "--git", &repo_url, "--tag", tag, "--locked"])
         // Explicit root: `install.root` config / CARGO_INSTALL_ROOT can't redirect it.
         .arg("--root")
@@ -484,6 +487,154 @@ async fn sha256_of(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fixtures for exercising `install_with_cargo` against a stub `cargo`.
+    #[cfg(unix)]
+    mod cargo_promotion {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        const VERSION: &str = "9.9.9";
+
+        /// A fake `gru` that reports `version`.
+        fn fake_gru(version: &str) -> String {
+            format!("#!/bin/sh\necho 'gru {version} (stub)'\n")
+        }
+
+        fn write_executable(path: &Path, contents: &str) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// Writes a stub `cargo` that installs `staged` into `--root` when
+        /// staging (`--no-track`), and runs `promote` (a shell snippet with
+        /// `$root` set) when promoting (`--force`).
+        fn stub_cargo(dir: &Path, staged: &str, promote: &str) -> PathBuf {
+            let script = format!(
+                r#"#!/bin/sh
+root=""; mode=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root) root="$2"; shift ;;
+    --no-track) mode=stage ;;
+    --force) mode=promote ;;
+  esac
+  shift
+done
+mkdir -p "$root/bin"
+if [ "$mode" = stage ]; then
+cat > "$root/bin/gru" <<'GRU'
+{staged}GRU
+chmod 755 "$root/bin/gru"
+exit 0
+fi
+{promote}
+"#
+            );
+            let cargo = dir.join("cargo");
+            write_executable(&cargo, &script);
+            cargo
+        }
+
+        /// A cargo-style install root holding the old gru: `<root>/bin/gru`.
+        fn old_install(dir: &Path) -> PathBuf {
+            let exe = dir.join("root").join("bin").join("gru");
+            write_executable(&exe, &fake_gru("0.0.1"));
+            exe
+        }
+
+        #[tokio::test]
+        async fn successful_promotion_updates_binary_and_tracking() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let good = fake_gru(VERSION);
+            let promote = format!(
+                "cat > \"$root/bin/gru\" <<'GRU'\n{good}GRU\nchmod 755 \"$root/bin/gru\"\n\
+                 touch \"$root/.crates.toml\"\nexit 0"
+            );
+            let cargo = stub_cargo(dir.path(), &good, &promote);
+
+            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+                .await
+                .unwrap();
+
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), good);
+            assert!(dir.path().join("root/.crates.toml").exists());
+        }
+
+        #[tokio::test]
+        async fn failed_promotion_falls_back_to_verified_binary() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let good = fake_gru(VERSION);
+            let cargo = stub_cargo(dir.path(), &good, "exit 1");
+
+            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+                .await
+                .unwrap();
+
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), good);
+        }
+
+        #[tokio::test]
+        async fn wrong_version_promotion_is_replaced_by_verified_binary() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let good = fake_gru(VERSION);
+            let bad = fake_gru("6.6.6");
+            let promote = format!(
+                "cat > \"$root/bin/gru\" <<'GRU'\n{bad}GRU\nchmod 755 \"$root/bin/gru\"\nexit 0"
+            );
+            let cargo = stub_cargo(dir.path(), &good, &promote);
+
+            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+                .await
+                .unwrap();
+
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), good);
+        }
+
+        #[tokio::test]
+        async fn wrong_version_staged_build_leaves_install_untouched() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let old = std::fs::read_to_string(&exe).unwrap();
+            // Promotion would write a marker; it must never run.
+            let cargo = stub_cargo(
+                dir.path(),
+                &fake_gru("6.6.6"),
+                "touch \"$root/promoted\"\nexit 0",
+            );
+
+            let err = install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+                .await
+                .unwrap_err();
+
+            assert!(format!("{err:#}").contains("unchanged"), "{err:#}");
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), old);
+            assert!(!dir.path().join("root/promoted").exists());
+        }
+
+        #[tokio::test]
+        async fn failed_staged_build_leaves_install_untouched() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let old = std::fs::read_to_string(&exe).unwrap();
+            let cargo = dir.path().join("cargo");
+            write_executable(&cargo, "#!/bin/sh\nexit 101\n");
+
+            let err = install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+                .await
+                .unwrap_err();
+
+            assert!(
+                format!("{err:#}").contains("cargo install failed"),
+                "{err:#}"
+            );
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), old);
+        }
+    }
 
     #[test]
     fn detects_cargo_install() {
