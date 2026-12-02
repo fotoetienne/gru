@@ -146,7 +146,7 @@ The issue gets `gru:blocked` and a comment when:
 - The agent finishes without making any commits.
 - Gru can't push the Minion's commits to the PR. The PR also gets `gru:needs-human-review`, so the auto-merge sweep won't merge it without the fix.
 - The Minion process exits with an error more than `daemon.max_retry_attempts` times (default 3). The Lab retries with backoff before giving up.
-- The issue sits in `gru:in-progress` with no live Minion. After `daemon.recovery_threshold_mins` (default 30), the Lab resets it to `gru:todo`. After `daemon.auto_recovery.max_resets` resets (default 2) within `window_hours` (default 2), the next one marks it `gru:blocked` instead.
+- The issue sits in `gru:in-progress` with no live Minion. Once the issue hasn't been updated for `daemon.recovery_threshold_mins` (default 30), the Lab resets it to `daemon.label` (`gru:todo` by default). The clock runs from the issue's last update on GitHub, so any activity on it, including a comment, starts the wait over. The Lab checks every 5 minutes and skips the first check after it starts, so a reset can come several minutes after the threshold. After `daemon.auto_recovery.max_resets` resets (default 2) within `window_hours` (default 2), the next one marks it `gru:blocked` instead.
 
 To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out.
 
@@ -181,7 +181,7 @@ The PR then waits for you. If the Lab is running, a later review or merge confli
 - **Ctrl-C stops the Lab, not the Minions.** Running Minions keep working on their own. Pass `--stop-minions` to kill the Minions this Lab started or resumed instead. It doesn't touch Minions started with `gru do` or by an earlier Lab. A second Ctrl-C exits immediately.
 - **Interrupted Minions resume.** On startup and on each poll, the Lab resumes Minions whose process died partway through. Each resume adds one to the Minion's resume count, and the count goes back to zero whenever the Minion finishes handling a round of reviews or PR comments. Once the count passes `max_resume_attempts`, the Lab labels the issue `gru:failed` instead of resuming it.
 - **Exited Minions wake up.** If a Minion has already exited and its PR gets a new review or a merge conflict, the Lab starts it again to respond or rebase. Each Minion is checked at most every 5 minutes, and only while its resume count is below `max_resume_attempts`. Since handling a round of feedback resets the count, a Minion that keeps making progress keeps getting woken up.
-- **Orphaned issues reset.** An issue left in `gru:in-progress` with no live Minion goes back to `gru:todo` after `recovery_threshold_mins`.
+- **Orphaned issues reset.** An issue left in `gru:in-progress` with no live Minion goes back to `gru:todo` once it has gone `recovery_threshold_mins` without an update (see [`gru:blocked`](#grublocked)).
 
 `--no-resume` turns off resuming and wake-ups.
 
