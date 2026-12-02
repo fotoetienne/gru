@@ -32,7 +32,7 @@ GitHub labels are Gru's state machine. Gru looks for labels to decide what to do
 | `gru:todo` | Ready for a Minion to pick up |
 | `gru:in-progress` | Claimed by a Minion, work underway |
 | `gru:done` | PR opened; the Minion keeps monitoring it |
-| `gru:failed` | The Minion failed: a resumed agent exited with an error, resume attempts ran out, or a `--timeout` deadline passed |
+| `gru:failed` | The Minion failed: a resumed agent exited with an error, resume attempts ran out, or the Lab found an expired `--timeout` deadline when resuming |
 | `gru:blocked` | Needs a human; the Minion left a comment saying why |
 
 **PR labels:**
@@ -108,8 +108,9 @@ Minion polls the PR (backs off to 5m) ◄─────────────
         │     gru:auto-merge ──► LLM merge judge                  │
         │         merge ──► gh pr merge --squash --auto,          │
         │                   Minion exits                          │
-        │         wait ──► re-check later ────────────────────────┘
-        │         escalate ──► gru:needs-human-review
+        │         wait ──► re-check later ────────────────────────┤
+        │         escalate ──► gru:needs-human-review,            │
+        │                      keep polling (judge skipped) ──────┘
         │
         └─ PR merged or closed ──► Minion exits
 ```
@@ -118,8 +119,11 @@ The Minion also stops monitoring, without changing labels, when:
 
 - the PR gets more than 5 rounds of review feedback or more than 5 rounds of PR comments,
 - a rebase can't resolve the merge conflicts,
-- monitoring reaches 24 hours, or
-- it queues an auto-merge that GitHub holds (for required checks or a merge queue).
+- monitoring reaches 24 hours,
+- it queues an auto-merge that GitHub holds (for required checks or a merge queue), or
+- the GitHub API fails 10 polls in a row (rate-limit errors don't count).
+
+[When things go wrong](LAB.md#when-things-go-wrong) has the full list of failure paths.
 
 If a rebase failed, it posts an escalation comment on the PR. If reviews are left unaddressed when it stops, it posts a comment saying so, with the `gru resume` command to restart it. If the Lab is running, a later review or merge conflict wakes the Minion up again, while its resume count is below `max_resume_attempts`. The count goes back to zero each time the Minion finishes a round of reviews or PR comments.
 

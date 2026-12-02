@@ -98,7 +98,7 @@ Key concepts:
 - `gru:todo` → ready to work on
 - `gru:in-progress` → claimed by a Minion
 - `gru:done` → PR opened; the Minion keeps monitoring it
-- `gru:failed` → Minion failed (a resumed agent exited with an error, resume attempts ran out, or a `--timeout` deadline passed)
+- `gru:failed` → Minion failed (a resumed agent exited with an error, resume attempts ran out, or the Lab found an expired `--timeout` deadline when resuming)
 - `gru:blocked` → needs a human (CI fixes exhausted, stuck, no commits, repeated failures)
 - `gru:auto-merge` → merge the PR once it passes the readiness checks. While a Minion is monitoring the PR, an LLM merge judge must also clear it. The Lab's periodic sweep merges PRs no Minion is attached to without the judge
 - `gru:needs-human-review` → the merge judge wants a human to look

@@ -89,7 +89,7 @@ The fallback has these limits:
 | `gru:todo` | Issue | Ready for a Minion to pick up |
 | `gru:in-progress` | Issue | Claimed by a Minion |
 | `gru:done` | Issue | PR opened; the Minion keeps monitoring it |
-| `gru:failed` | Issue | The Minion failed: a resumed agent exited with an error, resume attempts ran out, or a `--timeout` deadline passed |
+| `gru:failed` | Issue | The Minion failed: a resumed agent exited with an error, resume attempts ran out, or the Lab found an expired `--timeout` deadline when resuming |
 | `gru:blocked` | Issue | Needs a human; see [When things go wrong](#when-things-go-wrong) |
 | `gru:auto-merge` | Issue or PR | Merge the PR automatically when it's ready |
 | `gru:ready-to-merge` | PR | All merge-readiness checks pass |
@@ -145,7 +145,8 @@ The issue gets `gru:blocked` and a comment when:
 - The agent gets stuck (15 minutes without output) or hits the `--timeout` passed to `gru do`. This applies to resumed runs too.
 - The agent finishes without making any commits.
 - Gru can't push the Minion's commits to the PR. The PR also gets `gru:needs-human-review`, so the auto-merge sweep won't merge it without the fix.
-- The Minion process exits with an error more than `daemon.max_retry_attempts` times (default 3). The Lab retries with backoff before giving up.
+- The `gru do` process the Lab started for the issue exits with an error more than `daemon.max_retry_attempts` times (default 3), for example because the worktree can't be set up. The Lab retries with backoff before giving up. Only failures of that `gru do` process count. It streams progress from a background worker and exits 0 when the worker finishes, even if the worker's agent failed.
+- The agent in a Lab-claimed Minion exits with an error. The worker leaves labeling to the Lab and the `gru do` process exits 0, so the issue stays `gru:in-progress` with no live Minion. The recovery scan below resets it to `gru:todo`, and if that keeps happening it ends up `gru:blocked`.
 - The issue sits in `gru:in-progress` with no live Minion. Once the issue hasn't been updated for `daemon.recovery_threshold_mins` (default 30), the Lab resets it to `daemon.label` (`gru:todo` by default). The clock runs from the issue's last update on GitHub, so any activity on it, including a comment, starts the wait over. The Lab checks every 5 minutes and skips the first check after it starts, so a reset can come several minutes after the threshold. After `daemon.auto_recovery.max_resets` resets (default 2) within `window_hours` (default 2), the next one marks it `gru:blocked` instead. The Lab keeps this reset count in memory, so restarting the Lab starts the count over.
 
 To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out.
