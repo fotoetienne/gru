@@ -79,7 +79,7 @@ impl AgentBackend for CodexBackend {
     ) -> TokioCommand {
         let mut cmd =
             build_codex_command(&self.binary, self.model.as_deref(), worktree_path, prompt);
-        cmd.env("GH_HOST", github_host);
+        cmd.env("GH_HOST", crate::github::gh_endpoint(github_host));
         cmd
     }
 
@@ -100,7 +100,7 @@ impl AgentBackend for CodexBackend {
         // but it relies on its own session persistence, not Gru's session ID.
         let mut cmd =
             build_codex_resume_command(&self.binary, self.model.as_deref(), worktree_path, prompt);
-        cmd.env("GH_HOST", github_host);
+        cmd.env("GH_HOST", crate::github::gh_endpoint(github_host));
         Some(cmd)
     }
 
@@ -153,7 +153,7 @@ impl AgentBackend for CodexBackend {
             .stderr(std::process::Stdio::inherit())
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV)
-            .env("GH_HOST", github_host);
+            .env("GH_HOST", crate::github::gh_endpoint(github_host));
         cmd
     }
 

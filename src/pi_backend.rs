@@ -135,7 +135,7 @@ impl AgentBackend for PiBackend {
             .arg("--no-approve");
         self.apply_model_flags(&mut cmd);
         apply_pi_stdio(cmd.arg(prompt), worktree_path);
-        cmd.env("GH_HOST", github_host);
+        cmd.env("GH_HOST", crate::github::gh_endpoint(github_host));
         cmd
     }
 
@@ -173,7 +173,7 @@ impl AgentBackend for PiBackend {
             .stderr(std::process::Stdio::inherit())
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
-        cmd.env("GH_HOST", github_host);
+        cmd.env("GH_HOST", crate::github::gh_endpoint(github_host));
         Some(cmd)
     }
 
@@ -208,7 +208,7 @@ impl AgentBackend for PiBackend {
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
         if let Some(host) = github_host {
-            cmd.env("GH_HOST", host);
+            cmd.env("GH_HOST", crate::github::gh_endpoint(host));
         }
         Some(cmd)
     }
@@ -243,7 +243,7 @@ impl AgentBackend for PiBackend {
             .stderr(std::process::Stdio::inherit())
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
-        cmd.env("GH_HOST", github_host);
+        cmd.env("GH_HOST", crate::github::gh_endpoint(github_host));
         cmd
     }
 
@@ -262,7 +262,7 @@ impl AgentBackend for PiBackend {
         cmd.arg("-p").arg("--mode").arg("json").arg("--no-approve");
         self.apply_model_flags(&mut cmd);
         apply_pi_stdio(cmd.arg(prompt), worktree_path);
-        cmd.env("GH_HOST", github_host);
+        cmd.env("GH_HOST", crate::github::gh_endpoint(github_host));
         cmd
     }
 

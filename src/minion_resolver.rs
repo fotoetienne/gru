@@ -370,6 +370,7 @@ async fn resolve_issue_from_pr(pr_num: u64) -> Result<u64> {
         .context("Failed to get GitHub remote")?;
     let (host, det_owner, det_repo) = git::parse_github_remote(&remote_url, &host_registry)
         .context("Failed to parse GitHub remote URL")?;
+    github::record_gh_endpoint_from_url(&remote_url, &host_registry);
     let repo_full = github::repo_slug(&det_owner, &det_repo);
     // Use gh CLI to get linked issue from PR body
     let output = github::gh_cli_command(&host)

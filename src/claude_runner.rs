@@ -37,7 +37,7 @@ pub(crate) fn build_claude_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .current_dir(worktree_path)
-        .env("GH_HOST", github_host)
+        .env("GH_HOST", crate::github::gh_endpoint(github_host))
         // Prevent GRU_RETRY_PARENT and GRU_CONFIG_PATH from leaking into Claude
         // Code and any tools it spawns — these guards are meant for the direct
         // gru do/resume process only.
@@ -74,7 +74,7 @@ pub(crate) fn build_claude_resume_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .current_dir(worktree_path)
-        .env("GH_HOST", github_host)
+        .env("GH_HOST", crate::github::gh_endpoint(github_host))
         .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
         .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
     cmd

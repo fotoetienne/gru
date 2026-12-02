@@ -199,7 +199,7 @@ pub(crate) async fn handle_attach(
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
-                .env("GH_HOST", &github_host);
+                .env("GH_HOST", crate::github::gh_endpoint(&github_host));
             c
         }
     };

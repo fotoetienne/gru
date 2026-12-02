@@ -261,7 +261,7 @@ impl AgentBackend for ClaudeBackend {
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())
-            .env("GH_HOST", github_host)
+            .env("GH_HOST", crate::github::gh_endpoint(github_host))
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
         Some(cmd)
@@ -294,7 +294,7 @@ impl AgentBackend for ClaudeBackend {
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
         if let Some(host) = github_host {
-            cmd.env("GH_HOST", host);
+            cmd.env("GH_HOST", crate::github::gh_endpoint(host));
         }
         Some(cmd)
     }
@@ -309,7 +309,7 @@ impl AgentBackend for ClaudeBackend {
         cmd.arg("--max-turns")
             .arg("1")
             .arg(prompt_arg)
-            .env("GH_HOST", github_host);
+            .env("GH_HOST", crate::github::gh_endpoint(github_host));
         cmd
     }
 
@@ -336,7 +336,7 @@ impl AgentBackend for ClaudeBackend {
             .current_dir(worktree_path)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
-            .env("GH_HOST", github_host)
+            .env("GH_HOST", crate::github::gh_endpoint(github_host))
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
         cmd

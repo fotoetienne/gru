@@ -707,7 +707,14 @@ impl GitRepo {
             self.update_origin_head(token.as_deref()).await;
         } else {
             // Clone as bare repository
-            let url = format!("https://{}/{}/{}.git", self.host, self.owner, self.repo);
+            // `self.host` is a portless identity; clone from the reachable
+            // endpoint so a GHES instance off 443 is actually reachable.
+            let url = format!(
+                "https://{}/{}/{}.git",
+                crate::github::gh_endpoint(&self.host),
+                self.owner,
+                self.repo
+            );
 
             // Create parent directory if it doesn't exist
             if let Some(parent) = self.bare_path.parent() {
