@@ -1099,6 +1099,32 @@ impl<'a> Claims<'a> {
         Ok(newly)
     }
 
+    /// Lock only the registry entry `id` (not other owners of its path). Used
+    /// when nothing on disk will be deleted and only the entry is dropped, so
+    /// running minions elsewhere under the same path don't block it.
+    fn claim_entry(&mut self, id: &str) -> Result<Vec<String>, ClaimError> {
+        if let Some(refresh) = &self.refresh {
+            self.owners = refresh().ok_or(ClaimError::Registry)?;
+        }
+        let blocked = || ClaimError::Owner {
+            id: id.to_string(),
+            enclosing: None,
+        };
+        if self.owners.iter().any(|o| o.id == id && o.pid_alive) {
+            return Err(blocked());
+        }
+        if self.held.contains_key(id) {
+            return Ok(Vec::new());
+        }
+        match (self.acquire)(id) {
+            Some(lock) => {
+                self.held.insert(id.to_string(), lock);
+                Ok(vec![id.to_string()])
+            }
+            None => Err(blocked()),
+        }
+    }
+
     /// Release locks taken for a path that was then skipped, so a resume or
     /// attach of that minion isn't refused while the rest of the clean runs.
     fn release(&mut self, ids: &[String]) {
@@ -1640,10 +1666,12 @@ fn untracked_content_reason(dir: &Path, skip: &Path) -> Option<String> {
                 }
             };
             let path = entry.path();
-            if path == skip {
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            // Only a `checkout/` *directory* is handled separately; a user file
+            // that happens to be named `checkout` is content like any other.
+            if is_dir && path == skip {
                 continue;
             }
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if is_dir {
                 stack.push(path);
                 continue;
@@ -1746,27 +1774,44 @@ async fn clean_orphans(
         print!("  Removing {} ({})... ", minion_id, path.display());
         std::io::stdout().flush()?;
 
+        // Decide first whether anything on disk will be deleted.
+        let action = classify_orphan_path(path, work_dir);
+        let mut kept_reason = action.kept_reason().map(str::to_string);
+        let container_reason = match &action {
+            OrphanDirAction::Remove(canonical_path) => orphan_container_reason(canonical_path),
+            _ => None,
+        };
+        let deletes_files =
+            matches!(action, OrphanDirAction::Remove(_)) && container_reason.is_none();
+
         // The minion (or another registry entry sharing this path) may have
         // started since the scan. Never touch a running one; hold the locks
         // through deletion and registry cleanup.
-        // Lock the registry ID and, if the directory name parses as a different
-        // minion ID, that minion too: its process may hold the lock without a
-        // matching registry entry.
-        let claimed = claims.claim(path, Some(minion_id)).and_then(|mut ids| {
-            match minion_id_from_path(path).filter(|d| d != minion_id) {
-                Some(dir_id) => match claims.claim(path, Some(&dir_id)) {
-                    Ok(more) => {
-                        ids.extend(more);
-                        Ok(ids)
-                    }
-                    Err(e) => {
-                        claims.release(&ids);
-                        Err(e)
-                    }
-                },
-                None => Ok(ids),
-            }
-        });
+        let claimed = if deletes_files {
+            // Lock the registry ID, every other owner of the path, and, if the
+            // directory name parses as a different minion ID, that minion too:
+            // its process may hold the lock without a matching registry entry.
+            claims.claim(path, Some(minion_id)).and_then(|mut ids| {
+                match minion_id_from_path(path).filter(|d| d != minion_id) {
+                    Some(dir_id) => match claims.claim(path, Some(&dir_id)) {
+                        Ok(more) => {
+                            ids.extend(more);
+                            Ok(ids)
+                        }
+                        Err(e) => {
+                            claims.release(&ids);
+                            Err(e)
+                        }
+                    },
+                    None => Ok(ids),
+                }
+            })
+        } else {
+            // Registry-only: nothing is deleted, so only this entry's own lock
+            // matters. Running minions inside a kept container don't block
+            // dropping a stale prompt entry for it.
+            claims.claim_entry(minion_id)
+        };
         let mut newly_claimed = match claimed {
             Ok(ids) => ids,
             Err(e) => {
@@ -1776,14 +1821,12 @@ async fn clean_orphans(
             }
         };
 
-        let action = classify_orphan_path(path, work_dir);
-        let mut kept_reason = action.kept_reason().map(str::to_string);
         match action {
             OrphanDirAction::Missing => {}
             OrphanDirAction::Remove(canonical_path) => {
                 // Never delete a directory holding other checkouts, even with --force.
                 // Keep it and drop only this entry, like a path outside the workspace.
-                if let Some(reason) = orphan_container_reason(&canonical_path) {
+                if let Some(reason) = container_reason {
                     kept_reason = Some(reason);
                 } else {
                     // Without --force, never delete a directory holding uncommitted work
@@ -3202,5 +3245,54 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.removed, 1, "clean checkout is removable");
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_keeps_user_file_named_checkout() {
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let dir = work_dir.join("prompts/M0pr");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("checkout"), "a user file, not a dir\n").unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let orphans = vec![("M0pr".to_string(), dir.clone())];
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.skipped_dirty, 1);
+        assert!(dir.join("checkout").is_file());
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_drops_container_entry_while_children_run() {
+        // A stopped prompt registered on `minion/` (a container) while a child
+        // minion inside it is running: the dir is kept, but the stale entry is
+        // still dropped instead of being blocked by the child.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let container = work_dir.join("owner/repo/minion");
+        let child = container.join("issue-1-M001/checkout");
+        init_repo_with_commit(&child);
+        let owners = vec![RegistryOwner {
+            id: "M001".to_string(),
+            paths: vec![child.canonicalize().unwrap()],
+            pid_alive: true,
+        }];
+        let state = tempfile::tempdir().unwrap();
+        let _child_running =
+            crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M001").unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(owners, HashSet::new(), &acquire);
+        let orphans = vec![("M0pr".to_string(), container.clone())];
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.registry_ids, vec!["M0pr"]);
+        assert_eq!(outcome.skipped_active, 0);
+        assert!(child.join("main.rs").exists());
+        assert!(!claims.holds("M001"));
     }
 }
