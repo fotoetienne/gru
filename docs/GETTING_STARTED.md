@@ -115,7 +115,7 @@ gru logs M001
 
 `gru logs` replays recent events and then follows new ones. Press Ctrl-C to stop watching; the Minion keeps running.
 
-To take over the session interactively, run `gru attach M001`. Attaching stops the autonomous run. When you exit, Gru asks whether to resume autonomous monitoring. If you say yes, the Minion keeps running in that terminal, as it does with `gru resume`, so Ctrl-C or closing the terminal stops it (both `gru` and the agent receive the signal). That's different from `gru do` (once its worker has started) and `gru logs`, where Ctrl-C only stops your view, and from the Lab, where Ctrl-C stops the Lab but leaves its Minions running. If the Lab is running, it picks the stopped Minion up again as an interrupted one.
+To take over the session interactively, run `gru attach M001`. Attaching stops the autonomous run. When you exit, Gru asks whether to resume autonomous monitoring. If you say yes, the Minion keeps running in that terminal, as it does with `gru resume`, so Ctrl-C or closing the terminal stops it (both `gru` and the agent receive the signal). That's different from `gru do` (once its worker has started) and `gru logs`, where Ctrl-C only stops your view, and from the Lab, where Ctrl-C stops the Lab but leaves its Minions running. If you stop it while the agent is working, a running Lab resumes it later as an interrupted Minion. If you stop it while it's polling the PR, Gru treats monitoring as finished, so run `gru resume M001` to pick it up again. A running Lab only wakes it for a new review or merge conflict. See [Restarts](LAB.md#restarts) for the details.
 
 ## See the PR
 
