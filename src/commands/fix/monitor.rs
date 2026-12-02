@@ -1368,8 +1368,6 @@ async fn push_pending_commits(
     }
 }
 
-/// How long `push_pending_commits` keeps retrying while origin is
-/// unreachable and commits are pending, before giving up and escalating.
 /// Upper bound on the best-effort exit notification after PR monitoring
 /// ends. Normal runs take a few seconds; anything longer is a rate-limit wait.
 const EXIT_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1379,6 +1377,8 @@ async fn run_bounded(limit: Duration, fut: impl std::future::Future<Output = ()>
     timeout(limit, fut).await.is_ok()
 }
 
+/// How long `push_pending_commits` keeps retrying while origin is
+/// unreachable and commits are pending, before giving up and escalating.
 const PUSH_OUTAGE_RETRY_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// Wait between those retries.
 const PUSH_OUTAGE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
@@ -2277,6 +2277,8 @@ pub(crate) async fn monitor_ci_after_fix(
 mod tests {
     use super::*;
     use crate::agent::{AgentBackend, AgentEvent};
+    use std::path::PathBuf;
+    use uuid::Uuid;
 
     #[tokio::test(start_paused = true)]
     async fn test_run_bounded_cuts_off_long_rate_limit_wait() {
@@ -2294,8 +2296,6 @@ mod tests {
     async fn test_run_bounded_completes_fast_future() {
         assert!(run_bounded(EXIT_NOTIFICATION_TIMEOUT, async {}).await);
     }
-    use std::path::PathBuf;
-    use uuid::Uuid;
 
     /// Minimal AgentBackend stub for tests that never invoke the backend.
     struct DummyBackend;

@@ -289,10 +289,12 @@ impl RetryEnv for GhRetryEnv<'_> {
     }
 
     fn on_success(&mut self) {
-        // Clear any shared rate-limit signal: the core window has passed
-        // (otherwise this call would have failed). A GraphQL success says
-        // nothing about core, so leave an active core signal in place.
-        if gh_call_kind(self.args) != GhCallKind::Graphql {
+        // Clear any shared rate-limit signal only when a REST call succeeds:
+        // that proves the core window has passed. GraphQL calls and other
+        // `gh` subcommands (e.g. `gh pr view`, mostly GraphQL-backed) say
+        // nothing about core, so leave an active core signal in place; it
+        // expires on its own at the reset epoch.
+        if gh_call_kind(self.args) == GhCallKind::Rest {
             crate::shared_rate_limit::clear_rate_limit(self.host);
         }
     }
@@ -2873,6 +2875,26 @@ mod tests {
             crate::shared_rate_limit::read_rate_limit_until("github.com"),
             Some(reset),
             "graphql success must not clear an active core signal"
+        );
+    }
+
+    #[test]
+    fn test_unknown_call_success_keeps_core_signal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let reset = wall_now() + 1_666;
+        crate::shared_rate_limit::write_rate_limit_until("github.com", reset);
+
+        let args = ["pr", "view", "1", "--json", "state"];
+        let mut env = GhRetryEnv {
+            host: "github.com",
+            args: &args,
+        };
+        env.on_success();
+        assert_eq!(
+            crate::shared_rate_limit::read_rate_limit_until("github.com"),
+            Some(reset),
+            "a gh pr/issue success must not clear an active core signal"
         );
     }
 
