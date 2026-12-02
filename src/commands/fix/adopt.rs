@@ -207,16 +207,20 @@ async fn resolve_pr_target(
             .context("Failed to get GitHub remote")?;
         let (host, owner, repo) = git::parse_github_remote(&remote_url, host_registry)
             .context("Failed to parse GitHub remote URL")?;
+        crate::github::record_gh_endpoint_from_url(&remote_url, host_registry);
         return Ok((host, owner, repo, num));
     }
 
     match parse_github_url(arg, host_registry) {
-        Some(parsed) if parsed.resource_type == GitHubResourceType::Pull => Ok((
-            parsed.host,
-            parsed.owner,
-            parsed.repo,
-            u64::from(parsed.number),
-        )),
+        Some(parsed) if parsed.resource_type == GitHubResourceType::Pull => {
+            crate::github::record_gh_endpoint_from_url(arg, host_registry);
+            Ok((
+                parsed.host,
+                parsed.owner,
+                parsed.repo,
+                u64::from(parsed.number),
+            ))
+        }
         Some(_) => bail!(
             "Expected a pull request URL, but got an issue URL. \
              Use `gru do` to work on an issue."
@@ -564,7 +568,15 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
 
     // The worker is `gru do <issue-url> --worker <id>`; `run_worker` sees
     // command == "adopt" in the registry and runs `run_adopted_pipeline`.
-    let issue_url = format!("https://{}/{}/{}/issues/{}", host, owner, repo, issue_num);
+    // Build it from the reachable endpoint so the worker, which re-parses this
+    // URL, learns the port of a GHES instance off 443.
+    let issue_url = format!(
+        "https://{}/{}/{}/issues/{}",
+        crate::github::gh_endpoint(&host),
+        owner,
+        repo,
+        issue_num
+    );
     let fix_opts = FixOptions {
         timeout: opts.timeout,
         review_timeout: opts.review_timeout,

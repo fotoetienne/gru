@@ -331,6 +331,7 @@ pub(crate) async fn detect_base_branch(worktree_path: &Path) -> Result<String> {
     if let Ok(remote_url) = get_remote_url(worktree_path).await {
         match git::parse_github_remote(&remote_url, &host_registry) {
             Ok((host, owner, repo)) => {
+                github::record_gh_endpoint_from_url(&remote_url, &host_registry);
                 match github::get_default_branch(&host, &owner, &repo).await {
                     Ok(branch_name) => return Ok(branch_name),
                     Err(e) => log::warn!(
@@ -539,6 +540,7 @@ async fn get_pr_base_branch(worktree_path: &Path, branch: &str) -> Result<Option
     let host_registry = crate::config::load_host_registry();
     let remote_url = get_remote_url(worktree_path).await?;
     let (host, owner, repo) = git::parse_github_remote(&remote_url, &host_registry)?;
+    github::record_gh_endpoint_from_url(&remote_url, &host_registry);
     let repo_full = github::repo_slug(&owner, &repo);
 
     let output = github::gh_cli_command(&host)

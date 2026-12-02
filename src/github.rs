@@ -1232,10 +1232,17 @@ pub(crate) async fn create_draft_pr_via_cli(
     )
     .await?;
 
-    let pr_url = stdout.trim();
+    parse_created_pr_number(stdout.trim(), &gh_endpoint(host))
+}
 
-    // Validate URL format (gh returns URL like https://<host>/owner/repo/pull/123)
-    let expected_prefix = format!("https://{}/", host);
+/// Extracts the PR number from the URL `gh pr create` prints.
+///
+/// `endpoint` is the reachable `host[:port]` (see [`gh_endpoint`]): on a GHES
+/// instance off 443 the URL carries the port, so it is compared against the
+/// endpoint rather than the portless identity.
+fn parse_created_pr_number(pr_url: &str, endpoint: &str) -> Result<String> {
+    // Validate URL format (gh returns URL like https://<host>/owner/repo/pull/123).
+    let expected_prefix = format!("https://{}/", endpoint);
     if !pr_url.starts_with(&expected_prefix) {
         return Err(anyhow!(
             "Expected GitHub HTTPS URL starting with {}, got: {}",
@@ -1263,7 +1270,7 @@ pub(crate) async fn create_draft_pr_via_cli(
         return Err(anyhow!(
             "Unexpected GitHub PR URL format: {}. Expected: https://{}/owner/repo/pull/NUMBER",
             pr_url,
-            host
+            endpoint
         ));
     }
 
@@ -2181,6 +2188,29 @@ mod tests {
         record_gh_endpoint_from_url("https://unknown.ghe.test:8443/owner/repo.git", &registry);
         assert_eq!(gh_endpoint(host), host);
         assert_eq!(gh_endpoint("unknown.ghe.test"), "unknown.ghe.test");
+    }
+
+    #[test]
+    fn test_parse_created_pr_number_with_port() {
+        assert_eq!(
+            parse_created_pr_number(
+                "https://ghe.example.com:8443/owner/repo/pull/12",
+                "ghe.example.com:8443"
+            )
+            .unwrap(),
+            "12"
+        );
+        assert_eq!(
+            parse_created_pr_number("https://github.com/owner/repo/pull/7?x=1", "github.com")
+                .unwrap(),
+            "7"
+        );
+        // A ported URL doesn't match a portless endpoint, and vice versa.
+        assert!(parse_created_pr_number(
+            "https://ghe.example.com:8443/owner/repo/pull/12",
+            "ghe.example.com"
+        )
+        .is_err());
     }
 
     #[test]

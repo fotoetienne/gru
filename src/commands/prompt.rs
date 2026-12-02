@@ -90,12 +90,14 @@ async fn parse_pr_arg(pr_str: &str) -> Result<(String, String, String, u64)> {
 
         let (host, owner, repo) = git::parse_github_remote(&remote_url, &host_registry)
             .context("Failed to parse GitHub remote URL")?;
+        github::record_gh_endpoint_from_url(&remote_url, &host_registry);
 
         return Ok((owner, repo, host, num));
     }
 
     if let Some(parsed) = parse_github_url(pr_str, &host_registry) {
         if parsed.resource_type == GitHubResourceType::Pull {
+            github::record_gh_endpoint_from_url(pr_str, &host_registry);
             return Ok((parsed.owner, parsed.repo, parsed.host, parsed.number as u64));
         }
         anyhow::bail!(

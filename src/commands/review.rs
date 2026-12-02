@@ -408,6 +408,7 @@ async fn find_pr_for_issue(issue_num: u64) -> Result<String> {
         .context("Failed to get GitHub remote")?;
     let (host, det_owner, det_repo) = git::parse_github_remote(&remote_url, &host_registry)
         .context("Failed to parse GitHub remote URL")?;
+    github::record_gh_endpoint_from_url(&remote_url, &host_registry);
     let repo_full = github::repo_slug(&det_owner, &det_repo);
     // Safe: issue_num is validated as u64 by the type system, which can only contain digits.
     // This prevents command injection as the format string will never contain shell metacharacters.
