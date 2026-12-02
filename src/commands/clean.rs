@@ -89,7 +89,12 @@ fn minion_dir_name(path: &Path) -> Option<&std::ffi::OsStr> {
 /// prompt's PR-branch dir) have no directory-derived owner; their owners come
 /// from the registry, and no lockfile is created for a non-minion name.
 fn worktree_minion_id(wt: &worktree_scanner::Worktree) -> Option<String> {
-    let name = minion_dir_name(&wt.path)?.to_str()?;
+    minion_id_from_path(&wt.path)
+}
+
+/// Minion ID parsed from a checkout or minion dir path (see [`worktree_minion_id`]).
+fn minion_id_from_path(path: &Path) -> Option<String> {
+    let name = minion_dir_name(path)?.to_str()?;
     let id = extract_minion_id_from_dir(name);
     let looks_like_id =
         id.len() > 1 && id.starts_with('M') && id.chars().all(|c| c.is_ascii_alphanumeric());
@@ -893,18 +898,22 @@ impl<'a> Claims<'a> {
     /// locked by this call (pass them to [`Claims::release`] if the path is then
     /// skipped). On failure returns the ID of an owner that is running or whose
     /// lock couldn't be taken, in which case nothing may be deleted.
+    ///
+    /// No owner is exempt: any PID-alive owner blocks. Used for orphans, which
+    /// the scan never judged terminal.
     fn claim(&mut self, path: &Path, extra_id: Option<&str>) -> Result<Vec<String>, String> {
-        self.claim_judged(path, path, extra_id)
+        self.claim_judged(path, None, extra_id)
     }
 
     /// Like [`Claims::claim`], but `root` (the directory that may be deleted) is
     /// used for ownership and locking, while `judged` (the checkout the scan
-    /// classified) decides which PID-only owners were already judged terminal.
-    /// They differ for checkout/ layouts, where the minion dir is deleted.
+    /// classified as PR merged / issue closed) decides which PID-only owners
+    /// were already judged terminal. They differ for checkout/ layouts, where
+    /// the minion dir is deleted. With `judged = None` nobody is exempt.
     fn claim_judged(
         &mut self,
         root: &Path,
-        judged: &Path,
+        judged: Option<&Path>,
         extra_id: Option<&str>,
     ) -> Result<Vec<String>, String> {
         let ids = self.owner_ids(root, extra_id);
@@ -914,14 +923,13 @@ impl<'a> Claims<'a> {
         // time: the scan judged it terminal (PR merged / issue closed) for this
         // checkout. A live owner of an overlapping path (e.g. a prompt on
         // `<checkout>/src`) was never judged and always blocks.
-        let canonical = judged
-            .canonicalize()
-            .unwrap_or_else(|_| judged.to_path_buf());
+        let judged = judged.map(|j| j.canonicalize().unwrap_or_else(|_| j.to_path_buf()));
         for id in &ids {
             let blocks = self.owners.iter().any(|o| {
                 &o.id == id
                     && o.pid_alive
-                    && !(self.scan_alive_ids.contains(id) && o.paths.contains(&canonical))
+                    && !(self.scan_alive_ids.contains(id)
+                        && judged.as_ref().is_some_and(|j| o.paths.contains(j)))
             });
             if blocks {
                 return Err(id.clone());
@@ -1064,7 +1072,7 @@ async fn remove_worktrees(
         };
         let newly_claimed = match claims.claim_judged(
             &deletion_root,
-            &wt.path,
+            Some(&wt.path),
             worktree_minion_id(wt).as_deref(),
         ) {
             Ok(ids) => ids,
@@ -1425,7 +1433,25 @@ async fn clean_orphans(
         // The minion (or another registry entry sharing this path) may have
         // started since the scan. Never touch a running one; hold the locks
         // through deletion and registry cleanup.
-        let newly_claimed = match claims.claim(path, Some(minion_id)) {
+        // Lock the registry ID and, if the directory name parses as a different
+        // minion ID, that minion too: its process may hold the lock without a
+        // matching registry entry.
+        let claimed = claims.claim(path, Some(minion_id)).and_then(|mut ids| {
+            match minion_id_from_path(path).filter(|d| d != minion_id) {
+                Some(dir_id) => match claims.claim(path, Some(&dir_id)) {
+                    Ok(more) => {
+                        ids.extend(more);
+                        Ok(ids)
+                    }
+                    Err(e) => {
+                        claims.release(&ids);
+                        Err(e)
+                    }
+                },
+                None => Ok(ids),
+            }
+        });
+        let newly_claimed = match claimed {
             Ok(ids) => ids,
             Err(id) => {
                 println!(
@@ -2131,8 +2157,14 @@ mod tests {
             pid_alive: true,
         }];
         let scan_alive: HashSet<String> = ["M001".to_string()].into_iter().collect();
+        let mut claims = Claims::new(owners.clone(), scan_alive.clone(), &acquire);
+        assert!(claims
+            .claim_judged(dir.path(), Some(dir.path()), None)
+            .is_ok());
+        drop(claims);
+        // Orphan claims judge nobody: the same live owner blocks.
         let mut claims = Claims::new(owners.clone(), scan_alive, &acquire);
-        assert!(claims.claim(dir.path(), None).is_ok());
+        assert_eq!(claims.claim(dir.path(), None), Err("M001".to_string()));
         drop(claims);
         let mut claims = Claims::new(owners, HashSet::new(), &acquire);
         assert_eq!(claims.claim(dir.path(), None), Err("M001".to_string()));
@@ -2419,13 +2451,63 @@ mod tests {
         let acquire = locker(state.path());
         let mut claims = Claims::new(owners.clone(), scan.alive_ids.clone(), &acquire);
         assert!(claims
-            .claim_judged(&minion_dir, &checkout, Some("M001"))
+            .claim_judged(&minion_dir, Some(&checkout), Some("M001"))
             .is_ok());
         // Judging against the minion dir (the old behaviour) refuses it.
         let mut claims = Claims::new(owners, scan.alive_ids.clone(), &acquire);
         assert_eq!(
-            claims.claim_judged(&minion_dir, &minion_dir, Some("M001")),
+            claims.claim_judged(&minion_dir, Some(&minion_dir), Some("M001")),
             Err("M0pr".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_checks_lock_of_dir_named_minion() {
+        // Orphan entry M0pr points at issue-1-M001's dir; M001 is running (holds
+        // its lock) but has no registry entry. Its directory must survive.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let dir = work_dir.join("owner/repo/minion/issue-1-M001");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("events.jsonl"), "{}\n").unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let _running =
+            crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M001").unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let orphans = vec![("M0pr".to_string(), dir.clone())];
+        let outcome = clean_orphans(&orphans, &work_dir, true, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.skipped_active, 1);
+        assert!(outcome.registry_ids.is_empty());
+        assert!(dir.join("events.jsonl").exists());
+        assert!(!claims.holds("M0pr"), "partial claim must be released");
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_live_owner_on_same_path_blocks() {
+        // Another entry on exactly the orphan's path, alive at scan time, was
+        // never judged terminal (orphans aren't), so it blocks deletion.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let dir = work_dir.join("owner/repo/minion/issue-1-M001");
+        std::fs::create_dir_all(&dir).unwrap();
+        let owners = vec![RegistryOwner {
+            id: "M0pr".to_string(),
+            paths: vec![dir.clone()],
+            pid_alive: true,
+        }];
+        let scan_alive: HashSet<String> = ["M0pr".to_string()].into_iter().collect();
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(owners, scan_alive, &acquire);
+        let orphans = vec![("M001".to_string(), dir.clone())];
+        let outcome = clean_orphans(&orphans, &work_dir, true, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.skipped_active, 1);
+        assert!(dir.exists());
     }
 }
