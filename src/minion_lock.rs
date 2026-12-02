@@ -164,6 +164,9 @@ impl MinionLock {
                         }
                         .into());
                     }
+                    // Blocking on purpose: this only runs on contention, waits at
+                    // most ~80ms total, and keeps this function sync for callers.
+                    // Async callers (fix/attach/resume) tolerate the brief stall.
                     std::thread::sleep(ACQUIRE_RETRY_DELAY);
                 }
                 Err(e) => {
