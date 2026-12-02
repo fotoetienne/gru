@@ -1650,7 +1650,11 @@ fn untracked_content_reason(dir: &Path, skip: &Path) -> Option<String> {
             }
             let rel = path.strip_prefix(dir).unwrap_or(&path);
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !(is_gru_metadata_file(name) || is_ephemeral_file(rel)) {
+            // Gru writes its metadata only directly into the minion dir, so the
+            // name allowlist applies to immediate children only; a user's
+            // `notes/prompt.txt` is still user content.
+            let is_metadata = path.parent() == Some(dir) && is_gru_metadata_file(name);
+            if !(is_metadata || is_ephemeral_file(rel)) {
                 return Some(format!(
                     "{} holds files Gru didn't create (e.g. {}) and no git checkout to \
                      check them against; inspect it before forcing",
@@ -1676,7 +1680,10 @@ async fn orphan_dirty_reason(dir: &Path) -> Option<String> {
         .symlink_metadata()
         .map(|m| m.is_dir())
         .unwrap_or(false);
-    if is_dir && !has_git_entry(&own_checkout) {
+    // Only when `dir` itself isn't a checkout: in a checkout stored directly
+    // (legacy layout, `gru prompt --worktree <checkout>`), a `checkout/` folder
+    // is ordinary tracked content and git status below covers it.
+    if is_dir && !has_git_entry(dir) && !has_git_entry(&own_checkout) {
         let has_files = std::fs::read_dir(&own_checkout)
             .map(|mut entries| entries.next().is_some())
             .unwrap_or(true);
@@ -3146,5 +3153,54 @@ mod tests {
         std::fs::write(minion_dir.join("gru.log"), "log\n").unwrap();
         assert_eq!(untracked_content_reason(&minion_dir, &wt.path), None);
         assert_eq!(orphan_container_reason(&minion_dir), None);
+    }
+
+    #[test]
+    fn test_metadata_names_only_exempt_at_top_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let skip = root.join("checkout");
+        std::fs::write(root.join(crate::commands::fix::PROMPT_FILENAME), "x").unwrap();
+        assert_eq!(untracked_content_reason(&root, &skip), None);
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/prompt.txt"), "mine").unwrap();
+        let reason = untracked_content_reason(&root, &skip).expect("nested file is user content");
+        assert!(reason.contains("notes/prompt.txt"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_removes_clean_direct_checkout_with_checkout_subdir() {
+        // A clean checkout stored directly that happens to track a `checkout/`
+        // folder must not be mistaken for a minion dir with lost git metadata.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let dir = work_dir.join("owner/repo/minion/issue-1-M001");
+        init_repo_with_commit(&dir);
+        std::fs::create_dir_all(dir.join("checkout")).unwrap();
+        std::fs::write(dir.join("checkout/tracked.rs"), "// tracked\n").unwrap();
+        run_git(&dir, &["add", "checkout/tracked.rs"]);
+        run_git(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "more",
+            ],
+        );
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let orphans = vec![("M001".to_string(), dir.clone())];
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.removed, 1, "clean checkout is removable");
+        assert!(!dir.exists());
     }
 }
