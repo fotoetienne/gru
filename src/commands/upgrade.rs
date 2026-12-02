@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 
-use crate::github::gh_cli_command;
 use crate::version_check::{
     fetch_latest_release_tag, strip_v, SemVer, CURRENT_VERSION, RELEASE_REPO,
 };
@@ -148,7 +147,7 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
     );
     match method {
         InstallMethod::Cargo => install_with_cargo(Path::new("cargo"), &tag, latest, &exe).await?,
-        InstallMethod::Prebuilt => install_prebuilt(&tag, latest, &exe).await?,
+        InstallMethod::Prebuilt => install_prebuilt(Path::new("gh"), &tag, latest, &exe).await?,
         InstallMethod::LocalBuild => unreachable!("rejected above"),
     }
 
@@ -299,14 +298,17 @@ async fn binary_version(bin: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-async fn install_prebuilt(tag: &str, version: &str, exe: &Path) -> Result<()> {
+/// `gh` is the GitHub CLI executable (injectable for tests).
+async fn install_prebuilt(gh: &Path, tag: &str, version: &str, exe: &Path) -> Result<()> {
     let asset = format!("gru-{}.tar.gz", BUILD_TARGET);
     let checksum_asset = format!("{}.sha256", asset);
 
     let tmp = tempfile::tempdir().context("Failed to create a temporary directory")?;
     let tmp_path = tmp.path();
 
-    let output = gh_cli_command("github.com")
+    // Same as `github::gh_cli_command`, but with an injectable executable.
+    let output = Command::new(gh)
+        .env("GH_HOST", "github.com")
         .args(["release", "download", tag, "--repo", RELEASE_REPO])
         .args(["--pattern", &asset, "--pattern", &checksum_asset])
         .arg("--dir")
@@ -633,6 +635,155 @@ fi
                 "{err:#}"
             );
             assert_eq!(std::fs::read_to_string(&exe).unwrap(), old);
+        }
+    }
+
+    /// Exercises `install_prebuilt` against a stub `gh` serving a local release.
+    #[cfg(unix)]
+    mod prebuilt_install {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        const VERSION: &str = "9.9.9";
+
+        fn fake_gru(version: &str) -> String {
+            format!("#!/bin/sh\necho 'gru {version} (stub)'\n")
+        }
+
+        fn write_executable(path: &Path, contents: &str) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// Builds release assets for `gru_contents` in `<dir>/release` (with the
+        /// real checksum, or `bad_checksum` if set) and a stub `gh` that copies
+        /// them into `--dir`. Returns the stub's path.
+        async fn stub_release(dir: &Path, gru_contents: &str, bad_checksum: bool) -> PathBuf {
+            let build = dir.join("build");
+            write_executable(&build.join("gru"), gru_contents);
+            let release = dir.join("release");
+            std::fs::create_dir_all(&release).unwrap();
+            let asset = format!("gru-{}.tar.gz", BUILD_TARGET);
+            let tarball = release.join(&asset);
+            let status = Command::new("tar")
+                .arg("czf")
+                .arg(&tarball)
+                .arg("-C")
+                .arg(&build)
+                .arg("gru")
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+            let hash = if bad_checksum {
+                "0".repeat(64)
+            } else {
+                sha256_of(&tarball).await.unwrap()
+            };
+            std::fs::write(
+                release.join(format!("{asset}.sha256")),
+                format!("{hash}  {asset}\n"),
+            )
+            .unwrap();
+
+            let gh = dir.join("gh");
+            let script = format!(
+                r#"#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in --dir) out="$2"; shift ;; esac
+  shift
+done
+cp {release}/* "$out"/
+"#,
+                release = shell_quote(&release.to_string_lossy())
+            );
+            write_executable(&gh, &script);
+            gh
+        }
+
+        fn old_install(dir: &Path) -> PathBuf {
+            let exe = dir.join("install").join("gru");
+            write_executable(&exe, &fake_gru("0.0.1"));
+            exe
+        }
+
+        #[tokio::test]
+        async fn installs_verified_release() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let good = fake_gru(VERSION);
+            let gh = stub_release(dir.path(), &good, false).await;
+
+            install_prebuilt(&gh, "v9.9.9", VERSION, &exe)
+                .await
+                .unwrap();
+
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), good);
+            let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+
+        #[tokio::test]
+        async fn checksum_mismatch_leaves_install_untouched() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let old = std::fs::read_to_string(&exe).unwrap();
+            let gh = stub_release(dir.path(), &fake_gru(VERSION), true).await;
+
+            let err = install_prebuilt(&gh, "v9.9.9", VERSION, &exe)
+                .await
+                .unwrap_err();
+
+            assert!(format!("{err:#}").contains("Checksum mismatch"), "{err:#}");
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), old);
+        }
+
+        #[tokio::test]
+        async fn wrong_version_binary_leaves_install_untouched() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let old = std::fs::read_to_string(&exe).unwrap();
+            let gh = stub_release(dir.path(), &fake_gru("6.6.6"), false).await;
+
+            let err = install_prebuilt(&gh, "v9.9.9", VERSION, &exe)
+                .await
+                .unwrap_err();
+
+            assert!(format!("{err:#}").contains("unchanged"), "{err:#}");
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), old);
+        }
+
+        #[tokio::test]
+        async fn permission_denied_keeps_verified_binary_for_sudo() {
+            // Root bypasses directory permissions, so the scenario can't occur.
+            if unsafe { libc::geteuid() } == 0 {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let old = std::fs::read_to_string(&exe).unwrap();
+            let good = fake_gru(VERSION);
+            let gh = stub_release(dir.path(), &good, false).await;
+            let install_dir = exe.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&install_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let result = install_prebuilt(&gh, "v9.9.9", VERSION, &exe).await;
+            std::fs::set_permissions(&install_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let msg = format!("{:#}", result.unwrap_err());
+
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), old);
+            assert!(msg.contains("Permission denied"), "{msg}");
+            // The message's `sudo install -m 755 '<saved>' '<exe>'` names a kept,
+            // verified copy of the new binary.
+            let saved = msg
+                .split("sudo install -m 755 '")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .expect("sudo install command in message");
+            assert_eq!(std::fs::read_to_string(saved).unwrap(), good);
+            let _ = std::fs::remove_dir_all(Path::new(saved).parent().unwrap());
         }
     }
 
