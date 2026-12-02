@@ -98,7 +98,7 @@ Key concepts:
 - `gru:todo` → ready to work on
 - `gru:in-progress` → claimed by a Minion
 - `gru:done` → PR opened; the Minion keeps monitoring it
-- `gru:failed` → Minion failed (in the Lab, after running out of resume attempts)
+- `gru:failed` → Minion failed (a resumed agent exited with an error, resume attempts ran out, or a `--timeout` deadline passed)
 - `gru:blocked` → needs a human (CI fixes exhausted, stuck, no commits, repeated failures)
 - `gru:auto-merge` → merge the PR once ready and the merge judge clears it
 - `gru:needs-human-review` → the merge judge wants a human to look

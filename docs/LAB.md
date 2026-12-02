@@ -89,7 +89,7 @@ The fallback has these limits:
 | `gru:todo` | Issue | Ready for a Minion to pick up |
 | `gru:in-progress` | Issue | Claimed by a Minion |
 | `gru:done` | Issue | PR opened; the Minion keeps monitoring it |
-| `gru:failed` | Issue | The Minion failed (in the Lab, after running out of resume attempts) |
+| `gru:failed` | Issue | The Minion failed: a resumed agent exited with an error, resume attempts ran out, or a `--timeout` deadline passed |
 | `gru:blocked` | Issue | Needs a human; see [When things go wrong](#when-things-go-wrong) |
 | `gru:auto-merge` | Issue or PR | Merge the PR automatically when it's ready |
 | `gru:ready-to-merge` | PR | All merge-readiness checks pass |
@@ -108,15 +108,16 @@ After the agent commits, it runs a code-reviewer subagent and addresses what it 
 5. **CI failures.** The failing logs go back to the agent, up to 2 fix attempts.
 6. **Merge readiness.** When the PR passes the checks below, it gets `gru:ready-to-merge`. If it also has `gru:auto-merge`, the merge judge runs.
 
-The Minion stops when the PR merges or closes, and after 24 hours of monitoring.
+The Minion stops when the PR merges or closes, when it queues an auto-merge (see [Auto-merge](#auto-merge)), and after 24 hours of monitoring.
 
 ### Merge readiness
 
 A PR is ready to merge when all of these hold:
 
 - It isn't a draft.
-- Every CI check and status has passed.
-- No reviewer's latest review requests changes, and either someone has approved it or the PR author has left a review. The second case covers the Minion's self-review, since GitHub doesn't let the PR author approve their own PR.
+- Every check run has completed with `success`, `skipped`, or `neutral`, and the combined commit status (if the repo uses legacy statuses) is `success`. A PR with no checks and no statuses passes.
+- No reviewer has an outstanding change request. Only that reviewer's later approval, or a dismissal of the review, clears one; a later comment-only review doesn't.
+- Someone has approved the PR, or the PR author has left a review. The second case covers the Minion's self-review, since GitHub doesn't let the PR author approve their own PR.
 - GitHub reports no merge conflicts.
 
 ## Auto-merge
@@ -128,7 +129,7 @@ Gru merges only PRs labeled `gru:auto-merge`. There are two ways to set it:
 
 How the PR merges depends on whether a Minion is still monitoring it or has a record of it.
 
-**A Minion is monitoring the PR.** When the PR is ready to merge, the Minion asks an LLM merge judge whether it is safe. The judge returns a confidence score from 1 to 10. If the score meets `merge.confidence_threshold` (default 8), the Minion runs `gh pr merge --squash --auto`. The judge can also ask to wait and re-check later. If the judge isn't confident, or fails several times in a row, the PR gets `gru:needs-human-review` and a comment explaining why. The judge doesn't run again until a human removes that label.
+**A Minion is monitoring the PR.** When the PR is ready to merge, the Minion asks an LLM merge judge whether it is safe. The judge returns a confidence score from 1 to 10. If the score meets `merge.confidence_threshold` (default 8), the Minion runs `gh pr merge --squash --auto` and stops monitoring, even if GitHub holds the merge for required checks or a merge queue. From then on, the PR gets no CI fixes or review replies from that run. If the merge is still pending and the PR gets a new review or merge conflict, the Lab can wake the Minion up (see [Restarts](#restarts)). The judge can also ask to wait and re-check later. If the judge isn't confident, or fails several times in a row, the PR gets `gru:needs-human-review` and a comment explaining why. The judge doesn't run again until a human removes that label.
 
 **No Minion has a record of the PR.** Every 5 minutes the Lab sweeps open PRs labeled `gru:auto-merge`. It skips any PR that a Minion in the local registry is attached to, even one that has stopped, and any PR labeled `gru:needs-human-review`. This leaves PRs that never had a Minion, such as one you labeled yourself, and PRs whose Minion record was removed. For each of these, it runs the merge-readiness checks and, if they pass, queues `gh pr merge --squash --auto`. The sweep doesn't run the judge.
 
@@ -153,7 +154,11 @@ When CI passes again on a blocked PR, the Minion removes `gru:blocked` on its ow
 
 ### `gru:failed`
 
-The Lab resumes a Minion whose process died, up to `daemon.max_resume_attempts` times (default 3). After that, it posts a comment on the issue and labels it `gru:failed`.
+The issue gets `gru:failed` when:
+
+- A Minion the Lab resumed exits with an error. Resumed Minions don't go through the retry queue, so this happens on the first failed resume.
+- The Lab finds a Minion to resume after it has been resumed more than `daemon.max_resume_attempts` times (default 3) without making progress. The Lab posts a comment and labels the issue.
+- The Lab finds a Minion to resume whose `gru do --timeout` deadline has passed. The Lab posts a comment and labels the issue.
 
 Outside the Lab, a `gru do` Minion that fails labels the issue `gru:failed` right away.
 
@@ -164,17 +169,18 @@ In these cases the Minion stops monitoring the PR and labels stay as they are:
 - The PR gets more than 5 rounds of review feedback, or more than 5 rounds of PR comments.
 - A rebase can't resolve the merge conflicts.
 - Monitoring reaches 24 hours.
+- The Minion queues an auto-merge and GitHub hasn't merged the PR yet.
 - The GitHub API fails 10 polls in a row.
 
 If a rebase failed, the Minion posts an escalation comment on the PR. If reviews are left unaddressed when it stops, it posts a comment saying so, with the `gru resume <id>` command that restarts it.
 
-The PR then waits for you. If the Lab is running, a later review or merge conflict wakes the Minion up again (see below), up to `max_resume_attempts` times in total. The auto-merge sweep doesn't merge these PRs, because the stopped Minion still has a record of them.
+The PR then waits for you. If the Lab is running, a later review or merge conflict wakes the Minion up again (see below), as long as its resume count is below `max_resume_attempts`. The auto-merge sweep doesn't merge these PRs, because the stopped Minion still has a record of them.
 
 ## Restarts
 
 - **Ctrl-C stops the Lab, not the Minions.** Running Minions keep working on their own. Pass `--stop-minions` to kill the Minions this Lab started or resumed instead. It doesn't touch Minions started with `gru do` or by an earlier Lab. A second Ctrl-C exits immediately.
-- **Interrupted Minions resume.** On startup and on each poll, the Lab resumes Minions whose process died partway through, up to `max_resume_attempts`.
-- **Exited Minions wake up.** If a Minion has already exited and its PR gets a new review or a merge conflict, the Lab starts it again to respond or rebase. Each Minion is checked at most every 5 minutes, and a Minion stops being woken up once it has been resumed `max_resume_attempts` times.
+- **Interrupted Minions resume.** On startup and on each poll, the Lab resumes Minions whose process died partway through. Each resume adds one to the Minion's resume count, and the count goes back to zero whenever the Minion finishes handling a round of reviews or PR comments. Once the count passes `max_resume_attempts`, the Lab labels the issue `gru:failed` instead of resuming it.
+- **Exited Minions wake up.** If a Minion has already exited and its PR gets a new review or a merge conflict, the Lab starts it again to respond or rebase. Each Minion is checked at most every 5 minutes, and only while its resume count is below `max_resume_attempts`. Since handling a round of feedback resets the count, a Minion that keeps making progress keeps getting woken up.
 - **Orphaned issues reset.** An issue left in `gru:in-progress` with no live Minion goes back to `gru:todo` after `recovery_threshold_mins`.
 
 `--no-resume` turns off resuming and wake-ups.
