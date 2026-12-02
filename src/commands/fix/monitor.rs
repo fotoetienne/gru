@@ -1926,9 +1926,14 @@ async fn handle_pr_event(
     // review hold or removes the opt-in (and pr_monitor stops reporting
     // ReadyToMerge without the opt-in). Check on every poll while one is
     // pending, and pull it from the queue if authorization was withdrawn.
+    // Not on the way out: an interrupt or timeout exits promptly without
+    // more GitHub calls or a newly posted escalation.
     if !matches!(
         event,
-        Ok((MonitorResult::Merged, _)) | Ok((MonitorResult::Closed, _))
+        Ok((MonitorResult::Merged, _))
+            | Ok((MonitorResult::Closed, _))
+            | Ok((MonitorResult::Interrupted, _))
+            | Ok((MonitorResult::Timeout, _))
     ) {
         merge_judge::revoke_pending_merge_if_withdrawn(
             &ctx.issue_ctx.host,
@@ -2313,6 +2318,7 @@ pub(crate) async fn monitor_pr_lifecycle(
         {
             match tokio::time::timeout(PENDING_MERGE_CHECK_INTERVAL, monitor).await {
                 Ok(event) => event,
+                Err(_) if crate::shutdown::global().is_triggered() => continue,
                 Err(_) => {
                     merge_judge::revoke_pending_merge_if_withdrawn(
                         &ctx.issue_ctx.host,
