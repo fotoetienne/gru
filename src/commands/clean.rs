@@ -1246,6 +1246,25 @@ async fn remove_worktrees(
             continue;
         }
 
+        // Decide about the minion dir before touching anything, so the outcome is
+        // all-or-nothing: if the dir would be kept (other files next to
+        // checkout/ without --force, or other checkouts inside it), keep the
+        // checkout, branch and registry entry too, with their scan judgement.
+        if let Some(parent_dir) = minion_dir_of(wt) {
+            let keep_reason = orphan_container_reason(parent_dir).or_else(|| {
+                (!force)
+                    .then(|| untracked_content_reason(parent_dir, &wt.path))
+                    .flatten()
+            });
+            if let Some(reason) = keep_reason {
+                println!("skipped");
+                println!("  ⚠ {}; not removing", reason);
+                claims.release(&newly_claimed);
+                skipped += 1;
+                continue;
+            }
+        }
+
         // Re-check owners right before the first destructive step: the status
         // check above awaited, and a lockless owner (e.g. a `gru prompt`) may have
         // registered on this checkout meanwhile.
@@ -1585,10 +1604,12 @@ fn orphan_container_reason(dir: &Path) -> Option<String> {
 
 /// Files Gru itself writes into a minion dir; safe to discard.
 fn is_gru_metadata_file(name: &str) -> bool {
+    use crate::commands::fix::{EXTRA_CONTEXT_FILENAME, PROMPT_FILENAME};
     matches!(
         name,
         "events.jsonl" | ".gru_pr_state.json" | "PR_DESCRIPTION.md"
-    )
+    ) || name == PROMPT_FILENAME
+        || name == EXTRA_CONTEXT_FILENAME
 }
 
 /// For a directory with no `.git`: a reason to keep it if it holds anything
@@ -1631,8 +1652,8 @@ fn untracked_content_reason(dir: &Path, skip: &Path) -> Option<String> {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !(is_gru_metadata_file(name) || is_ephemeral_file(rel)) {
                 return Some(format!(
-                    "{} has files but no .git (e.g. {}), so its changes can't be checked; \
-                     inspect it before forcing",
+                    "{} holds files Gru didn't create (e.g. {}) and no git checkout to \
+                     check them against; inspect it before forcing",
                     shorten_path(dir),
                     rel.display()
                 ));
@@ -3070,7 +3091,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(code, 0);
-        assert!(!checkout.exists(), "clean checkout removed");
+        // All-or-nothing: the checkout is kept along with the user file.
+        assert!(checkout.join("main.rs").exists(), "checkout kept");
         assert!(minion_dir.join("notes.md").exists(), "user file kept");
+    }
+
+    #[test]
+    fn test_gru_written_files_are_metadata() {
+        for name in [
+            "events.jsonl",
+            ".gru_pr_state.json",
+            "PR_DESCRIPTION.md",
+            crate::commands::fix::PROMPT_FILENAME,
+            crate::commands::fix::EXTRA_CONTEXT_FILENAME,
+        ] {
+            assert!(is_gru_metadata_file(name), "{name}");
+        }
+        assert!(!is_gru_metadata_file("notes.md"));
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_removes_completed_prompt_session() {
+        // A stopped ad-hoc `gru prompt` session dir holds only Gru-written files.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let dir = work_dir.join("prompts/M0pr");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::commands::fix::PROMPT_FILENAME), "do it\n").unwrap();
+        std::fs::write(dir.join("events.jsonl"), "{}\n").unwrap();
+        std::fs::write(dir.join("gru.log"), "log\n").unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let orphans = vec![("M0pr".to_string(), dir.clone())];
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.removed, 1);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn test_extra_context_does_not_block_minion_dir_cleanup() {
+        // `gru do --discuss` writes extra_context.txt into the minion dir; it must
+        // not block cleanup. Check the decision via the same walk the removal uses.
+        let root = tempfile::tempdir().unwrap();
+        let (_ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        std::fs::write(
+            minion_dir.join(crate::commands::fix::EXTRA_CONTEXT_FILENAME),
+            "more context\n",
+        )
+        .unwrap();
+        std::fs::write(minion_dir.join("gru.log"), "log\n").unwrap();
+        assert_eq!(untracked_content_reason(&minion_dir, &wt.path), None);
+        assert_eq!(orphan_container_reason(&minion_dir), None);
     }
 }
