@@ -165,6 +165,42 @@ impl MinionLock {
     }
 }
 
+/// Returns `true` if some process currently holds the lock for `minion_id`.
+///
+/// This is the most reliable liveness signal available: the kernel releases the
+/// lock when the owning process exits, so unlike a recorded PID it cannot be
+/// fooled by PID reuse or a registry entry that was never updated.
+///
+/// Probes by briefly taking a shared lock (released immediately on drop). Does
+/// not create the lockfile when it is missing. Errors other than contention
+/// (invalid ID, unreadable file) are treated as "not held".
+pub(crate) fn is_held(minion_id: &str) -> bool {
+    match Workspace::global() {
+        Ok(ws) => is_held_in_dir(ws.state(), minion_id),
+        Err(_) => false,
+    }
+}
+
+/// Test-friendly variant of [`is_held`] using an explicit state directory.
+pub(crate) fn is_held_in_dir(state_dir: &Path, minion_id: &str) -> bool {
+    if validate_minion_id(minion_id).is_err() {
+        return false;
+    }
+    let Ok(path) = lock_path(state_dir, minion_id) else {
+        return false;
+    };
+    let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+        return false;
+    };
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => {
+            let _ = FileExt::unlock(&file);
+            false
+        }
+        Err(e) => is_lock_contention(&e),
+    }
+}
+
 impl std::fmt::Debug for MinionLock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MinionLock")
@@ -296,6 +332,30 @@ mod tests {
         // After drop, a fresh acquire should succeed.
         let _lock2 = MinionLock::try_acquire_in_dir(tmp.path(), "M001")
             .expect("lock should be reacquirable after drop");
+    }
+
+    #[test]
+    fn is_held_reports_live_lock() {
+        let tmp = tempdir().unwrap();
+        assert!(!is_held_in_dir(tmp.path(), "M001"), "missing lockfile");
+        {
+            let _lock = MinionLock::try_acquire_in_dir(tmp.path(), "M001").unwrap();
+            assert!(is_held_in_dir(tmp.path(), "M001"));
+            assert!(!is_held_in_dir(tmp.path(), "M002"));
+        }
+        // Lockfile still exists after drop, but nobody holds it.
+        assert!(lock_path(tmp.path(), "M001").unwrap().exists());
+        assert!(!is_held_in_dir(tmp.path(), "M001"));
+        // Probing must not leave the lock held.
+        let _again = MinionLock::try_acquire_in_dir(tmp.path(), "M001")
+            .expect("probe must release its shared lock");
+    }
+
+    #[test]
+    fn is_held_rejects_invalid_ids() {
+        let tmp = tempdir().unwrap();
+        assert!(!is_held_in_dir(tmp.path(), "../escape"));
+        assert!(!is_held_in_dir(tmp.path(), ""));
     }
 
     #[test]
