@@ -277,6 +277,19 @@ pub(crate) async fn terminate_agent_in_worktree(
                 Err(_) => continue,
             };
 
+            // `antigravity` is both the headless `agy` CLI's real executable
+            // name and (on Linux) the Antigravity IDE binary. Never signal an
+            // IDE process that happens to have this worktree open.
+            if let Some(cmdline) = process_cmdline(pid).await {
+                if is_non_headless_antigravity(&cmdline) {
+                    log::info!(
+                        "Skipping PID {} (looks like the Antigravity IDE, not a headless agy run)",
+                        pid
+                    );
+                    continue;
+                }
+            }
+
             if send_signal(pid, signal) {
                 log::info!("Sent {} to process (PID: {})", signal_name, pid);
                 terminated += 1;
@@ -294,6 +307,51 @@ pub(crate) async fn terminate_agent_in_worktree(
         log::warn!("Process termination not supported on this platform");
         Ok(0)
     }
+}
+
+/// Returns the full command line of `pid` via `ps -o args=`, or `None` if it
+/// can't be read (e.g. the process already exited).
+#[cfg(unix)]
+async fn process_cmdline(pid: u32) -> Option<String> {
+    let output = Command::new("ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let cmdline = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!cmdline.is_empty()).then_some(cmdline)
+}
+
+/// Returns true when `cmdline`'s executable is named `antigravity` but it
+/// carries none of the flags Gru passes to `agy`, which means it is most
+/// likely the Antigravity IDE (e.g. `/usr/share/antigravity/antigravity
+/// <worktree>`) rather than a Minion's agent process.
+///
+/// Every headless invocation Gru builds includes `--output-format`, and the
+/// interactive attach command uses `--conversation`; the IDE uses neither.
+/// Commands whose executable isn't `antigravity` (including `agy` itself,
+/// other backends, and the `gru` worker) always return false.
+fn is_non_headless_antigravity(cmdline: &str) -> bool {
+    let mut tokens = cmdline.split_whitespace();
+    let Some(exe) = tokens.next() else {
+        return false;
+    };
+    let basename = Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe);
+    if basename != "antigravity" {
+        return false;
+    }
+    !tokens.any(|t| {
+        t == "--output-format"
+            || t.starts_with("--output-format=")
+            || t == "--conversation"
+            || t.starts_with("--conversation=")
+    })
 }
 
 #[cfg(test)]
@@ -353,6 +411,37 @@ mod tests {
     fn test_send_signal_nonexistent_pid() {
         // High PID that doesn't exist
         assert!(!send_signal(4_194_304, libc::SIGTERM));
+    }
+
+    #[test]
+    fn test_is_non_headless_antigravity_skips_ide() {
+        assert!(is_non_headless_antigravity(
+            "/usr/share/antigravity/antigravity /home/me/.gru/work/o/r/minion/issue-1-M001/checkout"
+        ));
+        assert!(is_non_headless_antigravity("antigravity ."));
+        assert!(is_non_headless_antigravity("/opt/antigravity/antigravity"));
+    }
+
+    #[test]
+    fn test_is_non_headless_antigravity_keeps_agent_processes() {
+        // Homebrew `agy` symlinks to `.../antigravity`, so a headless run shows
+        // up under that name with Gru's flags.
+        assert!(!is_non_headless_antigravity(
+            "/opt/homebrew/Caskroom/antigravity-cli/1.5.18/antigravity --output-format stream-json \
+             --dangerously-skip-permissions --print=fix the bug"
+        ));
+        assert!(!is_non_headless_antigravity(
+            "antigravity --output-format=text --input-format text"
+        ));
+        assert!(!is_non_headless_antigravity(
+            "antigravity --conversation 7f0c6a2e-0000-0000-0000-000000000000"
+        ));
+        assert!(!is_non_headless_antigravity("agy ."));
+        assert!(!is_non_headless_antigravity("claude --print --verbose"));
+        assert!(!is_non_headless_antigravity(
+            "/usr/local/bin/gru do 42 /tmp/antigravity"
+        ));
+        assert!(!is_non_headless_antigravity(""));
     }
 
     #[test]
