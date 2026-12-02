@@ -522,8 +522,9 @@ impl RateLimitResponse {
 /// GraphQL happens to be exhausted.
 ///
 /// For [`GhCallKind::Unknown`]:
-/// - among exhausted buckets (`remaining == 0`) whose reset is still in the
-///   future, use the one with the *latest* reset. `retry_gh_call` retries
+/// - among exhausted buckets (`remaining == 0`) whose reset is in the future
+///   and within the stale threshold (implausible resets are skipped so they
+///   can't hide a usable one), use the one with the *latest* reset. `retry_gh_call` retries
 ///   only once after a rate-limit sleep, so waking at the earlier reset
 ///   could make that single retry fail if the call hit the other bucket.
 ///   The cost is oversleeping by at most one window (~1h) for the other.
@@ -554,7 +555,9 @@ fn select_rate_limit_bucket(
     };
 
     exhausted()
-        .filter(|b| b.reset > now)
+        .filter(|b| {
+            b.reset > now && b.reset - now <= crate::shared_rate_limit::STALE_THRESHOLD_SECS
+        })
         .max_by_key(|b| b.reset)
         .or_else(|| exhausted().next())
         .or(core)
@@ -2675,6 +2678,23 @@ mod tests {
         let info = select_rate_limit_bucket(&resp, 1_000, GhCallKind::Unknown).unwrap();
         assert_eq!(info.bucket, RateLimitBucket::Graphql);
         assert_eq!(info.reset, 2500);
+    }
+
+    #[test]
+    fn test_select_bucket_stale_reset_does_not_hide_valid_reset() {
+        let now = 1_000;
+        let stale = now + crate::shared_rate_limit::STALE_THRESHOLD_SECS + 1;
+        let resp = parse_rate_limit(&format!(
+            r#"{{"resources":{{"core":{{"remaining":0,"reset":2666}},
+                "graphql":{{"remaining":0,"reset":{stale}}}}}}}"#
+        ));
+        let info = select_rate_limit_bucket(&resp, now, GhCallKind::Unknown).unwrap();
+        assert_eq!(info.bucket, RateLimitBucket::Core);
+        assert_eq!(info.reset, 2666);
+        assert!(matches!(
+            rate_limit_sleep_plan(info.remaining, info.reset, now),
+            RateLimitSleep::UntilReset { .. }
+        ));
     }
 
     #[test]
