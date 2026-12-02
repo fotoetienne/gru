@@ -94,11 +94,39 @@ fn worktree_minion_id(wt: &worktree_scanner::Worktree) -> Option<String> {
 
 /// Minion ID parsed from a checkout or minion dir path (see [`worktree_minion_id`]).
 fn minion_id_from_path(path: &Path) -> Option<String> {
-    let name = minion_dir_name(path)?.to_str()?;
+    parse_minion_id(minion_dir_name(path)?.to_str()?)
+}
+
+/// Minion ID from a directory name like `issue-42-M0pf` or `M0pf`, if it has
+/// that shape.
+fn parse_minion_id(name: &str) -> Option<String> {
     let id = extract_minion_id_from_dir(name);
     let looks_like_id =
         id.len() > 1 && id.starts_with('M') && id.chars().all(|c| c.is_ascii_alphanumeric());
     looks_like_id.then(|| id.to_string())
+}
+
+/// Minion IDs parsed from `path` and each of its ancestors below `work_dir`
+/// (e.g. `M001` for `.../minion/issue-1-M001/notes`). A minion that holds its
+/// lock but has no registry entry is only discoverable this way.
+fn enclosing_minion_ids(path: &Path, work_dir: &Path) -> Vec<String> {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut ids = Vec::new();
+    for dir in canonical
+        .ancestors()
+        .take_while(|a| *a != work_dir && a.starts_with(work_dir))
+    {
+        let parsed = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_minion_id);
+        if let Some(id) = parsed {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
 }
 
 /// The minion dir (parent) of a new-style `minion_dir/checkout/` worktree, or
@@ -1788,24 +1816,28 @@ async fn clean_orphans(
         // started since the scan. Never touch a running one; hold the locks
         // through deletion and registry cleanup.
         let claimed = if deletes_files {
-            // Lock the registry ID, every other owner of the path, and, if the
-            // directory name parses as a different minion ID, that minion too:
-            // its process may hold the lock without a matching registry entry.
-            claims.claim(path, Some(minion_id)).and_then(|mut ids| {
-                match minion_id_from_path(path).filter(|d| d != minion_id) {
-                    Some(dir_id) => match claims.claim(path, Some(&dir_id)) {
-                        Ok(more) => {
-                            ids.extend(more);
-                            Ok(ids)
-                        }
-                        Err(e) => {
-                            claims.release(&ids);
-                            Err(e)
-                        }
-                    },
-                    None => Ok(ids),
+            // Lock the registry ID, every other owner of the path, and every
+            // minion ID parsed from the directory or its ancestors: such a
+            // process may hold its lock without a matching registry entry.
+            // That includes minions named by any enclosing directory (a prompt
+            // run in `<minion_dir>/notes` sits inside that minion's dir).
+            let mut ids = claims.claim(path, Some(minion_id));
+            for dir_id in enclosing_minion_ids(path, work_dir) {
+                if dir_id == *minion_id {
+                    continue;
                 }
-            })
+                ids = ids.and_then(|mut held| match claims.claim(path, Some(&dir_id)) {
+                    Ok(more) => {
+                        held.extend(more);
+                        Ok(held)
+                    }
+                    Err(e) => {
+                        claims.release(&held);
+                        Err(e)
+                    }
+                });
+            }
+            ids
         } else {
             // Registry-only: nothing is deleted, so only this entry's own lock
             // matters. Running minions inside a kept container don't block
@@ -3294,5 +3326,42 @@ mod tests {
         assert_eq!(outcome.skipped_active, 0);
         assert!(child.join("main.rs").exists());
         assert!(!claims.holds("M001"));
+    }
+
+    #[test]
+    fn test_enclosing_minion_ids() {
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let notes = work_dir.join("owner/repo/minion/issue-1-M001/notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        assert_eq!(enclosing_minion_ids(&notes, &work_dir), vec!["M001"]);
+        let other = work_dir.join("owner/repo/scratch");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(enclosing_minion_ids(&other, &work_dir).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_checks_lock_of_enclosing_minion() {
+        // Stopped prompt M0pr ran in `<M001's minion dir>/notes`; M001 is running
+        // (holds its lock) but has no registry entry. The notes dir only has
+        // logs, but it must not be deleted while M001 runs.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let notes = work_dir.join("owner/repo/minion/issue-1-M001/notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("session.log"), "log\n").unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let _m001 =
+            crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M001").unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let orphans = vec![("M0pr".to_string(), notes.clone())];
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.skipped_active, 1);
+        assert!(notes.join("session.log").exists());
+        assert!(!claims.holds("M0pr"), "partial claim released");
     }
 }
