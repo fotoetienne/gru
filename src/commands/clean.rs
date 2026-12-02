@@ -270,6 +270,108 @@ struct ScanResult {
     stale_count: usize,
 }
 
+/// Registry entries partitioned by liveness, keyed by canonical checkout path.
+#[derive(Debug, Default)]
+struct RegistryPartition {
+    /// Checkouts of minions that look alive (lock held, PID alive, or running mode).
+    active: HashSet<PathBuf>,
+    /// Subset of `active` whose liveness is confirmed by a held lockfile.
+    locked: HashSet<PathBuf>,
+    /// Checkouts of minions that are not running.
+    stopped: HashSet<PathBuf>,
+    /// Stopped minions by ID, for orphan cleanup (registry entries with no git worktree).
+    stopped_ids: Vec<(String, PathBuf)>,
+    /// Adopted Minions' checkout path → (PR number, issue) (see `Worktree::pr_number`).
+    adopted: HashMap<PathBuf, (String, Option<u64>)>,
+}
+
+/// Whether a registry entry's process looks alive based on its PID and mode.
+fn registry_pid_alive(info: &crate::minion_registry::MinionInfo) -> bool {
+    match info.pid {
+        // On non-Unix, is_process_alive always returns false, so we conservatively
+        // assume a recorded PID is alive to avoid cleaning active worktrees.
+        // On Unix, verify both PID existence and start time to detect reuse.
+        Some(_) => cfg!(not(unix)) || info.is_running(),
+        // No PID recorded: trust the mode field. Legacy entries (pre-PID) default
+        // to Stopped, so they won't block cleanup. But if mode says the minion is
+        // running, be conservative and protect the worktree.
+        None => matches!(
+            info.mode,
+            crate::minion_registry::MinionMode::Autonomous
+                | crate::minion_registry::MinionMode::Interactive
+        ),
+    }
+}
+
+/// Partition registry entries into active and stopped minion checkouts.
+///
+/// Active minions are protected from cleanup; stopped minions are cleanable as a
+/// fallback even when git status checks (merged/closed/remote-deleted) find nothing.
+/// `is_running` reports whether a minion's lockfile is held.
+fn partition_registry(
+    entries: Vec<(String, crate::minion_registry::MinionInfo)>,
+    is_running: &dyn Fn(&str) -> bool,
+) -> RegistryPartition {
+    let mut part = RegistryPartition::default();
+    for (minion_id, info) in entries {
+        // A held lockfile is proof the minion's process is alive (the kernel
+        // drops it on exit), so it overrides a stale or missing PID.
+        let lock_held = is_running(&minion_id);
+        let pid_alive = registry_pid_alive(&info);
+        // Use checkout_path() (not worktree) because the scanner discovers
+        // checkout paths from `git worktree list`. The registry stores the
+        // minion_dir (parent of checkout/), so comparing raw worktree paths
+        // would never match and active minions would not be protected.
+        let checkout = info.checkout_path();
+        let canonical = match checkout.canonicalize() {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!(
+                    "Warning: Failed to canonicalize checkout path for minion {}: {} (error: {})",
+                    minion_id,
+                    checkout.display(),
+                    e
+                );
+                log::warn!(
+                    "         Using original path, but this may cause comparison mismatches."
+                );
+                checkout
+            }
+        };
+
+        if info.command == crate::commands::fix::ADOPT_COMMAND {
+            if let Some(pr) = &info.pr {
+                part.adopted
+                    .insert(canonical.clone(), (pr.clone(), info.issue));
+            }
+        }
+
+        if lock_held {
+            part.locked.insert(canonical.clone());
+        }
+        if lock_held || pid_alive {
+            part.active.insert(canonical);
+        } else {
+            part.stopped.insert(canonical.clone());
+            part.stopped_ids.push((minion_id, canonical));
+        }
+    }
+    part
+}
+
+/// Whether a discovered worktree belongs to a minion whose lockfile is held.
+///
+/// A held lock means the process is definitely running, whether or not the
+/// registry knows about it, so these worktrees are always protected.
+fn is_lock_protected(
+    wt: &worktree_scanner::Worktree,
+    canonical_wt_path: &Path,
+    locked: &HashSet<PathBuf>,
+    is_running: &dyn Fn(&str) -> bool,
+) -> bool {
+    locked.contains(canonical_wt_path) || worktree_lock_held(wt, is_running)
+}
+
 /// Discover worktrees, check their status, and categorize them for cleanup.
 ///
 /// Detects stale worktree references, fetches bare repos, and uses the registry
@@ -294,91 +396,25 @@ async fn scan_worktrees(
 
     // Load registry and get active minion worktrees
     // Note: There's a narrow race condition where a minion could start between registry load
-    // and worktree checks. This is acceptable given the trade-offs and typical usage patterns.
-    let (
-        active_minion_worktrees,
-        locked_minion_worktrees,
-        stopped_minion_worktrees,
-        stopped_minion_ids,
-        adopted_prs,
-    ) = with_registry(|registry| {
-            // Partition registry into active (live process) and stopped minion worktree paths.
-            // Active minions are protected from cleanup; stopped minions are cleanable as a fallback
-            // even when git status checks (merged/closed/remote-deleted) find nothing.
-            let mut active = HashSet::new();
-            // Subset of `active` whose liveness is confirmed by a held lockfile.
-            let mut locked = HashSet::new();
-            let mut stopped = HashSet::new();
-            // Track stopped minions by ID for orphan cleanup (registry entries with no git worktree)
-            let mut stopped_ids: Vec<(String, std::path::PathBuf)> = Vec::new();
-            // Adopted Minions' checkout path → PR number (see Worktree::pr_number)
-            let mut adopted: HashMap<PathBuf, (String, Option<u64>)> = HashMap::new();
-
-            for (minion_id, info) in registry.list() {
-                // A held lockfile is proof the minion's process is alive (the kernel
-                // drops it on exit), so it overrides a stale or missing PID.
-                let lock_held = crate::minion_lock::is_held(&minion_id);
-                let is_alive = lock_held
-                    || match info.pid {
-                    // On non-Unix, is_process_alive always returns false, so we conservatively
-                    // assume a recorded PID is alive to avoid cleaning active worktrees.
-                    // On Unix, verify both PID existence and start time to detect reuse.
-                        Some(_) => cfg!(not(unix)) || info.is_running(),
-                    // No PID recorded: trust the mode field. Legacy entries (pre-PID) default
-                    // to Stopped, so they won't block cleanup. But if mode says the minion is
-                    // running, be conservative and protect the worktree.
-                        None => matches!(
-                            info.mode,
-                            crate::minion_registry::MinionMode::Autonomous
-                                | crate::minion_registry::MinionMode::Interactive
-                        ),
-                    };
-                // Use checkout_path() (not worktree) because the scanner discovers
-                // checkout paths from `git worktree list`. The registry stores the
-                // minion_dir (parent of checkout/), so comparing raw worktree paths
-                // would never match and active minions would not be protected.
-                let checkout = info.checkout_path();
-                let canonical = match checkout.canonicalize() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        log::warn!(
-                            "Warning: Failed to canonicalize checkout path for minion {}: {} (error: {})",
-                            minion_id,
-                            checkout.display(),
-                            e
-                        );
-                        log::warn!(
-                            "         Using original path, but this may cause comparison mismatches."
-                        );
-                        checkout
-                    }
-                };
-
-                if info.command == crate::commands::fix::ADOPT_COMMAND {
-                    if let Some(pr) = &info.pr {
-                        adopted.insert(canonical.clone(), (pr.clone(), info.issue));
-                    }
-                }
-
-                if lock_held {
-                    locked.insert(canonical.clone());
-                }
-                if is_alive {
-                    active.insert(canonical);
-                } else {
-                    stopped.insert(canonical.clone());
-                    stopped_ids.push((minion_id, canonical));
-                }
-            }
-
-            Ok((active, locked, stopped, stopped_ids, adopted))
-        })
-        .await
-        .context(
-            "Failed to load minion registry from the default location. This may be due to a missing \
-             or corrupt registry file, or insufficient file permissions. The default registry is \
-             typically located at ~/.gru/state/minions.json.",
-        )?;
+    // and worktree checks. remove_worktrees re-checks each minion's lock before deleting.
+    let RegistryPartition {
+        active: active_minion_worktrees,
+        locked: locked_minion_worktrees,
+        stopped: stopped_minion_worktrees,
+        stopped_ids: stopped_minion_ids,
+        adopted: adopted_prs,
+    } = with_registry(|registry| {
+        Ok(partition_registry(
+            registry.list(),
+            &crate::minion_lock::is_held,
+        ))
+    })
+    .await
+    .context(
+        "Failed to load minion registry from the default location. This may be due to a missing \
+         or corrupt registry file, or insufficient file permissions. The default registry is \
+         typically located at ~/.gru/state/minions.json.",
+    )?;
 
     // Detect stale worktree references (directory no longer exists on disk)
     let (stale, mut worktrees): (Vec<_>, Vec<_>) =
@@ -474,11 +510,12 @@ async fn scan_worktrees(
             }
         };
 
-        // A held lockfile means the minion's process is definitely running, whether
-        // or not the registry knows about it. Always protect these.
-        if locked_minion_worktrees.contains(&canonical_wt_path)
-            || worktree_lock_held(&wt, &crate::minion_lock::is_held)
-        {
+        if is_lock_protected(
+            &wt,
+            &canonical_wt_path,
+            &locked_minion_worktrees,
+            &crate::minion_lock::is_held,
+        ) {
             skipped_active_minions.push(wt);
             continue;
         }
@@ -1077,7 +1114,17 @@ async fn orphan_dirty_reason(dir: &Path) -> Option<String> {
                 ));
             }
             Ok(_) => {}
-            Err(e) => return Some(format!("unable to check git status: {:#}", e)),
+            // Typically a broken `.git` pointer (bare repo deleted or re-cloned,
+            // worktree admin dir gone). It fails the same way on every run, so say
+            // so instead of implying there are uncommitted changes.
+            Err(e) => {
+                return Some(format!(
+                    "git status failed, worktree metadata may be missing ({:#}); inspect {} \
+                     before forcing",
+                    e,
+                    checkout.display()
+                ))
+            }
         }
     }
     None
@@ -1674,5 +1721,63 @@ mod tests {
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists());
         assert!(minion_dir.join("events.jsonl").exists());
+    }
+
+    #[test]
+    fn test_partition_registry_lock_overrides_dead_pid() {
+        use crate::minion_registry::{tests::test_minion_info, MinionMode};
+        let dir = tempfile::tempdir().unwrap();
+        let mk = |name: &str| {
+            let mut info = test_minion_info();
+            info.worktree = dir.path().join(name);
+            let checkout = info.worktree.join("checkout");
+            std::fs::create_dir_all(&checkout).unwrap();
+            std::fs::write(checkout.join(".git"), "gitdir: /nowhere\n").unwrap();
+            // No PID and Stopped mode: looks dead to the registry.
+            info.pid = None;
+            info.mode = MinionMode::Stopped;
+            info
+        };
+        let entries = vec![
+            ("M001".to_string(), mk("issue-1-M001")),
+            ("M002".to_string(), mk("issue-2-M002")),
+        ];
+        let part = partition_registry(entries, &|id| id == "M001");
+
+        let m1 = dir
+            .path()
+            .join("issue-1-M001/checkout")
+            .canonicalize()
+            .unwrap();
+        let m2 = dir
+            .path()
+            .join("issue-2-M002/checkout")
+            .canonicalize()
+            .unwrap();
+        assert!(part.active.contains(&m1) && part.locked.contains(&m1));
+        assert!(!part.stopped.contains(&m1));
+        assert!(part.stopped.contains(&m2) && !part.active.contains(&m2));
+        assert_eq!(part.stopped_ids, vec![("M002".to_string(), m2)]);
+    }
+
+    #[test]
+    fn test_is_lock_protected_without_registry_entry() {
+        let wt = worktree_scanner::Worktree {
+            path: PathBuf::from("/tmp/work/owner/repo/minion/issue-7-M00x/checkout"),
+            branch: "minion/issue-7-M00x".to_string(),
+            repo: "owner/repo".to_string(),
+            host: "github.com".to_string(),
+            bare_repo_path: PathBuf::from("/tmp/repos/owner/repo.git"),
+            pr_number: None,
+            registry_issue: None,
+        };
+        let empty = HashSet::new();
+        // Not in the registry at all, but its lock is held: protected.
+        assert!(is_lock_protected(&wt, &wt.path, &empty, &|id| id == "M00x"));
+        // Lock not held and not in the locked set: not protected by this check.
+        assert!(!is_lock_protected(&wt, &wt.path, &empty, &|_| false));
+        // In the locked set from the registry scan: protected.
+        let locked: HashSet<_> = [wt.path.clone()].into_iter().collect();
+        assert!(is_lock_protected(&wt, &wt.path, &locked, &|_| false));
     }
 }
