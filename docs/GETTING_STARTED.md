@@ -115,7 +115,7 @@ gru logs M001
 
 `gru logs` replays recent events and then follows new ones. Press Ctrl-C to stop watching; the Minion keeps running.
 
-To take over the session interactively, run `gru attach M001`. Attaching stops the autonomous run. When you exit, Gru asks whether to resume autonomous monitoring. If you say yes, the Minion keeps running in that terminal, as it does with `gru resume`, so Ctrl-C or closing the terminal stops it (both `gru` and the agent receive the signal). That's different from `gru do` (once it's streaming) and `gru logs`, where Ctrl-C only stops your view, and from the Lab, where Ctrl-C stops the Lab but leaves its Minions running. If the Lab is running, it picks the stopped Minion up again as an interrupted one.
+To take over the session interactively, run `gru attach M001`. Attaching stops the autonomous run. When you exit, Gru asks whether to resume autonomous monitoring. If you say yes, the Minion keeps running in that terminal, as it does with `gru resume`, so Ctrl-C or closing the terminal stops it (both `gru` and the agent receive the signal). That's different from `gru do` (once its worker has started) and `gru logs`, where Ctrl-C only stops your view, and from the Lab, where Ctrl-C stops the Lab but leaves its Minions running. If the Lab is running, it picks the stopped Minion up again as an interrupted one.
 
 ## See the PR
 
@@ -148,7 +148,7 @@ gru do 42                                        # from inside the repo
 gru do https://github.com/owner/repo/issues/42   # from anywhere
 ```
 
-`gru do` claims the issue and sets up the worktree itself, then hands the work to a background worker and prints `Streaming progress...`. Once that line appears, Ctrl-C stops the stream, not the Minion. Use `gru stop M001` to stop it. Ctrl-C before that line stops `gru do` before the worker has started, so nothing keeps running.
+`gru do` claims the issue and sets up the worktree itself, then starts a background worker and streams its progress. Once the worker has started, Ctrl-C stops the stream, not the Minion. Use `gru stop M001` to stop it. If you press Ctrl-C while `gru do` is still starting up, the worker may or may not have been launched yet, so run `gru status` to check, and `gru stop <id>` if it's running.
 
 ## Next steps
 

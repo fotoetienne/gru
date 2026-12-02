@@ -140,7 +140,7 @@ For a detailed walkthrough, see [docs/GETTING_STARTED.md](docs/GETTING_STARTED.m
 
 ### Run a single issue
 
-`gru do` runs one Minion outside the Lab. The Minion goes through the same lifecycle (worktree, PR, CI, reviews) as a background worker, and `gru do` streams its progress to your terminal. Once it's streaming, Ctrl-C only stops the stream; use `gru stop <id>` to stop the Minion. (Ctrl-C during setup, before streaming starts, stops `gru do` before any worker exists.)
+`gru do` runs one Minion outside the Lab. The Minion goes through the same lifecycle (worktree, PR, CI, reviews) as a background worker, and `gru do` streams its progress to your terminal. Once the worker has started, Ctrl-C only stops the stream; use `gru stop <id>` to stop the Minion. If you interrupt `gru do` while it's still starting up, check `gru status` to see whether the worker was launched.
 
 ```bash
 gru do 42                                        # By issue number (from within the repo)
