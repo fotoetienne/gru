@@ -190,6 +190,9 @@ pub(crate) struct PendingEscalation {
     /// Head SHA the escalation was decided for. A retry is dropped once the
     /// PR moves past it, so a stale label can't block judging the new head.
     head_sha: Option<String>,
+    /// Base branch the escalation was decided for. Retargeting changes the
+    /// diff without moving the head, so it invalidates the escalation too.
+    base_ref: Option<String>,
     response: JudgeResponse,
     /// Any GitHub auto-merge request or merge-queue entry was cancelled.
     cancel_done: bool,
@@ -253,14 +256,16 @@ impl JudgeState {
         self.last_base_ref.as_deref()
     }
 
-    /// Record that a policy-file change on `head_sha` was escalated.
-    pub(crate) fn mark_protected_escalated(&mut self, head_sha: &str) {
-        self.protected_escalated_head = Some(head_sha.to_string());
+    /// Record that a policy-file change on `head_sha` targeting `base_ref`
+    /// was escalated.
+    pub(crate) fn mark_protected_escalated(&mut self, head_sha: &str, base_ref: &str) {
+        self.protected_escalated_head = Some(format!("{head_sha}@{base_ref}"));
     }
 
-    /// True if a policy-file change on `head_sha` was already escalated.
-    pub(crate) fn protected_escalated_for(&self, head_sha: &str) -> bool {
-        self.protected_escalated_head.as_deref() == Some(head_sha)
+    /// True if that exact head and base were already escalated. A retarget
+    /// is a different diff and gets its own escalation.
+    pub(crate) fn protected_escalated_for(&self, head_sha: &str, base_ref: &str) -> bool {
+        self.protected_escalated_head.as_deref() == Some(format!("{head_sha}@{base_ref}").as_str())
     }
 
     /// Remember an approved merge that GitHub (or the final gate) didn't
@@ -520,11 +525,6 @@ async fn run_gh_parallel(host: &str, arg_sets: Vec<Vec<String>>) -> Result<Vec<S
         .enumerate()
         .map(|(i, opt)| opt.ok_or_else(|| anyhow::anyhow!("missing result at index {i}")))
         .collect()
-}
-
-/// Current head SHA of a PR, uncached.
-async fn fetch_head_sha(host: &str, owner: &str, repo: &str, pr_number: &str) -> Result<String> {
-    Ok(fetch_head_and_base(host, owner, repo, pr_number).await?.0)
 }
 
 /// Live PR state checked right before merging, fetched uncached.
@@ -1704,14 +1704,15 @@ pub(crate) async fn escalate_pr(
     state: &mut JudgeState,
 ) {
     let head_sha = state.last_head_sha().map(str::to_string);
+    let base_ref = state.last_base_ref().map(str::to_string);
     escalate_pr_at(
-        host, owner, repo, pr_number, head_sha, response, minion_id, state,
+        host, owner, repo, pr_number, head_sha, base_ref, response, minion_id, state,
     )
     .await;
 }
 
 /// [`escalate_pr`] for a verdict reached without [`evaluate`] (so `state`
-/// has no fingerprint), naming the head it applies to.
+/// has no fingerprint), naming the head and base it applies to.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn escalate_pr_at(
     host: &str,
@@ -1719,12 +1720,14 @@ pub(crate) async fn escalate_pr_at(
     repo: &str,
     pr_number: &str,
     head_sha: Option<String>,
+    base_ref: Option<String>,
     response: &JudgeResponse,
     minion_id: Option<&str>,
     state: &mut JudgeState,
 ) {
     let pending = PendingEscalation {
         head_sha,
+        base_ref,
         response: response.clone(),
         cancel_done: false,
         label_done: false,
@@ -1816,10 +1819,15 @@ pub(crate) async fn retry_pending_escalation(
     run_escalation(host, owner, repo, pr_number, pending, minion_id, state).await;
 }
 
-/// A pending escalation applies only while the PR is still at the head the
-/// judge escalated.
-fn escalation_still_current(escalated_head: &str, current_head: &str) -> bool {
-    escalated_head == current_head
+/// An escalation applies only while the PR is still at the head (and, when
+/// known, the base) the judge escalated.
+fn escalation_still_current(
+    escalated_head: &str,
+    escalated_base: Option<&str>,
+    current_head: &str,
+    current_base: &str,
+) -> bool {
+    escalated_head == current_head && escalated_base.map_or(true, |b| b == current_base)
 }
 
 async fn run_escalation(
@@ -1836,14 +1844,22 @@ async fn run_escalation(
     // cancel merges on) the head that replaced it. The new head is judged
     // on its own.
     if let Some(expected) = &pending.head_sha {
-        match fetch_head_sha(host, owner, repo, pr_number).await {
-            Ok(current) if escalation_still_current(expected, &current) => {}
-            Ok(current) => {
+        match fetch_head_and_base(host, owner, repo, pr_number).await {
+            Ok((head, base))
+                if escalation_still_current(
+                    expected,
+                    pending.base_ref.as_deref(),
+                    &head,
+                    &base,
+                ) => {}
+            Ok((head, base)) => {
                 log::info!(
-                    "Dropping escalation for PR #{}: head moved from {} to {}",
+                    "Dropping escalation for PR #{}: PR moved from {}@{} to {}@{}",
                     pr_number,
                     expected,
-                    current
+                    pending.base_ref.as_deref().unwrap_or("?"),
+                    head,
+                    base
                 );
                 return;
             }
@@ -3963,6 +3979,7 @@ That's my verdict."#;
         state.record_response(fp("abc", 1), &resp);
         state.pending_escalation = Some(PendingEscalation {
             head_sha: Some("abc".to_string()),
+            base_ref: Some("main".to_string()),
             response: resp.clone(),
             cancel_done: true,
             label_done: false,
@@ -3977,8 +3994,22 @@ That's my verdict."#;
 
     #[test]
     fn test_escalation_still_current() {
-        assert!(escalation_still_current("abc", "abc"));
-        assert!(!escalation_still_current("abc", "def"));
+        assert!(escalation_still_current("abc", Some("main"), "abc", "main"));
+        assert!(!escalation_still_current(
+            "abc",
+            Some("main"),
+            "def",
+            "main"
+        ));
+        // Retargeted: same head, different base.
+        assert!(!escalation_still_current(
+            "abc",
+            Some("main"),
+            "abc",
+            "release"
+        ));
+        // Base unknown: only the head is checked.
+        assert!(escalation_still_current("abc", None, "abc", "release"));
     }
 
     #[test]
@@ -3995,10 +4026,12 @@ That's my verdict."#;
     #[test]
     fn test_protected_escalation_once_per_head() {
         let mut state = JudgeState::new();
-        assert!(!state.protected_escalated_for("abc"));
-        state.mark_protected_escalated("abc");
-        assert!(state.protected_escalated_for("abc"));
-        assert!(!state.protected_escalated_for("def"));
+        assert!(!state.protected_escalated_for("abc", "main"));
+        state.mark_protected_escalated("abc", "main");
+        assert!(state.protected_escalated_for("abc", "main"));
+        assert!(!state.protected_escalated_for("def", "main"));
+        // A retarget is a new diff and gets its own escalation.
+        assert!(!state.protected_escalated_for("abc", "release"));
     }
 
     #[test]

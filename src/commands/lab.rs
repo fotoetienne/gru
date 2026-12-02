@@ -3286,7 +3286,7 @@ async fn sweep_policy_allows_merge(
                 minion_id,
             )
             .await;
-        } else if !judge_state.protected_escalated_for(listed_head_sha) {
+        } else if !judge_state.protected_escalated_for(listed_head_sha, listed_base_ref) {
             tprintln!(
                 "🚨 Auto-merge sweep: PR #{} in {}/{} changes {} — escalating for human review",
                 pr_number,
@@ -3294,13 +3294,14 @@ async fn sweep_policy_allows_merge(
                 repo,
                 path,
             );
-            judge_state.mark_protected_escalated(listed_head_sha);
+            judge_state.mark_protected_escalated(listed_head_sha, listed_base_ref);
             merge_judge::escalate_pr_at(
                 host,
                 owner,
                 repo,
                 pr_number,
                 Some(listed_head_sha.to_string()),
+                Some(listed_base_ref.to_string()),
                 &response,
                 minion_id,
                 judge_state,
