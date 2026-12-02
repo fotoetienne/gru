@@ -3284,6 +3284,31 @@ fn sweep_judge_key(host: &str, full_repo: &str, pr_number: u64) -> String {
     format!("{host}/{full_repo}#{pr_number}")
 }
 
+/// A policy (may) apply but the judge can't run this sweep. A GitHub queue
+/// entry or auto-merge left from before (e.g. a restart) isn't backed by a
+/// current approval, so cancel it in enforce mode. `evaluate` does the same
+/// once it runs; this covers the paths that return before it. Best effort.
+async fn sweep_cancel_unjudged_merge(
+    config: &LabConfig,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) {
+    if config.merge.policy_mode == PolicyMode::Observe {
+        return;
+    }
+    if let Err(e) = merge_judge::cancel_github_merge(host, owner, repo, pr_number).await {
+        log::warn!(
+            "⚠️  Auto-merge sweep: could not cancel GitHub merge for PR #{} in {}/{}: {:#}",
+            pr_number,
+            owner,
+            repo,
+            e
+        );
+    }
+}
+
 /// Decide whether the sweeper may queue a merge for a deterministically
 /// ready orphaned PR, honoring the repo's merge policy.
 ///
@@ -3337,6 +3362,9 @@ async fn sweep_policy_allows_merge(
                 repo,
                 e
             );
+            if judge_state.policy_may_apply() {
+                sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
+            }
             return None;
         }
     };
@@ -3351,6 +3379,9 @@ async fn sweep_policy_allows_merge(
                     repo,
                     e
                 );
+                // Without the file list a policy-file change can't be ruled
+                // out, so no merge (old or new) may stand.
+                sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
                 return None;
             }
         };
@@ -3417,6 +3448,7 @@ async fn sweep_policy_allows_merge(
                 repo,
                 e
             );
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
             return None;
         }
     };
@@ -3424,6 +3456,7 @@ async fn sweep_policy_allows_merge(
         Ok(d) => d,
         Err(e) => {
             log::warn!("⚠️  Auto-merge sweep: {:#}", e);
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
             return None;
         }
     };
