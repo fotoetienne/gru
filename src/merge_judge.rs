@@ -1431,8 +1431,6 @@ pub(crate) async fn evaluate(
         state.clear_pending_merge();
     }
     state.last_base_ref = Some(facts.base_ref.clone());
-    // Remember what the previous evaluation knew, for failing closed below.
-    let previous_policy_applies = state.policy_applies;
     // Policy applicability is per head (the new head may add a policy file).
     // Unknown until this evaluation determines it, so any failure before
     // then keeps observe mode from labeling.
@@ -1455,15 +1453,7 @@ pub(crate) async fn evaluate(
                 // The new head may add a policy file; don't let an earlier
                 // "no policy" result stand (observe mode would then label).
                 state.policy_applies = None;
-                cancel_on_policy_input_failure(
-                    host,
-                    owner,
-                    repo,
-                    pr_number,
-                    observe,
-                    previous_policy_applies,
-                )
-                .await;
+                cancel_on_policy_input_failure(host, owner, repo, pr_number, observe).await;
                 state.record_failure(fingerprint);
                 return Err(e);
             }
@@ -1487,15 +1477,7 @@ pub(crate) async fn evaluate(
             Err(e) => {
                 log::warn!("Failed to load merge policy: {:#}", e);
                 state.policy_applies = None;
-                cancel_on_policy_input_failure(
-                    host,
-                    owner,
-                    repo,
-                    pr_number,
-                    observe,
-                    previous_policy_applies,
-                )
-                .await;
+                cancel_on_policy_input_failure(host, owner, repo, pr_number, observe).await;
                 state.record_failure(fingerprint);
                 return Err(e);
             }
@@ -1810,11 +1792,19 @@ pub(crate) async fn escalate_pr_at(
         head_sha,
         base_ref,
         response: response.clone(),
-        cancel_done: false,
+        cancel_done: !escalation_cancels_github_merge(response, state),
         label_done: false,
         comment_done: false,
     };
     run_escalation(host, owner, repo, pr_number, pending, minion_id, state).await;
+}
+
+/// Whether escalating also cancels GitHub's auto-merge / merge-queue entry.
+/// Yes when a policy (may) apply or the verdict is policy-driven (e.g. a
+/// policy-file change). In a repo known to have no policy, escalation stays
+/// as it was before merge policies: label and comment only.
+fn escalation_cancels_github_merge(response: &JudgeResponse, state: &JudgeState) -> bool {
+    response.policy_applied || state.policy_may_apply()
 }
 
 /// Query a PR's node ID, auto-merge request, and merge-queue membership.
@@ -2222,7 +2212,8 @@ pub(crate) struct PolicyInputs {
 /// The policy inputs (changed files or the policy itself) couldn't be read,
 /// so Gru can't confirm this PR may merge. Fail closed in enforce mode:
 /// cancel any GitHub queue entry or auto-merge (e.g. one left from before a
-/// restart), unless the last evaluation established the repo has no policy.
+/// restart). This holds even if an earlier head had no policy: the new head
+/// may add a policy file, or one may have landed on the default branch.
 /// Best effort; the evaluation is recorded as a failure either way.
 async fn cancel_on_policy_input_failure(
     host: &str,
@@ -2230,9 +2221,8 @@ async fn cancel_on_policy_input_failure(
     repo: &str,
     pr_number: &str,
     observe: bool,
-    previous_policy_applies: Option<bool>,
 ) {
-    if observe || previous_policy_applies == Some(false) {
+    if observe {
         return;
     }
     if let Err(e) = cancel_github_merge(host, owner, repo, pr_number).await {
@@ -3157,6 +3147,22 @@ That's my verdict."#;
         state.mark_escalation_cleared();
         assert!(!state.label_was_applied());
         assert!(state.should_invoke(&fp)); // Fingerprint reset, should invoke.
+    }
+
+    #[test]
+    fn test_escalation_cancels_github_merge_only_where_policy_may_apply() {
+        let mut state = JudgeState::default();
+        let mut resp = policy_change_escalation("MERGE_POLICY.md");
+        // Unknown policy: fail closed.
+        assert!(escalation_cancels_github_merge(&resp, &state));
+        state.policy_applies = Some(false);
+        // A policy-file change cancels even in a repo without a policy.
+        assert!(escalation_cancels_github_merge(&resp, &state));
+        resp.policy_applied = false;
+        // A plain escalation in a policy-less repo keeps the old behavior.
+        assert!(!escalation_cancels_github_merge(&resp, &state));
+        state.policy_applies = Some(true);
+        assert!(escalation_cancels_github_merge(&resp, &state));
     }
 
     #[test]
