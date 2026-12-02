@@ -74,7 +74,7 @@ Key commands to know:
 | `gru logs <minion-id>` | Stream a Minion's events |
 | `gru attach <minion-id>` | Take over a Minion's session interactively |
 | `gru stop <minion-id>` | Stop a Minion |
-| `gru resume <minion-id>` | Resume a stopped Minion |
+| `gru resume <minion-id>` | Resume a stopped Minion in the foreground (Ctrl-C stops it, unlike `gru do`) |
 | `gru do <issue>` | Run a single issue without the Lab, streaming progress to the terminal |
 | `gru adopt <pr>` | Hand an existing PR to a Minion to shepherd to merge |
 | `gru clean` | Remove worktrees for merged/closed PRs |

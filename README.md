@@ -67,7 +67,7 @@ gru status M001         # Details for a specific Minion
 gru logs M001           # View event stream
 gru attach M001         # Attach terminal to a running Minion
 gru stop M001           # Stop a running Minion
-gru resume M001         # Resume a stopped Minion
+gru resume M001         # Resume a stopped Minion (runs in this terminal; Ctrl-C stops it)
 gru rebase M001         # Rebase a Minion's branch onto latest base
 gru path M001           # Print the Minion's worktree path
 gru clean               # Remove worktrees for merged/closed PRs
