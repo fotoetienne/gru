@@ -1426,6 +1426,8 @@ pub(crate) async fn evaluate(
         state.clear_pending_merge();
     }
     state.last_base_ref = Some(facts.base_ref.clone());
+    // Remember what the previous evaluation knew, for failing closed below.
+    let previous_policy_applies = state.policy_applies;
     // Policy applicability is per head (the new head may add a policy file).
     // Unknown until this evaluation determines it, so any failure before
     // then keeps observe mode from labeling.
@@ -1448,6 +1450,15 @@ pub(crate) async fn evaluate(
                 // The new head may add a policy file; don't let an earlier
                 // "no policy" result stand (observe mode would then label).
                 state.policy_applies = None;
+                cancel_on_policy_input_failure(
+                    host,
+                    owner,
+                    repo,
+                    pr_number,
+                    observe,
+                    previous_policy_applies,
+                )
+                .await;
                 state.record_failure(fingerprint);
                 return Err(e);
             }
@@ -1471,6 +1482,15 @@ pub(crate) async fn evaluate(
             Err(e) => {
                 log::warn!("Failed to load merge policy: {:#}", e);
                 state.policy_applies = None;
+                cancel_on_policy_input_failure(
+                    host,
+                    owner,
+                    repo,
+                    pr_number,
+                    observe,
+                    previous_policy_applies,
+                )
+                .await;
                 state.record_failure(fingerprint);
                 return Err(e);
             }
@@ -2017,6 +2037,28 @@ async fn run_escalation(
                     head,
                     base
                 );
+                // The label and comment no longer apply, but an auto-merge
+                // request survives pushes: still cancel GitHub's merge so it
+                // can't take the new, unjudged head. Retry until it lands.
+                if !pending.cancel_done {
+                    match cancel_github_merge(host, owner, repo, pr_number).await {
+                        Ok(()) => {}
+                        Err(e) => {
+                            log::warn!(
+                                "Failed to cancel GitHub merge for PR #{} after it moved: {:#}",
+                                pr_number,
+                                e
+                            );
+                            state.pending_escalation = Some(PendingEscalation {
+                                head_sha: None,
+                                base_ref: None,
+                                label_done: true,
+                                comment_done: true,
+                                ..pending
+                            });
+                        }
+                    }
+                }
                 return;
             }
             Err(e) => {
@@ -2154,6 +2196,29 @@ pub(crate) struct PolicyInputs {
     pub(crate) policy: Option<Option<MergePolicy>>,
     /// `policy_mode = "observe"`: never cancel GitHub merges or label.
     pub(crate) observe: bool,
+}
+
+/// The policy inputs (changed files or the policy itself) couldn't be read,
+/// so Gru can't confirm this PR may merge. Fail closed in enforce mode:
+/// cancel any GitHub queue entry or auto-merge (e.g. one left from before a
+/// restart), unless the last evaluation established the repo has no policy.
+/// Best effort; the evaluation is recorded as a failure either way.
+async fn cancel_on_policy_input_failure(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    observe: bool,
+    previous_policy_applies: Option<bool>,
+) {
+    if observe || previous_policy_applies == Some(false) {
+        return;
+    }
+    if let Err(e) = cancel_github_merge(host, owner, repo, pr_number).await {
+        log::warn!(
+            "Failed to cancel GitHub merge for PR #{pr_number} after policy input failure: {e:#}"
+        );
+    }
 }
 
 /// Use preloaded changed files only if they were fetched for `judged_head`.
