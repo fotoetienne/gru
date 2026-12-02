@@ -887,14 +887,19 @@ impl<'a> Claims<'a> {
     fn claim(&mut self, path: &Path, extra_id: Option<&str>) -> Result<(), String> {
         let ids = self.owner_ids(path, extra_id);
         // Owners that don't take the lock (e.g. `gru prompt` sessions) are only
-        // visible by PID. One that is alive now but wasn't at scan time started
-        // after the scan.
+        // visible by PID, so any live owner blocks deletion. The one exception is
+        // an owner of exactly this path that was already alive at scan time: the
+        // scan judged it terminal (PR merged / issue closed) for this checkout.
+        // A live owner of an overlapping path (e.g. a prompt on `<checkout>/src`)
+        // was never judged and always blocks.
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         for id in &ids {
-            let started_since_scan = self
-                .owners
-                .iter()
-                .any(|o| &o.id == id && o.pid_alive && !self.scan_alive_ids.contains(id));
-            if started_since_scan {
+            let blocks = self.owners.iter().any(|o| {
+                &o.id == id
+                    && o.pid_alive
+                    && !(self.scan_alive_ids.contains(id) && o.paths.contains(&canonical))
+            });
+            if blocks {
                 return Err(id.clone());
             }
         }
@@ -1116,6 +1121,12 @@ async fn remove_worktrees(
                             "  Skipping minion dir cleanup: checkout {} still exists",
                             wt.path.display()
                         );
+                    } else if let Some(reason) = orphan_container_reason(parent_dir) {
+                        log::warn!(
+                            "  Skipping minion dir cleanup for {}: {}",
+                            parent_dir.display(),
+                            reason
+                        );
                     } else if safe_to_remove && parent_dir.exists() {
                         if let Err(e) = tokio::fs::remove_dir_all(parent_dir).await {
                             log::warn!(
@@ -1246,6 +1257,65 @@ struct OrphanCleanOutcome {
     skipped_active: usize,
 }
 
+/// Git checkouts (directories with a `.git` entry) strictly beneath `dir`.
+///
+/// Doesn't descend into a checkout once found, and doesn't follow symlinks.
+/// Any traversal error is returned so callers can fail closed.
+fn nested_checkouts(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let child = entry.path();
+            if child.file_name().map(|n| n == ".git").unwrap_or(false) {
+                continue;
+            }
+            if child.join(".git").symlink_metadata().is_ok() {
+                found.push(child);
+            } else {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Why an orphan directory must never be deleted (even with `--force`), if any.
+///
+/// A directory containing git checkouts other than its own `checkout/` is a
+/// container (e.g. a stopped `gru prompt --worktree ~/.gru/work/owner/repo/minion`);
+/// deleting it would take other minions' worktrees with it. Fails closed if the
+/// tree can't be walked.
+fn orphan_container_reason(dir: &Path) -> Option<String> {
+    if !dir.exists() {
+        return None;
+    }
+    if dir.join(".git").symlink_metadata().is_ok() {
+        // The directory is itself a checkout; nested repos are part of it.
+        return None;
+    }
+    let own_checkout = dir.join("checkout");
+    match nested_checkouts(dir) {
+        Ok(found) => {
+            let others: Vec<_> = found.into_iter().filter(|p| *p != own_checkout).collect();
+            if others.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "directory contains {} other git checkout(s), e.g. {}",
+                    others.len(),
+                    shorten_path(&others[0])
+                ))
+            }
+        }
+        Err(e) => Some(format!("unable to inspect directory contents: {}", e)),
+    }
+}
+
 /// Why an orphan directory must not be deleted without `--force`, if any.
 ///
 /// Any directory that is (or contains) a git checkout with real uncommitted
@@ -1301,25 +1371,31 @@ async fn clean_orphans(
         }
 
         let action = classify_orphan_path(path, work_dir);
-        let kept_reason = action.kept_reason();
+        let mut kept_reason = action.kept_reason().map(str::to_string);
         match action {
             OrphanDirAction::Missing => {}
             OrphanDirAction::Remove(canonical_path) => {
-                // Without --force, never delete a directory holding uncommitted work
-                // (the path itself, or a checkout/ beneath it).
-                if !force {
-                    if let Some(reason) = orphan_dirty_reason(&canonical_path).await {
-                        println!("skipped");
-                        println!("    ⚠ {}; use 'gru clean --force' to remove", reason);
-                        outcome.skipped_dirty += 1;
+                // Never delete a directory holding other checkouts, even with --force.
+                // Keep it and drop only this entry, like a path outside the workspace.
+                if let Some(reason) = orphan_container_reason(&canonical_path) {
+                    kept_reason = Some(reason);
+                } else {
+                    // Without --force, never delete a directory holding uncommitted work
+                    // (the path itself, or a checkout/ beneath it).
+                    if !force {
+                        if let Some(reason) = orphan_dirty_reason(&canonical_path).await {
+                            println!("skipped");
+                            println!("    ⚠ {}; use 'gru clean --force' to remove", reason);
+                            outcome.skipped_dirty += 1;
+                            continue;
+                        }
+                    }
+                    if let Err(e) = tokio::fs::remove_dir_all(&canonical_path).await {
+                        println!("✗");
+                        log::error!("  Error removing directory: {}", e);
+                        outcome.failed += 1;
                         continue;
                     }
-                }
-                if let Err(e) = tokio::fs::remove_dir_all(&canonical_path).await {
-                    println!("✗");
-                    log::error!("  Error removing directory: {}", e);
-                    outcome.failed += 1;
-                    continue;
                 }
             }
             // The directory isn't ours to delete (e.g. a `gru prompt` session run in
@@ -2120,6 +2196,73 @@ mod tests {
             drop(claims);
             assert!(
                 crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M001").is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn test_claims_live_overlapping_owner_blocks_even_if_alive_at_scan() {
+        // A prompt on `<checkout>/src` alive at scan time was never judged for the
+        // containing checkout, so it still blocks deleting it.
+        let state = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let checkout_path = checkout.path().canonicalize().unwrap();
+        let acquire = locker(state.path());
+        let owners = vec![RegistryOwner {
+            id: "M0pr".to_string(),
+            paths: vec![checkout_path.join("src")],
+            pid_alive: true,
+        }];
+        let scan_alive: HashSet<String> = ["M0pr".to_string()].into_iter().collect();
+        let mut claims = Claims::new(owners, scan_alive, &acquire);
+        assert_eq!(
+            claims.claim(&checkout_path, Some("M001")),
+            Err("M0pr".to_string())
+        );
+        assert!(!claims.holds("M001"), "no locks kept after a refused claim");
+    }
+
+    #[test]
+    fn test_orphan_container_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        // A minion dir with only its own checkout/ is not a container.
+        let minion_dir = root.join("issue-1-M001");
+        std::fs::create_dir_all(minion_dir.join("checkout")).unwrap();
+        std::fs::write(minion_dir.join("checkout/.git"), "gitdir: x\n").unwrap();
+        assert!(orphan_container_reason(&minion_dir).is_none());
+        // A directory that is itself a checkout is not a container.
+        assert!(orphan_container_reason(&minion_dir.join("checkout")).is_none());
+        // `minion/` holding other minions' checkouts is.
+        let other = root.join("issue-2-M002/checkout");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(".git"), "gitdir: x\n").unwrap();
+        let reason = orphan_container_reason(&root).expect("container must be kept");
+        assert!(reason.contains("2 other git checkout"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_keeps_container_of_checkouts_even_with_force() {
+        // A stopped `gru prompt --worktree ~/.gru/work/owner/repo/minion`.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let container = work_dir.join("owner/repo/minion");
+        let checkout = container.join("issue-1-M001/checkout");
+        init_repo_with_commit(&checkout);
+        std::fs::write(checkout.join("main.rs"), "fn main() { todo!() }\n").unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        for force in [false, true] {
+            let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+            let orphans = vec![("M0pr".to_string(), container.clone())];
+            let outcome = clean_orphans(&orphans, &work_dir, force, &mut claims)
+                .await
+                .unwrap();
+            assert_eq!(outcome.registry_ids, vec!["M0pr"], "force={force}");
+            assert!(
+                checkout.join("main.rs").exists(),
+                "nested checkout must survive"
             );
         }
     }
