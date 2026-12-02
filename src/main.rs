@@ -1,7 +1,6 @@
 mod agent;
 mod agent_registry;
 mod agent_runner;
-#[cfg(test)]
 mod antigravity_backend;
 mod ci;
 mod claude_backend;
@@ -91,7 +90,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, pi). Overrides config.toml default. Codex has no interactive mode."
+            help = "Agent backend to use (claude, pi). Overrides config.toml default. Only claude and pi support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -105,7 +104,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, pi). Overrides config.toml default. Codex has no interactive mode."
+            help = "Agent backend to use (claude, pi). Overrides config.toml default. Only claude and pi support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -119,7 +118,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, pi). Overrides config.toml default. Codex has no interactive mode."
+            help = "Agent backend to use (claude, pi). Overrides config.toml default. Only claude and pi support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -158,7 +157,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, codex, pi). Overrides config.toml agent.default (falls back to claude if unset)."
+            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml agent.default (falls back to claude if unset)."
         )]
         agent: Option<String>,
 
@@ -233,7 +232,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, codex, pi). Overrides config.toml agent.default (falls back to claude if unset)."
+            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml agent.default (falls back to claude if unset)."
         )]
         agent: Option<String>,
 
@@ -313,7 +312,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, codex, pi). Overrides config.toml default."
+            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml default."
         )]
         agent: Option<String>,
     },
@@ -470,7 +469,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, codex, pi). Overrides config.toml default."
+            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml default."
         )]
         agent: Option<String>,
     },

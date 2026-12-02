@@ -10,7 +10,7 @@ Gru Lab is a local daemon that watches your repos for issues labeled `gru:todo`.
 
 ![Animated terminal demo: claude -p files two gru:todo issues, the second blocked by the first. gru lab spawns a Minion for the first issue, then for the second once its blocker merges, and gru status shows the second Minion working](https://raw.githubusercontent.com/fotoetienne/gru/main/docs/demo.gif)
 
-Gru is **agent-agnostic**. It ships with backends for [Claude Code](https://github.com/anthropics/claude-code), [OpenAI Codex](https://github.com/openai/codex), and [Pi](https://github.com/earendil-works/pi-mono), and its pluggable architecture makes it straightforward to add more.
+Gru is **agent-agnostic**. It ships with backends for [Claude Code](https://github.com/anthropics/claude-code), [OpenAI Codex](https://github.com/openai/codex), [Pi](https://github.com/earendil-works/pi-mono), and [Antigravity](https://antigravity.google/docs/install), and its pluggable architecture makes it straightforward to add more.
 
 ## The Workflow
 
@@ -100,6 +100,7 @@ Once installed, Claude Code sessions can query Minion status, read Minion logs, 
   - [Claude Code](https://github.com/anthropics/claude-code) (default) — `npm install -g @anthropic-ai/claude-code`
   - [OpenAI Codex](https://github.com/openai/codex) (optional) — `npm install -g @openai/codex`
   - [Pi](https://github.com/earendil-works/pi-mono) (optional) — see [docs/AGENTS.md](docs/AGENTS.md)
+  - [Antigravity](https://antigravity.google/docs/install) (optional) — `agy` CLI; see [docs/AGENTS.md](docs/AGENTS.md)
 
 ### Download a Prebuilt Binary
 
@@ -219,9 +220,10 @@ Or pick one per command with `--agent`:
 ```bash
 gru do 42 --agent codex     # OpenAI Codex
 gru do 42 --agent pi        # Pi
+gru do 42 --agent antigravity --no-watch   # Antigravity (single-turn for now)
 gru review 42 --agent codex
 gru prompt my-prompt --agent codex
-gru chat --agent pi         # Interactive sessions: claude or pi (codex has no TUI entry point)
+gru chat --agent pi         # Interactive sessions: claude or pi only
 gru pm --agent pi
 gru tpm --agent pi
 ```
@@ -272,6 +274,7 @@ Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup,
 
 - [Claude Code](https://github.com/anthropics/claude-code) — CLI for Claude
 - [OpenAI Codex](https://github.com/openai/codex) — CLI for OpenAI models
+- [Antigravity](https://antigravity.google/docs/install) — `agy` CLI for Gemini models
 - [Emdash](https://github.com/generalaction/emdash) — Orchestration layer supporting 15+ agent CLIs
 - [Code Conductor](https://github.com/ryanmac/code-conductor) — Parallel Claude Code sub-agents with GitHub-native orchestration
 - [Beads](https://github.com/steveyegge/beads) — Git-backed issue tracker with persistent agent memory

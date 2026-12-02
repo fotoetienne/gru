@@ -18,7 +18,7 @@ You need:
    npm install -g @anthropic-ai/claude-code
    claude --version      # confirm it's installed
    ```
-   To use OpenAI Codex or Pi instead, see [Agent Backends](AGENTS.md).
+   To use OpenAI Codex, Pi, or Antigravity instead, see [Agent Backends](AGENTS.md).
 
 3. **Rust** 1.73 or later, only if you build Gru from source.
 
@@ -59,7 +59,7 @@ This does three things:
 
 `gru init` stops with an error if `gh` isn't installed, `gh` isn't authenticated, or the mirror can't be cloned. Other problems show up as warnings, and `gru init` keeps going. A successful `gru init` doesn't mean the Lab can run Minions, so read the warnings before starting it:
 
-- **No agent backend found:** none of `claude`, `codex`, or `pi` (or a configured `[agent.<name>].binary`) is installed. Install one before starting the Lab, or every Minion it spawns will fail. The check passes if any backend is installed, so also make sure the one in `agent.default` (`claude` unless you changed it) is installed.
+- **No agent backend found:** none of `claude`, `codex`, `pi`, or `agy` (or a configured `[agent.<name>].binary`) is installed. Install one before starting the Lab, or every Minion it spawns will fail. The check passes if any backend is installed, so also make sure the one in `agent.default` (`claude` unless you changed it) is installed.
 - **Can't add the repo to `daemon.repos` because the host has no dot** (such as `localhost`): there's no matching `[github_hosts.<name>]` entry. Add one (see [GitHub Enterprise Setup](GHES_SETUP.md) for the format) and run `gru init` again.
 - **Couldn't read or update the config:** fix `~/.gru/config.toml` (often a TOML syntax error) and run `gru init` again.
 - **Failed to create labels:** you probably need write access to the repo.
@@ -154,6 +154,6 @@ gru do https://github.com/owner/repo/issues/42   # from anywhere
 
 - [Lab Mode](LAB.md): configuration, dependencies between issues, auto-merge, and what happens when a Minion gets stuck.
 - [Concepts](CONCEPTS.md): the mental model behind Minions, worktrees, and labels.
-- [Agent Backends](AGENTS.md): use Codex or Pi instead of Claude Code.
+- [Agent Backends](AGENTS.md): use Codex, Pi, or Antigravity instead of Claude Code.
 - [GitHub Enterprise Setup](GHES_SETUP.md): run Gru against GitHub Enterprise Server.
 - [`config.example.toml`](config.example.toml): every config option, annotated.

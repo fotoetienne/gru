@@ -471,20 +471,35 @@ async fn run_agent_session_inner(
 }
 
 /// Checks whether a tool name signals the edit/write family across backends,
-/// e.g. Claude's `Edit`/`Write`/`NotebookEdit`, Codex's `file_change`, or
-/// Pi's lowercase `edit`/`write`. Matching is case-insensitive so any backend's
+/// e.g. Claude's `Edit`/`Write`/`NotebookEdit`, Codex's `file_change`,
+/// Pi's lowercase `edit`/`write`, or Antigravity's `edit_file`/`write_to_file`/
+/// `replace_file_content`/etc. Matching is case-insensitive so any backend's
 /// casing convention is recognized without adding a literal per backend.
 fn is_edit_tool(tool_name: &str) -> bool {
     matches!(
         tool_name.to_ascii_lowercase().as_str(),
-        "edit" | "write" | "notebookedit" | "file_change"
+        "edit"
+            | "write"
+            | "notebookedit"
+            | "file_change"
+            | "edit_file"
+            | "write_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "notebook_edit"
+            | "sed_file"
     )
 }
 
 /// Checks whether a tool name signals the shell-command family across backends,
-/// e.g. Claude's `Bash`, Codex's `command`, or Pi's lowercase `bash`.
+/// e.g. Claude's `Bash`, Codex's `command`, Pi's lowercase `bash`, or
+/// Antigravity's `run_command`.
 fn is_command_tool(tool_name: &str) -> bool {
-    matches!(tool_name.to_ascii_lowercase().as_str(), "bash" | "command")
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "bash" | "command" | "run_command"
+    )
 }
 
 /// Determines the phase transition (if any) implied by a tool-use event.
@@ -854,6 +869,61 @@ mod tests {
     fn test_detect_phase_transition_non_test_command_no_op() {
         assert_eq!(
             detect_phase_transition("Bash", Some("Run: git status"), MinionPhase::Implementing),
+            None
+        );
+    }
+
+    #[test]
+    fn test_is_edit_tool_antigravity_names() {
+        for name in [
+            "edit_file",
+            "write_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "notebook_edit",
+            "sed_file",
+        ] {
+            assert!(is_edit_tool(name), "{name} should be an edit tool");
+        }
+        assert!(!is_edit_tool("view_file"));
+        assert!(!is_edit_tool("run_command"));
+    }
+
+    #[test]
+    fn test_is_command_tool_antigravity_name() {
+        assert!(is_command_tool("run_command"));
+        assert!(!is_command_tool("view_file"));
+        assert!(!is_command_tool("edit_file"));
+    }
+
+    #[test]
+    fn test_detect_phase_transition_antigravity_edit_starts_implementing() {
+        for name in ["edit_file", "write_to_file", "replace_file_content"] {
+            assert_eq!(
+                detect_phase_transition(name, Some("Edit: src/main.rs"), MinionPhase::Planning),
+                Some(MinionPhase::Implementing),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_detect_phase_transition_antigravity_run_command_test_starts_testing() {
+        assert_eq!(
+            detect_phase_transition(
+                "run_command",
+                Some("Run: cargo test"),
+                MinionPhase::Implementing
+            ),
+            Some(MinionPhase::Testing)
+        );
+        assert_eq!(
+            detect_phase_transition(
+                "run_command",
+                Some("Run: cargo test"),
+                MinionPhase::Planning
+            ),
             None
         );
     }

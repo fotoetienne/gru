@@ -101,7 +101,7 @@
 
 # [agent]
 # Which backend to use by default. Options: "claude", "codex", "pi",
-# "antigravity" (coming soon: not yet selectable until its backend is registered)
+# "antigravity"
 # Can be overridden per-run with `gru do 42 --agent codex`.
 # For codex setup details, see docs/AGENTS.md.
 # default = "claude"

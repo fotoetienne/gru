@@ -9,7 +9,7 @@ Gru Lab is a local daemon that watches your repos for issues labeled `gru:todo`.
 
 ![Animated terminal demo: claude -p files two gru:todo issues, the second blocked by the first. gru lab spawns a Minion for the first issue, then for the second once its blocker merges, and gru status shows the second Minion working](./demo.gif)
 
-Gru ships with backends for [Claude Code](https://github.com/anthropics/claude-code), [OpenAI Codex](https://github.com/openai/codex), and [Pi](https://github.com/earendil-works/pi-mono). See [Agent Backends](AGENTS.md).
+Gru ships with backends for [Claude Code](https://github.com/anthropics/claude-code), [OpenAI Codex](https://github.com/openai/codex), [Pi](https://github.com/earendil-works/pi-mono), and [Antigravity](https://antigravity.google/docs/install). See [Agent Backends](AGENTS.md).
 
 ## The Workflow
 

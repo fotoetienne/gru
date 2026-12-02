@@ -170,8 +170,8 @@ pub(crate) async fn terminate_via_registry_pid(minion_id: &str, force: bool) -> 
 /// `pgrep -f` pattern should match: every registered agent backend's process
 /// name(s) (see `AgentBackend::process_names`) plus the basename of any
 /// per-backend binary override when configured (e.g. `[agent.claude] binary =
-/// "/opt/tools/cc"` contributes `cc`; likewise `[agent.pi] binary` and
-/// `[agent.codex] binary`). Without these, `gru stop`/`gru attach` would
+/// "/opt/tools/cc"` contributes `cc`; likewise `[agent.pi] binary`,
+/// `[agent.codex] binary`, and `[agent.antigravity] binary`). Without these, `gru stop`/`gru attach` would
 /// silently fail to find or terminate the agent process when a non-default
 /// binary is configured.
 fn agent_process_match_names() -> Vec<String> {
@@ -179,6 +179,7 @@ fn agent_process_match_names() -> Vec<String> {
         &crate::agent_registry::configured_claude_binary(),
         &crate::agent_registry::configured_pi_binary(),
         &crate::agent_registry::configured_codex_binary(),
+        &crate::agent_registry::configured_antigravity_binary(),
     ])
 }
 
@@ -330,6 +331,8 @@ mod tests {
         let names = all_process_names();
         assert!(names.contains(&"claude".to_string()));
         assert!(names.contains(&"codex".to_string()));
+        assert!(names.contains(&"agy".to_string()));
+        assert!(names.contains(&"antigravity".to_string()));
     }
 
     #[test]
@@ -355,21 +358,32 @@ mod tests {
     #[test]
     fn test_build_process_match_names_defaults() {
         let names = build_process_match_names(&["claude", "pi"]);
-        assert_eq!(names, vec!["claude", "codex", "pi", "gru"]);
+        assert_eq!(
+            names,
+            vec!["agy", "antigravity", "claude", "codex", "pi", "gru"]
+        );
     }
 
     #[test]
     fn test_build_process_match_names_adds_custom_binary_basename() {
         let names = build_process_match_names(&["/opt/tools/cc", "pi"]);
         assert!(names.contains(&"cc".to_string()));
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 7);
     }
 
     #[test]
     fn test_build_process_match_names_adds_custom_pi_binary_basename() {
         let names = build_process_match_names(&["claude", "/opt/tools/pi-launcher"]);
         assert!(names.contains(&"pi-launcher".to_string()));
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 7);
+    }
+
+    #[test]
+    fn test_build_process_match_names_adds_custom_antigravity_binary_basename() {
+        let names =
+            build_process_match_names(&["claude", "pi", "codex", "/opt/tools/agy-launcher"]);
+        assert!(names.contains(&"agy-launcher".to_string()));
+        assert_eq!(names.len(), 7);
     }
 
     #[test]
@@ -380,13 +394,19 @@ mod tests {
         // config-load time; this is the defense-in-depth check for callers
         // that bypass it.
         let names = build_process_match_names(&["", ""]);
-        assert_eq!(names, vec!["claude", "codex", "pi", "gru"]);
+        assert_eq!(
+            names,
+            vec!["agy", "antigravity", "claude", "codex", "pi", "gru"]
+        );
     }
 
     #[test]
     fn test_build_process_match_names_skips_whitespace_only_binary() {
         let names = build_process_match_names(&["   ", "   "]);
-        assert_eq!(names, vec!["claude", "codex", "pi", "gru"]);
+        assert_eq!(
+            names,
+            vec!["agy", "antigravity", "claude", "codex", "pi", "gru"]
+        );
     }
 
     #[test]
@@ -394,7 +414,10 @@ mod tests {
         // Configured binary resolving to a name already in the default list
         // shouldn't produce a duplicate alternative.
         let names = build_process_match_names(&["/usr/local/bin/gru", "pi"]);
-        assert_eq!(names, vec!["claude", "codex", "pi", "gru"]);
+        assert_eq!(
+            names,
+            vec!["agy", "antigravity", "claude", "codex", "pi", "gru"]
+        );
     }
 
     /// The anchored `(^|/)(names)([[:space:]]|$)` pattern this module builds
