@@ -297,6 +297,13 @@ impl JudgeState {
         }
     }
 
+    /// Forget the last evaluated PR state so the next poll re-runs the judge.
+    pub(crate) fn invalidate_verdict(&mut self) {
+        self.last_fingerprint = None;
+        self.wait_until = None;
+        self.consecutive_waits = 0;
+    }
+
     /// True if an approved merge is pending or the PR is in the merge queue
     /// on Gru's behalf.
     pub(crate) fn has_pending_merge(&self) -> bool {
@@ -539,6 +546,13 @@ struct PrGate {
     head: String,
     base: String,
     labels: Vec<String>,
+    /// "open" or "closed" (merged PRs are closed).
+    #[serde(default = "default_pr_state")]
+    state: String,
+}
+
+fn default_pr_state() -> String {
+    "open".to_string()
 }
 
 /// Current head SHA and base branch of a PR, uncached.
@@ -562,7 +576,7 @@ async fn fetch_pr_gate(host: &str, owner: &str, repo: &str, pr_number: &str) -> 
             "api",
             &endpoint,
             "--jq",
-            "{head: .head.sha, base: .base.ref, labels: [.labels[].name]}",
+            "{head: .head.sha, base: .base.ref, labels: [.labels[].name], state: .state}",
         ],
     )
     .await
@@ -1843,6 +1857,11 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
             return;
         }
     };
+    if gate.state != "open" {
+        // Merged or closed: nothing left to cancel.
+        state.clear_pending_merge();
+        return;
+    }
     if !merge_authorization_withdrawn(&gate.labels) {
         return;
     }
@@ -1853,6 +1872,10 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
                  cancelled the queued merge"
             );
             state.clear_pending_merge();
+            // The Merge verdict no longer stands. Forget its fingerprint so
+            // restoring authorization (hold removed, opt-in re-added) on an
+            // otherwise unchanged PR triggers a fresh evaluation.
+            state.invalidate_verdict();
         }
         Err(e) => log::warn!("Failed to cancel queued merge for PR #{pr_number}: {e:#}"),
     }
@@ -4106,6 +4129,7 @@ That's my verdict."#;
             head: head.to_string(),
             base: base.to_string(),
             labels: labels.iter().map(|l| l.to_string()).collect(),
+            state: "open".to_string(),
         }
     }
 
@@ -4265,5 +4289,32 @@ That's my verdict."#;
             NEEDS_HUMAN_REVIEW_LABEL
         ])));
         assert!(merge_authorization_withdrawn(&labels(&[])));
+    }
+
+    #[test]
+    fn test_invalidate_verdict_forces_reevaluation() {
+        let mut state = JudgeState::new();
+        let merge = JudgeResponse {
+            confidence: 9,
+            action: JudgeAction::Merge,
+            reasoning: "ok".to_string(),
+            policy_rule: None,
+            policy_applied: true,
+        };
+        state.record_response(fp("abc", 1), &merge);
+        assert!(!state.should_invoke(&fp("abc", 1)));
+        state.invalidate_verdict();
+        // Same PR state as before the hold: judged again.
+        assert!(state.should_invoke(&fp("abc", 1)));
+    }
+
+    #[test]
+    fn test_pr_gate_state_defaults_open() {
+        let g: PrGate = serde_json::from_str(r#"{"head":"a","base":"main","labels":[]}"#).unwrap();
+        assert_eq!(g.state, "open");
+        let g: PrGate =
+            serde_json::from_str(r#"{"head":"a","base":"main","labels":[],"state":"closed"}"#)
+                .unwrap();
+        assert_eq!(g.state, "closed");
     }
 }
