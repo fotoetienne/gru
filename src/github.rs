@@ -419,28 +419,69 @@ fn contains_standalone_429(s: &str) -> bool {
     false
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 struct RateLimitRate {
     remaining: u64,
     reset: u64,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RateLimitResources {
+    core: Option<RateLimitRate>,
+    graphql: Option<RateLimitRate>,
+}
+
+/// Subset of the `gh api rate_limit` response. `resources.core` and the
+/// top-level `rate` describe the same REST bucket; `resources.graphql` is a
+/// separate quota used by many `gh pr` / `gh issue` subcommands.
 #[derive(Debug, Deserialize)]
 struct RateLimitResponse {
-    rate: RateLimitRate,
+    #[serde(default)]
+    resources: RateLimitResources,
+    rate: Option<RateLimitRate>,
 }
 
 /// Info extracted from the GitHub rate limit API.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RateLimitInfo {
+    /// Which quota bucket this info describes (`"core"` or `"graphql"`).
+    bucket: &'static str,
     /// Remaining requests in the current window.
     remaining: u64,
     /// Unix epoch when the current window resets.
     reset: u64,
 }
 
-/// Query the GitHub rate limit API and return the core-rate reset epoch and
-/// remaining quota.
+/// Pick the quota bucket most likely responsible for a rate-limit error.
+///
+/// We don't know whether the failing call used REST or GraphQL, so:
+/// - if any bucket is exhausted (`remaining == 0`), use the exhausted bucket
+///   with the soonest reset (the earliest moment a retry could succeed);
+/// - otherwise return core, whose `remaining > 0` signals a secondary
+///   (concurrency) limit to the caller.
+fn select_rate_limit_bucket(resp: &RateLimitResponse) -> Option<RateLimitInfo> {
+    let core = resp.resources.core.or(resp.rate).map(|r| RateLimitInfo {
+        bucket: "core",
+        remaining: r.remaining,
+        reset: r.reset,
+    });
+    let graphql = resp.resources.graphql.map(|r| RateLimitInfo {
+        bucket: "graphql",
+        remaining: r.remaining,
+        reset: r.reset,
+    });
+
+    [core, graphql]
+        .into_iter()
+        .flatten()
+        .filter(|b| b.remaining == 0)
+        .min_by_key(|b| b.reset)
+        .or(core)
+        .or(graphql)
+}
+
+/// Query the GitHub rate limit API and return the reset epoch and remaining
+/// quota of the bucket chosen by [`select_rate_limit_bucket`].
 ///
 /// Returns `None` if the API call fails (chicken-and-egg: we may already be
 /// rate-limited), times out, or the response cannot be parsed.
@@ -461,21 +502,50 @@ async fn get_rate_limit_reset(host: &str) -> Option<RateLimitInfo> {
 
     let body = String::from_utf8_lossy(&output.stdout);
     let parsed: RateLimitResponse = serde_json::from_str(&body).ok()?;
-    Some(RateLimitInfo {
-        remaining: parsed.rate.remaining,
-        reset: parsed.rate.reset,
-    })
+    select_rate_limit_bucket(&parsed)
+}
+
+/// How long to sleep after a rate-limit error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateLimitSleep {
+    /// Quota is exhausted and the reset epoch is in the future: sleep
+    /// `sleep_secs` (time to reset plus jitter) and tell peers about `reset`.
+    UntilReset { sleep_secs: u64, reset: u64 },
+    /// Quota still has requests left: likely a secondary (concurrency) limit.
+    SecondaryFallback,
+    /// Quota is exhausted but the reset epoch is not in the future (stale
+    /// data or clock skew).
+    ResetPastFallback,
+}
+
+/// Decide how long to sleep given the quota state. Pure so it can be tested.
+///
+/// When `remaining == 0` the reset epoch is trustworthy — the quota will not
+/// come back before then — so we sleep until `reset + jitter` regardless of
+/// how far away it is. Retrying earlier only produces more rejected requests.
+fn rate_limit_sleep_plan(remaining: u64, reset: u64, now: u64) -> RateLimitSleep {
+    if remaining > 0 {
+        RateLimitSleep::SecondaryFallback
+    } else if reset > now {
+        RateLimitSleep::UntilReset {
+            sleep_secs: (reset - now).saturating_add(RATE_LIMIT_JITTER_SECS),
+            reset,
+        }
+    } else {
+        RateLimitSleep::ResetPastFallback
+    }
 }
 
 /// Handle a rate limit error by sleeping until the reset window.
 ///
-/// 1. Queries `gh api rate_limit` for the reset epoch.
-/// 2. If the reset is within [`RATE_LIMIT_FALLBACK_SLEEP_SECS`] of now,
-///    sleeps until `reset + jitter`.
-/// 3. If the reset is far in the future (likely a secondary/concurrency
-///    rate limit where the core quota is still available), falls back to
-///    a fixed 60 s sleep to avoid oversleeping.
-/// 4. If the rate limit API itself fails, falls back to a fixed 60 s sleep.
+/// 1. Queries `gh api rate_limit` and picks the core or GraphQL bucket
+///    (see [`select_rate_limit_bucket`]).
+/// 2. If that bucket is exhausted and its reset is in the future, sleeps
+///    until `reset + jitter` and writes `reset` to the shared rate-limit file
+///    so peer Minions wait as well.
+/// 3. Otherwise (quota remaining, i.e. a secondary limit; reset already
+///    past; or the rate limit API itself fails) sleeps a fixed
+///    [`RATE_LIMIT_FALLBACK_SLEEP_SECS`].
 ///
 /// The sleep races against the process-wide shutdown signal
 /// ([`crate::shutdown::global`]); returns [`SleepOutcome::Cancelled`] if
@@ -505,70 +575,45 @@ async fn sleep_until_rate_limit_reset_with(host: &str, shutdown: &ShutdownSignal
             .unwrap_or_default()
             .as_secs();
 
-        // If core quota still has remaining requests, this is likely a
-        // secondary (concurrency) rate limit — use the short fallback.
-        if info.remaining > 0 {
-            log::warn!(
-                "Rate limited but core quota has {} remaining (secondary/concurrency limit). \
-                 Sleeping {}s as fallback.",
-                info.remaining,
-                RATE_LIMIT_FALLBACK_SLEEP_SECS,
-            );
-        } else if info.reset > now {
-            let diff_secs = info.reset - now;
-
-            // Only trust the reset epoch for reasonably short waits. When the
-            // reset is far in the future, sleeping until reset could cause
-            // us to oversleep by a large margin.
-            if diff_secs <= RATE_LIMIT_FALLBACK_SLEEP_SECS {
-                let sleep_secs = diff_secs + RATE_LIMIT_JITTER_SECS;
-                let reset_time = chrono::DateTime::from_timestamp(info.reset as i64, 0)
+        match rate_limit_sleep_plan(info.remaining, info.reset, now) {
+            RateLimitSleep::UntilReset { sleep_secs, reset } => {
+                let reset_time = chrono::DateTime::from_timestamp(reset as i64, 0)
                     .map(|dt| {
                         dt.with_timezone(&chrono::Local)
                             .format("%l:%M %p")
                             .to_string()
                     })
                     .unwrap_or_else(|| "unknown".to_string());
-                let dur_min = sleep_secs / 60;
-                let dur_sec = sleep_secs % 60;
                 log::warn!(
-                    "Rate limited (remaining=0). Pausing until {} ({}m {}s)",
+                    "Rate limited ({} remaining=0). Pausing until {} ({}m {}s)",
+                    info.bucket,
                     reset_time.trim(),
-                    dur_min,
-                    dur_sec,
+                    sleep_secs / 60,
+                    sleep_secs % 60,
                 );
                 // Signal peer Minions so they skip their own doomed calls.
-                crate::shared_rate_limit::write_rate_limit_until(host, info.reset);
-                return shutdown
-                    .sleep(std::time::Duration::from_secs(sleep_secs))
-                    .await;
+                crate::shared_rate_limit::write_rate_limit_until(host, reset);
+                return shutdown.sleep(Duration::from_secs(sleep_secs)).await;
             }
-
-            log::warn!(
-                "Rate limited. Reset is {}s in the future (> {}s cap). \
-                 Sleeping {}s as fallback to avoid oversleeping.",
-                diff_secs,
-                RATE_LIMIT_FALLBACK_SLEEP_SECS,
-                RATE_LIMIT_FALLBACK_SLEEP_SECS,
-            );
-            // Signal peers with our fallback window, not info.reset: if the
-            // local Minion doesn't trust the reset epoch enough to sleep
-            // that long, peers shouldn't either. Subtract the peer-side
-            // jitter so peers wake at roughly `now + fallback` — the same
-            // wall-clock moment as the local Minion — rather than `jitter`
-            // seconds later.
-            let peer_reset = (now + RATE_LIMIT_FALLBACK_SLEEP_SECS)
-                .saturating_sub(crate::shared_rate_limit::JITTER_SECS);
-            crate::shared_rate_limit::write_rate_limit_until(host, peer_reset);
-        } else {
-            // Reset epoch is in the past — likely stale or clock skew
-            log::warn!(
-                "Rate limited but reset epoch {} is already past (now={}). \
-                 Sleeping {}s as fallback.",
-                info.reset,
-                now,
-                RATE_LIMIT_FALLBACK_SLEEP_SECS,
-            );
+            RateLimitSleep::SecondaryFallback => {
+                log::warn!(
+                    "Rate limited but {} quota has {} remaining (secondary/concurrency limit). \
+                     Sleeping {}s as fallback.",
+                    info.bucket,
+                    info.remaining,
+                    RATE_LIMIT_FALLBACK_SLEEP_SECS,
+                );
+            }
+            RateLimitSleep::ResetPastFallback => {
+                log::warn!(
+                    "Rate limited but {} reset epoch {} is already past (now={}). \
+                     Sleeping {}s as fallback.",
+                    info.bucket,
+                    info.reset,
+                    now,
+                    RATE_LIMIT_FALLBACK_SLEEP_SECS,
+                );
+            }
         }
     } else {
         log::warn!(
@@ -578,9 +623,7 @@ async fn sleep_until_rate_limit_reset_with(host: &str, shutdown: &ShutdownSignal
     }
 
     shutdown
-        .sleep(std::time::Duration::from_secs(
-            RATE_LIMIT_FALLBACK_SLEEP_SECS,
-        ))
+        .sleep(Duration::from_secs(RATE_LIMIT_FALLBACK_SLEEP_SECS))
         .await
 }
 
@@ -2384,6 +2427,117 @@ mod tests {
         assert!(!contains_standalone_429(""));
     }
 
+    // --- rate_limit_sleep_plan tests ---
+
+    #[test]
+    fn test_sleep_plan_exhausted_short_reset() {
+        assert_eq!(
+            rate_limit_sleep_plan(0, 1_030, 1_000),
+            RateLimitSleep::UntilReset {
+                sleep_secs: 30 + RATE_LIMIT_JITTER_SECS,
+                reset: 1_030
+            }
+        );
+    }
+
+    #[test]
+    fn test_sleep_plan_exhausted_long_reset_is_not_capped() {
+        // Regression for #948: a reset 1666s away used to sleep only 60s.
+        assert_eq!(
+            rate_limit_sleep_plan(0, 2_666, 1_000),
+            RateLimitSleep::UntilReset {
+                sleep_secs: 1_666 + RATE_LIMIT_JITTER_SECS,
+                reset: 2_666
+            }
+        );
+    }
+
+    #[test]
+    fn test_sleep_plan_remaining_uses_fallback() {
+        assert_eq!(
+            rate_limit_sleep_plan(5, 2_666, 1_000),
+            RateLimitSleep::SecondaryFallback
+        );
+    }
+
+    #[test]
+    fn test_sleep_plan_reset_past_uses_fallback() {
+        assert_eq!(
+            rate_limit_sleep_plan(0, 999, 1_000),
+            RateLimitSleep::ResetPastFallback
+        );
+        assert_eq!(
+            rate_limit_sleep_plan(0, 1_000, 1_000),
+            RateLimitSleep::ResetPastFallback
+        );
+    }
+
+    // --- select_rate_limit_bucket tests ---
+
+    fn parse_rate_limit(json: &str) -> RateLimitResponse {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn test_select_bucket_core_exhausted() {
+        let resp = parse_rate_limit(
+            r#"{"resources":{"core":{"limit":5000,"remaining":0,"reset":2000,"used":5000},
+                "graphql":{"limit":5000,"remaining":4000,"reset":3000,"used":1000}},
+               "rate":{"limit":5000,"remaining":0,"reset":2000,"used":5000}}"#,
+        );
+        let info = select_rate_limit_bucket(&resp).unwrap();
+        assert_eq!(info.bucket, "core");
+        assert_eq!((info.remaining, info.reset), (0, 2000));
+    }
+
+    #[test]
+    fn test_select_bucket_graphql_exhausted() {
+        let resp = parse_rate_limit(
+            r#"{"resources":{"core":{"remaining":4000,"reset":2000},
+                "graphql":{"remaining":0,"reset":3000}},
+               "rate":{"remaining":4000,"reset":2000}}"#,
+        );
+        let info = select_rate_limit_bucket(&resp).unwrap();
+        assert_eq!(info.bucket, "graphql");
+        assert_eq!((info.remaining, info.reset), (0, 3000));
+    }
+
+    #[test]
+    fn test_select_bucket_both_exhausted_picks_soonest_reset() {
+        let resp = parse_rate_limit(
+            r#"{"resources":{"core":{"remaining":0,"reset":2500},
+                "graphql":{"remaining":0,"reset":1500}}}"#,
+        );
+        let info = select_rate_limit_bucket(&resp).unwrap();
+        assert_eq!(info.bucket, "graphql");
+        assert_eq!(info.reset, 1500);
+    }
+
+    #[test]
+    fn test_select_bucket_none_exhausted_returns_core() {
+        let resp = parse_rate_limit(
+            r#"{"resources":{"core":{"remaining":10,"reset":2500},
+                "graphql":{"remaining":20,"reset":1500}}}"#,
+        );
+        let info = select_rate_limit_bucket(&resp).unwrap();
+        assert_eq!(info.bucket, "core");
+        assert_eq!(info.remaining, 10);
+    }
+
+    #[test]
+    fn test_select_bucket_falls_back_to_top_level_rate() {
+        let resp = parse_rate_limit(r#"{"rate":{"remaining":0,"reset":2000}}"#);
+        let info = select_rate_limit_bucket(&resp).unwrap();
+        assert_eq!(info.bucket, "core");
+        assert_eq!((info.remaining, info.reset), (0, 2000));
+    }
+
+    #[test]
+    fn test_select_bucket_empty_response() {
+        let resp = parse_rate_limit(r#"{}"#);
+        assert!(select_rate_limit_bucket(&resp).is_none());
+    }
+
     // --- sleep_until_rate_limit_reset shutdown tests ---
 
     #[tokio::test(start_paused = true)]
@@ -2615,16 +2769,16 @@ mod tests {
     fn test_rate_limit_response_deserialize() {
         let json = r#"{"rate": {"limit": 5000, "remaining": 0, "reset": 1700000000}}"#;
         let parsed: RateLimitResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.rate.reset, 1700000000);
-        assert_eq!(parsed.rate.remaining, 0);
+        assert_eq!(parsed.rate.unwrap().reset, 1700000000);
+        assert_eq!(parsed.rate.unwrap().remaining, 0);
     }
 
     #[test]
     fn test_rate_limit_response_deserialize_with_remaining() {
         let json = r#"{"rate": {"limit": 5000, "remaining": 4200, "reset": 1700003600}}"#;
         let parsed: RateLimitResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.rate.remaining, 4200);
-        assert_eq!(parsed.rate.reset, 1700003600);
+        assert_eq!(parsed.rate.unwrap().remaining, 4200);
+        assert_eq!(parsed.rate.unwrap().reset, 1700003600);
     }
 
     #[tokio::test]
