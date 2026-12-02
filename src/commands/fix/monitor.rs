@@ -827,7 +827,7 @@ async fn handle_ready_to_merge(
             // Make sure GitHub can't merge it anyway (queue entry or
             // auto-merge, including ones from before a restart).
             let policy_applies = state.judge_state.policy_applies();
-            merge_judge::cancel_merge_for_hold(
+            merge_judge::cancel_unapproved_merge(
                 &ctx.issue_ctx.host,
                 &ctx.issue_ctx.owner,
                 &ctx.issue_ctx.repo,
@@ -1933,6 +1933,29 @@ async fn handle_pr_event(
             &ctx.issue_ctx.owner,
             &ctx.issue_ctx.repo,
             ctx.pr_number,
+            &mut state.judge_state,
+        )
+        .await;
+    }
+
+    // The PR stopped being ready (CI failed, new feedback, conflicts), so
+    // no approval covers it any more. Make sure a queue entry or auto-merge
+    // (Gru's, or one left from before a restart) can't merge it anyway.
+    if matches!(
+        event,
+        Ok((MonitorResult::NewReviews(_), _))
+            | Ok((MonitorResult::NewIssueComments(_), _))
+            | Ok((MonitorResult::FailedChecks(_), _))
+            | Ok((MonitorResult::MergeConflict, _))
+    ) {
+        let policy_applies = state.judge_state.policy_applies();
+        merge_judge::cancel_unapproved_merge(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            state.policy_mode == PolicyMode::Observe,
+            policy_applies,
             &mut state.judge_state,
         )
         .await;

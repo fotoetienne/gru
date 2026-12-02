@@ -3097,7 +3097,7 @@ async fn sweep_orphaned_auto_merge_prs(
                     None => None,
                 };
                 let state = judge_states.entry(judge_key.clone()).or_default();
-                merge_judge::cancel_merge_for_hold(
+                merge_judge::cancel_unapproved_merge(
                     &host,
                     &owner,
                     &repo,
@@ -3162,6 +3162,39 @@ async fn sweep_orphaned_auto_merge_prs(
                     repo_spec,
                     readiness,
                 );
+                // Not ready because of CI, review, or draft status: no
+                // approval covers it, so a queue entry or auto-merge left
+                // from earlier (or from before a restart) must not merge it.
+                // Conflicts / "mergeable still computing" alone don't
+                // trigger this: GitHub's queue rejects conflicts itself, and
+                // a transient unknown mustn't dequeue a healthy PR.
+                let withdraws_approval =
+                    !readiness.ci_passing || !readiness.review_approved || !readiness.not_draft;
+                if !withdraws_approval {
+                    continue;
+                }
+                if repo_policy.is_none() {
+                    repo_policy = Some(
+                        merge_judge::load_merge_policy(&host, &owner, &repo)
+                            .await
+                            .map_err(|e| format!("{e:#}")),
+                    );
+                }
+                let policy_applies = match &repo_policy {
+                    Some(Ok(p)) => Some(p.is_some()),
+                    _ => Some(true),
+                };
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                merge_judge::cancel_unapproved_merge(
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    config.merge.policy_mode == PolicyMode::Observe,
+                    policy_applies,
+                    state,
+                )
+                .await;
                 continue;
             }
 

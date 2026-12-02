@@ -1917,14 +1917,16 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
     }
 }
 
-/// A PR carries `gru:needs-human-review`: make sure GitHub can't merge it
-/// anyway. In enforce mode, for repos with a merge policy (or when that is
-/// unknown, e.g. right after a restart, when local approval state is gone),
-/// cancel any merge-queue entry or auto-merge, even ones Gru has no local
-/// record of. Observe mode takes no action. `policy_applies` is the caller's
-/// knowledge; `None` looks the policy up (and a failed lookup counts as
-/// "applies", erring toward holding the merge).
-pub(crate) async fn cancel_merge_for_hold(
+/// The PR is held (`gru:needs-human-review`) or no longer ready to merge
+/// (failing CI, new review feedback, conflicts): make sure GitHub can't
+/// merge it anyway. Any approval Gru had no longer stands. In enforce mode,
+/// for repos with a merge policy (or when that is unknown, e.g. right after
+/// a restart, when local approval state is gone), cancel any merge-queue
+/// entry or auto-merge, even ones Gru has no local record of. Observe mode
+/// takes no action. `policy_applies` is the caller's knowledge; `None`
+/// looks the policy up (a failed lookup counts as "applies", erring toward
+/// holding the merge).
+pub(crate) async fn cancel_unapproved_merge(
     host: &str,
     owner: &str,
     repo: &str,
@@ -1953,7 +1955,7 @@ pub(crate) async fn cancel_merge_for_hold(
                 state.invalidate_verdict();
             }
         }
-        Err(e) => log::warn!("Failed to cancel GitHub merge for held PR #{pr_number}: {e:#}"),
+        Err(e) => log::warn!("Failed to cancel unapproved GitHub merge for PR #{pr_number}: {e:#}"),
     }
 }
 
