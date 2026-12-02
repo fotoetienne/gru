@@ -142,7 +142,7 @@ Gru stops and asks for help instead of looping. There are three outcomes.
 The issue gets `gru:blocked` and a comment when:
 
 - CI still fails after 2 auto-fix attempts.
-- The agent gets stuck (15 minutes without output) or hits the `--timeout` passed to `gru do`.
+- The agent gets stuck (15 minutes without output) or hits the `--timeout` passed to `gru do`. This applies to resumed runs too.
 - The agent finishes without making any commits.
 - Gru can't push the Minion's commits to the PR. The PR also gets `gru:needs-human-review`, so the auto-merge sweep won't merge it without the fix.
 - The Minion process exits with an error more than `daemon.max_retry_attempts` times (default 3). The Lab retries with backoff before giving up.
@@ -156,11 +156,11 @@ The Minion removes `gru:blocked` on its own in two cases: its own CI auto-fix su
 
 The issue gets `gru:failed` when:
 
-- A Minion the Lab resumed exits with an error. Resumed Minions don't go through the retry queue, so this happens on the first failed resume.
+- In a Minion the Lab resumed, the agent exits with a non-zero status. Resumed Minions don't go through the retry queue, so this happens on the first failed resume. Other errors in a resumed run, such as a failure while creating the PR, end the run without changing labels. The issue stays `gru:in-progress` until the recovery scan resets it.
 - The Lab finds a Minion to resume after it has been resumed more than `daemon.max_resume_attempts` times (default 3) without making progress. The Lab posts a comment and labels the issue.
 - The Lab finds a Minion to resume whose `gru do --timeout` deadline has passed. The Lab posts a comment and labels the issue.
 
-Outside the Lab, a `gru do` Minion that fails labels the issue `gru:failed` right away.
+Outside the Lab, when a `gru do` Minion's agent exits with a non-zero status, the issue gets `gru:failed` right away. A stuck or timed-out agent gets `gru:blocked` instead, as above. If you run `gru resume` yourself after a Minion's `--timeout` deadline has passed, Gru marks the Minion failed in its registry but doesn't change the issue's labels.
 
 ### The Minion stops monitoring without a label change
 
