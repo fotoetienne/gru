@@ -3083,10 +3083,12 @@ async fn sweep_orphaned_auto_merge_prs(
 
         let full_repo = github::repo_slug(&owner, &repo);
 
-        // A PR that dropped out of this list lost its gru:auto-merge opt-in
-        // (or closed). If Gru had queued it, take it out of the merge queue
-        // before forgetting it; a no-op for closed PRs.
-        let withdrawn: Vec<String> = judge_states
+        // A PR missing from this list may have lost its gru:auto-merge opt-in,
+        // closed, or just fallen past the listing's 100-PR limit. For PRs Gru
+        // has a merge pending or queued for, check live state instead of
+        // assuming: cancel only if authorization was really withdrawn, and
+        // keep the state while the merge is still legitimately pending.
+        let missing: Vec<String> = judge_states
             .iter()
             .filter(|(key, state)| {
                 key.starts_with(&format!("{host}/{full_repo}#"))
@@ -3095,27 +3097,26 @@ async fn sweep_orphaned_auto_merge_prs(
                         .iter()
                         .any(|pr| **key == sweep_judge_key(&host, &full_repo, pr.number))
             })
-            .filter_map(|(key, _)| key.rsplit('#').next().map(str::to_string))
+            .map(|(key, _)| key.clone())
             .collect();
-        // Keys whose cancel failed keep their state so the next sweep retries.
-        let mut cancel_failed: HashSet<String> = HashSet::new();
-        for pr_number in withdrawn {
-            if let Err(e) = merge_judge::cancel_github_merge(&host, &owner, &repo, &pr_number).await
-            {
-                cancel_failed.insert(format!("{host}/{full_repo}#{pr_number}"));
-                log::warn!(
-                    "⚠️  Auto-merge sweep: failed to cancel queued merge for PR #{} in {}: {:#}",
-                    pr_number,
-                    repo_spec,
-                    e
-                );
+        for key in &missing {
+            let Some(pr_number) = key.rsplit('#').next().map(str::to_string) else {
+                continue;
+            };
+            if let Some(state) = judge_states.get_mut(key) {
+                merge_judge::revoke_pending_merge_if_withdrawn(
+                    &host, &owner, &repo, &pr_number, state,
+                )
+                .await;
             }
         }
 
         // Drop judge state for PRs that are no longer open auto-merge PRs.
         let repo_key_prefix = format!("{host}/{full_repo}#");
-        judge_states.retain(|key, _| {
-            cancel_failed.contains(key)
+        judge_states.retain(|key, state| {
+            // Still-pending merges (e.g. a queued PR past the listing limit,
+            // or a cancel that failed) keep their state.
+            state.has_pending_merge()
                 || !key.starts_with(&repo_key_prefix)
                 || prs
                     .iter()
