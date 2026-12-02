@@ -262,6 +262,10 @@ async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> 
         ])
         .arg("--root")
         .arg(root)
+        // Pin the target to the running binary's, so a `build.target` /
+        // CARGO_BUILD_TARGET cross-compile default can't install a binary
+        // that won't run here.
+        .args(["--target", BUILD_TARGET])
         .arg("gru")
         .status()
         .await
