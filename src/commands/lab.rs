@@ -2384,6 +2384,8 @@ async fn spawn_background_cmd(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
+    // Hand the worker the ports this lab has learned (issue #938).
+    crate::github::forward_gh_endpoints(cmd.as_std_mut());
 
     // Give the child its own session so SIGINT from Ctrl-C (sent to the terminal's
     // foreground process group) is not delivered to the child. This allows the lab

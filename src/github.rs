@@ -175,6 +175,53 @@ fn record_gh_endpoint(endpoint: &str) {
     map.insert(key, endpoint.to_string());
 }
 
+/// Environment variable that carries learned endpoints from a parent `gru`
+/// process to the `gru` workers it spawns, as a comma-separated list of
+/// `host:port` values.
+///
+/// Workers must not rely on re-learning the port from the URL they are handed:
+/// that URL is parsed as a web link, and a web link on a configured
+/// `web_url`'s authority is deliberately ignored (see
+/// [`record_gh_endpoint_from_web_url`]). Handing the table over explicitly
+/// keeps parent and worker on the same endpoint.
+pub(crate) const GH_ENDPOINTS_ENV: &str = "GRU_GH_ENDPOINTS";
+
+/// Sets [`GH_ENDPOINTS_ENV`] on a child `gru` command from this process's
+/// learned endpoints. Leaves the command untouched when nothing is learned,
+/// so an inherited value still passes through.
+pub(crate) fn forward_gh_endpoints(cmd: &mut std::process::Command) {
+    let map = GH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(value) = encode_gh_endpoints(&map) {
+        cmd.env(GH_ENDPOINTS_ENV, value);
+    }
+}
+
+/// Seeds the endpoint table from [`GH_ENDPOINTS_ENV`], if set. Called once at
+/// startup so a spawned worker starts with its parent's endpoints.
+pub(crate) fn import_gh_endpoints_from_env() {
+    if let Ok(value) = std::env::var(GH_ENDPOINTS_ENV) {
+        for endpoint in decode_gh_endpoints(&value) {
+            record_gh_endpoint(endpoint);
+        }
+    }
+}
+
+fn encode_gh_endpoints(map: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    if map.is_empty() {
+        return None;
+    }
+    Some(map.values().cloned().collect::<Vec<_>>().join(","))
+}
+
+/// Parses a [`GH_ENDPOINTS_ENV`] value, keeping only well-formed
+/// `host:port` entries.
+fn decode_gh_endpoints(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|e| {
+        let host = crate::config::strip_host_port(e);
+        !host.is_empty() && host != *e && !host.contains(['/', '@', ':'])
+    })
+}
+
 /// Returns the reachable address for `host`: `host:port` when a ported
 /// endpoint has been recorded for it, otherwise `host` unchanged.
 ///
@@ -2373,6 +2420,54 @@ mod tests {
             &registry,
         );
         assert_eq!(gh_endpoint(host), "alias-keeps-port.ghe.test:8443");
+    }
+
+    #[test]
+    fn test_gh_endpoints_env_round_trip() {
+        let mut map = std::collections::BTreeMap::new();
+        assert_eq!(encode_gh_endpoints(&map), None);
+        map.insert("a.ghe.test".to_string(), "a.ghe.test:8443".to_string());
+        map.insert("b.ghe.test".to_string(), "b.ghe.test:9443".to_string());
+        let encoded = encode_gh_endpoints(&map).unwrap();
+        assert_eq!(
+            decode_gh_endpoints(&encoded).collect::<Vec<_>>(),
+            vec!["a.ghe.test:8443", "b.ghe.test:9443"]
+        );
+    }
+
+    #[test]
+    fn test_decode_gh_endpoints_skips_malformed_entries() {
+        let decoded: Vec<_> = decode_gh_endpoints(
+            " ok.ghe.test:8443 ,portless.ghe.test,,bad:port:1:2,x/y:1,:8443,host:abc",
+        )
+        .collect();
+        assert_eq!(decoded, vec!["ok.ghe.test:8443"]);
+    }
+
+    #[test]
+    fn test_forward_gh_endpoints_hands_over_a_web_url_shadowed_port() {
+        // The worker URL would be ignored as a web link on this shared
+        // authority, so the port must travel in the environment instead.
+        let host = "forwarded.ghe.test";
+        let registry = ghe_registry(host, Some("https://forwarded.ghe.test:8443"));
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:8443/owner/repo/issues/1"),
+            &registry,
+        );
+
+        let mut cmd = std::process::Command::new("gru");
+        forward_gh_endpoints(&mut cmd);
+        let value = cmd
+            .get_envs()
+            .find(|(k, _)| *k == GH_ENDPOINTS_ENV)
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap();
+        assert!(
+            decode_gh_endpoints(&value).any(|e| e == "forwarded.ghe.test:8443"),
+            "{value}"
+        );
     }
 
     #[test]

@@ -532,6 +532,10 @@ async fn main() {
         .format_timestamp(None)
         .init();
 
+    // A worker spawned by `gru do` / `gru lab` starts with its parent's
+    // learned GitHub endpoints (issue #938).
+    github::import_gh_endpoints_from_env();
+
     let result = match cli.command {
         Commands::Init { repo, host } => {
             init::handle_init(repo.unwrap_or_else(|| ".".to_string()), host).await

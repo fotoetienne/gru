@@ -94,6 +94,9 @@ async fn spawn_worker(
         cmd.arg("--ignore-deps");
     }
 
+    // Hand the worker the ports this process has learned (issue #938).
+    crate::github::forward_gh_endpoints(&mut cmd);
+
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::from(log_file));
     cmd.stderr(std::process::Stdio::from(stderr_file));
