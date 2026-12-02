@@ -248,7 +248,7 @@ pub(crate) async fn terminate_agent_in_worktree(
     let exec = format!("(^|/)({names_alternation})([[:space:]]|$)");
     // Match a gru worker or any registered agent backend process referencing
     // this worktree (either order).
-    let pattern = format!("{exec}.*{path}|{path}.*{exec}", path = escaped_path);
+    let pattern = worktree_scan_pattern(&exec, &escaped_path);
 
     let mut pids = pgrep_pids(&pattern).await;
 
@@ -296,22 +296,24 @@ pub(crate) async fn terminate_agent_in_worktree(
             // out the IDE, so leave the process alone. (Usually this means it
             // already exited between `pgrep` and here.)
             let Some(cmdline) = process_cmdline(pid).await else {
-                log::warn!(
+                eprintln!(
                     "Skipping PID {}: could not read its command line to confirm it's an agent process",
                     pid
                 );
                 continue;
             };
             if is_non_headless_antigravity(&cmdline) {
-                log::info!(
-                    "Skipping PID {} (looks like the Antigravity IDE, not a headless agy run)",
+                eprintln!(
+                    "⚠️  Skipped PID {} (looks like the Antigravity IDE or an interactive session, \
+                     not a headless agy run). Stop it manually if it belongs to this Minion.",
                     pid
                 );
                 continue;
             }
             if cwd_only_pids.contains(&pid) && !is_cwd_matched_agy(&cmdline, &agy_names) {
-                log::info!(
-                    "Skipping PID {} (cwd is in the worktree but it isn't a headless agy run)",
+                eprintln!(
+                    "⚠️  Skipped PID {} (runs in the worktree but isn't a headless agy run). \
+                     Stop it manually if it belongs to this Minion.",
                     pid
                 );
                 continue;
@@ -483,33 +485,47 @@ fn is_non_headless_antigravity(cmdline: &str) -> bool {
     contains_name_token(cmdline, "antigravity") && !has_headless_agy_flag(cmdline)
 }
 
-/// Returns the executable portion of a headless `agy` command line: the text
-/// before the first whitespace-preceded `-` flag. Gru puts `--output-format`
-/// right after the binary, so this is the full binary path even if it
-/// contains spaces.
-fn executable_before_flags(cmdline: &str) -> &str {
-    let bytes = cmdline.as_bytes();
-    let end = (1..bytes.len())
-        .find(|&i| bytes[i] == b'-' && (bytes[i - 1] as char).is_whitespace())
-        .unwrap_or(bytes.len());
-    cmdline[..end].trim()
+/// Builds the `pgrep -f` pattern matching `exec` (an anchored process-name
+/// alternation) together with the escaped worktree path, in either order.
+/// The path must end at a component boundary (`/`, whitespace or end of
+/// line), so stopping `.../issue-1-M001` can't match another Minion's
+/// `.../issue-1-M0012/checkout`.
+fn worktree_scan_pattern(exec: &str, escaped_path: &str) -> String {
+    let path = format!("{escaped_path}(/|[[:space:]]|$)");
+    format!("{exec}.*{path}|{path}.*{exec}")
+}
+
+/// Returns the part of `cmdline` before the first headless `agy` flag
+/// (`--output-format`/`--conversation`), i.e. the launcher plus the binary,
+/// possibly behind an interpreter and its options (`python -u /x/agy`).
+fn prefix_before_headless_flag(cmdline: &str) -> &str {
+    let mut offset = 0;
+    for token in cmdline.split_inclusive(char::is_whitespace) {
+        let t = token.trim_end();
+        if t == "--output-format"
+            || t.starts_with("--output-format=")
+            || t == "--conversation"
+            || t.starts_with("--conversation=")
+        {
+            return cmdline[..offset].trim_end();
+        }
+        offset += token.len();
+    }
+    cmdline.trim_end()
 }
 
 /// For a PID found only because its cwd is inside the worktree, confirms it is
 /// really a Gru-launched `agy`: it must carry a headless `agy` flag and its
-/// executable's basename must be one of `names`. Rejects things like
+/// launcher (everything before that flag, so interpreter-launched binaries
+/// count) must contain one of `names` as a path token. Rejects things like
 /// `less ~/notes/agy` or `tail -f /tmp/antigravity` run from inside the
 /// worktree, which the name-anywhere `pgrep` pattern would otherwise match.
 fn is_cwd_matched_agy(cmdline: &str, names: &[String]) -> bool {
     if !has_headless_agy_flag(cmdline) {
         return false;
     }
-    let exe = executable_before_flags(cmdline);
-    let basename = Path::new(exe)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(exe);
-    names.iter().any(|n| n == basename)
+    let launcher = prefix_before_headless_flag(cmdline);
+    names.iter().any(|n| contains_name_token(launcher, n))
 }
 
 #[cfg(test)]
@@ -786,6 +802,41 @@ mod tests {
         assert!(contains_name_token("/a b/antigravity .", "antigravity"));
         assert!(!contains_name_token("antigravity-cli .", "antigravity"));
         assert!(!contains_name_token("/x/myantigravity .", "antigravity"));
+    }
+
+    #[test]
+    fn test_worktree_scan_pattern_requires_path_boundary() {
+        let path = escape_regex("/home/me/.gru/work/o/r/minion/issue-1-M001");
+        let re = regex::Regex::new(&worktree_scan_pattern(
+            "(^|/)(gru|agy)([[:space:]]|$)",
+            &path,
+        ))
+        .unwrap();
+        assert!(re.is_match(
+            "/usr/local/bin/gru do 1 /home/me/.gru/work/o/r/minion/issue-1-M001/checkout"
+        ));
+        assert!(re.is_match("gru resume /home/me/.gru/work/o/r/minion/issue-1-M001"));
+        assert!(!re.is_match(
+            "/usr/local/bin/gru do 12 /home/me/.gru/work/o/r/minion/issue-1-M0012/checkout"
+        ));
+    }
+
+    #[test]
+    fn test_is_cwd_matched_agy_interpreter_launched() {
+        let names = vec!["agy".to_string(), "antigravity".to_string()];
+        assert!(is_cwd_matched_agy(
+            "python3 -u /opt/agy/bin/agy --output-format stream-json --print=x",
+            &names
+        ));
+        assert!(is_cwd_matched_agy(
+            "node /usr/lib/node_modules/agy/bin/agy --output-format text",
+            &names
+        ));
+        // The name must appear before the flag, not after it.
+        assert!(!is_cwd_matched_agy(
+            "python3 -u tool.py --output-format json /notes/agy",
+            &names
+        ));
     }
 
     #[test]
