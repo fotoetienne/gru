@@ -131,7 +131,7 @@ How the PR merges depends on whether a Minion is still monitoring it or has a re
 
 **A Minion is monitoring the PR.** When the PR is ready to merge, the Minion asks an LLM merge judge whether it is safe. The judge returns a confidence score from 1 to 10. If the score meets `merge.confidence_threshold` (default 8), the Minion runs `gh pr merge --squash --auto` and stops monitoring, even if GitHub holds the merge for required checks or a merge queue. From then on, the PR gets no CI fixes or review replies from that run. If the merge is still pending and the PR gets a new review or merge conflict, the Lab can wake the Minion up (see [Restarts](#restarts)). The judge can also ask to wait and re-check later. If the judge isn't confident, or fails several times in a row, the PR gets `gru:needs-human-review` and a comment explaining why. The judge doesn't run again until a human removes that label.
 
-**No Minion has a record of the PR.** Every 5 minutes the Lab sweeps open PRs labeled `gru:auto-merge`. It skips any PR that a Minion in the local registry is attached to, even one that has stopped, and any PR labeled `gru:needs-human-review`. This leaves PRs that never had a Minion, such as one you labeled yourself, and PRs whose Minion record was removed. For each of these, it runs the merge-readiness checks and, if they pass, queues `gh pr merge --squash --auto`. The sweep doesn't run the judge.
+**No Minion has a record of the PR.** Every 5 minutes the Lab sweeps open PRs labeled `gru:auto-merge`. It skips any PR that a non-archived Minion in the local registry is attached to, even one that has stopped, and any PR labeled `gru:needs-human-review`. This leaves PRs that never had a Minion, such as one you labeled yourself, and PRs whose Minion record was removed or archived. An archived record doesn't block the sweep, so archiving a Minion hands its PR to the judge-free path. For each of these, it runs the merge-readiness checks and, if they pass, queues `gh pr merge --squash --auto`. The sweep doesn't run the judge.
 
 ## When things go wrong
 
@@ -150,7 +150,7 @@ The issue gets `gru:blocked` and a comment when:
 
 To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out.
 
-When CI passes again on a blocked PR, the Minion removes `gru:blocked` on its own.
+The Minion removes `gru:blocked` on its own in two cases: its own CI auto-fix succeeds, or the PR has `gru:auto-merge` and passes every merge-readiness check. If you fix CI yourself on a PR without `gru:auto-merge`, the label stays, so remove it by hand.
 
 ### `gru:failed`
 
@@ -170,7 +170,7 @@ In these cases the Minion stops monitoring the PR and labels stay as they are:
 - A rebase can't resolve the merge conflicts.
 - Monitoring reaches 24 hours.
 - The Minion queues an auto-merge and GitHub hasn't merged the PR yet.
-- The GitHub API fails 10 polls in a row.
+- The GitHub API fails 10 polls in a row. Rate-limit errors don't count toward this; the Minion waits 5 minutes and keeps monitoring.
 
 If a rebase failed, the Minion posts an escalation comment on the PR. If reviews are left unaddressed when it stops, it posts a comment saying so, with the `gru resume <id>` command that restarts it.
 
