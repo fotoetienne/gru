@@ -187,22 +187,38 @@ fn record_gh_endpoint(endpoint: &str) {
 pub(crate) const GH_ENDPOINTS_ENV: &str = "GRU_GH_ENDPOINTS";
 
 /// Sets [`GH_ENDPOINTS_ENV`] on a child `gru` command from this process's
-/// learned endpoints. Leaves the command untouched when nothing is learned,
-/// so an inherited value still passes through.
+/// learned endpoints.
+///
+/// The table is authoritative: it was seeded from any inherited value at
+/// startup and updated since, including entries cleared by an explicit
+/// default-port remote. So an empty table *removes* the variable rather than
+/// letting a stale inherited value reach the child.
 pub(crate) fn forward_gh_endpoints(cmd: &mut std::process::Command) {
     let map = GH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(value) = encode_gh_endpoints(&map) {
-        cmd.env(GH_ENDPOINTS_ENV, value);
-    }
+    apply_gh_endpoints_env(cmd, &map);
+}
+
+fn apply_gh_endpoints_env(
+    cmd: &mut std::process::Command,
+    map: &std::collections::BTreeMap<String, String>,
+) {
+    match encode_gh_endpoints(map) {
+        Some(value) => cmd.env(GH_ENDPOINTS_ENV, value),
+        None => cmd.env_remove(GH_ENDPOINTS_ENV),
+    };
 }
 
 /// Seeds the endpoint table from [`GH_ENDPOINTS_ENV`], if set. Called once at
 /// startup so a spawned worker starts with its parent's endpoints.
 pub(crate) fn import_gh_endpoints_from_env() {
     if let Ok(value) = std::env::var(GH_ENDPOINTS_ENV) {
-        for endpoint in decode_gh_endpoints(&value) {
-            record_gh_endpoint(endpoint);
-        }
+        import_gh_endpoints(&value);
+    }
+}
+
+fn import_gh_endpoints(value: &str) {
+    for endpoint in decode_gh_endpoints(value) {
+        record_gh_endpoint(endpoint);
     }
 }
 
@@ -2442,6 +2458,41 @@ mod tests {
         )
         .collect();
         assert_eq!(decoded, vec!["ok.ghe.test:8443"]);
+    }
+
+    fn forwarded_env(cmd: &std::process::Command) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == GH_ENDPOINTS_ENV)
+            .map(|(_, v)| v.map(|v| v.to_str().unwrap().to_string()))
+    }
+
+    #[test]
+    fn test_empty_endpoint_table_removes_inherited_env() {
+        let mut cmd = std::process::Command::new("gru");
+        apply_gh_endpoints_env(&mut cmd, &std::collections::BTreeMap::new());
+        // `Some(None)` is an explicit removal, not "left to inherit".
+        assert_eq!(forwarded_env(&cmd), Some(None));
+    }
+
+    #[test]
+    fn test_import_clear_forward_does_not_resurrect_port() {
+        let host = "import-clear.ghe.test";
+        let registry = ghe_registry(host, None);
+        import_gh_endpoints(&format!("{host}:8443"));
+        assert_eq!(gh_endpoint(host), "import-clear.ghe.test:8443");
+
+        // An authoritative remote on the default port clears it…
+        record_gh_endpoint_from_remote(&format!("https://{host}:443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), host);
+
+        // …and the child must not get the imported :8443 back.
+        let mut cmd = std::process::Command::new("gru");
+        forward_gh_endpoints(&mut cmd);
+        match forwarded_env(&cmd) {
+            Some(Some(value)) => assert!(!value.contains(host), "{value}"),
+            Some(None) => {}
+            None => panic!("{GH_ENDPOINTS_ENV} must be set or removed explicitly"),
+        }
     }
 
     #[test]
