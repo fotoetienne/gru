@@ -58,7 +58,7 @@ This means Gru's task state is visible in the GitHub UI, survives restarts, and 
 
 ## Lab Mode
 
-`gru lab` is how Gru normally runs. It's a foreground daemon that polls the repos in `daemon.repos` (every 30 seconds by default, backing off to 5 minutes when idle), skips issues with open blockers, and claims `gru:todo` issues up to `max_slots` (default 2) at a time.
+`gru lab` is how Gru normally runs. It's a daemon that runs in your terminal (Minions it starts keep running if you stop it with Ctrl-C) and polls the repos in `daemon.repos` (every 30 seconds by default, backing off to 5 minutes when idle), skips issues with open blockers, and claims `gru:todo` issues up to `max_slots` (default 2) at a time.
 
 ```bash
 gru lab   # watches all repos in ~/.gru/config.toml

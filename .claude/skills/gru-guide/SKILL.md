@@ -48,7 +48,7 @@ When a user asks how to get started, set up Gru, or use Gru for the first time:
 4. Explain what's happening at each step
 5. Check for errors and help resolve them
 
-Lead with the Lab. Mention `gru do <issue>` only when the user wants to run a single issue in the foreground without the Lab.
+Lead with the Lab. Mention `gru do <issue>` only when the user wants to run a single issue without the Lab. Its work runs in a background worker while `gru do` streams progress, so Ctrl-C stops only the stream once the worker has started; `gru stop <id>` stops the Minion.
 
 **Tip:** Start with a small, well-scoped issue. Gru works best on focused bugs or docs updates.
 

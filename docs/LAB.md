@@ -1,6 +1,6 @@
 # Lab Mode
 
-`gru lab` is the main way to run Gru. It is a foreground daemon that polls your repos for issues labeled `gru:todo`, claims each unblocked one, and spawns a Minion to carry it from issue to merged PR. This page is the reference for how the Lab behaves. For a first run, see [Getting Started](GETTING_STARTED.md).
+`gru lab` is the main way to run Gru. It is a daemon that runs in the foreground of your terminal. Stopping it with Ctrl-C leaves its Minions running (see [Restarts](#restarts)). It polls your repos for issues labeled `gru:todo`, claims each unblocked one, and spawns a Minion to carry it from issue to merged PR. This page is the reference for how the Lab behaves. For a first run, see [Getting Started](GETTING_STARTED.md).
 
 ## Start the Lab
 

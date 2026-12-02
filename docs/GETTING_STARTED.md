@@ -74,7 +74,7 @@ Run `gru init` once per repo. Run it from inside a clone of the repo and you can
 gru lab
 ```
 
-The Lab prints its settings and the repos it's watching, then polls them for issues labeled `gru:todo`. It polls right away, then every 30 seconds, backing off to 5 minutes while there's nothing to do. It runs in the foreground, so leave this terminal open and use another one for the next steps.
+The Lab prints its settings and the repos it's watching, then polls them for issues labeled `gru:todo`. It polls right away, then every 30 seconds, backing off to 5 minutes while there's nothing to do. It runs in the foreground, so leave this terminal open and use another one for the next steps. The Lab itself is what runs in the foreground. Each Minion it starts runs as its own process and keeps going if you stop the Lab (see [Stop the Lab](#stop-the-lab)).
 
 By default the Lab runs up to 2 Minions at once. To change that and other settings, see [Lab Mode](LAB.md).
 
