@@ -17,9 +17,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::github::gh_cli_command;
-use crate::version_check::{
-    fetch_latest_release_tag, parse_version, strip_v, CURRENT_VERSION, RELEASE_REPO,
-};
+use crate::version_check::{fetch_latest_release_tag, strip_v, CURRENT_VERSION, RELEASE_REPO};
 
 /// Target triple this binary was built for (set in build.rs).
 const BUILD_TARGET: &str = env!("GRU_BUILD_TARGET");
@@ -59,23 +57,87 @@ enum Action {
 }
 
 fn decide(latest: &str, current: &str, force: bool) -> Result<Action> {
-    let l = parse_version(latest)
+    let l = SemVer::parse(latest)
         .with_context(|| format!("Cannot parse latest release version '{}'", latest))?;
-    let c = parse_version(current)
+    let c = SemVer::parse(current)
         .with_context(|| format!("Cannot parse current version '{}'", current))?;
     Ok(match l.cmp(&c) {
         Ordering::Greater => Action::Upgrade,
-        // `1.0.0-rc.1` → `1.0.0`: parse_version drops the suffix, so they compare
-        // equal, but the final release supersedes the pre-release.
-        Ordering::Equal if is_prerelease(current) && !is_prerelease(latest) => Action::Upgrade,
         Ordering::Equal if force => Action::Reinstall,
         Ordering::Equal => Action::UpToDate,
         Ordering::Less => Action::AheadOfRelease,
     })
 }
 
-fn is_prerelease(version: &str) -> bool {
-    version.contains('-')
+/// A parsed SemVer 2.0 version, ordered by full SemVer precedence:
+/// `1.0.0-alpha < 1.0.0-alpha.1 < 1.0.0-beta.2 < 1.0.0-rc.1 < 1.0.0`.
+/// Build metadata (`+...`) is ignored, as the spec requires.
+///
+/// The startup notice (`version_check::is_newer`) deliberately ignores
+/// pre-releases; installation decisions use this stricter ordering.
+#[derive(Debug, PartialEq, Eq)]
+struct SemVer {
+    core: (u64, u64, u64),
+    pre: Vec<PreId>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PreId {
+    // Declared first: numeric identifiers sort below alphanumeric ones.
+    Num(u64),
+    Alpha(String),
+}
+
+impl SemVer {
+    fn parse(v: &str) -> Option<Self> {
+        let v = v.split('+').next()?;
+        let (core, pre) = match v.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (v, None),
+        };
+        let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+        let core = (parts.next()??, parts.next()??, parts.next()??);
+        if parts.next().is_some() {
+            return None;
+        }
+        let pre = match pre {
+            None => Vec::new(),
+            Some(pre) => pre
+                .split('.')
+                .map(|id| {
+                    if id.is_empty() {
+                        None
+                    } else if let Ok(n) = id.parse() {
+                        Some(PreId::Num(n))
+                    } else {
+                        Some(PreId::Alpha(id.to_string()))
+                    }
+                })
+                .collect::<Option<_>>()?,
+        };
+        Some(Self { core, pre })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.core.cmp(&other.core).then_with(|| {
+            match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                // A release outranks any pre-release of the same core version.
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                // Lexicographic over identifiers; a shorter prefix sorts first.
+                (false, false) => self.pre.cmp(&other.pre),
+            }
+        })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Handles `gru upgrade`.
@@ -187,11 +249,20 @@ fn detect_install_method(exe: &Path, cargo_bin: Option<&Path>) -> InstallMethod 
 
 async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> {
     let repo_url = format!("https://github.com/{}", RELEASE_REPO);
+    // Pin `--root` to the running binary's install root so cargo can't pick a
+    // different one from `install.root` config or CARGO_INSTALL_ROOT.
+    let root = exe
+        .parent()
+        .and_then(Path::parent)
+        .with_context(|| format!("Cannot derive cargo install root from {}", exe.display()))?;
     // Inherit stdio so the user sees cargo's build progress.
     let status = Command::new("cargo")
         .args([
-            "install", "--git", &repo_url, "--tag", tag, "--locked", "--force", "gru",
+            "install", "--git", &repo_url, "--tag", tag, "--locked", "--force",
         ])
+        .arg("--root")
+        .arg(root)
+        .arg("gru")
         .status()
         .await
         .context("Failed to run `cargo` (is the Rust toolchain installed?)")?;
@@ -208,9 +279,7 @@ async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> 
     let reported = binary_version(exe).await?;
     if !reports_version(&reported, version) {
         bail!(
-            "cargo install succeeded, but {} still reports '{}' (expected v{}).\n\
-             cargo may have installed to a different directory (check `install.root` \
-             in your cargo config, or CARGO_INSTALL_ROOT).",
+            "cargo install succeeded, but {} still reports '{}' (expected v{}).",
             exe.display(),
             reported.trim(),
             version
@@ -312,8 +381,8 @@ async fn install_prebuilt(tag: &str, version: &str, exe: &Path) -> Result<()> {
             "Permission denied replacing {exe}. Your existing gru installation is unchanged.\n\
              The verified v{version} binary was saved to {new}. To finish, run:\n  \
              sudo install -m 755 {new} {exe}",
-            exe = exe.display(),
-            new = kept.join("gru").display(),
+            exe = shell_quote(&exe.to_string_lossy()),
+            new = shell_quote(&kept.join("gru").to_string_lossy()),
         );
     }
     Ok(())
@@ -324,28 +393,34 @@ fn reports_version(output: &str, version: &str) -> bool {
     output.split_whitespace().nth(1) == Some(version)
 }
 
-/// Atomically replaces `exe` with `new_bin`: copy into the same directory as
-/// `exe` (so the rename stays on one filesystem), then rename over it.
+/// Quotes `s` for a POSIX shell: wraps in single quotes, escaping embedded ones.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Atomically replaces `exe` with `new_bin`.
+///
+/// Stages into a randomly named file created exclusively (`O_EXCL`) in `exe`'s
+/// directory, so a pre-planted symlink can't redirect the write, and the
+/// rename stays on one filesystem. The staged file is removed on any error.
 fn replace_binary(new_bin: &Path, exe: &Path) -> std::io::Result<()> {
     let dir = exe.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "binary has no parent dir")
     })?;
-    let staged = dir.join(format!(".gru-upgrade-{}", std::process::id()));
-
-    let result = (|| {
-        std::fs::copy(new_bin, &staged)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-        }
-        std::fs::rename(&staged, exe)
-    })();
-
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged);
+    let mut staged = tempfile::Builder::new()
+        .prefix(".gru-upgrade-")
+        .tempfile_in(dir)?;
+    std::io::copy(&mut std::fs::File::open(new_bin)?, staged.as_file_mut())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
     }
-    result
+    staged.as_file().sync_all()?;
+    staged.persist(exe).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Extracts the hex digest from `sha256sum`/`shasum` output (`<hash>  <file>`).
@@ -478,21 +553,73 @@ mod tests {
     }
 
     #[test]
-    fn decide_prerelease_upgrades_to_final_release() {
+    fn decide_uses_semver_prerelease_precedence() {
+        // Final release supersedes its pre-release.
         assert_eq!(
             decide("1.0.0", "1.0.0-rc.1", false).unwrap(),
             Action::Upgrade
         );
-        // A newer pre-release of the same base version is not offered.
         assert_eq!(
             decide("1.0.0-rc.2", "1.0.0-rc.1", false).unwrap(),
-            Action::UpToDate
+            Action::Upgrade
         );
-        // Being on the final release never "upgrades" to its pre-release.
+        // `--force` must not downgrade a release to its own pre-release.
         assert_eq!(
-            decide("1.0.0-rc.1", "1.0.0", false).unwrap(),
-            Action::UpToDate
+            decide("1.0.0-rc.1", "1.0.0", true).unwrap(),
+            Action::AheadOfRelease
         );
+        assert_eq!(
+            decide("1.0.0-rc.1", "1.0.0-rc.1", true).unwrap(),
+            Action::Reinstall
+        );
+    }
+
+    #[test]
+    fn semver_precedence_matches_spec_example() {
+        // Example ordering from semver.org §11.
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            let (a, b) = (
+                SemVer::parse(pair[0]).unwrap(),
+                SemVer::parse(pair[1]).unwrap(),
+            );
+            assert!(a < b, "{} < {}", pair[0], pair[1]);
+        }
+        assert_eq!(
+            SemVer::parse("1.0.0+build.5").unwrap(),
+            SemVer::parse("1.0.0").unwrap()
+        );
+        assert!(SemVer::parse("1.0.0-").is_none());
+        assert!(SemVer::parse("1.0.0.0").is_none());
+    }
+
+    #[test]
+    fn shell_quote_handles_spaces_and_quotes() {
+        assert_eq!(shell_quote("/opt/Gru Tools/gru"), "'/opt/Gru Tools/gru'");
+        assert_eq!(shell_quote("/tmp/it's"), r"'/tmp/it'\''s'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_binary_sets_executable_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("gru");
+        let new_bin = dir.path().join("new-gru");
+        std::fs::write(&exe, b"old").unwrap();
+        std::fs::write(&new_bin, b"new").unwrap();
+        replace_binary(&new_bin, &exe).unwrap();
+        let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     #[test]

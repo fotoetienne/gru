@@ -119,7 +119,7 @@ pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
 
 /// Parses `major.minor.patch`, ignoring any pre-release suffix
 /// (e.g., `1.0.0-rc.1` → `(1, 0, 0)`). Returns `None` on any other format.
-pub(crate) fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     let v = v.split('-').next().unwrap_or(v);
     let parts: Vec<&str> = v.split('.').collect();
     if parts.len() != 3 {
