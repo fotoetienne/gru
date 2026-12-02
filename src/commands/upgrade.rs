@@ -649,6 +649,28 @@ fi
             assert!(dir.path().join("root/.crates.toml").exists());
         }
 
+        /// Real-cargo smoke test: builds the `v0.1.0` tag from GitHub, then
+        /// promotes it into a throwaway root over a fake old binary. Slow and
+        /// needs network, so run on demand:
+        /// `cargo nextest run --run-ignored ignored-only real_cargo_upgrade_smoke`.
+        #[tokio::test]
+        #[ignore = "builds gru from GitHub with the real cargo; slow, needs network"]
+        async fn real_cargo_upgrade_smoke() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            let exe = old_install(dir.path());
+
+            install_with_cargo(Path::new("cargo"), "v0.1.0", "0.1.0", &exe, &root)
+                .await
+                .unwrap();
+
+            let reported = binary_version(&exe).await.unwrap();
+            assert!(reports_version(&reported, "0.1.0"), "{reported}");
+            // Promotion went through cargo, so its tracking records exist.
+            let crates = std::fs::read_to_string(root.join(".crates.toml")).unwrap();
+            assert!(crates.contains("gru 0.1.0"), "{crates}");
+        }
+
         #[tokio::test]
         async fn symlinked_bin_dir_promotes_into_configured_root() {
             // ~/.cargo/bin -> /data/cargo-bin: the canonical exe lives under
