@@ -65,10 +65,197 @@ pub(crate) fn infer_github_host(owner: &str, config: Option<&crate::config::LabC
 /// Always uses the `gh` binary and sets `GH_HOST` to the provided host
 /// so authentication targets the correct server. This ensures deterministic
 /// host selection even when the parent process has `GH_HOST` set.
+///
+/// `host` is a portless host identity; the port, if this process has learned
+/// one for it, is reattached via [`gh_endpoint`] so `gh` can reach a GHES
+/// instance served off 443.
 pub(crate) fn gh_cli_command(host: &str) -> Command {
     let mut cmd = Command::new("gh");
-    cmd.env("GH_HOST", host);
+    cmd.env("GH_HOST", gh_endpoint(host));
     cmd
+}
+
+/// Reachable `gh` endpoints (`host:port`) learned this process, keyed by the
+/// lowercased portless host identity.
+///
+/// Host identity is portless everywhere — `[github_hosts.*]`, `daemon.repos`,
+/// the Minion registry — but `gh` needs the port to reach an instance served
+/// off 443. The autonomous paths carry only the identity through dozens of
+/// call sites, so rather than widen every one of them, the places that read a
+/// remote or URL record its endpoint here and the places that hand a host to
+/// `gh` (or to `git clone`) look it up. A port is a property of the instance,
+/// not of a repo, so one entry per host is enough.
+static GH_ENDPOINTS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Records the endpoint of a git remote URL for later [`gh_endpoint`] lookups.
+///
+/// Uses [`crate::git::remote_gh_host`]: a remote is authoritative for its own
+/// authority, so its port is kept even when a configured `web_url` shares it.
+/// A different-host `web_url` alias's port is never recorded, and portless
+/// URLs record nothing.
+///
+/// An API-host URL that spells out the scheme's default port (`:443`) is an
+/// explicit statement that the instance is on its default port, so it clears
+/// any port learned earlier rather than being ignored like a portless URL.
+pub(crate) fn record_gh_endpoint_from_remote(
+    url: &str,
+    host_registry: &crate::config::HostRegistry,
+) {
+    record_gh_endpoint_for_url(url, host_registry, false);
+}
+
+/// Records the endpoint of an issue or PR *web link* (e.g. a `gru do <url>`
+/// argument) for later [`gh_endpoint`] lookups.
+///
+/// A link on a configured `web_url`'s authority (see
+/// [`crate::git::is_web_url_authority`]) is the web UI talking, so it neither
+/// records nor clears an API port — even when that `web_url` shares the API
+/// hostname and differs only by port.
+pub(crate) fn record_gh_endpoint_from_web_url(
+    url: &str,
+    host_registry: &crate::config::HostRegistry,
+) {
+    record_gh_endpoint_for_url(url, host_registry, true);
+}
+
+fn record_gh_endpoint_for_url(
+    url: &str,
+    host_registry: &crate::config::HostRegistry,
+    web_link: bool,
+) {
+    let Some(parts) = crate::git::split_github_url(url) else {
+        return;
+    };
+    if web_link && crate::git::is_web_url_authority(&parts, host_registry) {
+        return;
+    }
+    let Some(endpoint) = crate::git::remote_gh_host(url, host_registry) else {
+        return;
+    };
+    let explicit_default = parts.host.eq_ignore_ascii_case(&endpoint)
+        && parts
+            .port
+            .is_some_and(|p| crate::git::is_scheme_default_port(parts.scheme, p));
+    if explicit_default {
+        let mut map = GH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = map.remove(&endpoint.to_ascii_lowercase()) {
+            log::debug!(
+                "Cleared learned GitHub endpoint {} for {}: {} names the default port",
+                previous,
+                endpoint,
+                url
+            );
+        }
+        return;
+    }
+    record_gh_endpoint(&endpoint);
+}
+
+/// Records `endpoint` (`host:port`) as the reachable address for its host.
+/// A portless value is ignored: it carries nothing the identity doesn't.
+fn record_gh_endpoint(endpoint: &str) {
+    let host = crate::config::strip_host_port(endpoint);
+    if host == endpoint {
+        return;
+    }
+    let key = host.to_ascii_lowercase();
+    let mut map = GH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(previous) = map.get(&key) {
+        if !previous.eq_ignore_ascii_case(endpoint) {
+            log::warn!(
+                "GitHub host {} seen on two ports ({} and {}); using {}",
+                host,
+                previous,
+                endpoint,
+                endpoint
+            );
+        }
+    }
+    map.insert(key, endpoint.to_string());
+}
+
+/// Environment variable that carries learned endpoints from a parent `gru`
+/// process to the `gru` workers it spawns, as a comma-separated list of
+/// `host:port` values.
+///
+/// Workers must not rely on re-learning the port from the URL they are handed:
+/// that URL is parsed as a web link, and a web link on a configured
+/// `web_url`'s authority is deliberately ignored (see
+/// [`record_gh_endpoint_from_web_url`]). Handing the table over explicitly
+/// keeps parent and worker on the same endpoint.
+pub(crate) const GH_ENDPOINTS_ENV: &str = "GRU_GH_ENDPOINTS";
+
+/// Sets [`GH_ENDPOINTS_ENV`] on a child `gru` command from this process's
+/// learned endpoints.
+///
+/// The table is authoritative: it was seeded from any inherited value at
+/// startup and updated since, including entries cleared by an explicit
+/// default-port remote. So an empty table *removes* the variable rather than
+/// letting a stale inherited value reach the child.
+pub(crate) fn forward_gh_endpoints(cmd: &mut std::process::Command) {
+    let map = GH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+    apply_gh_endpoints_env(cmd, &map);
+}
+
+fn apply_gh_endpoints_env(
+    cmd: &mut std::process::Command,
+    map: &std::collections::BTreeMap<String, String>,
+) {
+    match encode_gh_endpoints(map) {
+        Some(value) => cmd.env(GH_ENDPOINTS_ENV, value),
+        None => cmd.env_remove(GH_ENDPOINTS_ENV),
+    };
+}
+
+/// Seeds the endpoint table from [`GH_ENDPOINTS_ENV`], if set. Called once at
+/// startup so a spawned worker starts with its parent's endpoints.
+pub(crate) fn import_gh_endpoints_from_env() {
+    if let Ok(value) = std::env::var(GH_ENDPOINTS_ENV) {
+        import_gh_endpoints(&value);
+    }
+}
+
+fn import_gh_endpoints(value: &str) {
+    for endpoint in decode_gh_endpoints(value) {
+        record_gh_endpoint(endpoint);
+    }
+}
+
+fn encode_gh_endpoints(map: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    if map.is_empty() {
+        return None;
+    }
+    Some(map.values().cloned().collect::<Vec<_>>().join(","))
+}
+
+/// Parses a [`GH_ENDPOINTS_ENV`] value, keeping only well-formed
+/// `host:port` entries.
+fn decode_gh_endpoints(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|e| {
+        let host = crate::config::strip_host_port(e);
+        !host.is_empty() && host != *e && !host.contains(['/', '@', ':'])
+    })
+}
+
+/// Returns the reachable address for `host`: `host:port` when a ported
+/// endpoint has been recorded for it, otherwise `host` unchanged.
+///
+/// Use this for values handed to `gh` (`GH_HOST`, `--hostname`) or used to
+/// build a clone URL — never for host identity or config lookups.
+pub(crate) fn gh_endpoint(host: &str) -> String {
+    let map = GH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+    lookup_gh_endpoint(&map, host)
+}
+
+fn lookup_gh_endpoint(map: &std::collections::BTreeMap<String, String>, host: &str) -> String {
+    // A value that already carries a port is an endpoint, not an identity.
+    if crate::config::strip_host_port(host) != host {
+        return host.to_string();
+    }
+    map.get(&host.to_ascii_lowercase())
+        .cloned()
+        .unwrap_or_else(|| host.to_string())
 }
 
 /// Await `fut` unless `shutdown` fires first (checked before the first poll),
@@ -1161,42 +1348,55 @@ pub(crate) async fn create_draft_pr_via_cli(
     )
     .await?;
 
-    let pr_url = stdout.trim();
+    parse_created_pr_number(stdout.trim(), owner, repo)
+}
 
-    // Validate URL format (gh returns URL like https://<host>/owner/repo/pull/123)
-    let expected_prefix = format!("https://{}/", host);
-    if !pr_url.starts_with(&expected_prefix) {
-        return Err(anyhow!(
-            "Expected GitHub HTTPS URL starting with {}, got: {}",
-            expected_prefix,
+/// Extracts the PR number from the URL `gh pr create` prints.
+///
+/// That URL is a *web* URL, and its authority need not match the API endpoint:
+/// an API at `ghe.example.com:8443` can return `https://ghe.example.com/...`,
+/// and a `web_url` alias returns a different host entirely. Nor need the slug
+/// match: a renamed or transferred repo answers for `--repo old/name` but
+/// prints its current `new/name`. `gh` printed this URL for the `--repo` it
+/// was given, so only its shape is checked — an HTTPS
+/// `/<owner>/<repo>/pull/<N>` URL — and a slug mismatch is logged, not fatal.
+fn parse_created_pr_number(pr_url: &str, owner: &str, repo: &str) -> Result<String> {
+    let unexpected = || {
+        anyhow!(
+            "Unexpected GitHub PR URL format: {}. Expected: https://<host>/<owner>/<repo>/pull/NUMBER",
             pr_url
-        ));
+        )
+    };
+    let parts = crate::git::split_github_url(pr_url).ok_or_else(unexpected)?;
+    if !matches!(parts.scheme, crate::git::GitUrlScheme::Https) {
+        return Err(unexpected());
     }
 
     // Remove any query parameters or fragments before parsing
-    let url_path = pr_url
-        .trim_end_matches('/')
-        .split('?')
+    let path = parts
+        .rest
+        .split(['?', '#'])
         .next()
-        .unwrap()
-        .split('#')
-        .next()
-        .unwrap();
+        .unwrap_or_default()
+        .trim_end_matches('/');
 
-    // Parse PR number from path segments
-    // Expected format: https://<host>/owner/repo/pull/123
-    let segments: Vec<&str> = url_path.split('/').collect();
-
-    // segments should be: ["https:", "", "<host>", "owner", "repo", "pull", "123"]
-    if segments.len() < 7 || segments[5] != "pull" {
-        return Err(anyhow!(
-            "Unexpected GitHub PR URL format: {}. Expected: https://{}/owner/repo/pull/NUMBER",
-            pr_url,
-            host
-        ));
+    // Expected path: /owner/repo/pull/123
+    let segments: Vec<&str> = path.split('/').collect();
+    let [_, url_owner, url_repo, "pull", pr_number] = segments.as_slice() else {
+        return Err(unexpected());
+    };
+    if url_owner.is_empty() || url_repo.is_empty() {
+        return Err(unexpected());
     }
-
-    let pr_number = segments[6];
+    if !url_owner.eq_ignore_ascii_case(owner) || !url_repo.eq_ignore_ascii_case(repo) {
+        // Renamed or transferred repo: GitHub redirects the old slug.
+        log::debug!(
+            "gh pr create for {}/{} returned {}; repo was likely renamed or transferred",
+            owner,
+            repo,
+            pr_url
+        );
+    }
 
     // Validate it's actually a number
     pr_number
@@ -1370,7 +1570,10 @@ pub(crate) async fn create_label_via_cli(
 /// * `Ok(())` if authenticated
 /// * `Err(_)` if not authenticated or check failed
 pub(crate) async fn check_auth_via_cli(host: &str) -> Result<()> {
-    run_gh(host, &["auth", "status", "--hostname", host]).await?;
+    // `run_gh` resolves the endpoint again; passing it in keeps the two values
+    // visibly identical (`gh_endpoint` passes a ported value through).
+    let endpoint = gh_endpoint(host);
+    run_gh(&endpoint, &["auth", "status", "--hostname", &endpoint]).await?;
     Ok(())
 }
 
@@ -2032,6 +2235,326 @@ mod tests {
             .and_then(|(_, v)| v)
             .map(|v| v.to_str().unwrap().to_string());
         assert_eq!(gh_host.as_deref(), Some("git.example.com"));
+    }
+
+    // --- gh endpoint tests ---
+    //
+    // These mirror the `remote_gh_host` tests in `git.rs` for the autonomous
+    // path. Tests that touch the process-wide table use hosts no other test
+    // uses, since tests share the process.
+
+    fn ghe_registry(host: &str, web_url: Option<&str>) -> crate::config::HostRegistry {
+        let mut config = crate::config::LabConfig::default();
+        config.github_hosts.insert(
+            "ghe".to_string(),
+            crate::config::GhHostConfig {
+                host: host.to_string(),
+                web_url: web_url.map(str::to_string),
+            },
+        );
+        crate::config::HostRegistry::from_config(&config)
+    }
+
+    fn gh_host_env(cmd: &Command) -> Option<String> {
+        cmd.as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "GH_HOST")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn test_gh_cli_command_reattaches_recorded_port() {
+        let host = "ported-remote.ghe.test";
+        let registry = ghe_registry(host, None);
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
+
+        // Callers keep passing the portless identity…
+        assert_eq!(
+            gh_host_env(&gh_cli_command(host)).as_deref(),
+            Some("ported-remote.ghe.test:8443")
+        );
+        // …case-insensitively.
+        assert_eq!(
+            gh_endpoint("Ported-Remote.GHE.test"),
+            "ported-remote.ghe.test:8443"
+        );
+    }
+
+    #[test]
+    fn test_gh_endpoint_from_issue_url_port() {
+        let host = "ported-issue-url.ghe.test";
+        let registry = ghe_registry(host, None);
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:8443/owner/repo/issues/42"),
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), "ported-issue-url.ghe.test:8443");
+    }
+
+    #[test]
+    fn test_gh_endpoint_ignores_explicit_default_port() {
+        let host = "default-port.ghe.test";
+        let registry = ghe_registry(host, None);
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:443/owner/repo/issues/1"),
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), host);
+    }
+
+    #[test]
+    fn test_gh_endpoint_drops_web_url_port() {
+        // A web_url alias's port belongs to the web UI, not the API host.
+        let host = "web-alias-api.ghe.test";
+        let registry = ghe_registry(host, Some("https://web-alias-ui.ghe.test:9443"));
+        record_gh_endpoint_from_web_url(
+            "https://web-alias-ui.ghe.test:9443/owner/repo/pull/7",
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), host);
+    }
+
+    #[test]
+    fn test_gh_endpoint_ignores_portless_and_unknown() {
+        let host = "portless-remote.ghe.test";
+        let registry = ghe_registry(host, None);
+        record_gh_endpoint_from_remote(&format!("git@{host}:owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote("https://unknown.ghe.test:8443/owner/repo.git", &registry);
+        assert_eq!(gh_endpoint(host), host);
+        assert_eq!(gh_endpoint("unknown.ghe.test"), "unknown.ghe.test");
+    }
+
+    #[test]
+    fn test_parse_created_pr_number() {
+        let parse = |url| parse_created_pr_number(url, "owner", "repo");
+        assert_eq!(parse("https://github.com/owner/repo/pull/7").unwrap(), "7");
+        assert_eq!(
+            parse("https://github.com/owner/repo/pull/7?x=1").unwrap(),
+            "7"
+        );
+        assert_eq!(parse("https://github.com/Owner/Repo/pull/7/").unwrap(), "7");
+        // The web URL's authority need not match the API endpoint: the API can
+        // be on :8443 while the web URL is portless, ported, on :443, or on a
+        // `web_url` alias host.
+        assert_eq!(
+            parse("https://ghe.example.com/owner/repo/pull/12").unwrap(),
+            "12"
+        );
+        assert_eq!(
+            parse("https://ghe.example.com:8443/owner/repo/pull/12").unwrap(),
+            "12"
+        );
+        assert_eq!(
+            parse("https://ghe.example.com:443/owner/repo/pull/12").unwrap(),
+            "12"
+        );
+        assert_eq!(
+            parse("https://ghe-web.example.com:9443/owner/repo/pull/12").unwrap(),
+            "12"
+        );
+        // A renamed or transferred repo prints its new slug; still a success.
+        assert_eq!(
+            parse("https://github.com/new-owner/repo/pull/7").unwrap(),
+            "7"
+        );
+        assert_eq!(
+            parse("https://github.com/owner/renamed/pull/7").unwrap(),
+            "7"
+        );
+        // Wrong resource, wrong scheme, a bad shape, or a non-number are rejected.
+        assert!(parse("https://github.com//repo/pull/7").is_err());
+        assert!(parse("https://github.com/owner/repo/issues/7").is_err());
+        assert!(parse("http://github.com/owner/repo/pull/7").is_err());
+        assert!(parse("https://github.com/owner/repo/pull/x").is_err());
+        assert!(parse("https://github.com/owner/repo/pull/7/files").is_err());
+    }
+
+    #[test]
+    fn test_explicit_default_port_clears_learned_endpoint() {
+        let host = "clears-port.ghe.test";
+        let registry = ghe_registry(host, None);
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), "clears-port.ghe.test:8443");
+
+        // A portless SSH remote says nothing about the port and leaves it be.
+        record_gh_endpoint_from_remote(&format!("git@{host}:owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote(&format!("https://{host}/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), "clears-port.ghe.test:8443");
+
+        // An explicit :443 on the API host does.
+        record_gh_endpoint_from_remote(&format!("https://{host}:443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), host);
+    }
+
+    #[test]
+    fn test_same_host_web_url_keeps_learned_api_port() {
+        // web_url shares the API's hostname and differs only by port.
+        let host = "same-host-alias.ghe.test";
+        let registry = ghe_registry(host, Some("https://same-host-alias.ghe.test:443"));
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:8443/owner/repo/issues/1"),
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), "same-host-alias.ghe.test:8443");
+
+        // A web URL on that alias's authority, with or without the explicit
+        // :443, neither clears nor replaces the API port.
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:443/owner/repo/pull/2"),
+            &registry,
+        );
+        record_gh_endpoint_from_web_url(&format!("https://{host}/owner/repo/pull/2"), &registry);
+        assert_eq!(gh_endpoint(host), "same-host-alias.ghe.test:8443");
+    }
+
+    #[test]
+    fn test_same_host_web_url_port_is_not_recorded_as_api_port() {
+        let host = "same-host-web-port.ghe.test";
+        let registry = ghe_registry(host, Some("https://same-host-web-port.ghe.test:9443"));
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:9443/owner/repo/pull/2"),
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), host);
+        // The API's own port on the same hostname is still learned.
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), "same-host-web-port.ghe.test:8443");
+    }
+
+    #[test]
+    fn test_remote_on_shared_api_and_web_authority_keeps_port() {
+        // API and web UI share one authority; the repo is cloned from it.
+        let host = "shared-authority.ghe.test";
+        let registry = ghe_registry(host, Some("https://shared-authority.ghe.test:8443"));
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), "shared-authority.ghe.test:8443");
+        // The interactive path agrees.
+        assert_eq!(
+            crate::git::remote_gh_host(&format!("https://{host}:8443/owner/repo.git"), &registry)
+                .as_deref(),
+            Some("shared-authority.ghe.test:8443")
+        );
+        // A web link on that authority neither replaces nor clears it.
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:8443/owner/repo/pull/3"),
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), "shared-authority.ghe.test:8443");
+    }
+
+    #[test]
+    fn test_web_alias_default_port_keeps_learned_endpoint() {
+        let host = "alias-keeps-port.ghe.test";
+        let registry = ghe_registry(host, Some("https://alias-keeps-port-ui.ghe.test"));
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        // The web UI's :443 is not the API host's port.
+        record_gh_endpoint_from_web_url(
+            "https://alias-keeps-port-ui.ghe.test:443/owner/repo/pull/1",
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), "alias-keeps-port.ghe.test:8443");
+    }
+
+    #[test]
+    fn test_gh_endpoints_env_round_trip() {
+        let mut map = std::collections::BTreeMap::new();
+        assert_eq!(encode_gh_endpoints(&map), None);
+        map.insert("a.ghe.test".to_string(), "a.ghe.test:8443".to_string());
+        map.insert("b.ghe.test".to_string(), "b.ghe.test:9443".to_string());
+        let encoded = encode_gh_endpoints(&map).unwrap();
+        assert_eq!(
+            decode_gh_endpoints(&encoded).collect::<Vec<_>>(),
+            vec!["a.ghe.test:8443", "b.ghe.test:9443"]
+        );
+    }
+
+    #[test]
+    fn test_decode_gh_endpoints_skips_malformed_entries() {
+        let decoded: Vec<_> = decode_gh_endpoints(
+            " ok.ghe.test:8443 ,portless.ghe.test,,bad:port:1:2,x/y:1,:8443,host:abc",
+        )
+        .collect();
+        assert_eq!(decoded, vec!["ok.ghe.test:8443"]);
+    }
+
+    fn forwarded_env(cmd: &std::process::Command) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == GH_ENDPOINTS_ENV)
+            .map(|(_, v)| v.map(|v| v.to_str().unwrap().to_string()))
+    }
+
+    #[test]
+    fn test_empty_endpoint_table_removes_inherited_env() {
+        let mut cmd = std::process::Command::new("gru");
+        apply_gh_endpoints_env(&mut cmd, &std::collections::BTreeMap::new());
+        // `Some(None)` is an explicit removal, not "left to inherit".
+        assert_eq!(forwarded_env(&cmd), Some(None));
+    }
+
+    #[test]
+    fn test_import_clear_forward_does_not_resurrect_port() {
+        let host = "import-clear.ghe.test";
+        let registry = ghe_registry(host, None);
+        import_gh_endpoints(&format!("{host}:8443"));
+        assert_eq!(gh_endpoint(host), "import-clear.ghe.test:8443");
+
+        // An authoritative remote on the default port clears it…
+        record_gh_endpoint_from_remote(&format!("https://{host}:443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), host);
+
+        // …and the child must not get the imported :8443 back.
+        let mut cmd = std::process::Command::new("gru");
+        forward_gh_endpoints(&mut cmd);
+        match forwarded_env(&cmd) {
+            Some(Some(value)) => assert!(!value.contains(host), "{value}"),
+            Some(None) => {}
+            None => panic!("{GH_ENDPOINTS_ENV} must be set or removed explicitly"),
+        }
+    }
+
+    #[test]
+    fn test_forward_gh_endpoints_hands_over_a_web_url_shadowed_port() {
+        // The worker URL would be ignored as a web link on this shared
+        // authority, so the port must travel in the environment instead.
+        let host = "forwarded.ghe.test";
+        let registry = ghe_registry(host, Some("https://forwarded.ghe.test:8443"));
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:8443/owner/repo/issues/1"),
+            &registry,
+        );
+
+        let mut cmd = std::process::Command::new("gru");
+        forward_gh_endpoints(&mut cmd);
+        let value = cmd
+            .get_envs()
+            .find(|(k, _)| *k == GH_ENDPOINTS_ENV)
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap();
+        assert!(
+            decode_gh_endpoints(&value).any(|e| e == "forwarded.ghe.test:8443"),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn test_lookup_gh_endpoint_passes_through_ported_value() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "ghe.example.com".to_string(),
+            "ghe.example.com:8443".to_string(),
+        );
+        assert_eq!(
+            lookup_gh_endpoint(&map, "ghe.example.com"),
+            "ghe.example.com:8443"
+        );
+        assert_eq!(
+            lookup_gh_endpoint(&map, "ghe.example.com:9000"),
+            "ghe.example.com:9000"
+        );
+        assert_eq!(lookup_gh_endpoint(&map, "github.com"), "github.com");
     }
 
     // --- CLI function integration tests ---

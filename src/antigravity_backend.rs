@@ -401,7 +401,7 @@ fn apply_common_env(cmd: &mut TokioCommand, worktree_path: &Path, github_host: &
         // labeling or load the lab's worker config.
         .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
         .env_remove(crate::labels::GRU_CONFIG_PATH_ENV)
-        .env("GH_HOST", github_host);
+        .env("GH_HOST", crate::github::gh_endpoint(github_host));
 }
 
 // ---------------------------------------------------------------------------

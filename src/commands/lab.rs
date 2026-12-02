@@ -2384,6 +2384,8 @@ async fn spawn_background_cmd(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
+    // Hand the worker the ports this lab has learned (issue #938).
+    crate::github::forward_gh_endpoints(cmd.as_std_mut());
 
     // Give the child its own session so SIGINT from Ctrl-C (sent to the terminal's
     // foreground process group) is not delivered to the child. This allows the lab
@@ -2472,8 +2474,14 @@ async fn spawn_minion(
     issue_number: u64,
     agent_name: &str,
 ) -> Result<Child> {
-    let issue_ref = crate::github::build_issue_url_with_host(repo, host, issue_number)
-        .with_context(|| format!("Invalid repo format: '{}'", repo))?;
+    // Build from the reachable endpoint (as adopt does) so the worker, which
+    // re-parses this URL, keeps any port this process has learned.
+    let issue_ref = crate::github::build_issue_url_with_host(
+        repo,
+        &crate::github::gh_endpoint(host),
+        issue_number,
+    )
+    .with_context(|| format!("Invalid repo format: '{}'", repo))?;
 
     let exe = std::env::current_exe().context("Failed to get current executable path")?;
     let log_name = format_log_name(host, repo, issue_number);

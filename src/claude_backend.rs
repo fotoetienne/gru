@@ -261,7 +261,7 @@ impl AgentBackend for ClaudeBackend {
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())
-            .env("GH_HOST", github_host)
+            .env("GH_HOST", crate::github::gh_endpoint(github_host))
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
         Some(cmd)
@@ -294,7 +294,7 @@ impl AgentBackend for ClaudeBackend {
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
         if let Some(host) = github_host {
-            cmd.env("GH_HOST", host);
+            cmd.env("GH_HOST", crate::github::gh_endpoint(host));
         }
         Some(cmd)
     }
@@ -309,7 +309,7 @@ impl AgentBackend for ClaudeBackend {
         cmd.arg("--max-turns")
             .arg("1")
             .arg(prompt_arg)
-            .env("GH_HOST", github_host);
+            .env("GH_HOST", crate::github::gh_endpoint(github_host));
         cmd
     }
 
@@ -336,7 +336,7 @@ impl AgentBackend for ClaudeBackend {
             .current_dir(worktree_path)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
-            .env("GH_HOST", github_host)
+            .env("GH_HOST", crate::github::gh_endpoint(github_host))
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
             .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
         cmd
@@ -489,6 +489,35 @@ mod tests {
             envs.iter()
                 .any(|(k, v)| *k == "GH_HOST" && *v == Some("github.example.com".as_ref())),
             "GH_HOST should be set to the GHE host"
+        );
+    }
+
+    #[test]
+    fn test_build_command_sets_ported_gh_host() {
+        // A host no other test uses: the endpoint table is process-wide.
+        let host = "ported-claude-backend.ghe.test";
+        let mut config = crate::config::LabConfig::default();
+        config.github_hosts.insert(
+            "ghe".to_string(),
+            crate::config::GhHostConfig {
+                host: host.to_string(),
+                web_url: None,
+            },
+        );
+        let registry = crate::config::HostRegistry::from_config(&config);
+        crate::github::record_gh_endpoint_from_remote(
+            &format!("https://{host}:8443/owner/repo.git"),
+            &registry,
+        );
+
+        let b = backend();
+        let path = std::path::PathBuf::from("/tmp/worktree");
+        let cmd = b.build_command(&path, &Uuid::nil(), "fix the bug", host);
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(
+            envs.iter().any(|(k, v)| *k == "GH_HOST"
+                && *v == Some("ported-claude-backend.ghe.test:8443".as_ref())),
+            "GH_HOST should carry the learned port: {envs:?}"
         );
     }
 

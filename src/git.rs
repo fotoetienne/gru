@@ -385,14 +385,65 @@ pub(crate) fn parse_github_remote(
 /// When the remote used a configured `web_url` host, its port belongs to the
 /// web UI and is dropped — the API host's port, if any, is the config's to
 /// state.
+///
+/// A port that merely spells out the scheme's default (`:443` for HTTPS,
+/// `:80` for HTTP) is dropped too: `gh` keys `hosts.yml` by the literal
+/// `GH_HOST`, so `github.com:443` would miss the existing `github.com` login.
+///
+/// A git remote is authoritative for its own authority: even when a
+/// configured `web_url` shares it (`web_url = "https://ghe.example.com:8443"`
+/// with the repo cloned from that same address), the port is kept. Issue/PR
+/// web links are not authoritative in that way; callers recording one check
+/// [`is_web_url_authority`] first.
 pub(crate) fn remote_gh_host(url: &str, host_registry: &HostRegistry) -> Option<String> {
     let parts = split_github_url(url)?;
     let canonical = host_registry.canonical_host(parts.host)?;
     match parts.port {
-        Some(port) if canonical.eq_ignore_ascii_case(parts.host) => {
+        Some(port)
+            if canonical.eq_ignore_ascii_case(parts.host)
+                && !is_scheme_default_port(parts.scheme, port) =>
+        {
             Some(format!("{}:{}", canonical, port))
         }
         _ => Some(canonical),
+    }
+}
+
+/// Whether `parts` points at a configured `web_url`'s authority: same
+/// hostname and same effective port (an omitted port counts as the scheme
+/// default).
+///
+/// A `web_url` may share its hostname with the API host and differ only by
+/// port (`web_url = "https://ghe.example.com:443"` with the API on `:8443`).
+/// Comparing hostnames alone can't tell those apart, so callers that treat a
+/// port as the API's must check the full authority first.
+pub(crate) fn is_web_url_authority(parts: &GitUrlParts<'_>, host_registry: &HostRegistry) -> bool {
+    let effective = |p: &GitUrlParts<'_>| -> Option<String> {
+        match (p.port, p.scheme) {
+            (Some(port), _) => Some(port.trim_start_matches('0').to_string()),
+            (None, GitUrlScheme::Https) => Some("443".to_string()),
+            (None, GitUrlScheme::Http) => Some("80".to_string()),
+            (None, GitUrlScheme::Ssh) => None,
+        }
+    };
+    let Some(url_port) = effective(parts) else {
+        return false;
+    };
+    host_registry.web_urls().any(|web_url| {
+        split_github_url(web_url.trim()).is_some_and(|web| {
+            web.host.eq_ignore_ascii_case(parts.host) && effective(&web).as_ref() == Some(&url_port)
+        })
+    })
+}
+
+/// Whether `port` is the default for `scheme` (`443` for HTTPS, `80` for
+/// HTTP; leading zeros allowed). SSH-style `git@host:path` has no port slot.
+pub(crate) fn is_scheme_default_port(scheme: GitUrlScheme, port: &str) -> bool {
+    let port = port.trim_start_matches('0');
+    match scheme {
+        GitUrlScheme::Https => port == "443",
+        GitUrlScheme::Http => port == "80",
+        GitUrlScheme::Ssh => false,
     }
 }
 
@@ -707,7 +758,14 @@ impl GitRepo {
             self.update_origin_head(token.as_deref()).await;
         } else {
             // Clone as bare repository
-            let url = format!("https://{}/{}/{}.git", self.host, self.owner, self.repo);
+            // `self.host` is a portless identity; clone from the reachable
+            // endpoint so a GHES instance off 443 is actually reachable.
+            let url = format!(
+                "https://{}/{}/{}.git",
+                crate::github::gh_endpoint(&self.host),
+                self.owner,
+                self.repo
+            );
 
             // Create parent directory if it doesn't exist
             if let Some(parent) = self.bare_path.parent() {
@@ -1934,6 +1992,23 @@ mod tests {
                 &hosts_with_ghe()
             ),
             Some("ghe.example.com:8443".to_string())
+        );
+    }
+
+    #[test]
+    fn test_remote_gh_host_drops_scheme_default_port() {
+        assert_eq!(
+            remote_gh_host("https://github.com:443/foo/bar.git", &default_hosts()),
+            Some("github.com".to_string())
+        );
+        assert_eq!(
+            remote_gh_host("http://ghe.example.com:80/foo/bar.git", &hosts_with_ghe()),
+            Some("ghe.example.com".to_string())
+        );
+        // 443 on plain HTTP is not that scheme's default, so it is a real port.
+        assert_eq!(
+            remote_gh_host("http://ghe.example.com:443/foo/bar.git", &hosts_with_ghe()),
+            Some("ghe.example.com:443".to_string())
         );
     }
 
