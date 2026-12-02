@@ -458,20 +458,31 @@ pub(crate) async fn monitor_pr(
     // poll_once will re-fetch the PR on its first iteration, but the one-time
     // startup cost is negligible compared to simplifying poll_once's interface.
     //
-    // The seed lookup and each poll are raced against the deadline: a GitHub
-    // call can sit in a rate-limit sleep for up to a full window (~1h), which
-    // would otherwise overrun `max_duration` by that much. Dropping the call
-    // kills `gh` (kill_on_drop) and leaves any shared rate-limit signal in
-    // place, since that signal is written before the sleep starts.
+    // The seed lookup and each poll are raced against the deadline and
+    // Ctrl+C: a GitHub call can sit in a rate-limit sleep for up to a full
+    // window (~1h), which would otherwise overrun `max_duration` by that much
+    // or swallow Ctrl+C (once a previous monitor_pr call has installed
+    // Tokio's SIGINT handler, the default terminate-on-SIGINT no longer
+    // applies). Dropping the call kills `gh` (kill_on_drop) and leaves any
+    // shared rate-limit signal in place, since that signal is written before
+    // the sleep starts.
     let deadline = max_duration.map(|max| start_time + max);
-    let Some(seed_pr) = race_deadline(deadline, get_pr(host, owner, repo, pr_number)).await else {
-        return Ok((MonitorResult::Timeout, last_check_time));
-    };
-    let mut was_ready = seed_pr?.has_label(READY_TO_MERGE_LABEL);
 
-    // Register the Ctrl+C listener once to avoid signal loss between iterations
+    // Register the Ctrl+C listener once, before the seed lookup, to avoid
+    // signal loss between iterations.
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
+
+    let seed_pr = tokio::select! {
+        seed = race_deadline(deadline, get_pr(host, owner, repo, pr_number)) => match seed {
+            Some(pr) => pr?,
+            None => return Ok((MonitorResult::Timeout, last_check_time)),
+        },
+        _ = &mut ctrl_c => {
+            return Ok((MonitorResult::Interrupted, last_check_time));
+        }
+    };
+    let mut was_ready = seed_pr.has_label(READY_TO_MERGE_LABEL);
 
     let mut consecutive_idle_cycles: u32 = 0;
 
