@@ -427,8 +427,16 @@ async fn process_cmdline(pid: u32) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let cmdline = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!cmdline.is_empty()).then_some(cmdline)
+    Some(normalize_ps_args(&String::from_utf8_lossy(&output.stdout))).filter(|c| !c.is_empty())
+}
+
+/// Normalizes `ps -o args=` output. macOS `ps` sometimes renders the NUL
+/// separators between arguments as a literal `\012` (and appends environment
+/// entries), e.g. `.../antigravity --output-format\012stream-json ...`.
+/// Without this, `--output-format` wouldn't be seen as its own token and a
+/// real headless `agy` run would be mistaken for the IDE and skipped.
+fn normalize_ps_args(raw: &str) -> String {
+    raw.replace("\\012", " ").trim().to_string()
 }
 
 /// Returns true when `cmdline` carries one of the flags Gru always passes to
@@ -561,6 +569,106 @@ mod tests {
     fn test_send_signal_nonexistent_pid() {
         // High PID that doesn't exist
         assert!(!send_signal(4_194_304, libc::SIGTERM));
+    }
+
+    /// Spawns real processes named `antigravity` (a symlink to `yes`, which runs
+    /// forever and accepts any arguments) and checks which ones the fallback
+    /// scan terminates. Covers the headless agy shape (flags, worktree only as
+    /// cwd), an IDE-like launch (no flags, worktree as an argument, install
+    /// path containing a space), and a bare interactive session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fallback_scan_against_real_antigravity_processes() {
+        use std::process::{Child, Command as StdCommand, Stdio};
+
+        let yes = ["/usr/bin/yes", "/bin/yes"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists());
+        let (Some(yes), true, true) = (
+            yes,
+            StdCommand::new("pgrep").arg("-V").output().is_ok(),
+            StdCommand::new("ps").arg("-p").arg("1").output().is_ok(),
+        ) else {
+            eprintln!("skipping: needs yes, pgrep and ps");
+            return;
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("minion/issue-1-M001/checkout");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let bin_dir = root.path().join("My Apps/antigravity");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let agy = bin_dir.join("antigravity");
+        std::os::unix::fs::symlink(yes, &agy).unwrap();
+
+        let spawn = |args: &[&str], cwd: &Path| -> Child {
+            StdCommand::new(&agy)
+                .args(args)
+                .current_dir(cwd)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let worktree_arg = worktree.to_string_lossy().into_owned();
+        let mut headless = spawn(
+            &["--output-format", "stream-json", "--print=fix the bug"],
+            &worktree,
+        );
+        let mut ide = spawn(&[worktree_arg.as_str()], &elsewhere);
+        let mut ide_in_worktree = spawn(&[], &worktree);
+        let mut headless_elsewhere = spawn(&["--output-format", "stream-json"], &elsewhere);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let terminated = terminate_agent_in_worktree(&worktree, false).await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let headless_exited = headless.try_wait().unwrap().is_some();
+        let ide_alive = ide.try_wait().unwrap().is_none();
+        let ide_in_worktree_alive = ide_in_worktree.try_wait().unwrap().is_none();
+        let headless_elsewhere_alive = headless_elsewhere.try_wait().unwrap().is_none();
+        for child in [
+            &mut headless,
+            &mut ide,
+            &mut ide_in_worktree,
+            &mut headless_elsewhere,
+        ] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        assert!(
+            headless_exited,
+            "headless agy with cwd in the worktree should be stopped"
+        );
+        assert!(
+            ide_alive,
+            "IDE-like launch with the worktree as an argument must survive"
+        );
+        assert!(
+            ide_in_worktree_alive,
+            "flagless session with cwd in the worktree must survive"
+        );
+        assert!(
+            headless_elsewhere_alive,
+            "agy run for another worktree must survive"
+        );
+        assert_eq!(terminated, 1);
+    }
+
+    #[test]
+    fn test_normalize_ps_args_handles_macos_escaped_separators() {
+        let raw = "/opt/x/antigravity --output-format\\012stream-json --print=fix AGENT_X=1\n";
+        let norm = normalize_ps_args(raw);
+        assert_eq!(
+            norm,
+            "/opt/x/antigravity --output-format stream-json --print=fix AGENT_X=1"
+        );
+        assert!(has_headless_agy_flag(&norm));
+        assert!(!is_non_headless_antigravity(&norm));
     }
 
     #[test]
