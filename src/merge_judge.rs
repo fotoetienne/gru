@@ -1636,7 +1636,9 @@ pub(crate) async fn has_needs_human_review_label(
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/issues/{pr_number}/labels");
 
-    let stdout = github::run_gh(host, &["api", &endpoint, "--cache", "20s"]).await?;
+    // Uncached: a cached "no label" right after Gru escalated would look
+    // like a human cleared the hold, re-running the judge and escalating again.
+    let stdout = github::run_gh(host, &["api", &endpoint]).await?;
 
     #[derive(Deserialize)]
     struct Label {
@@ -1811,29 +1813,6 @@ pub(crate) async fn retry_pending_escalation(
     let Some(pending) = state.pending_escalation.take() else {
         return;
     };
-    if let Some(expected) = &pending.head_sha {
-        match fetch_head_sha(host, owner, repo, pr_number).await {
-            Ok(current) if escalation_still_current(expected, &current) => {}
-            Ok(current) => {
-                log::info!(
-                    "Dropping pending escalation for PR #{}: head moved from {} to {}",
-                    pr_number,
-                    expected,
-                    current
-                );
-                return;
-            }
-            Err(e) => {
-                log::warn!(
-                    "Could not check PR #{} head before retrying escalation: {:#}",
-                    pr_number,
-                    e
-                );
-                state.pending_escalation = Some(pending);
-                return;
-            }
-        }
-    }
     run_escalation(host, owner, repo, pr_number, pending, minion_id, state).await;
 }
 
@@ -1852,6 +1831,33 @@ async fn run_escalation(
     minion_id: Option<&str>,
     state: &mut JudgeState,
 ) {
+    // Check the head on every attempt, including the first: a judge call can
+    // take minutes, and a verdict about an older head must not label (or
+    // cancel merges on) the head that replaced it. The new head is judged
+    // on its own.
+    if let Some(expected) = &pending.head_sha {
+        match fetch_head_sha(host, owner, repo, pr_number).await {
+            Ok(current) if escalation_still_current(expected, &current) => {}
+            Ok(current) => {
+                log::info!(
+                    "Dropping escalation for PR #{}: head moved from {} to {}",
+                    pr_number,
+                    expected,
+                    current
+                );
+                return;
+            }
+            Err(e) => {
+                log::warn!(
+                    "Could not check PR #{} head before escalating: {:#}",
+                    pr_number,
+                    e
+                );
+                state.pending_escalation = Some(pending);
+                return;
+            }
+        }
+    }
     // The label alone doesn't stop GitHub: an auto-merge request (enabled
     // earlier by anyone) or a merge-queue entry would still merge the PR.
     // Cancel those first; this is the part that actually holds the merge.
@@ -2139,7 +2145,9 @@ pub(crate) async fn fetch_pr_changed_files(
             &endpoint,
             "--paginate",
             "--jq",
-            ".[] | \"f\\t\" + .filename, (.previous_filename // empty | \"p\\t\" + .)",
+            // One JSON array per file, so names containing newlines or tabs
+            // can't split into (or forge) extra entries.
+            ".[] | [.filename, .previous_filename] | @json",
         ],
     )
     .await
@@ -2147,18 +2155,17 @@ pub(crate) async fn fetch_pr_changed_files(
     parse_changed_files(&output)
 }
 
-/// Parse `fetch_pr_changed_files` output: `f\t<filename>` per file plus
-/// `p\t<previous_filename>` for renames.
+/// Parse `fetch_pr_changed_files` output: one `[filename, previous_filename]`
+/// JSON array per file (`previous_filename` is null unless renamed).
 fn parse_changed_files(output: &str) -> Result<Vec<String>> {
     let mut files = Vec::new();
     let mut file_count = 0;
-    for line in output.lines() {
-        if let Some(name) = line.strip_prefix("f\t") {
-            file_count += 1;
-            files.push(name.to_string());
-        } else if let Some(name) = line.strip_prefix("p\t") {
-            files.push(name.to_string());
-        }
+    for line in output.lines().filter(|l| !l.trim().is_empty()) {
+        let (name, previous): (String, Option<String>) = serde_json::from_str(line)
+            .with_context(|| format!("Unexpected changed-files entry: {line:?}"))?;
+        file_count += 1;
+        files.push(name);
+        files.extend(previous);
     }
     if file_count >= MAX_PR_FILES_LISTED {
         anyhow::bail!(
@@ -3554,7 +3561,7 @@ That's my verdict."#;
 
     #[test]
     fn test_parse_changed_files_includes_renames() {
-        let out = "f\tsrc/a.rs\nf\tdocs/new.md\np\tMERGE_POLICY.md\n";
+        let out = "[\"src/a.rs\",null]\n[\"docs/new.md\",\"MERGE_POLICY.md\"]\n";
         let files = parse_changed_files(out).unwrap();
         assert_eq!(files, vec!["src/a.rs", "docs/new.md", "MERGE_POLICY.md"]);
         assert_eq!(find_policy_file_change(&files), Some("MERGE_POLICY.md"));
@@ -3563,11 +3570,11 @@ That's my verdict."#;
     #[test]
     fn test_parse_changed_files_rejects_capped_list() {
         let out: String = (0..MAX_PR_FILES_LISTED)
-            .map(|i| format!("f\tfile{i}.rs\n"))
+            .map(|i| format!("[\"file{i}.rs\",null]\n"))
             .collect();
         assert!(parse_changed_files(&out).is_err());
         let out: String = (0..MAX_PR_FILES_LISTED - 1)
-            .map(|i| format!("f\tfile{i}.rs\n"))
+            .map(|i| format!("[\"file{i}.rs\",null]\n"))
             .collect();
         assert_eq!(
             parse_changed_files(&out).unwrap().len(),
@@ -4148,5 +4155,16 @@ That's my verdict."#;
         assert!(
             parse_merge_cancellations(r#"{"data":{"repository":{"pullRequest":null}}}"#).is_err()
         );
+    }
+
+    #[test]
+    fn test_parse_changed_files_handles_newlines_in_names() {
+        // A name with an embedded newline stays one entry and can't forge
+        // a separate MERGE_POLICY.md line.
+        let out = serde_json::to_string(&("docs/a\nMERGE_POLICY.md", None::<String>)).unwrap();
+        let files = parse_changed_files(&out).unwrap();
+        assert_eq!(files, vec!["docs/a\nMERGE_POLICY.md"]);
+        assert_eq!(find_policy_file_change(&files), None);
+        assert!(parse_changed_files("not json").is_err());
     }
 }
