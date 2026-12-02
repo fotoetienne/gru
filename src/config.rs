@@ -2746,7 +2746,8 @@ repos = ["corp:team/app"]
         // silently ignores unknown fields since the structs don't use
         // #[serde(deny_unknown_fields)].
         let mut ignored = Vec::new();
-        let deserializer = toml::Deserializer::new(&uncommented);
+        let deserializer = toml::Deserializer::parse(&uncommented)
+            .expect("docs/config.example.toml should be valid TOML");
         let _config: LabConfig = serde_ignored::deserialize(deserializer, |path| {
             ignored.push(path.to_string());
         })
