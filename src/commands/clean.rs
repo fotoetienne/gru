@@ -1565,6 +1565,65 @@ fn orphan_container_reason(dir: &Path) -> Option<String> {
     }
 }
 
+/// Files Gru itself writes into a minion dir; safe to discard.
+fn is_gru_metadata_file(name: &str) -> bool {
+    matches!(
+        name,
+        "events.jsonl" | ".gru_pr_state.json" | "PR_DESCRIPTION.md"
+    )
+}
+
+/// For a directory with no `.git`: a reason to keep it if it holds anything
+/// besides Gru metadata and ephemeral files (walked recursively, without
+/// following symlinks; `skip` is not descended into). Fails closed on errors.
+fn untracked_content_reason(dir: &Path, skip: &Path) -> Option<String> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(e) => e,
+            Err(e) => {
+                return Some(format!(
+                    "unable to inspect {}: {}",
+                    shorten_path(&current),
+                    e
+                ))
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    return Some(format!(
+                        "unable to inspect {}: {}",
+                        shorten_path(&current),
+                        e
+                    ))
+                }
+            };
+            let path = entry.path();
+            if path == skip {
+                continue;
+            }
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                stack.push(path);
+                continue;
+            }
+            let rel = path.strip_prefix(dir).unwrap_or(&path);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !(is_gru_metadata_file(name) || is_ephemeral_file(rel)) {
+                return Some(format!(
+                    "{} has files but no .git (e.g. {}), so its changes can't be checked; \
+                     inspect it before forcing",
+                    shorten_path(dir),
+                    rel.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Why an orphan directory must not be deleted without `--force`, if any.
 ///
 /// Any directory that is (or contains) a git checkout with real uncommitted
@@ -1588,6 +1647,16 @@ async fn orphan_dirty_reason(dir: &Path) -> Option<String> {
                  before forcing",
                 shorten_path(&own_checkout)
             ));
+        }
+    }
+
+    // The directory itself may be a checkout stored directly (legacy layout, or
+    // `gru prompt --worktree <checkout>`) whose `.git` is gone. With no git
+    // metadata anywhere, only Gru metadata and ephemeral files may be discarded;
+    // anything else could be uncommitted work.
+    if !has_git_entry(dir) {
+        if let Some(reason) = untracked_content_reason(dir, &own_checkout) {
+            return Some(reason);
         }
     }
 
@@ -2931,5 +3000,39 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.removed, 1);
         assert!(!minion_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_keeps_direct_checkout_without_git_metadata() {
+        // The registry stores the checkout itself and its .git is gone: keep its
+        // source files without --force, but allow metadata/ephemeral-only dirs.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let dir = work_dir.join("owner/repo/minion/issue-1-M001");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "// work\n").unwrap();
+        std::fs::write(dir.join("events.jsonl"), "{}\n").unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let orphans = vec![("M001".to_string(), dir.clone())];
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.skipped_dirty, 1);
+        assert!(dir.join("src/lib.rs").exists());
+
+        // Only Gru metadata and build output left: removable without --force.
+        std::fs::remove_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("target/debug/out"), "bin").unwrap();
+        std::fs::write(dir.join("worker.log"), "log").unwrap();
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.removed, 1);
+        assert!(!dir.exists());
     }
 }
