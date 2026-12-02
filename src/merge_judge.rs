@@ -297,6 +297,12 @@ impl JudgeState {
         }
     }
 
+    /// True if an approved merge is pending or the PR is in the merge queue
+    /// on Gru's behalf.
+    pub(crate) fn has_pending_merge(&self) -> bool {
+        self.pending_merge.is_some()
+    }
+
     pub(crate) fn clear_pending_merge(&mut self) {
         self.pending_merge = None;
         self.pending_merge_attempts = 0;
@@ -1771,7 +1777,12 @@ fn parse_merge_cancellations(json: &str) -> Result<MergeCancellations> {
 /// Cancel any GitHub auto-merge request and remove the PR from the merge
 /// queue, so an escalated PR can't merge on GitHub's side regardless of
 /// labels. No-op when neither is active.
-async fn cancel_github_merge(host: &str, owner: &str, repo: &str, pr_number: &str) -> Result<()> {
+pub(crate) async fn cancel_github_merge(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<()> {
     let query = format!("query={MERGE_STATE_QUERY}");
     let owner_arg = format!("owner={owner}");
     let repo_arg = format!("repo={repo}");
@@ -1801,6 +1812,50 @@ async fn cancel_github_merge(host: &str, owner: &str, repo: &str, pr_number: &st
         log::info!("Removed PR #{pr_number} from the merge queue before escalating");
     }
     Ok(())
+}
+
+/// True if the PR's labels withdraw authorization for a pending merge: a
+/// human added the review hold, or the auto-merge opt-in was removed.
+fn merge_authorization_withdrawn(labels: &[String]) -> bool {
+    labels.iter().any(|l| l == NEEDS_HUMAN_REVIEW_LABEL)
+        || !labels.iter().any(|l| l == labels::AUTO_MERGE)
+}
+
+/// While a merge is pending or queued on Gru's behalf, check the PR's live
+/// labels. If a human added the hold or removed the opt-in, take the PR
+/// out of GitHub's merge queue (and cancel any auto-merge) and drop the
+/// approval: the queue entry would otherwise still merge it. No-op when
+/// nothing is pending. On failure the approval is kept, so it's retried.
+pub(crate) async fn revoke_pending_merge_if_withdrawn(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    state: &mut JudgeState,
+) {
+    if !state.has_pending_merge() {
+        return;
+    }
+    let gate = match fetch_pr_gate(host, owner, repo, pr_number).await {
+        Ok(g) => g,
+        Err(e) => {
+            log::warn!("Could not check PR #{pr_number} labels for a pending merge: {e:#}");
+            return;
+        }
+    };
+    if !merge_authorization_withdrawn(&gate.labels) {
+        return;
+    }
+    match cancel_github_merge(host, owner, repo, pr_number).await {
+        Ok(()) => {
+            log::info!(
+                "PR #{pr_number}: merge authorization withdrawn (hold added or opt-in removed); \
+                 cancelled the queued merge"
+            );
+            state.clear_pending_merge();
+        }
+        Err(e) => log::warn!("Failed to cancel queued merge for PR #{pr_number}: {e:#}"),
+    }
 }
 
 /// Retry an escalation whose label or comment failed earlier. No-op if
@@ -2475,7 +2530,7 @@ pub(crate) async fn merge_pr(
         .parse()
         .with_context(|| format!("Invalid PR number {pr_number}"))?;
     let (readiness, readiness_head) =
-        crate::merge_readiness::check_merge_readiness_with_head(host, owner, repo, pr_num)
+        crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num)
             .await
             .context("Failed to re-check merge readiness")?;
     if let Some(reason) = merge_gate_failure(pending, &gate, &readiness_head, readiness.is_ready())
@@ -4199,5 +4254,16 @@ That's my verdict."#;
         assert_eq!(files, vec!["docs/a\nMERGE_POLICY.md"]);
         assert_eq!(find_policy_file_change(&files), None);
         assert!(parse_changed_files("not json").is_err());
+    }
+
+    #[test]
+    fn test_merge_authorization_withdrawn() {
+        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!merge_authorization_withdrawn(&labels(&["gru:auto-merge"])));
+        assert!(merge_authorization_withdrawn(&labels(&[
+            "gru:auto-merge",
+            NEEDS_HUMAN_REVIEW_LABEL
+        ])));
+        assert!(merge_authorization_withdrawn(&labels(&[])));
     }
 }
