@@ -3077,10 +3077,8 @@ async fn sweep_orphaned_auto_merge_prs(
             }
         };
 
-        if prs.is_empty() {
-            continue;
-        }
-
+        // Don't skip an empty listing: removing the last gru:auto-merge label
+        // in a repo must still reconcile PRs Gru queued or escalated.
         let full_repo = github::repo_slug(&owner, &repo);
 
         // A PR missing from this list may have lost its gru:auto-merge opt-in,
@@ -3092,7 +3090,7 @@ async fn sweep_orphaned_auto_merge_prs(
             .iter()
             .filter(|(key, state)| {
                 key.starts_with(&format!("{host}/{full_repo}#"))
-                    && state.has_pending_merge()
+                    && (state.has_pending_merge() || state.has_pending_escalation())
                     && !prs
                         .iter()
                         .any(|pr| **key == sweep_judge_key(&host, &full_repo, pr.number))
@@ -3108,6 +3106,13 @@ async fn sweep_orphaned_auto_merge_prs(
                     &host, &owner, &repo, &pr_number, state,
                 )
                 .await;
+                // An escalation whose GitHub-merge cancel (or label/comment)
+                // failed must still be retried after the opt-in is removed:
+                // the PR could otherwise still merge on GitHub's side.
+                merge_judge::retry_pending_escalation(
+                    &host, &owner, &repo, &pr_number, None, state,
+                )
+                .await;
             }
         }
 
@@ -3117,11 +3122,16 @@ async fn sweep_orphaned_auto_merge_prs(
             // Still-pending merges (e.g. a queued PR past the listing limit,
             // or a cancel that failed) keep their state.
             state.has_pending_merge()
+                || state.has_pending_escalation()
                 || !key.starts_with(&repo_key_prefix)
                 || prs
                     .iter()
                     .any(|pr| *key == sweep_judge_key(&host, &full_repo, pr.number))
         });
+
+        if prs.is_empty() {
+            continue;
+        }
 
         // Loaded lazily by the first ready PR that needs it, then reused.
         let mut repo_policy: Option<Result<Option<merge_judge::MergePolicy>, String>> = None;
@@ -3171,17 +3181,25 @@ async fn sweep_orphaned_auto_merge_prs(
                 .iter()
                 .any(|l| l.name == labels::NEEDS_HUMAN_REVIEW);
             if has_hold {
-                // A human hold must also stop a merge Gru already queued.
-                if let Some(state) = judge_states.get_mut(&judge_key) {
-                    merge_judge::revoke_pending_merge_if_withdrawn(
-                        &host,
-                        &owner,
-                        &repo,
-                        &pr_num_str,
-                        state,
-                    )
-                    .await;
-                }
+                // A human hold must also stop a merge GitHub would still run:
+                // one Gru queued, or one left from before a Lab restart (no
+                // local state). Observe mode takes no action.
+                let policy_applies = match &repo_policy {
+                    Some(Ok(p)) => Some(p.is_some()),
+                    Some(Err(_)) => Some(true),
+                    None => None,
+                };
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                merge_judge::cancel_merge_for_hold(
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    config.merge.policy_mode == PolicyMode::Observe,
+                    policy_applies,
+                    state,
+                )
+                .await;
                 log::debug!(
                     "Auto-merge sweep: skipping PR #{} in {} — has gru:needs-human-review",
                     pr.number,
@@ -3484,6 +3502,7 @@ async fn sweep_policy_allows_merge(
         merge_judge::PolicyInputs {
             changed_files: Some((listed_head_sha.to_string(), changed_files)),
             policy: Some(policy),
+            observe,
         },
     )
     .await
