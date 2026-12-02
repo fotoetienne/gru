@@ -280,14 +280,22 @@ pub(crate) async fn terminate_agent_in_worktree(
             // `antigravity` is both the headless `agy` CLI's real executable
             // name and (on Linux) the Antigravity IDE binary. Never signal an
             // IDE process that happens to have this worktree open.
-            if let Some(cmdline) = process_cmdline(pid).await {
-                if is_non_headless_antigravity(&cmdline) {
-                    log::info!(
-                        "Skipping PID {} (looks like the Antigravity IDE, not a headless agy run)",
-                        pid
-                    );
-                    continue;
-                }
+            // Fail closed: if the command line can't be read, we can't rule
+            // out the IDE, so leave the process alone. (Usually this means it
+            // already exited between `pgrep` and here.)
+            let Some(cmdline) = process_cmdline(pid).await else {
+                log::warn!(
+                    "Skipping PID {}: could not read its command line to confirm it's an agent process",
+                    pid
+                );
+                continue;
+            };
+            if is_non_headless_antigravity(&cmdline) {
+                log::info!(
+                    "Skipping PID {} (looks like the Antigravity IDE, not a headless agy run)",
+                    pid
+                );
+                continue;
             }
 
             if send_signal(pid, signal) {
