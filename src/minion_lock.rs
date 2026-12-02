@@ -118,8 +118,14 @@ impl MinionLock {
     ///
     /// On contention this retries for about 80ms (`ACQUIRE_ATTEMPTS` x
     /// `ACQUIRE_RETRY_DELAY`) before giving up, so a short-lived probe by
-    /// `gru clean` isn't mistaken for a duplicate owner. Callers that report
-    /// contention (e.g. via `session_claim`) see that added delay.
+    /// `gru clean` (see [`is_held`]) isn't mistaken for a duplicate owner.
+    /// Callers that report contention (e.g. via `session_claim`) see that
+    /// added delay.
+    ///
+    /// The retry does not cover `gru clean` *removing* the minion: it then
+    /// holds the exclusive lock across status checks, deletion and the
+    /// registry update, which can take seconds. A worker, resume or attach in
+    /// that window gets `LockContention`, which is the intended outcome.
     pub(crate) fn try_acquire(minion_id: &str) -> Result<Self> {
         let ws = Workspace::global().context("Failed to initialize workspace for minion lock")?;
         Self::try_acquire_in_dir(ws.state(), minion_id)
