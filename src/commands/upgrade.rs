@@ -39,7 +39,11 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
 enum InstallMethod {
-    Cargo,
+    /// Installed by `cargo install` into `root` (as configured, not
+    /// canonicalized, so it names the directory holding cargo's tracking records).
+    Cargo {
+        root: PathBuf,
+    },
     Prebuilt,
     /// A binary inside a cargo `target/` directory (local `cargo build`).
     LocalBuild,
@@ -123,7 +127,7 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
 
     // Resolve the install method (and refuse unsupported setups) before
     // announcing anything, so the user never sees "Installing..." then a refusal.
-    let method = detect_install_method(&exe, &cargo_bin_dirs());
+    let method = detect_install_method(&exe, &cargo_roots());
     match method {
         InstallMethod::LocalBuild => bail!(
             "{} looks like a local cargo build. Update your checkout and rebuild instead:\n  \
@@ -138,15 +142,17 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
             RELEASE_REPO,
             tag
         ),
-        InstallMethod::Cargo | InstallMethod::Prebuilt => {}
+        InstallMethod::Cargo { .. } | InstallMethod::Prebuilt => {}
     }
 
     println!(
         "Installing gru v{} (current: v{})...",
         latest, CURRENT_VERSION
     );
-    match method {
-        InstallMethod::Cargo => install_with_cargo(Path::new("cargo"), &tag, latest, &exe).await?,
+    match &method {
+        InstallMethod::Cargo { root } => {
+            install_with_cargo(Path::new("cargo"), &tag, latest, &exe, root).await?
+        }
         InstallMethod::Prebuilt => install_prebuilt(Path::new("gh"), &tag, latest, &exe).await?,
         InstallMethod::LocalBuild => unreachable!("rejected above"),
     }
@@ -159,37 +165,57 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Directories `cargo install` may have written gru to: `$CARGO_INSTALL_ROOT/bin`,
-/// `$CARGO_HOME/bin`, and the default `~/.cargo/bin`. Each is checked, since
-/// the binary may predate a later change to either variable. Canonicalized
-/// when they exist.
-fn cargo_bin_dirs() -> Vec<PathBuf> {
+/// A cargo install root and its `bin/` dir.
+#[derive(Debug)]
+struct CargoRoot {
+    /// The root as configured (e.g. `~/.cargo`). Cargo keeps its tracking
+    /// records (`.crates.toml`, `.crates2.json`) here, so promotion must use
+    /// this path even if `bin/` is a symlink elsewhere.
+    root: PathBuf,
+    /// `root/bin`, canonicalized when it exists, for matching against the
+    /// canonicalized running binary.
+    bin: PathBuf,
+}
+
+impl CargoRoot {
+    fn new(root: PathBuf) -> Self {
+        let bin = root.join("bin");
+        let bin = bin.canonicalize().unwrap_or(bin);
+        Self { root, bin }
+    }
+}
+
+/// Roots `cargo install` may have written gru to: `$CARGO_INSTALL_ROOT`,
+/// `$CARGO_HOME`, and the default `~/.cargo`. Each is checked, since the
+/// binary may predate a later change to either variable.
+fn cargo_roots() -> Vec<CargoRoot> {
     let mut roots: Vec<PathBuf> = ["CARGO_INSTALL_ROOT", "CARGO_HOME"]
         .iter()
         .filter_map(|var| std::env::var_os(var).map(PathBuf::from))
         .collect();
     roots.extend(dirs::home_dir().map(|h| h.join(".cargo")));
-    let mut bins: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<CargoRoot> = Vec::new();
     for root in roots {
-        let bin = root.join("bin");
-        let bin = bin.canonicalize().unwrap_or(bin);
-        if !bins.contains(&bin) {
-            bins.push(bin);
+        let candidate = CargoRoot::new(root);
+        if !out.iter().any(|r| r.bin == candidate.bin) {
+            out.push(candidate);
         }
     }
-    bins
+    out
 }
 
 /// Binaries in a cargo bin dir were installed by `cargo install`; binaries in
 /// a cargo profile dir (`target/<profile>/` or `target/<triple>/<profile>/`)
 /// are local builds; everything else is prebuilt. A `bin/` dir is never a
 /// profile dir, so e.g. `/opt/target/bin/gru` counts as prebuilt.
-fn detect_install_method(exe: &Path, cargo_bins: &[PathBuf]) -> InstallMethod {
-    if cargo_bins
+fn detect_install_method(exe: &Path, cargo_roots: &[CargoRoot]) -> InstallMethod {
+    if let Some(r) = cargo_roots
         .iter()
-        .any(|bin| exe.parent() == Some(bin.as_path()))
+        .find(|r| exe.parent() == Some(r.bin.as_path()))
     {
-        return InstallMethod::Cargo;
+        return InstallMethod::Cargo {
+            root: r.root.clone(),
+        };
     }
     let in_bin_dir = exe
         .parent()
@@ -218,8 +244,15 @@ fn detect_install_method(exe: &Path, cargo_bins: &[PathBuf]) -> InstallMethod {
 /// 3. Re-verify the running path. If promotion failed or produced a bad binary,
 ///    fall back to swapping in the binary verified in step 1.
 ///
-/// `cargo` is the cargo executable (injectable for tests).
-async fn install_with_cargo(cargo: &Path, tag: &str, version: &str, exe: &Path) -> Result<()> {
+/// `cargo` is the cargo executable (injectable for tests). `root` is the
+/// configured cargo root that `exe` was found under.
+async fn install_with_cargo(
+    cargo: &Path,
+    tag: &str,
+    version: &str,
+    exe: &Path,
+    root: &Path,
+) -> Result<()> {
     let tmp = tempfile::tempdir().context("Failed to create a temporary directory")?;
     let target_dir = tmp.path().join("target");
     let staged_root = tmp.path().join("staged");
@@ -241,7 +274,15 @@ async fn install_with_cargo(cargo: &Path, tag: &str, version: &str, exe: &Path) 
     }
     verify_binary(&new_bin, version).await?;
 
-    if let Some(root) = exe.parent().and_then(Path::parent) {
+    // Only promote if `root/bin/gru` really is the running binary (it may be
+    // reached through a symlinked `bin/`); otherwise cargo would update some
+    // other install and its records.
+    let root_bin = root.join("bin").join("gru");
+    let same_file = matches!(
+        (root_bin.canonicalize(), exe.canonicalize()),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if same_file {
         let promoted = cargo_install(cargo, tag, root, &target_dir, &["--force"])
             .await
             .is_ok_and(|s| s.success());
@@ -579,12 +620,70 @@ fi
             );
             let cargo = stub_cargo(dir.path(), &good, &promote);
 
-            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe, &dir.path().join("root"))
                 .await
                 .unwrap();
 
             assert_eq!(std::fs::read_to_string(&exe).unwrap(), good);
             assert!(dir.path().join("root/.crates.toml").exists());
+        }
+
+        #[tokio::test]
+        async fn symlinked_bin_dir_promotes_into_configured_root() {
+            // ~/.cargo/bin -> /data/cargo-bin: the canonical exe lives under
+            // /data, but cargo's records live in the configured root.
+            let dir = tempfile::tempdir().unwrap();
+            let real_bin = dir.path().join("data").join("cargo-bin");
+            write_executable(&real_bin.join("gru"), &fake_gru("0.0.1"));
+            let root = dir.path().join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            std::os::unix::fs::symlink(&real_bin, root.join("bin")).unwrap();
+
+            let found = cargo_roots_for_test(&root);
+            let exe = real_bin.join("gru").canonicalize().unwrap();
+            let InstallMethod::Cargo { root: detected } = detect_install_method(&exe, &found)
+            else {
+                panic!("expected a cargo install");
+            };
+            assert_eq!(detected, root);
+
+            let good = fake_gru(VERSION);
+            let promote = format!(
+                "cat > \"$root/bin/gru\" <<'GRU'\n{good}GRU\nchmod 755 \"$root/bin/gru\"\n\
+                 touch \"$root/.crates.toml\"\nexit 0"
+            );
+            let cargo = stub_cargo(dir.path(), &good, &promote);
+
+            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe, &detected)
+                .await
+                .unwrap();
+
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), good);
+            assert!(root.join(".crates.toml").exists());
+            assert!(!dir.path().join("data").join(".crates.toml").exists());
+        }
+
+        #[tokio::test]
+        async fn root_not_owning_exe_skips_promotion() {
+            // If `root/bin/gru` isn't the running binary, promotion must not
+            // touch that other install or its records.
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let other_root = dir.path().join("other");
+            std::fs::create_dir_all(&other_root).unwrap();
+            let good = fake_gru(VERSION);
+            let cargo = stub_cargo(dir.path(), &good, "touch \"$root/promoted\"\nexit 0");
+
+            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe, &other_root)
+                .await
+                .unwrap();
+
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), good);
+            assert!(!other_root.join("promoted").exists());
+        }
+
+        fn cargo_roots_for_test(root: &Path) -> Vec<CargoRoot> {
+            vec![CargoRoot::new(root.to_path_buf())]
         }
 
         #[tokio::test]
@@ -594,7 +693,7 @@ fi
             let good = fake_gru(VERSION);
             let cargo = stub_cargo(dir.path(), &good, "exit 1");
 
-            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe, &dir.path().join("root"))
                 .await
                 .unwrap();
 
@@ -612,7 +711,7 @@ fi
             );
             let cargo = stub_cargo(dir.path(), &good, &promote);
 
-            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+            install_with_cargo(&cargo, "v9.9.9", VERSION, &exe, &dir.path().join("root"))
                 .await
                 .unwrap();
 
@@ -631,7 +730,7 @@ fi
                 "touch \"$root/promoted\"\nexit 0",
             );
 
-            let err = install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+            let err = install_with_cargo(&cargo, "v9.9.9", VERSION, &exe, &dir.path().join("root"))
                 .await
                 .unwrap_err();
 
@@ -654,7 +753,8 @@ fi
             let bin_dir = exe.parent().unwrap().to_path_buf();
             std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-            let result = install_with_cargo(&cargo, "v9.9.9", VERSION, &exe).await;
+            let result =
+                install_with_cargo(&cargo, "v9.9.9", VERSION, &exe, &dir.path().join("root")).await;
             std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             let msg = format!("{:#}", result.unwrap_err());
 
@@ -684,7 +784,7 @@ fi
             let cargo = dir.path().join("cargo");
             write_executable(&cargo, "#!/bin/sh\nexit 101\n");
 
-            let err = install_with_cargo(&cargo, "v9.9.9", VERSION, &exe)
+            let err = install_with_cargo(&cargo, "v9.9.9", VERSION, &exe, &dir.path().join("root"))
                 .await
                 .unwrap_err();
 
@@ -847,16 +947,25 @@ cp {release}/* "$out"/
 
     #[test]
     fn detects_cargo_install() {
-        let bins = [PathBuf::from("/home/u/.cargo/bin")];
+        let bins = roots(&["/home/u/.cargo"]);
         assert_eq!(
             detect_install_method(Path::new("/home/u/.cargo/bin/gru"), &bins),
-            InstallMethod::Cargo
+            InstallMethod::Cargo {
+                root: PathBuf::from("/home/u/.cargo")
+            }
         );
+    }
+
+    fn roots(paths: &[&str]) -> Vec<CargoRoot> {
+        paths
+            .iter()
+            .map(|p| CargoRoot::new(PathBuf::from(p)))
+            .collect()
     }
 
     #[test]
     fn detects_prebuilt_install() {
-        let bins = [PathBuf::from("/home/u/.cargo/bin")];
+        let bins = roots(&["/home/u/.cargo"]);
         assert_eq!(
             detect_install_method(Path::new("/usr/local/bin/gru"), &bins),
             InstallMethod::Prebuilt
@@ -869,7 +978,7 @@ cp {release}/* "$out"/
 
     #[test]
     fn nested_dir_under_cargo_bin_is_not_cargo() {
-        let bins = [PathBuf::from("/home/u/.cargo/bin")];
+        let bins = roots(&["/home/u/.cargo"]);
         assert_eq!(
             detect_install_method(Path::new("/home/u/.cargo/bin/sub/gru"), &bins),
             InstallMethod::Prebuilt
@@ -1009,17 +1118,18 @@ cp {release}/* "$out"/
     #[test]
     fn detects_cargo_install_in_any_cargo_bin_dir() {
         // e.g. CARGO_INSTALL_ROOT=/opt/tools set after installing to ~/.cargo/bin.
-        let bins = [
-            PathBuf::from("/opt/tools/bin"),
-            PathBuf::from("/home/u/.cargo/bin"),
-        ];
+        let bins = roots(&["/opt/tools", "/home/u/.cargo"]);
         assert_eq!(
             detect_install_method(Path::new("/home/u/.cargo/bin/gru"), &bins),
-            InstallMethod::Cargo
+            InstallMethod::Cargo {
+                root: PathBuf::from("/home/u/.cargo")
+            }
         );
         assert_eq!(
             detect_install_method(Path::new("/opt/tools/bin/gru"), &bins),
-            InstallMethod::Cargo
+            InstallMethod::Cargo {
+                root: PathBuf::from("/opt/tools")
+            }
         );
     }
 
