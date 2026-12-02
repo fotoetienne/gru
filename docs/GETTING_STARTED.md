@@ -57,8 +57,9 @@ This does three things:
 - Creates the `gru:*` labels in the repo.
 - Adds `owner/repo` to `daemon.repos` in `~/.gru/config.toml`, creating the file if needed.
 
-`gru init` stops with an error if a prerequisite is missing, `gh` isn't authenticated, or the mirror can't be cloned. Other problems, such as a config file it can't create, read or update, or labels it can't create, show up as warnings, and `gru init` keeps going. Read the warnings before starting the Lab:
+`gru init` stops with an error if `gh` isn't installed, `gh` isn't authenticated, or the mirror can't be cloned. Other problems show up as warnings, and `gru init` keeps going. A successful `gru init` doesn't mean the Lab can run Minions, so read the warnings before starting it:
 
+- **No agent backend found:** none of `claude`, `codex`, or `pi` (or a configured `[agent.<name>].binary`) is installed. Install one before starting the Lab, or every Minion it spawns will fail. The check passes if any backend is installed, so also make sure the one in `agent.default` (`claude` unless you changed it) is installed.
 - **Can't add the repo to `daemon.repos` because the host has no dot** (such as `localhost`): there's no matching `[github_hosts.<name>]` entry. Add one (see [GitHub Enterprise Setup](GHES_SETUP.md) for the format) and run `gru init` again.
 - **Couldn't read or update the config:** fix `~/.gru/config.toml` (often a TOML syntax error) and run `gru init` again.
 - **Failed to create labels:** you probably need write access to the repo.
