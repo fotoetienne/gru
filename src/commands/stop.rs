@@ -255,14 +255,16 @@ pub(crate) async fn terminate_agent_in_worktree(
     // Headless `agy` gets the worktree only as its working directory, never in
     // argv, so the command-line pattern above can miss it. Also pick up any
     // Antigravity-named process whose cwd is inside this worktree.
+    let agy_names = antigravity_match_names();
     let agy_exec = format!(
         "(^|/)({})([[:space:]]|$)",
-        antigravity_match_names()
+        agy_names
             .iter()
             .map(|n| escape_regex(n))
             .collect::<Vec<_>>()
             .join("|")
     );
+    let mut cwd_only_pids = Vec::new();
     for pid in pgrep_pids(&agy_exec).await {
         if pids.contains(&pid) {
             continue;
@@ -272,6 +274,7 @@ pub(crate) async fn terminate_agent_in_worktree(
             .is_some_and(|cwd| cwd_is_within(&cwd, worktree_path))
         {
             pids.push(pid);
+            cwd_only_pids.push(pid);
         }
     }
 
@@ -302,6 +305,13 @@ pub(crate) async fn terminate_agent_in_worktree(
             if is_non_headless_antigravity(&cmdline) {
                 log::info!(
                     "Skipping PID {} (looks like the Antigravity IDE, not a headless agy run)",
+                    pid
+                );
+                continue;
+            }
+            if cwd_only_pids.contains(&pid) && !is_cwd_matched_agy(&cmdline, &agy_names) {
+                log::info!(
+                    "Skipping PID {} (cwd is in the worktree but it isn't a headless agy run)",
                     pid
                 );
                 continue;
@@ -421,33 +431,77 @@ async fn process_cmdline(pid: u32) -> Option<String> {
     (!cmdline.is_empty()).then_some(cmdline)
 }
 
-/// Returns true when `cmdline`'s executable is named `antigravity` but it
-/// carries none of the flags Gru passes to `agy`, which means it is most
-/// likely the Antigravity IDE (e.g. `/usr/share/antigravity/antigravity
-/// <worktree>`) rather than a Minion's agent process.
-///
-/// Every headless invocation Gru builds includes `--output-format`, and the
-/// interactive attach command uses `--conversation`; the IDE uses neither.
-/// Commands whose executable isn't `antigravity` (including `agy` itself,
-/// other backends, and the `gru` worker) always return false.
-fn is_non_headless_antigravity(cmdline: &str) -> bool {
-    let mut tokens = cmdline.split_whitespace();
-    let Some(exe) = tokens.next() else {
-        return false;
-    };
-    let basename = Path::new(exe)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(exe);
-    if basename != "antigravity" {
-        return false;
-    }
-    !tokens.any(|t| {
+/// Returns true when `cmdline` carries one of the flags Gru always passes to
+/// `agy`: `--output-format` on every headless invocation, `--conversation` on
+/// interactive attach. The Antigravity IDE uses neither.
+fn has_headless_agy_flag(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|t| {
         t == "--output-format"
             || t.starts_with("--output-format=")
             || t == "--conversation"
             || t.starts_with("--conversation=")
     })
+}
+
+/// Returns true when `name` appears in `cmdline` as a whole path component
+/// token: preceded by start-of-string, `/` or whitespace, and followed by
+/// end-of-string or whitespace. Works on the raw string rather than splitting
+/// on whitespace, so executable paths containing spaces
+/// (`/opt/My Apps/antigravity/antigravity`) are still recognized.
+fn contains_name_token(cmdline: &str, name: &str) -> bool {
+    cmdline.match_indices(name).any(|(i, _)| {
+        let before_ok = cmdline[..i]
+            .chars()
+            .next_back()
+            .map_or(true, |c| c == '/' || c.is_whitespace());
+        let after_ok = cmdline[i + name.len()..]
+            .chars()
+            .next()
+            .map_or(true, char::is_whitespace);
+        before_ok && after_ok
+    })
+}
+
+/// Returns true when `cmdline` mentions an `antigravity` path token anywhere
+/// but carries none of the flags Gru passes to `agy`, which means it is most
+/// likely the Antigravity IDE (e.g. `/usr/share/antigravity/antigravity
+/// <worktree>`) rather than a Minion's agent process.
+///
+/// Deliberately matches the token anywhere (not just argv[0]) so a space in
+/// the IDE's install path can't hide it. The cost is that an unrelated
+/// flagless command mentioning `.../antigravity` is also skipped, which is the
+/// safe direction for a fallback kill.
+fn is_non_headless_antigravity(cmdline: &str) -> bool {
+    contains_name_token(cmdline, "antigravity") && !has_headless_agy_flag(cmdline)
+}
+
+/// Returns the executable portion of a headless `agy` command line: the text
+/// before the first whitespace-preceded `-` flag. Gru puts `--output-format`
+/// right after the binary, so this is the full binary path even if it
+/// contains spaces.
+fn executable_before_flags(cmdline: &str) -> &str {
+    let bytes = cmdline.as_bytes();
+    let end = (1..bytes.len())
+        .find(|&i| bytes[i] == b'-' && (bytes[i - 1] as char).is_whitespace())
+        .unwrap_or(bytes.len());
+    cmdline[..end].trim()
+}
+
+/// For a PID found only because its cwd is inside the worktree, confirms it is
+/// really a Gru-launched `agy`: it must carry a headless `agy` flag and its
+/// executable's basename must be one of `names`. Rejects things like
+/// `less ~/notes/agy` or `tail -f /tmp/antigravity` run from inside the
+/// worktree, which the name-anywhere `pgrep` pattern would otherwise match.
+fn is_cwd_matched_agy(cmdline: &str, names: &[String]) -> bool {
+    if !has_headless_agy_flag(cmdline) {
+        return false;
+    }
+    let exe = executable_before_flags(cmdline);
+    let basename = Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe);
+    names.iter().any(|n| n == basename)
 }
 
 #[cfg(test)]
@@ -540,7 +594,14 @@ mod tests {
     async fn test_process_cwd_of_current_process() {
         let me = std::process::id();
         let expected = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
-        let cwd = process_cwd(me).await.expect("should read own cwd");
+        let Some(cwd) = process_cwd(me).await else {
+            // Linux reads /proc and must succeed; elsewhere this needs `lsof`.
+            if cfg!(target_os = "linux") {
+                panic!("should read own cwd from /proc");
+            }
+            eprintln!("skipping: could not read cwd (is lsof installed?)");
+            return;
+        };
         assert_eq!(std::fs::canonicalize(cwd).unwrap(), expected);
     }
 
@@ -549,6 +610,54 @@ mod tests {
         let names = antigravity_match_names();
         assert!(names.contains(&"agy".to_string()));
         assert!(names.contains(&"antigravity".to_string()));
+    }
+
+    #[test]
+    fn test_is_non_headless_antigravity_handles_spaces_in_path() {
+        assert!(is_non_headless_antigravity(
+            "/opt/My Apps/antigravity/antigravity /home/me/.gru/work/o/r/minion/issue-1-M001/checkout"
+        ));
+        assert!(!is_non_headless_antigravity(
+            "/opt/My Apps/antigravity/antigravity --output-format stream-json --print=hi"
+        ));
+    }
+
+    #[test]
+    fn test_contains_name_token_boundaries() {
+        assert!(contains_name_token("antigravity", "antigravity"));
+        assert!(contains_name_token("/a b/antigravity .", "antigravity"));
+        assert!(!contains_name_token("antigravity-cli .", "antigravity"));
+        assert!(!contains_name_token("/x/myantigravity .", "antigravity"));
+    }
+
+    #[test]
+    fn test_is_cwd_matched_agy() {
+        let names: Vec<String> = ["agy", "antigravity", "agy-wrapper"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // Real headless runs, including a path with spaces and a custom binary.
+        assert!(is_cwd_matched_agy(
+            "/opt/homebrew/Caskroom/antigravity-cli/1.5.18/antigravity --output-format stream-json --print=x",
+            &names
+        ));
+        assert!(is_cwd_matched_agy(
+            "/opt/My Tools/agy --output-format text --input-format text",
+            &names
+        ));
+        assert!(is_cwd_matched_agy(
+            "/opt/tools/agy-wrapper --conversation 7f0c6a2e-0000-0000-0000-000000000000",
+            &names
+        ));
+        // Unrelated processes that merely mention the name, run from the worktree.
+        assert!(!is_cwd_matched_agy("less /home/me/notes/agy", &names));
+        assert!(!is_cwd_matched_agy("tail -f /tmp/antigravity", &names));
+        assert!(!is_cwd_matched_agy("vim --output-format notes/agy", &names));
+        // IDE has no headless flag.
+        assert!(!is_cwd_matched_agy(
+            "/usr/share/antigravity/antigravity .",
+            &names
+        ));
     }
 
     #[test]
@@ -576,10 +685,12 @@ mod tests {
         ));
         assert!(!is_non_headless_antigravity("agy ."));
         assert!(!is_non_headless_antigravity("claude --print --verbose"));
-        assert!(!is_non_headless_antigravity(
+        assert!(!is_non_headless_antigravity(""));
+        // Known tradeoff: a flagless command that merely mentions an
+        // `antigravity` path token is also skipped (the safe direction).
+        assert!(is_non_headless_antigravity(
             "/usr/local/bin/gru do 42 /tmp/antigravity"
         ));
-        assert!(!is_non_headless_antigravity(""));
     }
 
     #[test]
