@@ -6,9 +6,9 @@ Gru runs AI agents that autonomously fix GitHub issues end-to-end. Here is the m
 
 ## Minions
 
-A **Minion** is an agent session with a unique ID (M000, M001, M002…). When you run `gru do 42`, Gru creates a Minion, assigns it issue #42, and lets it run autonomously. Each Minion handles the full lifecycle: claim the issue, implement a fix, open a PR, monitor CI, and respond to review comments — with no further input from you.
+A **Minion** is one agent session working one issue, with a unique ID (M000, M001, M002…). The Lab spawns a Minion for each `gru:todo` issue it claims, and the Minion carries the issue the rest of the way: it implements the change, opens a PR, fixes CI failures, responds to review comments, and rebases until the PR merges.
 
-If a Minion fails and you retry, a fresh Minion with a new ID takes over.
+If a Minion fails and the issue is picked up again, a fresh Minion with a new ID takes over.
 
 ## Worktrees
 
@@ -31,17 +31,17 @@ GitHub labels are Gru's state machine. Gru looks for labels to decide what to do
 |---|---|
 | `gru:todo` | Ready for a Minion to pick up |
 | `gru:in-progress` | Claimed by a Minion, work underway |
-| `gru:done` | PR opened, agent finished |
-| `gru:failed` | Minion gave up, needs human review |
-| `gru:blocked` | Minion hit a wall, needs human input |
+| `gru:done` | PR opened; the Minion keeps monitoring it |
+| `gru:failed` | The Minion failed (in the Lab, after running out of resume attempts) |
+| `gru:blocked` | Needs a human; the Minion left a comment saying why |
 
 **PR labels:**
 
 | Label | Meaning |
 |---|---|
-| `gru:ready-to-merge` | All checks passed, awaiting merge |
-| `gru:auto-merge` | Merge will happen automatically when checks pass |
-| `gru:needs-human-review` | Minion escalated; human sign-off required |
+| `gru:ready-to-merge` | All merge-readiness checks pass |
+| `gru:auto-merge` | Merge the PR automatically when it's ready (can also go on the issue before it's claimed) |
+| `gru:needs-human-review` | The merge judge wants a human to look |
 
 Add `gru:todo` to an issue to queue it. Remove it to dequeue.
 
@@ -58,13 +58,15 @@ This means Gru's task state is visible in the GitHub UI, survives restarts, and 
 
 ## Lab Mode
 
-`gru lab` runs Gru as a daemon. It polls your configured repositories every 30 seconds by default, picks up any issue labeled `gru:todo`, and spawns a Minion for it. Once running, it claims and works any `gru:todo` issue without further input.
+`gru lab` is how Gru normally runs. It's a foreground daemon that polls the repos in `daemon.repos` (every 30 seconds by default), skips issues with open blockers, and claims `gru:todo` issues up to `max_slots` (default 2) at a time.
 
 ```bash
 gru lab   # watches all repos in ~/.gru/config.toml
 ```
 
-You configure which repositories to watch in `~/.gru/config.toml`. Run `gru init` in a repo directory to register it.
+`gru init owner/repo` adds a repo to `daemon.repos`. Besides claiming issues, the Lab resumes interrupted Minions, wakes up exited Minions when their PR gets a new review or merge conflict, and merges `gru:auto-merge` PRs that no Minion is monitoring. [Lab Mode](LAB.md) has the details.
+
+To run one issue without the Lab, use `gru do 42`. The Minion goes through the same lifecycle.
 
 ## Agent Backends
 
@@ -74,36 +76,49 @@ Gru's orchestration is backend-agnostic. The default backend is Claude Code CLI,
 
 ```
 Issue labeled gru:todo
+        │  (skipped while it has open blockers)
+        ▼
+Lab claims it (gru:in-progress) and spawns a Minion
         │
         ▼
-Minion claims issue (gru:in-progress)
+Agent implements and tests the change in a worktree, then commits
         │
         ▼
-Worktree created, agent implements fix
+code-reviewer subagent checks the commit; agent addresses findings
         │
         ▼
-PR opened (gru:done) ──► CI monitored ◄──────────────────────┐
-                                │                             │
-                                ├─ CI fails ──► auto-fix      │
-                                │              attempted      │
-                                │              (2x max)       │
-                                │              │              │
-                                │              └─ still fails │
-                                │                 ──► gru:blocked
-                                │
-                                ▼
-                        Review comments handled
-                                │
-                                ├─ Blocked ──► gru:blocked + escalation
-                                │
-                                ├─ Changes requested ──► push fix ──────┘
-                                │                        (re-run CI)
-                                │
-                                ▼
-                        All checks pass + approved
-                                │
-                                ▼
-                            PR merged
+PR opened (gru:done)
+        │
+        ▼
+Minion posts its own review on the PR
+        │
+        ▼
+Minion polls the PR every 30s ◄──────────────────────────────────┐
+        │                                                         │
+        ├─ new review or PR comment ──► agent fixes and replies ──┤
+        │                                                         │
+        ├─ merge conflict ──► rebase and force-push ──────────────┤
+        │                                                         │
+        ├─ CI failed ──► auto-fix (up to 2 attempts) ─────────────┤
+        │                  still failing ──► gru:blocked,         │
+        │                                    keep polling ────────┤
+        │                                                         │
+        ├─ ready to merge ──► gru:ready-to-merge                  │
+        │     no gru:auto-merge ──► wait for a human ─────────────┤
+        │     gru:auto-merge ──► LLM merge judge                  │
+        │         merge ──► gh pr merge --squash --auto           │
+        │         wait ──► re-check later ────────────────────────┘
+        │         escalate ──► gru:needs-human-review
+        │
+        └─ PR merged or closed ──► Minion exits
 ```
 
-If anything goes unresolvably wrong, the Minion labels the issue `gru:blocked` or `gru:failed` and typically leaves a comment explaining what it needs.
+The Minion also stops monitoring, without changing labels, when:
+
+- the PR gets more than 5 rounds of review feedback or more than 5 rounds of PR comments,
+- a rebase can't resolve the merge conflicts, or
+- monitoring reaches 24 hours.
+
+If a rebase failed, it posts an escalation comment on the PR. If reviews are left unaddressed when it stops, it posts a comment saying so, with the `gru resume` command to restart it. If the Lab is running, a later review or merge conflict wakes the Minion up again.
+
+A PR is ready to merge when it isn't a draft, CI passes, no reviewer has outstanding requested changes, it has an approval (or the author's own review), and GitHub reports no conflicts. For the full list of failure paths and what to do about each, see [When things go wrong](LAB.md#when-things-go-wrong).

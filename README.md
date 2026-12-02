@@ -15,7 +15,7 @@ Gru is **agent-agnostic**. It ships with backends for [Claude Code](https://gith
 ## The Workflow
 
 1. **Talk it through.** Work out the problem in a chat with Claude Code, Codex, or any agent that can run `gh`.
-2. **File issues.** Ask the agent to file one or more GitHub issues labeled `gru:todo`. For multi-step work, ask it to set blocked-by relationships so Minions pick the issues up in order.
+2. **File issues.** Ask the agent to file one or more GitHub issues labeled `gru:todo`. For multi-step work, ask it to set blocked-by relationships so Minions pick the issues up in order. [docs/LAB.md](docs/LAB.md#filing-issues-from-an-agent-session) has example prompts.
 3. **Let the Lab run.** `gru lab` claims each unblocked issue and works it to a PR. When a PR merges and closes its issue, the next issue in the chain becomes eligible.
 
 ```
@@ -40,60 +40,22 @@ Each issue gets its own Minion, which carries the work from issue to merge:
 curl -fL https://github.com/fotoetienne/gru/releases/latest/download/gru-aarch64-apple-darwin.tar.gz | tar xz
 sudo mv gru /usr/local/bin/
 
-# Initialize a repo: creates a bare mirror and the gru:* labels
+# Initialize a repo: creates a bare mirror and the gru:* labels, and adds it to the Lab config
 gru init owner/repo
 
-# Start the Lab
-gru lab --repos owner/repo
+# Start the Lab (gru init added the repo to ~/.gru/config.toml)
+gru lab
 ```
 
 `gru lab` runs in the foreground. Leave it running, and from another terminal or GitHub, hand it work: ask your agent to file an issue labeled `gru:todo`, or add the label to an existing issue.
 
 ## 🧪 Lab Mode
 
-The Lab polls each configured repo, claims `gru:todo` issues, and runs up to `max_slots` Minions at once. Put your repos in `~/.gru/config.toml` and run `gru lab` with no arguments:
+`gru init` adds the repo to `daemon.repos` in `~/.gru/config.toml`, so `gru lab` with no arguments watches every repo you've initialized. Set `max_slots` in the `[daemon]` section to run more than 2 Minions at once.
 
-```toml
-[daemon]
-repos = ["owner/frontend", "owner/backend"]
-max_slots = 4            # default is 2
-```
+While it runs, the Lab skips issues with open blockers, wakes Minions up when their PR gets a new review or a merge conflict, merges PRs labeled `gru:auto-merge` once an LLM merge judge clears them, and resumes interrupted Minions after a restart. When a Minion can't make progress, it labels the issue `gru:blocked` or `gru:failed` and leaves a comment instead of looping.
 
-While it runs, the Lab:
-
-- **Respects dependencies.** An issue with open blockers is skipped until they close. Blockers come from GitHub's native issue dependencies (see [Filing issues](#filing-issues-from-an-llm-session) for the fallback when that API isn't available).
-- **Wakes Minions up.** New reviews or merge conflicts on a PR whose Minion has already exited bring it back to respond or rebase.
-- **Merges when told to.** Put `gru:auto-merge` on the issue before the Lab picks it up, or on the PR once it exists. A Minion reads the issue's labels when it starts, so adding the label to the issue mid-run has no effect. While a Minion is monitoring the PR, it merges once checks pass and an LLM merge judge clears it; if the judge isn't confident, the PR gets `gru:needs-human-review` instead. If no Minion is monitoring the PR anymore, the Lab's periodic sweep queues the merge on readiness checks alone, without the judge.
-- **Survives restarts.** Minions keep running if the Lab stops. On startup the Lab resumes interrupted Minions and resets issues left orphaned in `gru:in-progress`.
-- **Stops instead of looping.** When CI fixes run out, or an issue keeps getting stuck, it's labeled `gru:blocked`. A Minion that crashes or runs out of resume attempts marks its issue `gru:failed`. After 5 rounds of review feedback or 2 failed rebases, the Minion stops watching the PR without changing labels, and the PR waits for you.
-
-### Labels
-
-| Label | Meaning |
-|---|---|
-| `gru:todo` | Ready for a Minion to pick up |
-| `gru:in-progress` | Claimed by a Minion |
-| `gru:done` | PR opened; the Minion keeps monitoring it |
-| `gru:failed` | The Minion hit a failure |
-| `gru:blocked` | Needs a human |
-| `gru:auto-merge` | Merge the PR automatically when it's ready |
-| `gru:ready-to-merge` | All merge-readiness checks pass |
-| `gru:needs-human-review` | The merge judge wants a human to look |
-
-### Filing issues from an LLM session
-
-You don't need to write issues by hand. Any agent that can run `gh` can file them; ask at the end of a planning conversation:
-
-> File this as three GitHub issues in owner/repo, labeled `gru:todo`. The API change goes first; the CLI and docs issues are each blocked by it.
-
-Ask the agent to use GitHub's native blocked-by relationship. If it needs a hint, this is the call (it takes the blocker's internal issue ID, not its number):
-
-```bash
-gh api repos/owner/repo/issues/102/dependencies/blocked_by \
-  -F issue_id="$(gh api repos/owner/repo/issues/101 --jq .id)"
-```
-
-On GitHub Enterprise Server versions without the dependencies API, Gru falls back to a `**Blocked by:** #101, #102` line in the issue body (one line, `#` prefixes required, cross-repo references ignored). When the native API is available, the body line is ignored. On the fallback path Gru doesn't check whether the listed issues are closed, so remove the line once the blockers are done.
+[docs/LAB.md](docs/LAB.md) covers the configuration and flags, dependencies, the label reference, both auto-merge paths, the failure paths, restart behavior, and example prompts for filing issues from an agent session.
 
 ## 👀 Watching Minions
 
@@ -272,7 +234,7 @@ Key options: watched repos, polling intervals, concurrency slots, default agent 
 
 ## How It Works
 
-1. `gru init owner/repo` creates a bare git mirror at `~/.gru/repos/` and the `gru:*` labels
+1. `gru init owner/repo` creates a bare git mirror at `~/.gru/repos/` and the `gru:*` labels, and adds the repo to `daemon.repos`
 2. `gru lab` polls for `gru:todo` issues, skips any with open blockers, and claims the rest (`gru:todo` → `gru:in-progress`)
 3. Each Minion gets an isolated worktree under `~/.gru/work/`, so your own checkout is never touched
 4. The agent reads the issue, explores the code, makes changes, and runs tests, while Gru monitors it via streaming JSON

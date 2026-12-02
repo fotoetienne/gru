@@ -8,6 +8,7 @@
 
 - [Getting Started](GETTING_STARTED.md)
 - [Concepts](CONCEPTS.md)
+- [Lab Mode](LAB.md)
 - [Agent Backends](AGENTS.md)
 - [GitHub Enterprise Setup](GHES_SETUP.md)
 
