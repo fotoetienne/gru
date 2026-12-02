@@ -2,7 +2,8 @@
 //!
 //! Two install methods are supported, chosen from where the running binary lives:
 //! - **Cargo**: the binary is under `$CARGO_HOME/bin` (installed from source via
-//!   `cargo install`). Rebuilds with `cargo install --git <repo> --tag <tag>`.
+//!   `cargo install`). Rebuilds with `cargo install --git <repo> --tag <tag>`,
+//!   verifying the build before it touches the running install.
 //! - **Prebuilt**: anything else (installed from a release tarball). Downloads the
 //!   release asset for this target, verifies its SHA-256 checksum, and atomically
 //!   replaces the running binary.
@@ -17,7 +18,9 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::github::gh_cli_command;
-use crate::version_check::{fetch_latest_release_tag, strip_v, CURRENT_VERSION, RELEASE_REPO};
+use crate::version_check::{
+    fetch_latest_release_tag, strip_v, SemVer, CURRENT_VERSION, RELEASE_REPO,
+};
 
 /// Target triple this binary was built for (set in build.rs).
 const BUILD_TARGET: &str = env!("GRU_BUILD_TARGET");
@@ -69,101 +72,6 @@ fn decide(latest: &str, current: &str, force: bool) -> Result<Action> {
     })
 }
 
-/// A parsed SemVer 2.0 version, ordered by full SemVer precedence:
-/// `1.0.0-alpha < 1.0.0-alpha.1 < 1.0.0-beta.2 < 1.0.0-rc.1 < 1.0.0`.
-/// Build metadata (`+...`) is ignored, as the spec requires.
-///
-/// The startup notice (`version_check::is_newer`) deliberately ignores
-/// pre-releases; installation decisions use this stricter ordering.
-#[derive(Debug, PartialEq, Eq)]
-struct SemVer {
-    core: (u64, u64, u64),
-    pre: Vec<PreId>,
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PreId {
-    // Declared first: numeric identifiers sort below alphanumeric ones.
-    Num(u64),
-    Alpha(String),
-}
-
-impl SemVer {
-    /// Strict SemVer 2.0 parse: rejects leading zeros, empty identifiers,
-    /// characters outside `[0-9A-Za-z-]`, and empty build metadata.
-    fn parse(v: &str) -> Option<Self> {
-        let (v, build) = match v.split_once('+') {
-            Some((v, build)) => (v, Some(build)),
-            None => (v, None),
-        };
-        if let Some(build) = build {
-            if !build.split('.').all(is_valid_identifier) {
-                return None;
-            }
-        }
-        let (core, pre) = match v.split_once('-') {
-            Some((core, pre)) => (core, Some(pre)),
-            None => (v, None),
-        };
-        let mut parts = core.split('.').map(parse_numeric_identifier);
-        let core = (parts.next()??, parts.next()??, parts.next()??);
-        if parts.next().is_some() {
-            return None;
-        }
-        let pre = match pre {
-            None => Vec::new(),
-            Some(pre) => pre
-                .split('.')
-                .map(|id| {
-                    if !is_valid_identifier(id) {
-                        None
-                    } else if id.bytes().all(|b| b.is_ascii_digit()) {
-                        parse_numeric_identifier(id).map(PreId::Num)
-                    } else {
-                        Some(PreId::Alpha(id.to_string()))
-                    }
-                })
-                .collect::<Option<_>>()?,
-        };
-        Some(Self { core, pre })
-    }
-}
-
-/// Non-empty and only `[0-9A-Za-z-]`.
-fn is_valid_identifier(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// Digits only, no leading zero unless the value is exactly `0`.
-fn parse_numeric_identifier(id: &str) -> Option<u64> {
-    let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
-    if !digits || (id.len() > 1 && id.starts_with('0')) {
-        return None;
-    }
-    id.parse().ok()
-}
-
-impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.core.cmp(&other.core).then_with(|| {
-            match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => Ordering::Equal,
-                // A release outranks any pre-release of the same core version.
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                // Lexicographic over identifiers; a shorter prefix sorts first.
-                (false, false) => self.pre.cmp(&other.pre),
-            }
-        })
-    }
-}
-
-impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Handles `gru upgrade`.
 ///
 /// - `check`: only report whether an upgrade is available; exits with
@@ -197,6 +105,16 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
             return Ok(UPDATE_AVAILABLE_EXIT_CODE);
         }
         Action::Upgrade | Action::Reinstall => {}
+    }
+
+    if cfg!(not(unix)) {
+        bail!(
+            "`gru upgrade` only supports macOS and Linux. Download v{} manually from \
+             https://github.com/{}/releases/tag/{}",
+            latest,
+            RELEASE_REPO,
+            tag
+        );
     }
 
     let exe = std::env::current_exe()
@@ -263,8 +181,10 @@ fn cargo_bin_dirs() -> Vec<PathBuf> {
     bins
 }
 
-/// Binaries in a cargo bin dir were installed by `cargo install`; binaries
-/// under a `target/` directory are local builds; everything else is prebuilt.
+/// Binaries in a cargo bin dir were installed by `cargo install`; binaries in
+/// a cargo profile dir (`target/<profile>/` or `target/<triple>/<profile>/`)
+/// are local builds; everything else is prebuilt. A `bin/` dir is never a
+/// profile dir, so e.g. `/opt/target/bin/gru` counts as prebuilt.
 fn detect_install_method(exe: &Path, cargo_bins: &[PathBuf]) -> InstallMethod {
     if cargo_bins
         .iter()
@@ -272,11 +192,16 @@ fn detect_install_method(exe: &Path, cargo_bins: &[PathBuf]) -> InstallMethod {
     {
         return InstallMethod::Cargo;
     }
-    let in_target_dir = exe
-        .ancestors()
-        .skip(1)
-        .take(3)
-        .any(|dir| dir.file_name().is_some_and(|n| n == "target"));
+    let in_bin_dir = exe
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == "bin");
+    let in_target_dir = !in_bin_dir
+        && exe
+            .ancestors()
+            .skip(1)
+            .take(3)
+            .any(|dir| dir.file_name().is_some_and(|n| n == "target"));
     if in_target_dir {
         InstallMethod::LocalBuild
     } else {
@@ -284,44 +209,78 @@ fn detect_install_method(exe: &Path, cargo_bins: &[PathBuf]) -> InstallMethod {
     }
 }
 
-/// Builds the release with `cargo install` into a temporary root, then
-/// verifies and swaps it in like a prebuilt binary. The running binary is
-/// never touched until the new one has been checked.
+/// Installs the release with cargo without risking the working binary:
+///
+/// 1. Build into a temporary root and verify the result runs and reports `version`.
+/// 2. Promote it with a second `cargo install --force` into the running binary's
+///    root, sharing the first build's target dir so nothing recompiles. This lets
+///    cargo update its tracking records (`.crates.toml`, `.crates2.json`) under
+///    its own lock, so `cargo install --list` reports the new version.
+/// 3. Re-verify the running path. If promotion failed or produced a bad binary,
+///    fall back to swapping in the binary verified in step 1.
 async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> {
-    let repo_url = format!("https://github.com/{}", RELEASE_REPO);
     let tmp = tempfile::tempdir().context("Failed to create a temporary directory")?;
-    // Inherit stdio so the user sees cargo's build progress.
-    let status = Command::new("cargo")
-        .args(["install", "--git", &repo_url, "--tag", tag, "--locked"])
-        // Explicit root: `install.root` config / CARGO_INSTALL_ROOT can't redirect it.
-        .arg("--root")
-        .arg(tmp.path())
-        // Throwaway root, so skip cargo's install-tracking metadata.
-        .arg("--no-track")
-        // Pin the target to the running binary's, so a `build.target` /
-        // CARGO_BUILD_TARGET cross-compile default can't produce a binary
-        // that won't run here.
-        .args(["--target", BUILD_TARGET])
-        .arg("gru")
-        .status()
-        .await
-        .context("Failed to run `cargo` (is the Rust toolchain installed?)")?;
+    let target_dir = tmp.path().join("target");
+    let staged_root = tmp.path().join("staged");
 
+    // Throwaway root, so skip cargo's install-tracking metadata.
+    let status = cargo_install(tag, &staged_root, &target_dir, &["--no-track"]).await?;
     if !status.success() {
         bail!(
             "cargo install failed ({}). Your existing gru installation is unchanged.",
             status
         );
     }
-
-    let new_bin = tmp.path().join("bin").join("gru");
+    let new_bin = staged_root.join("bin").join("gru");
     if !new_bin.is_file() {
         bail!(
             "cargo install did not produce {}. Your existing gru installation is unchanged.",
             new_bin.display()
         );
     }
-    verify_and_replace(tmp, &new_bin, version, exe).await
+    verify_binary(&new_bin, version).await?;
+
+    if let Some(root) = exe.parent().and_then(Path::parent) {
+        let promoted = cargo_install(tag, root, &target_dir, &["--force"])
+            .await
+            .is_ok_and(|s| s.success());
+        if promoted && reports_version(&binary_version(exe).await.unwrap_or_default(), version) {
+            return Ok(());
+        }
+    }
+    eprintln!(
+        "warning: cargo could not update {} in place; installing the verified binary \
+         directly. `cargo install --list` may still show the old version.",
+        exe.display()
+    );
+    replace_verified(tmp, &new_bin, version, exe)
+}
+
+/// Runs `cargo install` for the release `tag` into `root`. stdio is inherited
+/// so the user sees cargo's build progress.
+async fn cargo_install(
+    tag: &str,
+    root: &Path,
+    target_dir: &Path,
+    extra: &[&str],
+) -> Result<std::process::ExitStatus> {
+    let repo_url = format!("https://github.com/{}", RELEASE_REPO);
+    Command::new("cargo")
+        .args(["install", "--git", &repo_url, "--tag", tag, "--locked"])
+        // Explicit root: `install.root` config / CARGO_INSTALL_ROOT can't redirect it.
+        .arg("--root")
+        .arg(root)
+        .arg("--target-dir")
+        .arg(target_dir)
+        // Pin the target to the running binary's, so a `build.target` /
+        // CARGO_BUILD_TARGET cross-compile default can't produce a binary
+        // that won't run here.
+        .args(["--target", BUILD_TARGET])
+        .args(extra)
+        .arg("gru")
+        .status()
+        .await
+        .context("Failed to run `cargo` (is the Rust toolchain installed?)")
 }
 
 /// Runs `<bin> --version` and returns its stdout.
@@ -354,7 +313,8 @@ async fn install_prebuilt(tag: &str, version: &str, exe: &Path) -> Result<()> {
         .context("Failed to run `gh` (is the GitHub CLI installed?)")?;
     if !output.status.success() {
         bail!(
-            "Failed to download {} from release {}: {}",
+            "Failed to download {} from release {}: {}. Your existing gru installation \
+             is unchanged.",
             asset,
             tag,
             String::from_utf8_lossy(&output.stderr).trim()
@@ -370,7 +330,8 @@ async fn install_prebuilt(tag: &str, version: &str, exe: &Path) -> Result<()> {
     let actual = sha256_of(&tarball).await?;
     if !actual.eq_ignore_ascii_case(&expected) {
         bail!(
-            "Checksum mismatch for {} (expected {}, got {}). Aborting upgrade.",
+            "Checksum mismatch for {} (expected {}, got {}). Aborting upgrade; \
+             your existing gru is unchanged.",
             asset,
             expected,
             actual
@@ -398,15 +359,19 @@ async fn install_prebuilt(tag: &str, version: &str, exe: &Path) -> Result<()> {
 }
 
 /// Checks that `new_bin` runs and reports `version`, then atomically swaps it
-/// over `exe`. On permission denied, keeps `tmp` (which holds `new_bin`) and
-/// prints the `sudo install` command to finish.
+/// over `exe`.
 async fn verify_and_replace(
     tmp: tempfile::TempDir,
     new_bin: &Path,
     version: &str,
     exe: &Path,
 ) -> Result<()> {
-    // Sanity check: make sure the new binary actually runs on this machine.
+    verify_binary(new_bin, version).await?;
+    replace_verified(tmp, new_bin, version, exe)
+}
+
+/// Makes sure `new_bin` actually runs on this machine and reports `version`.
+async fn verify_binary(new_bin: &Path, version: &str) -> Result<()> {
     let reported = binary_version(new_bin).await.context(
         "The new gru binary failed to run. Aborting upgrade; your existing gru is unchanged.",
     )?;
@@ -418,7 +383,18 @@ async fn verify_and_replace(
             version
         );
     }
+    Ok(())
+}
 
+/// Atomically swaps the already-verified `new_bin` over `exe`. On permission
+/// denied, keeps `tmp` (which holds `new_bin`) and prints the `sudo install`
+/// command to finish.
+fn replace_verified(
+    tmp: tempfile::TempDir,
+    new_bin: &Path,
+    version: &str,
+    exe: &Path,
+) -> Result<()> {
     if let Err(e) = replace_binary(new_bin, exe) {
         if e.kind() != std::io::ErrorKind::PermissionDenied {
             return Err(e).with_context(|| format!("Failed to replace {}", exe.display()));
@@ -442,8 +418,15 @@ async fn verify_and_replace(
 }
 
 /// Checks `gru --version` output (`gru 0.2.0 (abc1234)`) names `version`.
+/// Compared as SemVer, so build metadata (`1.0.0+build.1`) is ignored.
 fn reports_version(output: &str, version: &str) -> bool {
-    output.split_whitespace().nth(1) == Some(version)
+    match (
+        output.split_whitespace().nth(1).and_then(SemVer::parse),
+        SemVer::parse(version),
+    ) {
+        (Some(reported), Some(expected)) => reported == expected,
+        _ => false,
+    }
 }
 
 /// Quotes `s` for a POSIX shell: wraps in single quotes, escaping embedded ones.
@@ -656,6 +639,14 @@ mod tests {
     }
 
     #[test]
+    fn target_named_parent_of_bin_is_not_local_build() {
+        assert_eq!(
+            detect_install_method(Path::new("/opt/target/bin/gru"), &[]),
+            InstallMethod::Prebuilt
+        );
+    }
+
+    #[test]
     fn detects_cargo_install_in_any_cargo_bin_dir() {
         // e.g. CARGO_INSTALL_ROOT=/opt/tools set after installing to ~/.cargo/bin.
         let bins = [
@@ -750,5 +741,8 @@ mod tests {
         assert!(reports_version("gru 0.2.0 (abc1234)\n", "0.2.0"));
         assert!(!reports_version("gru 0.1.0 (abc1234)\n", "0.2.0"));
         assert!(!reports_version("", "0.2.0"));
+        // Build metadata in the tag is ignored.
+        assert!(reports_version("gru 1.0.0 (abc1234)\n", "1.0.0+build.1"));
+        assert!(!reports_version("gru 1.0.0-rc.1 (abc1234)\n", "1.0.0"));
     }
 }
