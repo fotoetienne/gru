@@ -66,11 +66,36 @@ pub(crate) struct WorktreeContext {
     /// Git worktree checkout path (minion_dir/checkout for new layout, minion_dir for legacy)
     pub(crate) checkout_path: PathBuf,
     pub(crate) session_id: Uuid,
+    /// Mirrors `MinionInfo::session_established` — see
+    /// `minion_registry::is_session_established`.
+    pub(crate) session_established: Option<bool>,
+}
+
+impl WorktreeContext {
+    /// Adopts a backend-assigned session ID (already persisted to the
+    /// registry by the stream runner) so later in-process agent calls, such
+    /// as review responses during PR monitoring, use the real ID.
+    pub(crate) fn adopt_captured_session_id(&mut self, session_id: &str) {
+        match Uuid::parse_str(session_id) {
+            Ok(id) => {
+                self.session_id = id;
+                self.session_established = Some(true);
+            }
+            Err(e) => log::warn!(
+                "⚠️  Ignoring non-UUID backend session ID '{}' for {}: {}",
+                session_id,
+                self.minion_id,
+                e
+            ),
+        }
+    }
 }
 
 /// Result of running an agent session.
 pub(crate) struct AgentResult {
     pub(crate) status: ExitStatus,
+    /// Session ID the backend assigned during this run, if any.
+    pub(crate) captured_session_id: Option<String>,
 }
 
 /// Result of checking for existing minions on an issue.

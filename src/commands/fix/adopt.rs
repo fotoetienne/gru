@@ -25,7 +25,9 @@ use crate::config::HostRegistry;
 use crate::git;
 use crate::github;
 use crate::minion;
-use crate::minion_registry::{with_registry, MinionInfo, MinionMode, OrchestrationPhase};
+use crate::minion_registry::{
+    initial_session_established, with_registry, MinionInfo, MinionMode, OrchestrationPhase,
+};
 use crate::pr_monitor;
 use crate::pr_state::PrState;
 use crate::tmux::TmuxGuard;
@@ -350,7 +352,7 @@ fn orientation_resume_prompt(pr: &str) -> String {
 /// Minion at the PR monitoring stage, and spawns a background worker.
 pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32> {
     // Fail fast on unknown agents and bad durations, before any side effects.
-    agent_registry::resolve_backend(&opts.agent_name)?;
+    let backend = agent_registry::resolve_backend(&opts.agent_name)?;
     for (flag, value) in [
         ("--timeout", &opts.timeout),
         ("--review-timeout", &opts.review_timeout),
@@ -512,6 +514,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         wake_reason: None,
         archived_at: None,
         pending_review_sha: None,
+        session_established: initial_session_established(&*backend),
     };
     let mid = minion_id.clone();
     let repo_for_register = repo_name.clone();
@@ -615,7 +618,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
 pub(crate) async fn run_adopted_pipeline(
     backend: &dyn AgentBackend,
     issue_ctx: &IssueContext,
-    wt_ctx: &WorktreeContext,
+    wt_ctx: &mut WorktreeContext,
     start_phase: &OrchestrationPhase,
     quiet: bool,
     timeout_opt: Option<&str>,
@@ -675,6 +678,13 @@ pub(crate) async fn run_adopted_pipeline(
             )
             .await
         };
+        // Monitoring's review/comment rounds resume this session, so they
+        // must use any ID the backend assigned during orientation (fresh, or
+        // a replacement on resume). The stream runner has already persisted it.
+        if adopt_orientation_session_id(wt_ctx, &result) {
+            refresh_session_from_registry(wt_ctx).await;
+        }
+
         // Orientation only gives later sessions context; the PR still needs
         // watching if it fails, so log and carry on to monitoring.
         match result {
@@ -706,7 +716,7 @@ pub(crate) async fn run_adopted_pipeline(
     let monitor_result = worker::monitor_pr_phase(
         backend,
         issue_ctx,
-        wt_ctx,
+        &*wt_ctx,
         &Some(pr),
         timeout_opt,
         review_timeout,
@@ -719,6 +729,46 @@ pub(crate) async fn run_adopted_pipeline(
     }
     clear_ownership(&wt_ctx.minion_id).await;
     Ok(if monitor_result.is_ok() { 0 } else { 1 })
+}
+
+/// Applies a backend-assigned session ID reported by the orientation run to
+/// `wt_ctx`. Returns `true` when the run failed, in which case it may still
+/// have captured (and persisted) an ID before failing, so the caller should
+/// reload it from the registry before monitoring.
+fn adopt_orientation_session_id(
+    wt_ctx: &mut WorktreeContext,
+    result: &Result<super::types::AgentResult>,
+) -> bool {
+    match result {
+        Ok(r) => {
+            if let Some(ref sid) = r.captured_session_id {
+                wt_ctx.adopt_captured_session_id(sid);
+            }
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Reloads `session_id` / `session_established` from the registry into
+/// `wt_ctx`. Best-effort: on a registry error the in-memory values are kept.
+async fn refresh_session_from_registry(wt_ctx: &mut WorktreeContext) {
+    let mid = wt_ctx.minion_id.clone();
+    let stored = with_registry(move |reg| {
+        Ok(reg
+            .get(&mid)
+            .map(|i| (i.session_id.clone(), i.session_established)))
+    })
+    .await;
+    match stored {
+        Ok(Some((sid, Some(true)))) => wt_ctx.adopt_captured_session_id(&sid),
+        Ok(_) => {}
+        Err(e) => log::warn!(
+            "⚠️  Failed to reload session ID for {}: {:#}",
+            wt_ctx.minion_id,
+            e
+        ),
+    }
 }
 
 /// Clears PID and marks the Minion stopped (end of a worker/resume run).
@@ -924,6 +974,7 @@ mod tests {
             wake_reason: None,
             archived_at: None,
             pending_review_sha: None,
+            session_established: None,
         }
     }
 
@@ -979,6 +1030,7 @@ mod tests {
             minion_dir: tmp.path().to_path_buf(),
             checkout_path: tmp.path().join("checkout"),
             session_id: Uuid::new_v4(),
+            session_established: None,
         };
         let issue_ctx = IssueContext {
             owner: "octo".to_string(),
@@ -1005,5 +1057,45 @@ mod tests {
         assert!(prompt.contains("Never force-push"));
         assert!(prompt.contains("gh pr view 7 --repo octo/app"));
         assert!(prompt.contains("Do not edit files"));
+    }
+
+    #[cfg(unix)]
+    fn agent_result(code: i32, captured: Option<String>) -> super::super::types::AgentResult {
+        use std::os::unix::process::ExitStatusExt;
+        super::super::types::AgentResult {
+            status: std::process::ExitStatus::from_raw((code & 0xff) << 8),
+            captured_session_id: captured,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_orientation_captured_session_id_reaches_monitoring_context() {
+        // Backend-assigned IDs start unestablished; orientation's captured ID
+        // must be adopted so the first review round isn't rejected.
+        let mut wt_ctx = WorktreeContext {
+            minion_id: "M001".to_string(),
+            branch_name: "feature".to_string(),
+            minion_dir: std::path::PathBuf::from("/tmp/m"),
+            checkout_path: std::path::PathBuf::from("/tmp/m/checkout"),
+            session_id: uuid::Uuid::new_v4(),
+            session_established: Some(false),
+        };
+        let real = uuid::Uuid::new_v4();
+
+        // A non-zero exit still carries on to monitoring, so adopt there too.
+        let result = Ok(agent_result(1, Some(real.to_string())));
+        assert!(!adopt_orientation_session_id(&mut wt_ctx, &result));
+        assert_eq!(wt_ctx.session_id, real);
+        assert_eq!(wt_ctx.session_established, Some(true));
+
+        // No ID reported: context unchanged.
+        let result = Ok(agent_result(0, None));
+        assert!(!adopt_orientation_session_id(&mut wt_ctx, &result));
+        assert_eq!(wt_ctx.session_id, real);
+
+        // Failed run: caller must reload from the registry.
+        let result = Err(anyhow::anyhow!("stuck"));
+        assert!(adopt_orientation_session_id(&mut wt_ctx, &result));
     }
 }

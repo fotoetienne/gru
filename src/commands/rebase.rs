@@ -849,6 +849,7 @@ pub(crate) async fn run_agent_rebase(
         effective_timeout,
         None::<fn(&AgentEvent)>, // no output callback
         None,                    // no on_spawn callback
+        None,                    // stateless: no session ID to persist
     )
     .await
     .context("Failed to run agent for rebase")?;

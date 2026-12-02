@@ -4,12 +4,13 @@ use crate::agent_runner::{
     is_stuck_or_timeout_error, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
 };
 use crate::commands::fix::{
-    agent_exit_code, create_pr_phase, fetch_issue_details, monitor_pr_phase, run_agent_phase,
-    update_orchestration_phase, IssueContext, WorktreeContext,
+    agent_exit_code, create_pr_phase, effective_start_phase, fetch_issue_details, monitor_pr_phase,
+    run_agent_phase, update_orchestration_phase, AgentPhasePrompts, IssueContext, WorktreeContext,
 };
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{
-    mark_minion_failed, revert_to_stopped, with_registry, MinionMode, OrchestrationPhase,
+    is_session_established, mark_minion_failed, revert_to_stopped, with_registry, MinionMode,
+    OrchestrationPhase,
 };
 use crate::minion_resolver;
 use crate::session_claim::{self, SessionClaimError};
@@ -36,6 +37,12 @@ struct ResumeContext {
     no_watch: bool,
     /// The command that originally created this minion (e.g., "do", "prompt", "review").
     command: String,
+    /// The registry's stored prompt; fallback for rebuilding a `prompt`
+    /// minion's original prompt on a fresh-start retry.
+    stored_prompt: String,
+    /// Whether the registry already records a PR for this minion; blocks
+    /// rewinding a `Failed` phase (see `effective_start_phase`).
+    has_pr: bool,
     /// Advisory lock held for the lifetime of the resume pipeline. Prevents
     /// concurrent `gru resume` / `gru attach` from spawning a second agent
     /// against the same minion (issue #865). Released on drop.
@@ -150,6 +157,9 @@ async fn check_resumption_preconditions(
     let branch_name = info.branch;
     let agent_name = info.agent_name;
     let command = info.command;
+    let stored_prompt = info.prompt;
+    let has_pr = info.pr.is_some();
+    let session_established = info.session_established;
     let timeout_deadline: Option<DateTime<Utc>> = info.timeout_deadline;
     let no_watch = info.no_watch;
     let start_phase = info.orchestration_phase.clone();
@@ -242,6 +252,15 @@ async fn check_resumption_preconditions(
         }
     };
 
+    // Review minions only keep a truncated prompt preview, so a review whose
+    // session never got established can't be retried from scratch here.
+    if let Err(e) =
+        check_review_resumable(&command, &*backend, session_established, &minion.minion_id)
+    {
+        revert_to_stopped(&minion.minion_id).await;
+        return Err(e);
+    }
+
     // Compute effective timeout: use CLI flag if provided, otherwise compute
     // remaining time from timeout_deadline. This ensures resumed minions honor
     // the original timeout budget rather than resetting it.
@@ -274,6 +293,7 @@ async fn check_resumption_preconditions(
         minion_dir: minion.worktree_path.clone(),
         checkout_path,
         session_id: session_uuid,
+        session_established,
     };
 
     let details = match issue_num {
@@ -297,8 +317,30 @@ async fn check_resumption_preconditions(
         effective_timeout,
         no_watch,
         command,
+        stored_prompt,
+        has_pr,
         _minion_lock: minion_lock,
     })
+}
+
+/// Rejects resuming a `review` minion whose agent session was never
+/// established. Other commands can restart from their original prompt; a
+/// review can't, because only a 200-char preview of its prompt is stored.
+fn check_review_resumable(
+    command: &str,
+    backend: &dyn AgentBackend,
+    session_established: Option<bool>,
+    minion_id: &str,
+) -> Result<()> {
+    if command == "review" && !is_session_established(backend, session_established) {
+        bail!(
+            "Review Minion {} never established a {} session, so there is nothing to resume.\n\
+             Re-run `gru review` on the PR instead.",
+            minion_id,
+            backend.name()
+        );
+    }
+    Ok(())
 }
 
 /// Runs the resume pipeline: agent session, PR creation, and PR monitoring.
@@ -307,7 +349,7 @@ async fn check_resumption_preconditions(
 /// orchestration logic.
 async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
     let ResumeContext {
-        wt_ctx,
+        mut wt_ctx,
         issue_ctx,
         backend,
         resume_prompt,
@@ -315,8 +357,15 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
         effective_timeout,
         no_watch,
         command,
+        stored_prompt,
+        has_pr,
         _minion_lock,
     } = ctx;
+
+    // Rewind to Setup if a prior run crashed before the backend reported its
+    // session ID; every phase check below uses the normalized phase.
+    let start_phase =
+        effective_start_phase(&*backend, &start_phase, wt_ctx.session_established, has_pr);
 
     // Adopted PRs have their own pipeline: no implementation, no PR creation,
     // and no failure-path branch rescue (which force-pushes).
@@ -332,7 +381,7 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
         return crate::commands::fix::run_adopted_pipeline(
             &*backend,
             &issue_ctx,
-            &wt_ctx,
+            &mut wt_ctx,
             &start_phase,
             quiet,
             effective_timeout.as_deref(),
@@ -359,11 +408,15 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
     let agent_result = match run_agent_phase(
         &*backend,
         &issue_ctx,
-        &wt_ctx,
+        &mut wt_ctx,
         &start_phase,
         quiet,
         effective_timeout.as_deref(),
-        resume_prompt.as_deref(),
+        AgentPhasePrompts {
+            command: &command,
+            resume_prompt: resume_prompt.as_deref(),
+            stored_prompt: Some(&stored_prompt),
+        },
     )
     .await
     {
@@ -640,5 +693,32 @@ mod tests {
     #[test]
     fn test_is_pr_monitoring_command_prompt() {
         assert!(!crate::minion_registry::is_pr_monitoring_command("prompt"));
+    }
+
+    #[test]
+    fn test_check_review_resumable_rejects_unestablished_review() {
+        use crate::agent::test_support::ScriptBackend;
+        let assigning = ScriptBackend::new("", true);
+
+        for established in [None, Some(false)] {
+            let err = check_review_resumable("review", &assigning, established, "M001")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("gru review"), "{err}");
+        }
+        assert!(check_review_resumable("review", &assigning, Some(true), "M001").is_ok());
+    }
+
+    #[test]
+    fn test_check_review_resumable_allows_other_commands_and_legacy_entries() {
+        use crate::agent::test_support::ScriptBackend;
+        let assigning = ScriptBackend::new("", true);
+        let preassigned = ScriptBackend::new("", false);
+
+        // `do` / `prompt` can restart from their original prompt.
+        assert!(check_review_resumable("prompt", &assigning, Some(false), "M001").is_ok());
+        assert!(check_review_resumable("do", &assigning, None, "M001").is_ok());
+        // Legacy Claude review entries stay resumable.
+        assert!(check_review_resumable("review", &preassigned, None, "M001").is_ok());
     }
 }

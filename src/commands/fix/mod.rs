@@ -10,13 +10,17 @@ mod worktree;
 
 // Re-export public API used by other modules (e.g., resume.rs)
 pub(crate) use adopt::{handle_adopt, run_adopted_pipeline, AdoptOptions, ADOPT_COMMAND};
+pub(crate) use agent::PROMPT_FILENAME;
 pub(crate) use helpers::update_orchestration_phase;
 pub(crate) use resolve::fetch_issue_details;
 use resolve::{check_existing_minions, claim_issue, resolve_issue};
 use types::ExistingMinionCheck;
 pub use types::FixOptions;
 pub(crate) use types::{IssueContext, WorktreeContext};
-pub(crate) use worker::{agent_exit_code, create_pr_phase, monitor_pr_phase, run_agent_phase};
+pub(crate) use worker::{
+    agent_exit_code, create_pr_phase, effective_start_phase, monitor_pr_phase, run_agent_phase,
+    AgentPhasePrompts,
+};
 use worktree::setup_worktree;
 
 use crate::agent_registry;
@@ -205,12 +209,13 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
         Uuid::parse_str(&info.session_id).context("Failed to parse session ID from registry")?;
 
     let checkout_path = info.checkout_path();
-    let wt_ctx = WorktreeContext {
+    let mut wt_ctx = WorktreeContext {
         minion_id: minion_id.to_string(),
         branch_name: info.branch.clone(),
         minion_dir: info.worktree.clone(),
         checkout_path,
         session_id,
+        session_established: info.session_established,
     };
 
     // Resolve backend and issue context
@@ -220,15 +225,22 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
     let host_registry = crate::config::load_host_registry();
     let issue_ctx = resolve_issue(issue, &host_registry).await?;
 
-    // Determine resume phase from registry
-    let start_phase = info.orchestration_phase.clone();
+    // Determine resume phase from registry, rewinding to Setup if a prior run
+    // crashed before the backend reported its session ID (see
+    // `effective_start_phase` for why an existing PR blocks the rewind).
+    let start_phase = worker::effective_start_phase(
+        &*backend,
+        &info.orchestration_phase,
+        wt_ctx.session_established,
+        info.pr.is_some(),
+    );
 
     // Adopted PRs (`gru adopt`) skip implementation and PR creation.
     if info.command == ADOPT_COMMAND {
         return run_adopted_pipeline(
             &*backend,
             &issue_ctx,
-            &wt_ctx,
+            &mut wt_ctx,
             &start_phase,
             quiet,
             timeout_opt.as_deref(),
@@ -242,11 +254,15 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
     let agent_result = match worker::run_agent_phase(
         &*backend,
         &issue_ctx,
-        &wt_ctx,
+        &mut wt_ctx,
         &start_phase,
         quiet,
         timeout_opt.as_deref(),
-        None, // use default resume prompt
+        worker::AgentPhasePrompts {
+            command: &info.command,
+            resume_prompt: None, // use default resume prompt
+            stored_prompt: Some(&info.prompt),
+        },
     )
     .await
     {
@@ -421,7 +437,7 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
     let agent_name = &opts.agent_name;
 
     // Validate agent name early (fail fast on unknown agents)
-    let _backend = agent_registry::resolve_backend(agent_name)?;
+    let backend = agent_registry::resolve_backend(agent_name)?;
 
     // --discuss requires an interactive terminal
     if discuss {
@@ -477,13 +493,17 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
 
     // Phase 2: Determine whether to resume or start fresh
     let (wt_ctx, is_fresh) = if force_new {
-        (setup_worktree(&issue_ctx, agent_name, &opts).await?, true)
+        (
+            setup_worktree(&issue_ctx, &*backend, agent_name, &opts).await?,
+            true,
+        )
     } else {
         match check_existing_minions(&issue_ctx.owner, &issue_ctx.repo, issue_ctx.issue_num).await?
         {
-            ExistingMinionCheck::None => {
-                (setup_worktree(&issue_ctx, agent_name, &opts).await?, true)
-            }
+            ExistingMinionCheck::None => (
+                setup_worktree(&issue_ctx, &*backend, agent_name, &opts).await?,
+                true,
+            ),
             ExistingMinionCheck::Resumable(minion_id, info) => {
                 let phase = info.orchestration_phase.clone();
                 println!(
@@ -509,6 +529,7 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
                         minion_dir: info.worktree,
                         checkout_path,
                         session_id,
+                        session_established: info.session_established,
                     },
                     false,
                 )
@@ -636,6 +657,7 @@ mod tests {
             minion_dir: path.to_path_buf(),
             checkout_path: checkout,
             session_id: Uuid::new_v4(),
+            session_established: None,
         }
     }
 

@@ -986,6 +986,7 @@ pub(crate) async fn invoke_ci_fix(
         Some(&timeout_str),
         Some(callback),
         None,
+        None,
     )
     .await;
 

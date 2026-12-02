@@ -1,8 +1,13 @@
 use super::helpers::try_post_progress_comment;
 use super::types::{AgentResult, IssueContext, WorktreeContext};
 use crate::agent::{AgentBackend, AgentEvent};
-use crate::agent_runner::{run_agent_with_stream_monitoring, EXIT_CODE_SIGNAL_TERMINATED};
-use crate::minion_registry::{get_process_start_time, with_registry, MinionMode, MinionRegistry};
+use crate::agent_runner::{
+    run_agent_with_stream_monitoring, session_id_persister, SessionIdCallback,
+    EXIT_CODE_SIGNAL_TERMINATED,
+};
+use crate::minion_registry::{
+    get_process_start_time, is_session_established, with_registry, MinionMode, MinionRegistry,
+};
 use crate::progress::{ProgressConfig, ProgressDisplay};
 use crate::progress_comments::{MinionPhase, ProgressCommentTracker};
 use crate::prompt_loader;
@@ -107,24 +112,74 @@ pub(super) fn build_full_prompt(issue_ctx: &IssueContext, wt_ctx: &WorktreeConte
     prompt
 }
 
-/// Runs an agent session with stream monitoring and progress tracking.
+/// Filename of the rendered prompt written by `gru prompt` into the minion
+/// directory (see `commands::prompt::render_and_save_prompt`).
+pub(crate) const PROMPT_FILENAME: &str = "prompt.txt";
+
+/// Builds the prompt for a fresh (non-resume) agent start.
 ///
-/// Spawns the agent CLI, tracks progress, records PID in registry,
-/// and cleans up on exit (success or failure).
+/// Used both for first runs and for retrying a minion whose earlier session
+/// was never established (see `minion_registry::is_session_established`),
+/// where there is no conversation to resume and the original task must be
+/// re-sent:
+///
+/// - `"prompt"` minions reload the rendered prompt from `prompt.txt` in the
+///   minion directory, falling back to `stored_prompt` (the registry's
+///   truncated copy) if the file is missing or unreadable.
+/// - Everything else (`"do"` / `"fix"`) renders the issue prompt via
+///   [`build_full_prompt`].
+///
+/// `resume_prompt` (e.g. `gru resume --prompt` instructions) is appended so
+/// it isn't silently dropped when a resume falls back to a fresh start.
+pub(crate) fn build_fresh_start_prompt(
+    command: &str,
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    stored_prompt: Option<&str>,
+    resume_prompt: Option<&str>,
+) -> String {
+    let mut prompt = if command == "prompt" {
+        let path = wt_ctx.minion_dir.join(PROMPT_FILENAME);
+        match std::fs::read_to_string(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!(
+                    "⚠️  Failed to read {} ({}); falling back to the registry's stored prompt",
+                    path.display(),
+                    e
+                );
+                stored_prompt.unwrap_or_default().to_string()
+            }
+        }
+    } else {
+        build_full_prompt(issue_ctx, wt_ctx)
+    };
+
+    if let Some(extra) = resume_prompt.map(str::trim).filter(|p| !p.is_empty()) {
+        prompt.push_str("\n\n## Additional Instructions\n\n");
+        prompt.push_str(extra);
+    }
+    prompt
+}
+
+/// Runs a fresh agent session with stream monitoring and progress tracking.
+///
+/// Spawns the agent CLI with `prompt`, tracks progress, records PID in
+/// registry, and cleans up on exit (success or failure).
 pub(super) async fn run_agent_session(
     backend: &dyn AgentBackend,
     issue_ctx: &IssueContext,
     wt_ctx: &WorktreeContext,
+    prompt: &str,
     quiet: bool,
     timeout_opt: Option<&str>,
 ) -> Result<AgentResult> {
     println!("🤖 Launching {}...\n", backend.name());
-    let prompt = build_full_prompt(issue_ctx, wt_ctx);
 
     let mut cmd = backend.build_command(
         &wt_ctx.checkout_path,
         &wt_ctx.session_id,
-        &prompt,
+        prompt,
         &issue_ctx.host,
     );
     cmd.env("GRU_WORKSPACE", &wt_ctx.minion_id);
@@ -241,6 +296,11 @@ async fn run_agent_session_inner(
     let on_spawn =
         MinionRegistry::pid_callback(wt_ctx.minion_id.clone(), Some(MinionMode::Autonomous));
 
+    // Persist a backend-assigned session ID as soon as the CLI reports it, for
+    // both fresh and resumed runs (a resumed conversation that was pruned may
+    // come back with a replacement ID).
+    let on_session_id = session_id_persister(wt_ctx.minion_id.clone());
+
     let run_result = run_agent_with_stream_monitoring(
         cmd,
         backend,
@@ -248,6 +308,7 @@ async fn run_agent_session_inner(
         timeout_opt,
         Some(callback),
         Some(on_spawn),
+        Some(on_session_id),
     )
     .await;
 
@@ -405,6 +466,7 @@ async fn run_agent_session_inner(
 
     Ok(AgentResult {
         status: agent_run.status,
+        captured_session_id: agent_run.captured_session_id,
     })
 }
 
@@ -492,35 +554,92 @@ fn is_test_command(summary: &str) -> bool {
         .any(|pattern| cmd_lower.starts_with(pattern))
 }
 
-/// Invokes the agent to address review comments using the same session
+/// Invokes the agent to address review comments by resuming `session_id`.
+///
+/// Fails without spawning anything if the session was never established
+/// (the stored ID is still Gru's placeholder for a backend that assigns its
+/// own), since resuming it would silently start an unrelated conversation.
+///
+/// Returns `Ok(Some(id))` when the backend reported a session ID during the
+/// run; it has already been persisted to the registry, and callers should
+/// use it for subsequent rounds (a pruned conversation may come back with a
+/// replacement ID). Returns `Ok(None)` for backends that don't report one.
 pub(super) async fn invoke_agent_for_reviews(
     backend: &dyn AgentBackend,
-    checkout_path: &std::path::Path,
-    minion_dir: &std::path::Path,
+    wt_ctx: &WorktreeContext,
     session_id: &Uuid,
+    session_established: Option<bool>,
     prompt: &str,
     timeout_opt: Option<&str>,
     github_host: &str,
-) -> Result<()> {
+) -> Result<Option<Uuid>> {
+    invoke_agent_for_reviews_with(
+        backend,
+        wt_ctx,
+        session_id,
+        session_established,
+        prompt,
+        timeout_opt,
+        github_host,
+        session_id_persister(wt_ctx.minion_id.clone()),
+    )
+    .await
+}
+
+/// [`invoke_agent_for_reviews`] with an injectable session-ID callback, so
+/// tests can observe persistence without touching the real registry.
+#[allow(clippy::too_many_arguments)]
+async fn invoke_agent_for_reviews_with(
+    backend: &dyn AgentBackend,
+    wt_ctx: &WorktreeContext,
+    session_id: &Uuid,
+    session_established: Option<bool>,
+    prompt: &str,
+    timeout_opt: Option<&str>,
+    github_host: &str,
+    on_session_id: SessionIdCallback,
+) -> Result<Option<Uuid>> {
+    if !is_session_established(backend, session_established) {
+        anyhow::bail!(
+            "Minion {} has no established {} session to resume (the agent never reported \
+             its session ID). Address the review manually or start a new minion.",
+            wt_ctx.minion_id,
+            backend.name()
+        );
+    }
+
     let cmd = backend
-        .build_resume_command(checkout_path, session_id, prompt, github_host)
+        .build_resume_command(&wt_ctx.checkout_path, session_id, prompt, github_host)
         .context("Agent backend does not support resume")?;
 
     let result = run_agent_with_stream_monitoring(
         cmd,
         backend,
-        minion_dir,
+        &wt_ctx.minion_dir,
         timeout_opt,
         None::<fn(&AgentEvent)>,
         None::<Box<dyn FnOnce(u32) + Send>>,
+        Some(on_session_id),
     )
     .await?;
+
+    let captured =
+        result
+            .captured_session_id
+            .as_deref()
+            .and_then(|sid| match Uuid::parse_str(sid) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    log::warn!("⚠️  Ignoring non-UUID backend session ID '{}': {}", sid, e);
+                    None
+                }
+            });
 
     if !result.status.success() {
         let exit_code = result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED);
         anyhow::bail!("Review response process exited with code {}", exit_code);
     }
-    Ok(())
+    Ok(captured)
 }
 
 #[cfg(test)]
@@ -749,5 +868,181 @@ mod tests {
             detect_phase_transition("glob", None, MinionPhase::Planning),
             None
         );
+    }
+
+    // --- Fresh-start prompts and review re-invocation ---
+
+    use crate::agent::test_support::ScriptBackend;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    fn issue_ctx() -> IssueContext {
+        IssueContext {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+            host: "github.com".to_string(),
+            issue_num: Some(42),
+            details: None,
+        }
+    }
+
+    fn wt_ctx(minion_dir: PathBuf, session_established: Option<bool>) -> WorktreeContext {
+        WorktreeContext {
+            minion_id: "M001".to_string(),
+            branch_name: "minion/issue-42-M001".to_string(),
+            checkout_path: minion_dir.join("checkout"),
+            minion_dir,
+            session_id: Uuid::new_v4(),
+            session_established,
+        }
+    }
+
+    #[test]
+    fn test_fresh_start_prompt_reloads_prompt_txt_and_keeps_resume_instructions() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(PROMPT_FILENAME), "Original custom task").unwrap();
+        let wt = wt_ctx(tmp.path().to_path_buf(), Some(false));
+
+        let prompt = build_fresh_start_prompt(
+            "prompt",
+            &issue_ctx(),
+            &wt,
+            Some("truncated preview"),
+            Some("Also update the docs"),
+        );
+
+        assert!(prompt.starts_with("Original custom task"), "{prompt}");
+        assert!(prompt.contains("Also update the docs"), "{prompt}");
+        assert!(!prompt.contains("truncated preview"), "{prompt}");
+        assert!(
+            !prompt.contains("/do"),
+            "must not fall back to the do template"
+        );
+    }
+
+    #[test]
+    fn test_fresh_start_prompt_falls_back_to_stored_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = wt_ctx(tmp.path().to_path_buf(), Some(false));
+
+        let prompt =
+            build_fresh_start_prompt("prompt", &issue_ctx(), &wt, Some("stored task"), None);
+
+        assert_eq!(prompt, "stored task");
+    }
+
+    #[test]
+    fn test_fresh_start_prompt_do_uses_issue_prompt_plus_resume_instructions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = wt_ctx(tmp.path().to_path_buf(), Some(false));
+
+        let prompt = build_fresh_start_prompt(
+            "do",
+            &issue_ctx(),
+            &wt,
+            Some("/do 42"),
+            Some("Focus on tests"),
+        );
+
+        // No issue details → `build_fix_prompt` falls back to `/do <n>`.
+        assert!(prompt.starts_with("/do 42"), "{prompt}");
+        assert!(prompt.ends_with("Focus on tests"), "{prompt}");
+    }
+
+    #[test]
+    fn test_fresh_start_prompt_without_resume_prompt_matches_full_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = wt_ctx(tmp.path().to_path_buf(), None);
+        assert_eq!(
+            build_fresh_start_prompt("do", &issue_ctx(), &wt, None, None),
+            build_full_prompt(&issue_ctx(), &wt)
+        );
+    }
+
+    fn recording_persister(calls: &Arc<Mutex<Vec<String>>>) -> SessionIdCallback {
+        let calls = Arc::clone(calls);
+        Box::new(move |sid: String| {
+            Box::pin(async move {
+                calls.lock().unwrap().push(sid);
+                Ok(())
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn test_invoke_agent_for_reviews_returns_and_persists_replacement_id() {
+        // A pruned conversation comes back under a new backend-assigned ID:
+        // it must be persisted and handed back for later rounds.
+        let tmp = tempfile::tempdir().unwrap();
+        let replacement = Uuid::new_v4();
+        let backend = ScriptBackend::new(&format!("echo init:{replacement}"), true);
+        let wt = wt_ctx(tmp.path().to_path_buf(), Some(true));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        let captured = invoke_agent_for_reviews_with(
+            &backend,
+            &wt,
+            &wt.session_id,
+            wt.session_established,
+            "address reviews",
+            None,
+            "github.com",
+            recording_persister(&calls),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(captured, Some(replacement));
+        assert_eq!(*calls.lock().unwrap(), vec![replacement.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_invoke_agent_for_reviews_rejects_unestablished_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("spawned");
+        let backend = ScriptBackend::new(&format!("touch {}", marker.display()), true);
+        let wt = wt_ctx(tmp.path().to_path_buf(), None);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        let err = invoke_agent_for_reviews_with(
+            &backend,
+            &wt,
+            &wt.session_id,
+            wt.session_established,
+            "address reviews",
+            None,
+            "github.com",
+            recording_persister(&calls),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains("no established"), "{err:#}");
+        assert!(!marker.exists(), "agent must not be spawned");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_invoke_agent_for_reviews_preassigned_backend_returns_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = ScriptBackend::new("true", false);
+        let wt = wt_ctx(tmp.path().to_path_buf(), None);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        let captured = invoke_agent_for_reviews_with(
+            &backend,
+            &wt,
+            &wt.session_id,
+            wt.session_established,
+            "address reviews",
+            None,
+            "github.com",
+            recording_persister(&calls),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(captured, None);
+        assert!(calls.lock().unwrap().is_empty());
     }
 }

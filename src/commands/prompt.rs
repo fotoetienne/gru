@@ -1,11 +1,14 @@
 use crate::agent::AgentEvent;
 use crate::agent_registry;
-use crate::agent_runner::{run_agent_with_stream_monitoring, EXIT_CODE_SIGNAL_TERMINATED};
+use crate::agent_runner::{
+    run_agent_with_stream_monitoring, session_id_persister, EXIT_CODE_SIGNAL_TERMINATED,
+};
 use crate::git;
 use crate::github;
 use crate::minion;
 use crate::minion_registry::{
-    with_registry, MinionInfo as RegistryMinionInfo, MinionMode, MinionRegistry, OrchestrationPhase,
+    initial_session_established, with_registry, MinionInfo as RegistryMinionInfo, MinionMode,
+    MinionRegistry, OrchestrationPhase,
 };
 use crate::progress::{ProgressConfig, ProgressDisplay};
 use crate::prompt_loader;
@@ -665,6 +668,7 @@ fn build_minion_registry_info(
     cfg: &AgentRunConfig<'_>,
     fetched: &FetchedContext,
     ws: &WorkspaceSetup,
+    session_established: Option<bool>,
 ) -> RegistryMinionInfo {
     let repo_display = if let (Some(ref owner), Some(ref repo)) = (&fetched.owner, &fetched.repo) {
         github::repo_slug(owner, repo)
@@ -697,6 +701,7 @@ fn build_minion_registry_info(
         wake_reason: None,
         archived_at: None,
         pending_review_sha: None,
+        session_established,
     }
 }
 
@@ -756,7 +761,9 @@ fn handle_agent_result(
         );
         println!(
             "📄 Prompt saved to: {}",
-            ws.workspace_path.join("prompt.txt").display()
+            ws.workspace_path
+                .join(crate::commands::fix::PROMPT_FILENAME)
+                .display()
         );
         exit_code
     }
@@ -770,7 +777,8 @@ async fn register_and_run_agent(
 ) -> Result<i32> {
     let backend = agent_registry::resolve_backend(cfg.agent_name)?;
 
-    let registry_info = build_minion_registry_info(cfg, fetched, ws);
+    let registry_info =
+        build_minion_registry_info(cfg, fetched, ws, initial_session_established(&*backend));
     let minion_id_owned = cfg.minion_id.to_string();
     with_registry(move |registry| registry.register(minion_id_owned, registry_info)).await?;
 
@@ -811,6 +819,7 @@ async fn register_and_run_agent(
         cfg.timeout_opt,
         Some(output_callback),
         Some(on_spawn),
+        Some(session_id_persister(minion_id.clone())),
     )
     .await;
 
@@ -859,7 +868,9 @@ async fn render_and_save_prompt(
     let variables = fetched.context.to_variables();
     let rendered = render_template(resolved_prompt, &variables);
 
-    let prompt_file = ws.workspace_path.join("prompt.txt");
+    let prompt_file = ws
+        .workspace_path
+        .join(crate::commands::fix::PROMPT_FILENAME);
     tokio::fs::write(&prompt_file, &rendered)
         .await
         .context("Failed to save prompt to workspace")?;
