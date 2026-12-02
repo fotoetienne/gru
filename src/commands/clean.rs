@@ -186,6 +186,15 @@ struct WorktreeFileStatus {
     porcelain: String,
 }
 
+/// Whether `dir` has a `.git` entry (file, dir, or symlink, even a dangling one).
+///
+/// Uses `symlink_metadata` rather than `exists()`, which follows symlinks and
+/// would report a dangling `.git` symlink as "not a checkout". Treating it as a
+/// checkout makes the git status check run and fail, which protects the dir.
+fn has_git_entry(dir: &Path) -> bool {
+    dir.join(".git").symlink_metadata().is_ok()
+}
+
 /// Check if worktree contains only ephemeral files
 async fn check_worktree_files(worktree_path: &Path) -> Result<WorktreeFileStatus> {
     let output = Command::new("git")
@@ -196,6 +205,13 @@ async fn check_worktree_files(worktree_path: &Path) -> Result<WorktreeFileStatus
         .arg(worktree_path)
         .arg("status")
         .arg("--porcelain")
+        // Override config that would hide changes: `status.showUntrackedFiles=no`
+        // drops untracked files and `diff.ignoreSubmodules` hides submodule
+        // edits, either of which would make a dirty checkout look clean. `all`
+        // also lists files inside untracked dirs individually, so the ephemeral
+        // check sees `newdir/main.rs` rather than just `newdir/`.
+        .arg("--untracked-files=all")
+        .arg("--ignore-submodules=none")
         .output()
         .await
         .context("Failed to check git status")?;
@@ -769,7 +785,7 @@ fn classify_orphan_path(path: &Path, work_dir: &Path) -> OrphanDirAction {
                 .ancestors()
                 .skip(1)
                 .take_while(|a| *a != work_dir && a.starts_with(work_dir))
-                .any(|a| a.join(".git").exists());
+                .any(has_git_entry);
             if inside_checkout {
                 OrphanDirAction::InsideCheckout
             } else {
@@ -1343,7 +1359,7 @@ fn nested_checkouts(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
             if child.file_name().map(|n| n == ".git").unwrap_or(false) {
                 continue;
             }
-            if child.join(".git").symlink_metadata().is_ok() {
+            if has_git_entry(&child) {
                 found.push(child);
             } else {
                 stack.push(child);
@@ -1363,7 +1379,7 @@ fn orphan_container_reason(dir: &Path) -> Option<String> {
     if !dir.exists() {
         return None;
     }
-    if dir.join(".git").symlink_metadata().is_ok() {
+    if has_git_entry(dir) {
         // The directory is itself a checkout; nested repos are part of it.
         return None;
     }
@@ -1391,7 +1407,7 @@ fn orphan_container_reason(dir: &Path) -> Option<String> {
 /// changes is protected. If its status can't be determined, it is protected too.
 async fn orphan_dirty_reason(dir: &Path) -> Option<String> {
     let candidates = [dir.to_path_buf(), dir.join("checkout")];
-    for checkout in candidates.iter().filter(|p| p.join(".git").exists()) {
+    for checkout in candidates.iter().filter(|p| has_git_entry(p)) {
         match check_worktree_files(checkout).await {
             Ok(st) if st.has_modified && !st.only_ephemeral => {
                 return Some(format!(
@@ -2509,5 +2525,47 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.skipped_active, 1);
         assert!(dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_dangling_git_symlink_counts_as_checkout() {
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let checkout = work_dir.join("owner/repo/minion/issue-1-M001/checkout");
+        let sub = checkout.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("lib.rs"), "// work\n").unwrap();
+        std::os::unix::fs::symlink("/nonexistent/gitdir", checkout.join(".git")).unwrap();
+        assert!(has_git_entry(&checkout));
+        // A subdirectory is recognized as inside a checkout.
+        assert!(matches!(
+            classify_orphan_path(&sub, &work_dir),
+            OrphanDirAction::InsideCheckout
+        ));
+        // The checkout itself fails its status check and is kept without --force.
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let orphans = vec![("M001".to_string(), checkout.clone())];
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.skipped_dirty, 1);
+        assert!(sub.join("lib.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn test_untracked_files_detected_despite_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        init_repo_with_commit(&checkout);
+        run_git(&checkout, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::create_dir_all(checkout.join("newdir")).unwrap();
+        std::fs::write(checkout.join("newdir/main.rs"), "// new\n").unwrap();
+        let st = check_worktree_files(&checkout).await.unwrap();
+        assert!(st.has_modified, "untracked file must be seen");
+        assert!(!st.only_ephemeral);
+        assert!(st.porcelain.contains("newdir/main.rs"), "{}", st.porcelain);
     }
 }
