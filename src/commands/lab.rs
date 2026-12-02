@@ -512,7 +512,6 @@ pub(crate) async fn handle_lab(
                         last_auto_merge_sweep = Some(Instant::now());
                     }
                     Some(t) if t.elapsed() >= AUTO_MERGE_SWEEP_INTERVAL => {
-                        last_auto_merge_sweep = Some(Instant::now());
                         // Run the sweep off the scheduling loop so a slow
                         // judge can't stall dispatch, reaping, or shutdown.
                         // Skip this round if the previous sweep is still busy.
@@ -525,6 +524,10 @@ pub(crate) async fn handle_lab(
                         }
                         match sweep_judge_states.take() {
                             Some(mut states) => {
+                                // Restart the interval only when a sweep
+                                // actually starts; while the previous one is
+                                // still busy, re-check on the next tick.
+                                last_auto_merge_sweep = Some(Instant::now());
                                 let sweep_config = config.clone();
                                 sweep_task = Some(tokio::spawn(async move {
                                     sweep_orphaned_auto_merge_prs(&sweep_config, &mut states)

@@ -717,7 +717,13 @@ pub(crate) async fn get_pr_snapshot(
     let head_sha = pr.head.sha;
     let labels: Vec<String> = pr.labels.into_iter().map(|l| l.name).collect();
     let mergeable = pr.mergeable;
-    let base_ref = pr.base.map(|b| b.ref_name).unwrap_or_default();
+    // The base is part of the fingerprint and of every approval and
+    // escalation pin: fail the snapshot rather than judge against "".
+    let base_ref = pr
+        .base
+        .map(|b| b.ref_name)
+        .filter(|b| !b.is_empty())
+        .context("PR JSON has no base branch")?;
 
     let ic = parse_paginated_lengths(phase1[1].as_bytes());
     let rv = parse_paginated_lengths(phase1[2].as_bytes());
