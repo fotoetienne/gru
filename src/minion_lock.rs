@@ -115,6 +115,11 @@ impl MinionLock {
     /// registry mode we don't know, and keeps the `mode == Autonomous`
     /// branching in `handle_attach` bound strictly to the registry-level
     /// claim. Other IO failures propagate as [`anyhow::Error`].
+    ///
+    /// On contention this retries for about 80ms (`ACQUIRE_ATTEMPTS` x
+    /// `ACQUIRE_RETRY_DELAY`) before giving up, so a short-lived probe by
+    /// `gru clean` isn't mistaken for a duplicate owner. Callers that report
+    /// contention (e.g. via `session_claim`) see that added delay.
     pub(crate) fn try_acquire(minion_id: &str) -> Result<Self> {
         let ws = Workspace::global().context("Failed to initialize workspace for minion lock")?;
         Self::try_acquire_in_dir(ws.state(), minion_id)
