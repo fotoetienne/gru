@@ -677,6 +677,10 @@ const POST_CHECK_INTERVAL_SECS: u64 = 20;
 /// spin hot and hammer the GitHub API.
 const REBASE_COOLDOWN_SLEEP_SECS: u64 = 30;
 
+/// How often to check authorization for a pending or queued merge when the
+/// PR is otherwise quiet.
+const PENDING_MERGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
 /// 10 consecutive monitor_pr invocation failures before giving up.
 const MAX_CONSECUTIVE_ERRORS: u32 = 10;
 
@@ -820,6 +824,19 @@ async fn handle_ready_to_merge(
                 "⏸️  PR #{} has gru:needs-human-review — waiting for human to remove it",
                 ctx.pr_number
             );
+            // Make sure GitHub can't merge it anyway (queue entry or
+            // auto-merge, including ones from before a restart).
+            let policy_applies = state.judge_state.policy_applies();
+            merge_judge::cancel_merge_for_hold(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                state.policy_mode == PolicyMode::Observe,
+                policy_applies,
+                &mut state.judge_state,
+            )
+            .await;
             return LoopAction::Continue;
         }
         Ok(false) => {
@@ -849,7 +866,10 @@ async fn handle_ready_to_merge(
         &ctx.wt_ctx.checkout_path,
         &mut state.judge_state,
         state.confidence_threshold,
-        merge_judge::PolicyInputs::default(),
+        merge_judge::PolicyInputs {
+            observe: state.policy_mode == PolicyMode::Observe,
+            ..Default::default()
+        },
     )
     .await
     {
@@ -2236,7 +2256,7 @@ pub(crate) async fn monitor_pr_lifecycle(
             break;
         }
 
-        let event = pr_monitor::monitor_pr(
+        let monitor = pr_monitor::monitor_pr(
             &ctx.issue_ctx.host,
             &ctx.issue_ctx.owner,
             &ctx.issue_ctx.repo,
@@ -2244,8 +2264,29 @@ pub(crate) async fn monitor_pr_lifecycle(
             remaining,
             state.review_baseline,
             &ctx.wt_ctx.minion_id,
-        )
-        .await;
+        );
+        // monitor_pr keeps polling internally until an event, so a quiet PR
+        // never reaches handle_pr_event. While a merge is pending or queued,
+        // bound the wait and check authorization (hold / opt-in) on a fixed
+        // cadence, so a withdrawn opt-in is acted on promptly.
+        let event = if state.judge_state.has_pending_merge() {
+            match tokio::time::timeout(PENDING_MERGE_CHECK_INTERVAL, monitor).await {
+                Ok(event) => event,
+                Err(_) => {
+                    merge_judge::revoke_pending_merge_if_withdrawn(
+                        &ctx.issue_ctx.host,
+                        &ctx.issue_ctx.owner,
+                        &ctx.issue_ctx.repo,
+                        ctx.pr_number,
+                        &mut state.judge_state,
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        } else {
+            monitor.await
+        };
 
         let action = handle_pr_event(event, &mut state, &ctx).await;
 
@@ -2926,7 +2967,7 @@ mod tests {
     fn test_monitor_state_adopts_replacement_session_id() {
         let (_issue_ctx, mut wt_ctx) = make_test_fixtures();
         wt_ctx.session_established = Some(false);
-        let mut state = MonitorLoopState::new(Utc::now(), 0);
+        let mut state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
 
         assert_eq!(
             state.active_session(&wt_ctx),

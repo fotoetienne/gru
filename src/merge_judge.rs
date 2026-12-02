@@ -297,6 +297,11 @@ impl JudgeState {
         }
     }
 
+    /// Whether a merge policy applies as of the last check (`None` = unknown).
+    pub(crate) fn policy_applies(&self) -> Option<bool> {
+        self.policy_applies
+    }
+
     /// Forget the last evaluated PR state so the next poll re-runs the judge.
     pub(crate) fn invalidate_verdict(&mut self) {
         self.last_fingerprint = None;
@@ -1431,6 +1436,7 @@ pub(crate) async fn evaluate(
     // The policy file is protected: a PR that changes it always escalates,
     // whatever the policy (old or new) says. Checked before loading the
     // policy so it holds even when the PR is the one adding the file.
+    let observe = preloaded.observe;
     let preloaded_files = preloaded
         .changed_files
         .and_then(|(head, files)| preloaded_files_for(&head, &fingerprint.head_sha, files));
@@ -1471,6 +1477,19 @@ pub(crate) async fn evaluate(
         },
     };
     state.policy_applies = Some(policy.is_some());
+
+    // Reconcile GitHub's side before judging a policy-governed PR. Any merge
+    // queue entry or auto-merge still active here isn't backed by a current
+    // approval (Gru's own pending approval was withdrawn above), e.g. one
+    // left over from before a Lab/Minion restart. Cancel it so a Wait or a
+    // failed judge run can't let it merge; a Merge verdict re-queues.
+    if policy.is_some() && !observe {
+        if let Err(e) = cancel_github_merge(host, owner, repo, pr_number).await {
+            log::warn!("Failed to cancel stale GitHub merge for PR #{pr_number}: {e:#}");
+            state.record_failure(fingerprint);
+            return Err(e.context("Could not cancel a merge not backed by a current approval"));
+        }
+    }
     if let Some(p) = &policy {
         println!(
             "📜 Applying repo merge policy from {} (default branch)",
@@ -1898,6 +1917,46 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
     }
 }
 
+/// A PR carries `gru:needs-human-review`: make sure GitHub can't merge it
+/// anyway. In enforce mode, for repos with a merge policy (or when that is
+/// unknown, e.g. right after a restart, when local approval state is gone),
+/// cancel any merge-queue entry or auto-merge, even ones Gru has no local
+/// record of. Observe mode takes no action. `policy_applies` is the caller's
+/// knowledge; `None` looks the policy up (and a failed lookup counts as
+/// "applies", erring toward holding the merge).
+pub(crate) async fn cancel_merge_for_hold(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    observe: bool,
+    policy_applies: Option<bool>,
+    state: &mut JudgeState,
+) {
+    if observe {
+        return;
+    }
+    let applies = match policy_applies {
+        Some(a) => a,
+        None => load_merge_policy(host, owner, repo)
+            .await
+            .map(|p| p.is_some())
+            .unwrap_or(true),
+    };
+    if !applies {
+        return;
+    }
+    match cancel_github_merge(host, owner, repo, pr_number).await {
+        Ok(()) => {
+            if state.has_pending_merge() {
+                state.clear_pending_merge();
+                state.invalidate_verdict();
+            }
+        }
+        Err(e) => log::warn!("Failed to cancel GitHub merge for held PR #{pr_number}: {e:#}"),
+    }
+}
+
 /// Retry an escalation whose label or comment failed earlier. No-op if
 /// nothing is pending. Call on every poll, before skipping labeled PRs.
 pub(crate) async fn retry_pending_escalation(
@@ -2091,6 +2150,8 @@ pub(crate) struct PolicyInputs {
     pub(crate) changed_files: Option<(String, Vec<String>)>,
     /// `Some(None)` means "looked up, repo has no policy".
     pub(crate) policy: Option<Option<MergePolicy>>,
+    /// `policy_mode = "observe"`: never cancel GitHub merges or label.
+    pub(crate) observe: bool,
 }
 
 /// Use preloaded changed files only if they were fetched for `judged_head`.
@@ -2565,7 +2626,6 @@ pub(crate) async fn merge_pr(
     // minutes after the caller's readiness check, so re-check everything
     // live: the SHA pin covers the head but not the base; a human may have
     // added a hold; CI or an approval may have changed.
-    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
     let pr_num: u64 = pr_number
         .parse()
         .with_context(|| format!("Invalid PR number {pr_number}"))?;
@@ -2573,6 +2633,10 @@ pub(crate) async fn merge_pr(
         crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num)
             .await
             .context("Failed to re-check merge readiness")?;
+    // Fetched after readiness (which can retry and fall back to several REST
+    // calls), immediately before validating, so a retarget or hold added in
+    // the meantime is seen.
+    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
     if let Some(reason) = merge_gate_failure(pending, &gate, &readiness_head, readiness.is_ready())
     {
         anyhow::bail!("Not merging PR #{pr_number}: {reason}");
