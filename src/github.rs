@@ -88,31 +88,65 @@ pub(crate) fn gh_cli_command(host: &str) -> Command {
 static GH_ENDPOINTS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Records the endpoint of a remote or web URL for later [`gh_endpoint`] lookups.
+/// Records the endpoint of a git remote URL for later [`gh_endpoint`] lookups.
 ///
-/// Uses [`crate::git::remote_gh_host`], so a `web_url` alias's port (which
-/// belongs to the web UI, not the API) is never recorded. Portless URLs record
-/// nothing.
+/// Uses [`crate::git::remote_gh_host`]: a remote is authoritative for its own
+/// authority, so its port is kept even when a configured `web_url` shares it.
+/// A different-host `web_url` alias's port is never recorded, and portless
+/// URLs record nothing.
 ///
 /// An API-host URL that spells out the scheme's default port (`:443`) is an
 /// explicit statement that the instance is on its default port, so it clears
 /// any port learned earlier rather than being ignored like a portless URL.
-pub(crate) fn record_gh_endpoint_from_url(url: &str, host_registry: &crate::config::HostRegistry) {
+pub(crate) fn record_gh_endpoint_from_remote(
+    url: &str,
+    host_registry: &crate::config::HostRegistry,
+) {
+    record_gh_endpoint_for_url(url, host_registry, false);
+}
+
+/// Records the endpoint of an issue or PR *web link* (e.g. a `gru do <url>`
+/// argument) for later [`gh_endpoint`] lookups.
+///
+/// A link on a configured `web_url`'s authority (see
+/// [`crate::git::is_web_url_authority`]) is the web UI talking, so it neither
+/// records nor clears an API port — even when that `web_url` shares the API
+/// hostname and differs only by port.
+pub(crate) fn record_gh_endpoint_from_web_url(
+    url: &str,
+    host_registry: &crate::config::HostRegistry,
+) {
+    record_gh_endpoint_for_url(url, host_registry, true);
+}
+
+fn record_gh_endpoint_for_url(
+    url: &str,
+    host_registry: &crate::config::HostRegistry,
+    web_link: bool,
+) {
+    let Some(parts) = crate::git::split_github_url(url) else {
+        return;
+    };
+    if web_link && crate::git::is_web_url_authority(&parts, host_registry) {
+        return;
+    }
     let Some(endpoint) = crate::git::remote_gh_host(url, host_registry) else {
         return;
     };
-    // A same-host `web_url` on that default port is the web UI speaking, not
-    // the API, so it must not clear the API's port.
-    let explicit_default = crate::git::split_github_url(url).is_some_and(|parts| {
-        parts.host.eq_ignore_ascii_case(&endpoint)
-            && parts
-                .port
-                .is_some_and(|p| crate::git::is_scheme_default_port(parts.scheme, p))
-            && !crate::git::is_web_url_authority(&parts, host_registry)
-    });
+    let explicit_default = parts.host.eq_ignore_ascii_case(&endpoint)
+        && parts
+            .port
+            .is_some_and(|p| crate::git::is_scheme_default_port(parts.scheme, p));
     if explicit_default {
         let mut map = GH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&endpoint.to_ascii_lowercase());
+        if let Some(previous) = map.remove(&endpoint.to_ascii_lowercase()) {
+            log::debug!(
+                "Cleared learned GitHub endpoint {} for {}: {} names the default port",
+                previous,
+                endpoint,
+                url
+            );
+        }
         return;
     }
     record_gh_endpoint(&endpoint);
@@ -2161,7 +2195,7 @@ mod tests {
     fn test_gh_cli_command_reattaches_recorded_port() {
         let host = "ported-remote.ghe.test";
         let registry = ghe_registry(host, None);
-        record_gh_endpoint_from_url(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
 
         // Callers keep passing the portless identity…
         assert_eq!(
@@ -2179,7 +2213,7 @@ mod tests {
     fn test_gh_endpoint_from_issue_url_port() {
         let host = "ported-issue-url.ghe.test";
         let registry = ghe_registry(host, None);
-        record_gh_endpoint_from_url(
+        record_gh_endpoint_from_web_url(
             &format!("https://{host}:8443/owner/repo/issues/42"),
             &registry,
         );
@@ -2190,7 +2224,7 @@ mod tests {
     fn test_gh_endpoint_ignores_explicit_default_port() {
         let host = "default-port.ghe.test";
         let registry = ghe_registry(host, None);
-        record_gh_endpoint_from_url(
+        record_gh_endpoint_from_web_url(
             &format!("https://{host}:443/owner/repo/issues/1"),
             &registry,
         );
@@ -2202,7 +2236,7 @@ mod tests {
         // A web_url alias's port belongs to the web UI, not the API host.
         let host = "web-alias-api.ghe.test";
         let registry = ghe_registry(host, Some("https://web-alias-ui.ghe.test:9443"));
-        record_gh_endpoint_from_url(
+        record_gh_endpoint_from_web_url(
             "https://web-alias-ui.ghe.test:9443/owner/repo/pull/7",
             &registry,
         );
@@ -2213,8 +2247,8 @@ mod tests {
     fn test_gh_endpoint_ignores_portless_and_unknown() {
         let host = "portless-remote.ghe.test";
         let registry = ghe_registry(host, None);
-        record_gh_endpoint_from_url(&format!("git@{host}:owner/repo.git"), &registry);
-        record_gh_endpoint_from_url("https://unknown.ghe.test:8443/owner/repo.git", &registry);
+        record_gh_endpoint_from_remote(&format!("git@{host}:owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote("https://unknown.ghe.test:8443/owner/repo.git", &registry);
         assert_eq!(gh_endpoint(host), host);
         assert_eq!(gh_endpoint("unknown.ghe.test"), "unknown.ghe.test");
     }
@@ -2259,16 +2293,16 @@ mod tests {
     fn test_explicit_default_port_clears_learned_endpoint() {
         let host = "clears-port.ghe.test";
         let registry = ghe_registry(host, None);
-        record_gh_endpoint_from_url(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
         assert_eq!(gh_endpoint(host), "clears-port.ghe.test:8443");
 
         // A portless SSH remote says nothing about the port and leaves it be.
-        record_gh_endpoint_from_url(&format!("git@{host}:owner/repo.git"), &registry);
-        record_gh_endpoint_from_url(&format!("https://{host}/owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote(&format!("git@{host}:owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote(&format!("https://{host}/owner/repo.git"), &registry);
         assert_eq!(gh_endpoint(host), "clears-port.ghe.test:8443");
 
         // An explicit :443 on the API host does.
-        record_gh_endpoint_from_url(&format!("https://{host}:443/owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote(&format!("https://{host}:443/owner/repo.git"), &registry);
         assert_eq!(gh_endpoint(host), host);
     }
 
@@ -2277,7 +2311,7 @@ mod tests {
         // web_url shares the API's hostname and differs only by port.
         let host = "same-host-alias.ghe.test";
         let registry = ghe_registry(host, Some("https://same-host-alias.ghe.test:443"));
-        record_gh_endpoint_from_url(
+        record_gh_endpoint_from_web_url(
             &format!("https://{host}:8443/owner/repo/issues/1"),
             &registry,
         );
@@ -2285,8 +2319,11 @@ mod tests {
 
         // A web URL on that alias's authority, with or without the explicit
         // :443, neither clears nor replaces the API port.
-        record_gh_endpoint_from_url(&format!("https://{host}:443/owner/repo/pull/2"), &registry);
-        record_gh_endpoint_from_url(&format!("https://{host}/owner/repo/pull/2"), &registry);
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:443/owner/repo/pull/2"),
+            &registry,
+        );
+        record_gh_endpoint_from_web_url(&format!("https://{host}/owner/repo/pull/2"), &registry);
         assert_eq!(gh_endpoint(host), "same-host-alias.ghe.test:8443");
     }
 
@@ -2294,20 +2331,44 @@ mod tests {
     fn test_same_host_web_url_port_is_not_recorded_as_api_port() {
         let host = "same-host-web-port.ghe.test";
         let registry = ghe_registry(host, Some("https://same-host-web-port.ghe.test:9443"));
-        record_gh_endpoint_from_url(&format!("https://{host}:9443/owner/repo/pull/2"), &registry);
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:9443/owner/repo/pull/2"),
+            &registry,
+        );
         assert_eq!(gh_endpoint(host), host);
         // The API's own port on the same hostname is still learned.
-        record_gh_endpoint_from_url(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
         assert_eq!(gh_endpoint(host), "same-host-web-port.ghe.test:8443");
+    }
+
+    #[test]
+    fn test_remote_on_shared_api_and_web_authority_keeps_port() {
+        // API and web UI share one authority; the repo is cloned from it.
+        let host = "shared-authority.ghe.test";
+        let registry = ghe_registry(host, Some("https://shared-authority.ghe.test:8443"));
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), "shared-authority.ghe.test:8443");
+        // The interactive path agrees.
+        assert_eq!(
+            crate::git::remote_gh_host(&format!("https://{host}:8443/owner/repo.git"), &registry)
+                .as_deref(),
+            Some("shared-authority.ghe.test:8443")
+        );
+        // A web link on that authority neither replaces nor clears it.
+        record_gh_endpoint_from_web_url(
+            &format!("https://{host}:8443/owner/repo/pull/3"),
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), "shared-authority.ghe.test:8443");
     }
 
     #[test]
     fn test_web_alias_default_port_keeps_learned_endpoint() {
         let host = "alias-keeps-port.ghe.test";
         let registry = ghe_registry(host, Some("https://alias-keeps-port-ui.ghe.test"));
-        record_gh_endpoint_from_url(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        record_gh_endpoint_from_remote(&format!("https://{host}:8443/owner/repo.git"), &registry);
         // The web UI's :443 is not the API host's port.
-        record_gh_endpoint_from_url(
+        record_gh_endpoint_from_web_url(
             "https://alias-keeps-port-ui.ghe.test:443/owner/repo/pull/1",
             &registry,
         );

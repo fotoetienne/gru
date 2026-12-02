@@ -574,7 +574,7 @@ pub(crate) async fn resolve_host_from_worktree(
             let remote_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
             // First try the full parser (validates against known hosts)
             if let Ok((host, _, _)) = crate::git::parse_github_remote(&remote_url, &host_registry) {
-                crate::github::record_gh_endpoint_from_url(&remote_url, &host_registry);
+                crate::github::record_gh_endpoint_from_remote(&remote_url, &host_registry);
                 return host;
             }
             // If the remote URL is valid but the host isn't in the registry,

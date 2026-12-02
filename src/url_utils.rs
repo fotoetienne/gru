@@ -153,7 +153,7 @@ pub(crate) async fn parse_issue_info(
 
         let (host, owner, repo) = git::parse_github_remote(&remote_url, host_registry)
             .context("Failed to parse GitHub remote URL")?;
-        github::record_gh_endpoint_from_url(&remote_url, host_registry);
+        github::record_gh_endpoint_from_remote(&remote_url, host_registry);
 
         return Ok((owner, repo, num.to_string(), host));
     }
@@ -161,7 +161,7 @@ pub(crate) async fn parse_issue_info(
     // Try parsing as a GitHub URL
     if let Some(parsed) = parse_github_url(issue, host_registry) {
         if parsed.resource_type == GitHubResourceType::Issue {
-            github::record_gh_endpoint_from_url(issue, host_registry);
+            github::record_gh_endpoint_from_web_url(issue, host_registry);
             return Ok((
                 parsed.owner,
                 parsed.repo,
@@ -229,7 +229,7 @@ pub(crate) async fn parse_pr_info(
             .context("Failed to get GitHub remote")?;
         let (host, _det_owner, _det_repo) = git::parse_github_remote(&remote_url, host_registry)
             .context("Failed to parse GitHub remote URL")?;
-        github::record_gh_endpoint_from_url(&remote_url, host_registry);
+        github::record_gh_endpoint_from_remote(&remote_url, host_registry);
         (pr.to_string(), host, None)
     } else if let Some(parsed) = parse_github_url(pr, host_registry) {
         if parsed.resource_type != GitHubResourceType::Pull {
@@ -239,7 +239,7 @@ pub(crate) async fn parse_pr_info(
                  Did you mean to use `gru do` instead?"
             );
         }
-        github::record_gh_endpoint_from_url(pr, host_registry);
+        github::record_gh_endpoint_from_web_url(pr, host_registry);
         let repo_full = github::repo_slug(&parsed.owner, &parsed.repo);
         (parsed.number.to_string(), parsed.host, Some(repo_full))
     } else if let Some(msg) = unrecognized_host_error(pr, host_registry) {

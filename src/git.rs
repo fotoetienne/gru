@@ -389,14 +389,19 @@ pub(crate) fn parse_github_remote(
 /// A port that merely spells out the scheme's default (`:443` for HTTPS,
 /// `:80` for HTTP) is dropped too: `gh` keys `hosts.yml` by the literal
 /// `GH_HOST`, so `github.com:443` would miss the existing `github.com` login.
+///
+/// A git remote is authoritative for its own authority: even when a
+/// configured `web_url` shares it (`web_url = "https://ghe.example.com:8443"`
+/// with the repo cloned from that same address), the port is kept. Issue/PR
+/// web links are not authoritative in that way; callers recording one check
+/// [`is_web_url_authority`] first.
 pub(crate) fn remote_gh_host(url: &str, host_registry: &HostRegistry) -> Option<String> {
     let parts = split_github_url(url)?;
     let canonical = host_registry.canonical_host(parts.host)?;
     match parts.port {
         Some(port)
             if canonical.eq_ignore_ascii_case(parts.host)
-                && !is_scheme_default_port(parts.scheme, port)
-                && !is_web_url_authority(&parts, host_registry) =>
+                && !is_scheme_default_port(parts.scheme, port) =>
         {
             Some(format!("{}:{}", canonical, port))
         }

@@ -507,7 +507,7 @@ async fn extract_repo_from_git_config(
 
     let (host, owner, repo) = git::parse_github_remote(&url, host_registry)
         .context("Failed to parse repo from remote URL")?;
-    github::record_gh_endpoint_from_url(&url, host_registry);
+    github::record_gh_endpoint_from_remote(&url, host_registry);
     Ok((host, github::repo_slug(&owner, &repo)))
 }
 

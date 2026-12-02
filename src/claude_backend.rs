@@ -493,6 +493,35 @@ mod tests {
     }
 
     #[test]
+    fn test_build_command_sets_ported_gh_host() {
+        // A host no other test uses: the endpoint table is process-wide.
+        let host = "ported-claude-backend.ghe.test";
+        let mut config = crate::config::LabConfig::default();
+        config.github_hosts.insert(
+            "ghe".to_string(),
+            crate::config::GhHostConfig {
+                host: host.to_string(),
+                web_url: None,
+            },
+        );
+        let registry = crate::config::HostRegistry::from_config(&config);
+        crate::github::record_gh_endpoint_from_remote(
+            &format!("https://{host}:8443/owner/repo.git"),
+            &registry,
+        );
+
+        let b = backend();
+        let path = std::path::PathBuf::from("/tmp/worktree");
+        let cmd = b.build_command(&path, &Uuid::nil(), "fix the bug", host);
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(
+            envs.iter().any(|(k, v)| *k == "GH_HOST"
+                && *v == Some("ported-claude-backend.ghe.test:8443".as_ref())),
+            "GH_HOST should carry the learned port: {envs:?}"
+        );
+    }
+
+    #[test]
     fn test_build_resume_command_uses_resume_flag() {
         let b = backend();
         let path = std::path::PathBuf::from("/tmp/worktree");

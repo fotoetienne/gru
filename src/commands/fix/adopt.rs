@@ -207,13 +207,13 @@ async fn resolve_pr_target(
             .context("Failed to get GitHub remote")?;
         let (host, owner, repo) = git::parse_github_remote(&remote_url, host_registry)
             .context("Failed to parse GitHub remote URL")?;
-        crate::github::record_gh_endpoint_from_url(&remote_url, host_registry);
+        crate::github::record_gh_endpoint_from_remote(&remote_url, host_registry);
         return Ok((host, owner, repo, num));
     }
 
     match parse_github_url(arg, host_registry) {
         Some(parsed) if parsed.resource_type == GitHubResourceType::Pull => {
-            crate::github::record_gh_endpoint_from_url(arg, host_registry);
+            crate::github::record_gh_endpoint_from_web_url(arg, host_registry);
             Ok((
                 parsed.host,
                 parsed.owner,
