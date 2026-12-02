@@ -1403,6 +1403,23 @@ pub(crate) async fn evaluate(
     if !state.should_invoke(&fingerprint) {
         return Ok(None);
     }
+
+    // The PR changed since Gru approved and queued (or tried to merge) it,
+    // so that approval is superseded. Take the PR out of GitHub's merge
+    // queue and cancel any auto-merge before re-judging: otherwise a Wait,
+    // Escalate, or failed evaluation would leave the old queue entry free to
+    // merge. A fresh Merge verdict re-queues it. If the cancel fails, keep
+    // the approval pending and don't evaluate this round, so it's retried.
+    if state.has_pending_merge() {
+        if let Err(e) = cancel_github_merge(host, owner, repo, pr_number).await {
+            log::warn!(
+                "PR #{pr_number} changed while queued, but cancelling the old queue entry failed: {e:#}"
+            );
+            return Err(e.context("Could not withdraw superseded merge approval"));
+        }
+        log::info!("PR #{pr_number} changed since its merge was queued; withdrew the old approval");
+        state.clear_pending_merge();
+    }
     state.last_base_ref = Some(facts.base_ref.clone());
     // Policy applicability is per head (the new head may add a policy file).
     // Unknown until this evaluation determines it, so any failure before
