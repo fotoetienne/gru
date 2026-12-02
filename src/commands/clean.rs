@@ -1570,7 +1570,28 @@ fn orphan_container_reason(dir: &Path) -> Option<String> {
 /// Any directory that is (or contains) a git checkout with real uncommitted
 /// changes is protected. If its status can't be determined, it is protected too.
 async fn orphan_dirty_reason(dir: &Path) -> Option<String> {
-    let candidates = [dir.to_path_buf(), dir.join("checkout")];
+    // A non-empty `checkout/` without `.git` is a checkout whose git metadata is
+    // gone (the registry path then falls back to the minion dir). Its status
+    // can't be checked, so its files are treated as uncommitted work.
+    let own_checkout = dir.join("checkout");
+    let is_dir = own_checkout
+        .symlink_metadata()
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if is_dir && !has_git_entry(&own_checkout) {
+        let has_files = std::fs::read_dir(&own_checkout)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(true);
+        if has_files {
+            return Some(format!(
+                "{} has files but no .git, so its changes can't be checked; inspect it \
+                 before forcing",
+                shorten_path(&own_checkout)
+            ));
+        }
+    }
+
+    let candidates = [dir.to_path_buf(), own_checkout];
     for checkout in candidates.iter().filter(|p| has_git_entry(p)) {
         match check_worktree_files(checkout).await {
             Ok(st) if st.has_modified && !st.only_ephemeral => {
@@ -2878,5 +2899,37 @@ mod tests {
                 .id(),
             Some("M001")
         );
+    }
+
+    #[tokio::test]
+    async fn test_clean_orphans_keeps_checkout_without_git_metadata() {
+        // checkout/.git is missing, so the registry path falls back to the minion
+        // dir. checkout/ still holds source files: keep it without --force.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let minion_dir = work_dir.join("owner/repo/minion/issue-1-M001");
+        let src = minion_dir.join("checkout/src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "// work\n").unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let orphans = vec![("M001".to_string(), minion_dir.clone())];
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.skipped_dirty, 1);
+        assert!(src.join("lib.rs").exists());
+
+        // An empty checkout/ is not protected.
+        std::fs::remove_dir_all(minion_dir.join("checkout")).unwrap();
+        std::fs::create_dir_all(minion_dir.join("checkout")).unwrap();
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let outcome = clean_orphans(&orphans, &work_dir, false, &mut claims)
+            .await
+            .unwrap();
+        assert_eq!(outcome.removed, 1);
+        assert!(!minion_dir.exists());
     }
 }
