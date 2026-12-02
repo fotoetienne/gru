@@ -1091,15 +1091,9 @@ pub(crate) fn check_issue_eligibility(
     if state != "OPEN" {
         return (false, Some(format!("is no longer open (state: {})", state)));
     }
-    let ineligible_labels = [
-        crate::labels::IN_PROGRESS,
-        crate::labels::DONE,
-        crate::labels::FAILED,
-    ];
-    if let Some(label) = labels
-        .iter()
-        .find(|l| ineligible_labels.contains(&l.name.as_str()))
-    {
+    if let Some(label) = labels.iter().find(|l| {
+        l.name == crate::labels::IN_PROGRESS || crate::labels::NO_RETRY.contains(&l.name.as_str())
+    }) {
         return (
             false,
             Some(format!(
@@ -2690,6 +2684,14 @@ mod tests {
         let (eligible, reason) = check_issue_eligibility("OPEN", &labels);
         assert!(!eligible);
         assert!(reason.unwrap().contains("gru:failed"));
+    }
+
+    #[test]
+    fn test_eligibility_blocked_label_overrides_ready_label() {
+        let labels = make_labels(&["gru:todo", "gru:blocked"]);
+        let (eligible, reason) = check_issue_eligibility("OPEN", &labels);
+        assert!(!eligible);
+        assert!(reason.unwrap().contains("gru:blocked"));
     }
 
     #[test]
