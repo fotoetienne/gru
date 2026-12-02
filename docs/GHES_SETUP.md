@@ -134,7 +134,7 @@ gru init myteam/myapp --host github.netflix.com
 
 Alternatively, if you run `gru init` from inside an already-cloned GHES repository, Gru can infer the host from the git remote automatically — no `--host` flag needed in that case.
 
-`gru init` adds the repo to `daemon.repos`. It can't do this for a host without a dot in its name (such as `localhost`), and it prints a warning instead. In that case, add the repo by hand in the `name:owner/repo` format, with a matching `[github_hosts.<name>]` entry (see the full config example below). Then start the Lab, which polls for `gru:todo` issues:
+`gru init` adds the repo to `daemon.repos`. When the host matches a `[github_hosts.<name>]` entry, it writes the repo as `name:owner/repo`. The only case it can't handle is a host with no dot in its name (such as `localhost`) and no matching `[github_hosts.*]` entry. Then it prints a warning and skips the repo. To fix that, add the entry (see the full config example below) and run `gru init` again. It's safe to rerun. Then start the Lab, which polls for `gru:todo` issues:
 
 ```bash
 gru lab

@@ -57,7 +57,7 @@ This does three things:
 - Creates the `gru:*` labels in the repo.
 - Adds `owner/repo` to `daemon.repos` in `~/.gru/config.toml`, creating the file if needed.
 
-If `gru init` warns that it can't add the repo to `daemon.repos` (this happens for hosts without a dot in the name, such as `localhost`), define the host in a `[github_hosts.<name>]` section and add `"<name>:owner/repo"` to `daemon.repos` yourself. [GitHub Enterprise Setup](GHES_SETUP.md) shows the format.
+If `gru init` warns that it can't add the repo to `daemon.repos`, the host has no dot in its name (such as `localhost`) and no matching `[github_hosts.<name>]` entry. Define the host in a `[github_hosts.<name>]` section and run `gru init` again. [GitHub Enterprise Setup](GHES_SETUP.md) shows the format.
 
 Run `gru init` once per repo. Run it from inside a clone of the repo and you can leave off `owner/repo`.
 
