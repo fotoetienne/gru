@@ -126,8 +126,15 @@ pub(crate) async fn check_merge_readiness(
     Ok(
         check_merge_readiness_with_head(host, owner, repo, pr_number)
             .await?
-            .0,
+            .readiness,
     )
+}
+
+/// Merge readiness together with the head SHA it was evaluated against.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadinessAtHead {
+    pub(crate) readiness: MergeReadiness,
+    pub(crate) head_sha: String,
 }
 
 /// Like [`check_merge_readiness`], but also returns the head SHA the
@@ -138,7 +145,7 @@ pub(crate) async fn check_merge_readiness_with_head(
     owner: &str,
     repo: &str,
     pr_number: u64,
-) -> Result<(MergeReadiness, String)> {
+) -> Result<ReadinessAtHead> {
     readiness_with_head(host, owner, repo, pr_number, true).await
 }
 
@@ -150,7 +157,7 @@ pub(crate) async fn check_merge_readiness_live(
     owner: &str,
     repo: &str,
     pr_number: u64,
-) -> Result<(MergeReadiness, String)> {
+) -> Result<ReadinessAtHead> {
     readiness_with_head(host, owner, repo, pr_number, false).await
 }
 
@@ -160,10 +167,13 @@ async fn readiness_with_head(
     repo: &str,
     pr_number: u64,
     cache: bool,
-) -> Result<(MergeReadiness, String)> {
+) -> Result<ReadinessAtHead> {
     match graphql::fetch_pr_merge_data(host, owner, repo, pr_number, cache).await {
         Ok(graphql::FetchOutcome::Available(data)) if !data.has_more_pages => {
-            return Ok((evaluate_graphql_data(&data), data.head_sha.clone()));
+            return Ok(ReadinessAtHead {
+                readiness: evaluate_graphql_data(&data),
+                head_sha: data.head_sha.clone(),
+            });
         }
         Ok(graphql::FetchOutcome::Available(_)) => {
             log::info!(
@@ -198,7 +208,7 @@ async fn check_merge_readiness_rest(
     repo: &str,
     pr_number: u64,
     cache: bool,
-) -> Result<(MergeReadiness, String)> {
+) -> Result<ReadinessAtHead> {
     let pr_str = pr_number.to_string();
 
     // Fetch PR details (for draft, mergeable, head SHA) and reviews concurrently
@@ -209,15 +219,15 @@ async fn check_merge_readiness_rest(
 
     // Fast bail-out: draft PRs are never ready
     if pr.draft {
-        return Ok((
-            MergeReadiness {
+        return Ok(ReadinessAtHead {
+            readiness: MergeReadiness {
                 not_draft: false,
                 ci_passing: false,
                 review_approved: false,
                 no_conflicts: false,
             },
-            pr.head_sha,
-        ));
+            head_sha: pr.head_sha,
+        });
     }
 
     // Sequential: needs head SHA from get_pr_details above
@@ -230,15 +240,15 @@ async fn check_merge_readiness_rest(
     let review_approved = evaluate_reviews(&reviews, &pr.author_login);
     let no_conflicts = pr.mergeable == Some(true);
 
-    Ok((
-        MergeReadiness {
+    Ok(ReadinessAtHead {
+        readiness: MergeReadiness {
             not_draft: true,
             ci_passing,
             review_approved,
             no_conflicts,
         },
-        pr.head_sha,
-    ))
+        head_sha: pr.head_sha,
+    })
 }
 
 /// Check merge readiness using pre-fetched poll cycle data.

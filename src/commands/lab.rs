@@ -2993,14 +2993,17 @@ async fn sweep_orphaned_auto_merge_prs(
         // has a merge pending or queued for, check live state instead of
         // assuming: cancel only if authorization was really withdrawn, and
         // keep the state while the merge is still legitimately pending.
+        let repo_key_prefix = format!("{host}/{full_repo}#");
+        let listed_keys: HashSet<String> = prs
+            .iter()
+            .map(|pr| sweep_judge_key(&host, &full_repo, pr.number))
+            .collect();
         let missing: Vec<String> = judge_states
             .iter()
             .filter(|(key, state)| {
-                key.starts_with(&format!("{host}/{full_repo}#"))
+                key.starts_with(&repo_key_prefix)
                     && (state.has_pending_merge() || state.has_pending_escalation())
-                    && !prs
-                        .iter()
-                        .any(|pr| **key == sweep_judge_key(&host, &full_repo, pr.number))
+                    && !listed_keys.contains(key.as_str())
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -3024,16 +3027,13 @@ async fn sweep_orphaned_auto_merge_prs(
         }
 
         // Drop judge state for PRs that are no longer open auto-merge PRs.
-        let repo_key_prefix = format!("{host}/{full_repo}#");
         judge_states.retain(|key, state| {
             // Still-pending merges (e.g. a queued PR past the listing limit,
             // or a cancel that failed) keep their state.
             state.has_pending_merge()
                 || state.has_pending_escalation()
                 || !key.starts_with(&repo_key_prefix)
-                || prs
-                    .iter()
-                    .any(|pr| *key == sweep_judge_key(&host, &full_repo, pr.number))
+                || listed_keys.contains(key.as_str())
         });
 
         if prs.is_empty() {
@@ -3123,23 +3123,25 @@ async fn sweep_orphaned_auto_merge_prs(
             }
 
             // Check deterministic merge readiness.
-            let (readiness, readiness_head) =
-                match crate::merge_readiness::check_merge_readiness_with_head(
-                    &host, &owner, &repo, pr.number,
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::warn!(
+            let crate::merge_readiness::ReadinessAtHead {
+                readiness,
+                head_sha: readiness_head,
+            } = match crate::merge_readiness::check_merge_readiness_with_head(
+                &host, &owner, &repo, pr.number,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!(
                         "⚠️  Auto-merge sweep: failed to check readiness for PR #{} in {}: {:#}",
                         pr.number,
                         repo_spec,
                         e
                     );
-                        continue;
-                    }
-                };
+                    continue;
+                }
+            };
 
             // Readiness data can be briefly cached. Only trust it for the
             // head listed at the start of this sweep, which is the head the
