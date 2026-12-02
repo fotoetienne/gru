@@ -192,8 +192,9 @@ There is no `--dangerously-skip-permissions` equivalent for Pi; `bash` and `edit
 Gemini models.
 
 > **Status: single-turn only.** Fresh, non-resuming runs work with `--agent antigravity`:
-> `gru do --no-watch` (initial implementation and PR creation), `gru review`, `gru prompt`,
-> CI auto-fix, and the merge judge. Session resume is not wired up yet, so watched `gru do`
+> `gru do --no-watch` (initial implementation and PR creation), `gru review`, and
+> `gru prompt`. The backend can also build CI-fix and merge-judge commands, but Gru only
+> runs those while watching a PR, which isn't recommended yet (see below). Session resume is not wired up yet, so watched `gru do`
 > (PR review responses, including the automated self-review), `gru lab` review/interruption
 > resumes, `gru resume`, and `gru attach` land in a follow-up PR. Until then, use
 > `gru do <issue> --agent antigravity --no-watch`.
@@ -259,6 +260,9 @@ system-prompt flag or setting.
   reasoning step that runs longer than 5 minutes will trip the timeout.
 - `ps` shows the process as `antigravity` (the Homebrew `agy` is a symlink), so `gru stop`
   matches both `agy` and `antigravity`, plus the basename of any `[agent.antigravity] binary`.
+- On Linux, the Antigravity IDE binary is usually also named `antigravity`. If the IDE has a
+  Minion's worktree open, `gru stop`'s legacy fallback (used when no PID is recorded) can match
+  and terminate the IDE process. Close the IDE on that worktree before running `gru stop`.
 - Concurrent `agy` processes (e.g. `gru lab` with `max_slots > 1`) share
   `~/.gemini/antigravity-cli/`.
 
@@ -300,7 +304,7 @@ Minions watch their PRs, and Antigravity can't yet resume a session to respond t
 | PR review responses (watched `gru do`, `gru lab`) | Yes | Yes | Yes | No (pending) |
 | PR review (`gru review`) | Yes | Yes | Yes | Yes |
 | Custom prompts (`gru prompt`) | Yes | Yes | Yes | Yes |
-| CI auto-fix | Yes | Yes | Yes | Yes |
+| CI auto-fix | Yes | Yes | Yes | Watched mode only (not recommended yet) |
 | Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes | No (pending) |
 | Interactive attach (`gru attach`) | Yes | No | Yes | No (pending) |
 | Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) | Yes | No | Yes | No |

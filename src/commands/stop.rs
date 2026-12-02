@@ -171,9 +171,9 @@ pub(crate) async fn terminate_via_registry_pid(minion_id: &str, force: bool) -> 
 /// name(s) (see `AgentBackend::process_names`) plus the basename of any
 /// per-backend binary override when configured (e.g. `[agent.claude] binary =
 /// "/opt/tools/cc"` contributes `cc`; likewise `[agent.pi] binary`,
-/// `[agent.codex] binary`, and `[agent.antigravity] binary`). Without these, `gru stop`/`gru attach` would
-/// silently fail to find or terminate the agent process when a non-default
-/// binary is configured.
+/// `[agent.codex] binary`, and `[agent.antigravity] binary`). Without these,
+/// `gru stop`/`gru attach` would silently fail to find or terminate the agent
+/// process when a non-default binary is configured.
 fn agent_process_match_names() -> Vec<String> {
     build_process_match_names(&[
         &crate::agent_registry::configured_claude_binary(),
@@ -213,7 +213,7 @@ fn build_process_match_names(configured_binaries: &[&str]) -> Vec<String> {
 ///
 /// Uses `pgrep -f` with a pattern that matches the `gru` worker process plus every
 /// registered agent backend's process name(s) (see `AgentBackend::process_names`),
-/// or the configured `[agent.claude] binary` basename if set to something else,
+/// plus any configured `[agent.<name>] binary` basename,
 /// whose command line references the worktree path. Each name is regex-escaped
 /// and anchored to a path/token boundary (`(^|/)name([[:space:]]|$)`) so it must
 /// appear as a whole executable-name token — e.g. a configured binary named `sh`
