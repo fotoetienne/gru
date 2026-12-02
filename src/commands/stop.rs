@@ -223,6 +223,10 @@ fn build_process_match_names(configured_binaries: &[&str]) -> Vec<String> {
 /// worktree path is separately regex-escaped for the same reason (metacharacters
 /// like `.`, `[`, `]` in the path shouldn't be interpreted as regex syntax).
 ///
+/// Antigravity CLI processes are also matched by working directory (cwd inside
+/// `worktree_path`), since `agy` gets the worktree only as its cwd, not in argv.
+/// Every candidate then goes through the same IDE exclusion before signaling.
+///
 /// Note: `pgrep -f` interprets the pattern as a POSIX extended regex. Paths containing
 /// unusual characters beyond what `escape_regex` handles may still produce unexpected
 /// matches, though this is unlikely with standard gru worktree paths.
@@ -246,21 +250,32 @@ pub(crate) async fn terminate_agent_in_worktree(
     // this worktree (either order).
     let pattern = format!("{exec}.*{path}|{path}.*{exec}", path = escaped_path);
 
-    let output = match Command::new("pgrep").args(["-f", &pattern]).output().await {
-        Ok(o) => o,
-        Err(e) => {
-            log::warn!("pgrep not available, cannot scan for processes: {}", e);
-            return Ok(0);
-        }
-    };
+    let mut pids = pgrep_pids(&pattern).await;
 
-    // pgrep exits 1 when no processes match, 2+ on error
-    let exit_code = output.status.code().unwrap_or(-1);
-    if exit_code == 1 {
-        return Ok(0);
-    } else if exit_code != 0 {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        log::warn!("pgrep exited with code {}: {}", exit_code, stderr.trim());
+    // Headless `agy` gets the worktree only as its working directory, never in
+    // argv, so the command-line pattern above can miss it. Also pick up any
+    // Antigravity-named process whose cwd is inside this worktree.
+    let agy_exec = format!(
+        "(^|/)({})([[:space:]]|$)",
+        antigravity_match_names()
+            .iter()
+            .map(|n| escape_regex(n))
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    for pid in pgrep_pids(&agy_exec).await {
+        if pids.contains(&pid) {
+            continue;
+        }
+        if process_cwd(pid)
+            .await
+            .is_some_and(|cwd| cwd_is_within(&cwd, worktree_path))
+        {
+            pids.push(pid);
+        }
+    }
+
+    if pids.is_empty() {
         return Ok(0);
     }
 
@@ -268,15 +283,9 @@ pub(crate) async fn terminate_agent_in_worktree(
     {
         let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
         let signal_name = if force { "SIGKILL" } else { "SIGTERM" };
-        let pgrep_output = String::from_utf8_lossy(&output.stdout);
         let mut terminated = 0;
 
-        for line in pgrep_output.lines() {
-            let pid: u32 = match line.trim().parse() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
+        for pid in pids {
             // `antigravity` is both the headless `agy` CLI's real executable
             // name and (on Linux) the Antigravity IDE binary. Never signal an
             // IDE process that happens to have this worktree open.
@@ -315,6 +324,85 @@ pub(crate) async fn terminate_agent_in_worktree(
         log::warn!("Process termination not supported on this platform");
         Ok(0)
     }
+}
+
+/// Runs `pgrep -f <pattern>` and returns the matching PIDs. Returns an empty
+/// list when nothing matches or `pgrep` is unavailable/fails (logged).
+async fn pgrep_pids(pattern: &str) -> Vec<u32> {
+    let output = match Command::new("pgrep").args(["-f", pattern]).output().await {
+        Ok(o) => o,
+        Err(e) => {
+            log::warn!("pgrep not available, cannot scan for processes: {}", e);
+            return Vec::new();
+        }
+    };
+    // pgrep exits 1 when no processes match, 2+ on error
+    match output.status.code() {
+        Some(0) => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect(),
+        Some(1) => Vec::new(),
+        code => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            log::warn!("pgrep exited with code {:?}: {}", code, stderr.trim());
+            Vec::new()
+        }
+    }
+}
+
+/// Process names that identify an Antigravity CLI run: the backend's
+/// `process_names()` plus the basename of any `[agent.antigravity] binary`.
+fn antigravity_match_names() -> Vec<String> {
+    let mut names: Vec<String> = crate::agent_registry::resolve_backend("antigravity")
+        .map(|b| b.process_names().iter().map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    let configured = crate::agent_registry::configured_antigravity_binary();
+    if let Some(base) = Path::new(&configured).file_name().and_then(|n| n.to_str()) {
+        let base = base.trim();
+        if !base.is_empty() && !names.iter().any(|n| n == base) {
+            names.push(base.to_string());
+        }
+    }
+    names
+}
+
+/// Returns true when `cwd` is `worktree_path` or inside it, comparing both
+/// as given and canonicalized (e.g. macOS `/var` vs `/private/var`).
+fn cwd_is_within(cwd: &Path, worktree_path: &Path) -> bool {
+    if cwd.starts_with(worktree_path) {
+        return true;
+    }
+    match std::fs::canonicalize(worktree_path) {
+        Ok(canonical) => cwd.starts_with(canonical),
+        Err(_) => false,
+    }
+}
+
+/// Returns the current working directory of `pid`: `/proc/<pid>/cwd` on
+/// Linux, falling back to `lsof` (macOS). `None` if it can't be determined.
+async fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+        return Some(path);
+    }
+    let output = Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_lsof_cwd(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Extracts the path from `lsof -Fn` output (the line starting with `n`).
+fn parse_lsof_cwd(output: &str) -> Option<std::path::PathBuf> {
+    output
+        .lines()
+        .find_map(|l| l.strip_prefix('n'))
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// Returns the full command line of `pid` via `ps -o args=`, or `None` if it
@@ -419,6 +507,48 @@ mod tests {
     fn test_send_signal_nonexistent_pid() {
         // High PID that doesn't exist
         assert!(!send_signal(4_194_304, libc::SIGTERM));
+    }
+
+    #[test]
+    fn test_parse_lsof_cwd() {
+        let out = "p4242\nfcwd\nn/Users/me/.gru/work/o/r/minion/issue-1-M001/checkout\n";
+        assert_eq!(
+            parse_lsof_cwd(out),
+            Some(std::path::PathBuf::from(
+                "/Users/me/.gru/work/o/r/minion/issue-1-M001/checkout"
+            ))
+        );
+        assert_eq!(parse_lsof_cwd("p4242\nfcwd\n"), None);
+        assert_eq!(parse_lsof_cwd(""), None);
+    }
+
+    #[test]
+    fn test_cwd_is_within() {
+        let wt = Path::new("/tmp/gru-test/minion/issue-1-M001");
+        assert!(cwd_is_within(wt, wt));
+        assert!(cwd_is_within(&wt.join("checkout"), wt));
+        assert!(cwd_is_within(&wt.join("checkout/src"), wt));
+        // Component-wise, so a sibling with a shared prefix doesn't match.
+        assert!(!cwd_is_within(
+            Path::new("/tmp/gru-test/minion/issue-1-M0012/checkout"),
+            wt
+        ));
+        assert!(!cwd_is_within(Path::new("/tmp"), wt));
+    }
+
+    #[tokio::test]
+    async fn test_process_cwd_of_current_process() {
+        let me = std::process::id();
+        let expected = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let cwd = process_cwd(me).await.expect("should read own cwd");
+        assert_eq!(std::fs::canonicalize(cwd).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_antigravity_match_names_includes_defaults() {
+        let names = antigravity_match_names();
+        assert!(names.contains(&"agy".to_string()));
+        assert!(names.contains(&"antigravity".to_string()));
     }
 
     #[test]
