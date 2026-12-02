@@ -38,6 +38,11 @@ use crate::workspace::Workspace;
 /// Subdirectory under `~/.gru/state/` holding per-minion lockfiles.
 const MINION_LOCKS_SUBDIR: &str = "minions";
 
+/// Attempts at taking the exclusive lock before reporting contention.
+const ACQUIRE_ATTEMPTS: u32 = 5;
+/// Delay between exclusive-lock attempts.
+const ACQUIRE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Rejects minion IDs containing characters that could escape the lock directory.
 ///
 /// Any `/`, `\`, or `..` in an ID would let a caller (corrupt registry entry,
@@ -137,18 +142,35 @@ impl MinionLock {
             .open(&path)
             .with_context(|| format!("Failed to open minion lock file {}", path.display()))?;
 
-        match file.try_lock_exclusive() {
-            Ok(()) => Ok(MinionLock {
-                file,
-                minion_id: minion_id.to_string(),
-                path,
-            }),
-            Err(e) if is_lock_contention(&e) => Err(SessionClaimError::LockContention {
-                minion_id: minion_id.to_string(),
+        // Retry briefly on contention: `gru clean` probes the lock with a
+        // short-lived shared lock (see `is_held`), and a worker starting at that
+        // instant must not mistake the probe for a duplicate owner. A real owner
+        // holds the lock far longer than the retry window.
+        let mut attempt = 0;
+        loop {
+            match file.try_lock_exclusive() {
+                Ok(()) => {
+                    return Ok(MinionLock {
+                        file,
+                        minion_id: minion_id.to_string(),
+                        path,
+                    })
+                }
+                Err(e) if is_lock_contention(&e) => {
+                    attempt += 1;
+                    if attempt >= ACQUIRE_ATTEMPTS {
+                        return Err(SessionClaimError::LockContention {
+                            minion_id: minion_id.to_string(),
+                        }
+                        .into());
+                    }
+                    std::thread::sleep(ACQUIRE_RETRY_DELAY);
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("Failed to acquire minion lock {}", path.display())))
+                }
             }
-            .into()),
-            Err(e) => Err(anyhow::Error::new(e)
-                .context(format!("Failed to acquire minion lock {}", path.display()))),
         }
     }
 
@@ -171,33 +193,37 @@ impl MinionLock {
 /// lock when the owning process exits, so unlike a recorded PID it cannot be
 /// fooled by PID reuse or a registry entry that was never updated.
 ///
-/// Probes by briefly taking a shared lock (released immediately on drop). Does
-/// not create the lockfile when it is missing. Errors other than contention
-/// (invalid ID, unreadable file) are treated as "not held".
+/// Probes by briefly taking a shared lock (released immediately on drop) and
+/// never creates the lockfile. Fails closed: only a missing lockfile or a
+/// successful probe report "not held"; any other error (workspace unavailable,
+/// unreadable file, invalid ID) reports "held", since callers use this to
+/// decide whether deleting a minion's files is safe.
 pub(crate) fn is_held(minion_id: &str) -> bool {
     match Workspace::global() {
         Ok(ws) => is_held_in_dir(ws.state(), minion_id),
-        Err(_) => false,
+        Err(_) => true,
     }
 }
 
 /// Test-friendly variant of [`is_held`] using an explicit state directory.
 pub(crate) fn is_held_in_dir(state_dir: &Path, minion_id: &str) -> bool {
     if validate_minion_id(minion_id).is_err() {
-        return false;
+        return true;
     }
     let Ok(path) = lock_path(state_dir, minion_id) else {
-        return false;
+        return true;
     };
-    let Ok(file) = OpenOptions::new().read(true).open(&path) else {
-        return false;
+    let file = match OpenOptions::new().read(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
     };
     match FileExt::try_lock_shared(&file) {
         Ok(()) => {
             let _ = FileExt::unlock(&file);
             false
         }
-        Err(e) => is_lock_contention(&e),
+        Err(_) => true,
     }
 }
 
@@ -352,10 +378,29 @@ mod tests {
     }
 
     #[test]
-    fn is_held_rejects_invalid_ids() {
+    fn is_held_fails_closed_on_invalid_ids() {
         let tmp = tempdir().unwrap();
-        assert!(!is_held_in_dir(tmp.path(), "../escape"));
-        assert!(!is_held_in_dir(tmp.path(), ""));
+        assert!(is_held_in_dir(tmp.path(), "../escape"));
+        assert!(is_held_in_dir(tmp.path(), ""));
+    }
+
+    #[test]
+    fn acquire_succeeds_when_probe_releases_within_retry_window() {
+        // Simulates `gru clean` probing at the instant a worker starts: a
+        // short-lived shared lock must not make the worker give up.
+        let tmp = tempdir().unwrap();
+        // Create the lockfile, then release it.
+        drop(MinionLock::try_acquire_in_dir(tmp.path(), "M001").unwrap());
+        let path = lock_path(tmp.path(), "M001").unwrap();
+        let prober = OpenOptions::new().read(true).open(&path).unwrap();
+        FileExt::try_lock_shared(&prober).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(prober);
+        });
+        let lock = MinionLock::try_acquire_in_dir(tmp.path(), "M001");
+        releaser.join().unwrap();
+        assert!(lock.is_ok(), "acquire must retry past a transient probe");
     }
 
     #[test]
