@@ -142,7 +142,7 @@ Gru stops and asks for help instead of looping. There are three outcomes.
 The issue gets `gru:blocked` and a comment when:
 
 - CI still fails after 2 auto-fix attempts.
-- The agent gets stuck (15 minutes without output) or hits the `--timeout` passed to `gru do`. This applies to resumed runs too.
+- The agent gets stuck, or hits the `--timeout` passed to `gru do`. Stuck means no output at all for 5 minutes, or only blank lines for 15 minutes. This applies to resumed runs too.
 - The agent finishes without making any commits.
 - Gru can't push the Minion's commits to the PR. The PR also gets `gru:needs-human-review`, so the auto-merge sweep won't merge it without the fix.
 - The `gru do` process the Lab started for the issue fails more than `daemon.max_retry_attempts` times (default 3), for example because the worktree can't be set up. The Lab retries with backoff before giving up.
