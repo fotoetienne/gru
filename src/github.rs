@@ -1355,16 +1355,16 @@ pub(crate) async fn create_draft_pr_via_cli(
 ///
 /// That URL is a *web* URL, and its authority need not match the API endpoint:
 /// an API at `ghe.example.com:8443` can return `https://ghe.example.com/...`,
-/// and a `web_url` alias returns a different host entirely. The host is not
-/// checked: `gh` printed this URL for the `--repo` it was given. What is
-/// checked is that it is an HTTPS URL for `owner/repo`'s pull request.
+/// and a `web_url` alias returns a different host entirely. Nor need the slug
+/// match: a renamed or transferred repo answers for `--repo old/name` but
+/// prints its current `new/name`. `gh` printed this URL for the `--repo` it
+/// was given, so only its shape is checked — an HTTPS
+/// `/<owner>/<repo>/pull/<N>` URL — and a slug mismatch is logged, not fatal.
 fn parse_created_pr_number(pr_url: &str, owner: &str, repo: &str) -> Result<String> {
     let unexpected = || {
         anyhow!(
-            "Unexpected GitHub PR URL format: {}. Expected: https://<host>/{}/{}/pull/NUMBER",
-            pr_url,
-            owner,
-            repo
+            "Unexpected GitHub PR URL format: {}. Expected: https://<host>/<owner>/<repo>/pull/NUMBER",
+            pr_url
         )
     };
     let parts = crate::git::split_github_url(pr_url).ok_or_else(unexpected)?;
@@ -1385,8 +1385,17 @@ fn parse_created_pr_number(pr_url: &str, owner: &str, repo: &str) -> Result<Stri
     let [_, url_owner, url_repo, "pull", pr_number] = segments.as_slice() else {
         return Err(unexpected());
     };
-    if !url_owner.eq_ignore_ascii_case(owner) || !url_repo.eq_ignore_ascii_case(repo) {
+    if url_owner.is_empty() || url_repo.is_empty() {
         return Err(unexpected());
+    }
+    if !url_owner.eq_ignore_ascii_case(owner) || !url_repo.eq_ignore_ascii_case(repo) {
+        // Renamed or transferred repo: GitHub redirects the old slug.
+        log::debug!(
+            "gh pr create for {}/{} returned {}; repo was likely renamed or transferred",
+            owner,
+            repo,
+            pr_url
+        );
     }
 
     // Validate it's actually a number
@@ -2344,8 +2353,17 @@ mod tests {
             parse("https://ghe-web.example.com:9443/owner/repo/pull/12").unwrap(),
             "12"
         );
-        // Wrong repo, wrong resource, wrong scheme, or a non-number are rejected.
-        assert!(parse("https://github.com/other/repo/pull/7").is_err());
+        // A renamed or transferred repo prints its new slug; still a success.
+        assert_eq!(
+            parse("https://github.com/new-owner/repo/pull/7").unwrap(),
+            "7"
+        );
+        assert_eq!(
+            parse("https://github.com/owner/renamed/pull/7").unwrap(),
+            "7"
+        );
+        // Wrong resource, wrong scheme, a bad shape, or a non-number are rejected.
+        assert!(parse("https://github.com//repo/pull/7").is_err());
         assert!(parse("https://github.com/owner/repo/issues/7").is_err());
         assert!(parse("http://github.com/owner/repo/pull/7").is_err());
         assert!(parse("https://github.com/owner/repo/pull/x").is_err());
