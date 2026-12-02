@@ -5,7 +5,7 @@ use crate::agent::AgentBackend;
 use crate::ci;
 use crate::config::LabConfig;
 use crate::github;
-use crate::merge_judge::{self, JudgeAction, JudgeResponse, JudgeState};
+use crate::merge_judge::{self, JudgeAction, JudgeState};
 use crate::minion_registry;
 use crate::pr_monitor::{self, MonitorResult};
 use anyhow::{Context, Result};
@@ -961,7 +961,11 @@ async fn handle_ready_to_merge(
             log::debug!("Judge invocation skipped — PR state unchanged");
         }
         Err(e) => {
-            log::warn!("⚠️  Merge judge failed: {:#}", e);
+            log::warn!("⚠️  Merge judge failed; enable debug logging for local diagnostics.");
+            log::debug!(
+                "Merge judge failure: {}",
+                merge_judge::failure_debug_preview(&e)
+            );
             if state.judge_state.should_escalate_on_failure() {
                 log::warn!(
                     "Judge failed {} consecutive times — escalating for human review",
@@ -989,16 +993,10 @@ async fn handle_ready_to_merge(
                     &ctx.issue_ctx.owner,
                     &ctx.issue_ctx.repo,
                     ctx.pr_number,
-                    &JudgeResponse {
-                        confidence: 0,
-                        action: JudgeAction::Escalate,
-                        reasoning: format!(
-                            "Merge judge failed {} consecutive times (last error: {}). \
-                             Unable to evaluate merge readiness automatically.",
-                            state.judge_state.consecutive_failures(),
-                            e
-                        ),
-                    },
+                    &merge_judge::failure_escalation_response(
+                        state.judge_state.consecutive_failures(),
+                        &e,
+                    ),
                     &ctx.wt_ctx.minion_id,
                 )
                 .await;

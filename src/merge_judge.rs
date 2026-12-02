@@ -34,8 +34,8 @@ pub(crate) const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 /// Maximum wait duration the LLM can request (in minutes).
 const MAX_WAIT_MINUTES: u64 = 120;
 
-/// Maximum stdout preview size in a judge failure report.
-const MAX_JUDGE_FAILURE_STDOUT_BYTES: usize = 2_000;
+/// Maximum bytes retained per output stream in local judge failure diagnostics.
+const MAX_JUDGE_FAILURE_STREAM_BYTES: usize = 2_000;
 
 /// Label applied when the judge escalates for human review.
 const NEEDS_HUMAN_REVIEW_LABEL: &str = labels::NEEDS_HUMAN_REVIEW;
@@ -72,6 +72,53 @@ pub(crate) struct JudgeResponse {
     pub(crate) confidence: u8,
     pub(crate) action: JudgeAction,
     pub(crate) reasoning: String,
+}
+
+/// A backend process failure. Its display text is for local diagnostics only.
+#[derive(Debug)]
+struct JudgeCliExit {
+    backend: String,
+    status: std::process::ExitStatus,
+    stdout_tail: String,
+    stderr_tail: String,
+}
+
+impl std::fmt::Display for JudgeCliExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Agent backend '{}' failed ({})",
+            self.backend, self.status
+        )?;
+        if !self.stderr_tail.is_empty() {
+            write!(f, "\nstderr (tail): {}", self.stderr_tail)?;
+        }
+        if !self.stdout_tail.is_empty() {
+            write!(f, "\nstdout (tail): {}", self.stdout_tail)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for JudgeCliExit {}
+
+/// Build the public response without forwarding error text or subprocess output.
+pub(crate) fn failure_escalation_response(failures: u32, error: &anyhow::Error) -> JudgeResponse {
+    let detail = match error.downcast_ref::<JudgeCliExit>() {
+        Some(exit) => match exit.status.code() {
+            Some(code) => format!(" The backend exited with code {code}."),
+            None => " The backend terminated without an exit code.".to_owned(),
+        },
+        None => String::new(),
+    };
+    JudgeResponse {
+        confidence: 0,
+        action: JudgeAction::Escalate,
+        reasoning: format!(
+            "Merge judge failed {failures} consecutive times.{detail} \
+             Unable to evaluate merge readiness automatically. See the local minion logs for details."
+        ),
+    }
 }
 
 /// Fingerprint of PR state used to avoid redundant judge invocations.
@@ -818,6 +865,23 @@ fn truncate_if_needed(s: &str, max_bytes: usize) -> String {
     }
 }
 
+/// Bound the local debug log even for failures outside the backend process.
+pub(crate) fn failure_debug_preview(error: &anyhow::Error) -> String {
+    truncate_if_needed(
+        &format!("{error:#}"),
+        2 * MAX_JUDGE_FAILURE_STREAM_BYTES + 512,
+    )
+}
+
+/// Retain a tail of at most `max_bytes` without splitting a UTF-8 character.
+fn tail_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    let mut start = s.len().saturating_sub(max_bytes);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 /// Invoke the LLM judge via the agent backend, passing the prompt via stdin.
 /// Returns the response text — passed through `backend.sanitize_oneshot_output`
 /// to strip any backend-specific wrapper preamble — on success (even if not
@@ -853,26 +917,15 @@ async fn invoke_judge_cli_raw(
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        log::debug!(
-            "Agent backend '{}' failed ({})\nstdout:\n{}\nstderr:\n{}",
-            backend.name(),
-            output.status,
-            stdout,
-            stderr,
-        );
-
-        let stdout = stdout.trim();
-        let mut start = stdout.len().saturating_sub(MAX_JUDGE_FAILURE_STDOUT_BYTES);
-        while !stdout.is_char_boundary(start) {
-            start += 1;
+        return Err(JudgeCliExit {
+            backend: backend.name().to_owned(),
+            status: output.status,
+            stdout_tail: tail_at_char_boundary(stdout.trim(), MAX_JUDGE_FAILURE_STREAM_BYTES)
+                .to_owned(),
+            stderr_tail: tail_at_char_boundary(stderr.trim(), MAX_JUDGE_FAILURE_STREAM_BYTES)
+                .to_owned(),
         }
-        anyhow::bail!(
-            "Agent backend '{}' failed ({})\nstderr: {}\nstdout (tail): {}",
-            backend.name(),
-            output.status,
-            stderr.trim(),
-            &stdout[start..],
-        );
+        .into());
     }
 
     let raw_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -985,7 +1038,6 @@ pub(crate) async fn evaluate(
     let raw_response = match invoke_judge_cli_raw(backend, worktree_path, &prompt, host).await {
         Ok(text) => text,
         Err(e) => {
-            log::warn!("Judge CLI invocation failed: {}", e);
             state.record_failure(fingerprint);
             return Err(e);
         }
@@ -996,9 +1048,8 @@ pub(crate) async fn evaluate(
         Err(e) => {
             // Log the raw response for diagnostics — truncate to avoid log spam.
             let preview = truncate_if_needed(&raw_response, 500);
-            log::warn!(
-                "Judge response parse failed: {}. Raw response: {}",
-                e,
+            log::debug!(
+                "Judge response parse failed. Raw response preview: {}",
                 preview
             );
             state.record_failure(fingerprint);
@@ -1149,14 +1200,7 @@ pub(crate) async fn post_judge_escalation_comment(
     minion_id: &str,
 ) {
     let repo_full = github::repo_slug(owner, repo);
-    let body = format!(
-        "{MERGE_READINESS_MARKER}: {}/10 — needs human review**\n\n{}\n\n\
-         _To proceed, remove the `gru:needs-human-review` label. \
-         The judge will re-evaluate on the next PR state change._{}",
-        response.confidence,
-        response.reasoning,
-        crate::progress_comments::minion_signature(minion_id),
-    );
+    let body = judge_escalation_comment_body(response, minion_id);
 
     match github::run_gh(
         host,
@@ -1179,12 +1223,23 @@ pub(crate) async fn post_judge_escalation_comment(
     }
 }
 
+fn judge_escalation_comment_body(response: &JudgeResponse, minion_id: &str) -> String {
+    format!(
+        "{MERGE_READINESS_MARKER}: {}/10 — needs human review**\n\n{}\n\n\
+         _To proceed, remove the `gru:needs-human-review` label. \
+         The judge will re-evaluate on the next PR state change._{}",
+        response.confidence,
+        response.reasoning,
+        crate::progress_comments::minion_signature(minion_id),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(unix)]
-    async fn failed_judge_cli(script: &str) -> String {
+    async fn failed_judge_cli(script: &str) -> anyhow::Error {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
@@ -1201,7 +1256,6 @@ mod tests {
         invoke_judge_cli_raw(&backend, worktree.path(), "test prompt", "github.com")
             .await
             .unwrap_err()
-            .to_string()
     }
 
     #[cfg(unix)]
@@ -1214,8 +1268,12 @@ mod tests {
         )
         .await;
 
+        let error = error.to_string();
         assert!(error.contains("exit status: 42"), "{error}");
-        assert!(error.contains("stderr: workspace warning"), "{error}");
+        assert!(
+            error.contains("stderr (tail): workspace warning"),
+            "{error}"
+        );
         assert!(
             error.contains("stdout (tail): maximum turns reached"),
             "{error}"
@@ -1224,16 +1282,74 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_judge_cli_failure_bounds_stdout_tail_at_utf8_boundary() {
+    async fn test_judge_cli_failure_bounds_both_streams_at_utf8_boundary() {
         let stdout = format!("old output {}final detail!", "é".repeat(1_100));
-        let error = failed_judge_cli(&format!("printf '%s\\n' '{stdout}'\nexit 42")).await;
-        let (_, tail) = error.split_once("stdout (tail): ").expect(&error);
+        let stderr = format!("old warning {}last warning!", "é".repeat(1_100));
+        let error = failed_judge_cli(&format!(
+            "printf '%s\\n' '{stdout}'\nprintf '%s\\n' '{stderr}' >&2\nexit 42"
+        ))
+        .await;
+        let failure = error
+            .downcast_ref::<JudgeCliExit>()
+            .expect("CLI exit error");
+        for (tail, end, discarded) in [
+            (&failure.stdout_tail, "final detail!", "old output"),
+            (&failure.stderr_tail, "last warning!", "old warning"),
+        ] {
+            assert!(tail.ends_with(end), "{error}");
+            assert!(tail.len() <= MAX_JUDGE_FAILURE_STREAM_BYTES, "{error}");
+            assert!(tail.starts_with('é'), "{error}");
+            assert!(!tail.contains('�'), "{error}");
+            assert!(!tail.contains(discarded), "{error}");
+        }
+    }
 
-        assert!(tail.ends_with("final detail!"), "{error}");
-        assert!(tail.len() <= 2_000, "stdout tail: {} bytes", tail.len());
-        assert!(tail.starts_with('é'), "{error}");
-        assert!(!tail.contains('�'), "{error}");
-        assert!(!tail.contains("old output"), "{error}");
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cli_failure_escalation_comment_excludes_both_streams() {
+        let error = failed_judge_cli(
+            "printf '%s\\n' 'STDOUT-MARKER @name #123' '```'\n\
+             printf '%s\\n' 'STDERR-MARKER' >&2\n\
+             exit 42",
+        )
+        .await
+        .context("untrusted context");
+        let body = judge_escalation_comment_body(&failure_escalation_response(3, &error), "M1cu");
+        assert!(body.contains("failed 3 consecutive times"));
+        assert!(body.contains("exited with code 42"));
+        assert!(body.contains("local minion logs"));
+        assert!(is_bookkeeping_body(&body));
+        for marker in [
+            "STDOUT-MARKER",
+            "STDERR-MARKER",
+            "@name",
+            "#123",
+            "```",
+            "untrusted context",
+        ] {
+            assert!(!body.contains(marker), "{body}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_judge_cli_failure_omits_empty_streams() {
+        let error = failed_judge_cli("exit 42").await.to_string();
+        assert_eq!(
+            error,
+            "Agent backend 'claude-code' failed (exit status: 42)"
+        );
+    }
+
+    #[test]
+    fn test_other_failure_escalation_comment_excludes_error_text() {
+        let error = anyhow::anyhow!("unknown action from backend: @name #123");
+        let body = judge_escalation_comment_body(&failure_escalation_response(3, &error), "M1cu");
+        assert!(body.contains("failed 3 consecutive times"));
+        assert!(body.contains("local minion logs"));
+        assert!(!body.contains("unknown action"));
+        assert!(!body.contains("@name"));
+        assert!(!body.contains("#123"));
     }
 
     #[test]
