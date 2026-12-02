@@ -250,6 +250,16 @@ struct GhRetryEnv<'a> {
 
 impl RetryEnv for GhRetryEnv<'_> {
     async fn wait_shared_rate_limit(&mut self) -> SleepOutcome {
+        // The shared file only ever carries a core reset (see
+        // `apply_rate_limit_lookup`), so GraphQL calls, which use their own
+        // quota, skip the gate. Still honor shutdown.
+        if gh_call_kind(self.args) == GhCallKind::Graphql {
+            return if crate::shutdown::global().is_triggered() {
+                SleepOutcome::Cancelled
+            } else {
+                SleepOutcome::Elapsed
+            };
+        }
         crate::shared_rate_limit::wait_if_shared_rate_limited(self.host).await
     }
 
@@ -279,9 +289,12 @@ impl RetryEnv for GhRetryEnv<'_> {
     }
 
     fn on_success(&mut self) {
-        // Clear any shared rate-limit signal: the window has passed
-        // (otherwise this call would have failed).
-        crate::shared_rate_limit::clear_rate_limit(self.host);
+        // Clear any shared rate-limit signal: the core window has passed
+        // (otherwise this call would have failed). A GraphQL success says
+        // nothing about core, so leave an active core signal in place.
+        if gh_call_kind(self.args) != GhCallKind::Graphql {
+            crate::shared_rate_limit::clear_rate_limit(self.host);
+        }
     }
 }
 
@@ -2810,6 +2823,52 @@ mod tests {
         assert_eq!(
             resp.describe(),
             "core remaining=0 reset=997, graphql unavailable"
+        );
+    }
+
+    // --- GhRetryEnv shared-gate tests ---
+
+    #[tokio::test]
+    async fn test_graphql_call_skips_core_shared_gate_and_keeps_signal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let reset = wall_now() + 1_666;
+        crate::shared_rate_limit::write_rate_limit_until("github.com", reset);
+
+        let args = ["api", "graphql", "-f", "query=x"];
+        let mut env = GhRetryEnv {
+            host: "github.com",
+            args: &args,
+        };
+        // Returns at once instead of sleeping ~28 minutes.
+        let outcome = tokio::time::timeout(Duration::from_secs(5), env.wait_shared_rate_limit())
+            .await
+            .expect("graphql call must not wait on the core signal");
+        assert_eq!(outcome, SleepOutcome::Elapsed);
+
+        env.on_success();
+        assert_eq!(
+            crate::shared_rate_limit::read_rate_limit_until("github.com"),
+            Some(reset),
+            "graphql success must not clear an active core signal"
+        );
+    }
+
+    #[test]
+    fn test_rest_call_success_clears_shared_signal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        crate::shared_rate_limit::write_rate_limit_until("github.com", wall_now() + 600);
+
+        let args = ["api", "repos/o/r/pulls/1"];
+        let mut env = GhRetryEnv {
+            host: "github.com",
+            args: &args,
+        };
+        env.on_success();
+        assert_eq!(
+            crate::shared_rate_limit::read_rate_limit_until("github.com"),
+            None
         );
     }
 
