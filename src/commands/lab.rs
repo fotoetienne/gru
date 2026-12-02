@@ -1820,6 +1820,21 @@ async fn spawn_for_candidate_issues(
                 break;
             }
 
+            // The ready label is restored during backoff. An already-spawned
+            // retry may also still be setting up its registry entry.
+            if retry_queue.has_pending(&ctx.host, &ctx.owner, &ctx.repo, candidate.number)
+                || children.iter().any(|child| {
+                    child.spawn_meta.as_ref().is_some_and(|meta| {
+                        meta.host == ctx.host
+                            && meta.owner == ctx.owner
+                            && meta.repo == ctx.repo
+                            && meta.issue_number == candidate.number
+                    })
+                })
+            {
+                continue;
+            }
+
             // Prune dead entries first so a recycled PID doesn't cause
             // `is_issue_claimed` to skip this issue before the spawn-time prune runs.
             prune_dead_entries_for_issue(&ctx.full, candidate.number).await;
