@@ -1245,7 +1245,18 @@ async fn remove_worktrees(
             // Files changed between the status check and removal: git refused
             // because the worktree is now dirty. Report as a skip, not an error.
             if stderr.contains("contains modified or untracked files") {
-                print_dirty_skip(wt, &file_status);
+                // The earlier status is stale here (it was clean or ephemeral-only),
+                // so re-check for an accurate summary.
+                match check_worktree_files(&wt.path).await {
+                    Ok(fresh) => print_dirty_skip(wt, &fresh),
+                    Err(_) => {
+                        println!("skipped");
+                        println!(
+                            "  ⚠ Worktree changed during cleanup and now has uncommitted changes"
+                        );
+                        println!("    cd {}", shorten_path(&wt.path));
+                    }
+                }
                 skipped += 1;
             } else {
                 // Actual error (not a dirty-worktree skip)
