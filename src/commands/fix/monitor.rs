@@ -467,6 +467,9 @@ async fn post_exit_notification_if_needed(
         .args([
             "pr", "comment", pr_number, "--repo", &repo_full, "--body", &body,
         ])
+        // Runs under EXIT_NOTIFICATION_TIMEOUT; if that cuts it off, kill
+        // `gh` so it can't post after we've logged the notification as skipped.
+        .kill_on_drop(true)
         .output()
         .await;
 
