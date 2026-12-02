@@ -11,12 +11,14 @@
 //! downloaded and verified, so a failed upgrade leaves the current install intact.
 
 use anyhow::{bail, Context, Result};
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::process::Command;
 
 use crate::github::gh_cli_command;
 use crate::version_check::{
-    fetch_latest_release_tag, is_newer, strip_v, CURRENT_VERSION, RELEASE_REPO,
+    fetch_latest_release_tag, parse_version, strip_v, CURRENT_VERSION, RELEASE_REPO,
 };
 
 /// Target triple this binary was built for (set in build.rs).
@@ -29,10 +31,41 @@ const PREBUILT_TARGETS: &[&str] = &[
     "x86_64-unknown-linux-gnu",
 ];
 
+/// How long `gru upgrade` waits for the GitHub API (longer than the startup check).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, PartialEq, Eq)]
 enum InstallMethod {
     Cargo,
     Prebuilt,
+    /// A binary inside a cargo `target/` directory (local `cargo build`).
+    LocalBuild,
+}
+
+/// What `gru upgrade` should do given the current and latest versions.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    /// Latest release is newer: install it.
+    Upgrade,
+    /// Same version and `--force` given: reinstall it.
+    Reinstall,
+    /// Same version, no `--force`.
+    UpToDate,
+    /// Running version is newer than the latest release (e.g. a dev build).
+    AheadOfRelease,
+}
+
+fn decide(latest: &str, current: &str, force: bool) -> Result<Action> {
+    let l = parse_version(latest)
+        .with_context(|| format!("Cannot parse latest release version '{}'", latest))?;
+    let c = parse_version(current)
+        .with_context(|| format!("Cannot parse current version '{}'", current))?;
+    Ok(match l.cmp(&c) {
+        Ordering::Greater => Action::Upgrade,
+        Ordering::Equal if force => Action::Reinstall,
+        Ordering::Equal => Action::UpToDate,
+        Ordering::Less => Action::AheadOfRelease,
+    })
 }
 
 /// Handles `gru upgrade`.
@@ -40,26 +73,33 @@ enum InstallMethod {
 /// - `check`: only report whether an upgrade is available.
 /// - `force`: reinstall even if already on the latest version.
 pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
-    let tag = fetch_latest_release_tag()
+    let tag = fetch_latest_release_tag(FETCH_TIMEOUT)
         .await
         .context("Could not determine the latest Gru release")?;
     let latest = strip_v(&tag);
 
-    if !is_newer(latest, CURRENT_VERSION) && !force {
-        println!("gru is already up to date (v{})", CURRENT_VERSION);
-        return Ok(0);
-    }
-
-    if check {
-        if is_newer(latest, CURRENT_VERSION) {
+    // `--check` never reinstalls, so ignore `--force` there.
+    let action = decide(latest, CURRENT_VERSION, force && !check)?;
+    match action {
+        Action::UpToDate => {
+            println!("gru is already up to date (v{})", CURRENT_VERSION);
+            return Ok(0);
+        }
+        Action::AheadOfRelease => {
+            println!(
+                "gru v{} is newer than the latest release (v{}); nothing to do",
+                CURRENT_VERSION, latest
+            );
+            return Ok(0);
+        }
+        Action::Upgrade if check => {
             println!(
                 "gru v{} available (current: v{}) — run `gru upgrade` to update",
                 latest, CURRENT_VERSION
             );
-        } else {
-            println!("gru is already up to date (v{})", CURRENT_VERSION);
+            return Ok(0);
         }
-        return Ok(0);
+        Action::Upgrade | Action::Reinstall => {}
     }
 
     let exe = std::env::current_exe()
@@ -67,15 +107,17 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
         .canonicalize()
         .context("Failed to resolve the path of the running gru binary")?;
 
-    let method = detect_install_method(&exe, cargo_bin_dir().as_deref());
-    match method {
-        InstallMethod::Cargo => {
-            println!(
-                "Upgrading gru v{} → v{} via cargo install...",
-                CURRENT_VERSION, latest
-            );
-            install_with_cargo(&tag).await?;
-        }
+    println!(
+        "Installing gru v{} (current: v{})...",
+        latest, CURRENT_VERSION
+    );
+    match detect_install_method(&exe, cargo_bin_dir().as_deref()) {
+        InstallMethod::LocalBuild => bail!(
+            "{} looks like a local cargo build. Update your checkout and rebuild instead:\n  \
+             git pull && cargo install --path .",
+            exe.display()
+        ),
+        InstallMethod::Cargo => install_with_cargo(&tag).await?,
         InstallMethod::Prebuilt => {
             if !PREBUILT_TARGETS.contains(&BUILD_TARGET) {
                 bail!(
@@ -87,32 +129,44 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
                     tag
                 );
             }
-            println!(
-                "Upgrading gru v{} → v{} ({})...",
-                CURRENT_VERSION, latest, BUILD_TARGET
-            );
-            install_prebuilt(&tag, &exe).await?;
+            install_prebuilt(&tag, latest, &exe).await?;
         }
     }
 
-    println!("✓ Upgraded gru v{} → v{}", CURRENT_VERSION, latest);
+    if action == Action::Reinstall {
+        println!("✓ Reinstalled gru v{}", latest);
+    } else {
+        println!("✓ Upgraded gru v{} → v{}", CURRENT_VERSION, latest);
+    }
     Ok(0)
 }
 
-/// Returns `$CARGO_HOME/bin` (default `~/.cargo/bin`), canonicalized when it exists.
+/// Directory `cargo install` writes binaries to: `$CARGO_INSTALL_ROOT/bin`,
+/// else `$CARGO_HOME/bin` (default `~/.cargo/bin`). Canonicalized when it exists.
 fn cargo_bin_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("CARGO_HOME")
+    let root = std::env::var_os("CARGO_INSTALL_ROOT")
+        .or_else(|| std::env::var_os("CARGO_HOME"))
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")))?;
-    let bin = home.join("bin");
+    let bin = root.join("bin");
     Some(bin.canonicalize().unwrap_or(bin))
 }
 
-/// Binaries living in cargo's bin dir were installed by `cargo install`.
+/// Binaries in cargo's bin dir were installed by `cargo install`; binaries
+/// under a `target/` directory are local builds; everything else is prebuilt.
 fn detect_install_method(exe: &Path, cargo_bin: Option<&Path>) -> InstallMethod {
-    match cargo_bin {
-        Some(bin) if exe.parent() == Some(bin) => InstallMethod::Cargo,
-        _ => InstallMethod::Prebuilt,
+    if cargo_bin.is_some_and(|bin| exe.parent() == Some(bin)) {
+        return InstallMethod::Cargo;
+    }
+    let in_target_dir = exe
+        .ancestors()
+        .skip(1)
+        .take(3)
+        .any(|dir| dir.file_name().is_some_and(|n| n == "target"));
+    if in_target_dir {
+        InstallMethod::LocalBuild
+    } else {
+        InstallMethod::Prebuilt
     }
 }
 
@@ -136,7 +190,7 @@ async fn install_with_cargo(tag: &str) -> Result<()> {
     Ok(())
 }
 
-async fn install_prebuilt(tag: &str, exe: &Path) -> Result<()> {
+async fn install_prebuilt(tag: &str, version: &str, exe: &Path) -> Result<()> {
     let asset = format!("gru-{}.tar.gz", BUILD_TARGET);
     let checksum_asset = format!("{}.sha256", asset);
 
@@ -202,19 +256,47 @@ async fn install_prebuilt(tag: &str, exe: &Path) -> Result<()> {
     if !output.status.success() {
         bail!("The downloaded gru binary failed to run `--version`. Aborting upgrade.");
     }
+    let reported = String::from_utf8_lossy(&output.stdout);
+    if !reports_version(&reported, version) {
+        bail!(
+            "The downloaded binary reports '{}', expected v{}. Aborting upgrade.",
+            reported.trim(),
+            version
+        );
+    }
 
-    replace_binary(&new_bin, exe)
+    if let Err(e) = replace_binary(&new_bin, exe) {
+        if e.kind() != std::io::ErrorKind::PermissionDenied {
+            return Err(e).with_context(|| format!("Failed to replace {}", exe.display()));
+        }
+        // Keep the verified binary around so the user can finish with sudo.
+        // (Re-running `gru upgrade` under sudo usually lacks `gh` auth.)
+        let kept = tmp.keep();
+        bail!(
+            "Permission denied replacing {exe}. Your existing gru installation is unchanged.\n\
+             The verified v{version} binary was saved to {new}. To finish, run:\n  \
+             sudo install -m 755 {new} {exe}",
+            exe = exe.display(),
+            new = kept.join("gru").display(),
+        );
+    }
+    Ok(())
+}
+
+/// Checks `gru --version` output (`gru 0.2.0 (abc1234)`) names `version`.
+fn reports_version(output: &str, version: &str) -> bool {
+    output.split_whitespace().nth(1) == Some(version)
 }
 
 /// Atomically replaces `exe` with `new_bin`: copy into the same directory as
 /// `exe` (so the rename stays on one filesystem), then rename over it.
-fn replace_binary(new_bin: &Path, exe: &Path) -> Result<()> {
-    let dir = exe
-        .parent()
-        .with_context(|| format!("{} has no parent directory", exe.display()))?;
+fn replace_binary(new_bin: &Path, exe: &Path) -> std::io::Result<()> {
+    let dir = exe.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "binary has no parent dir")
+    })?;
     let staged = dir.join(format!(".gru-upgrade-{}", std::process::id()));
 
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| {
         std::fs::copy(new_bin, &staged)?;
         #[cfg(unix)]
         {
@@ -224,18 +306,10 @@ fn replace_binary(new_bin: &Path, exe: &Path) -> Result<()> {
         std::fs::rename(&staged, exe)
     })();
 
-    if let Err(e) = result {
+    if result.is_err() {
         let _ = std::fs::remove_file(&staged);
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            bail!(
-                "Permission denied replacing {}. Re-run with sudo (`sudo gru upgrade`) \
-                 or reinstall manually. Your existing gru installation is unchanged.",
-                exe.display()
-            );
-        }
-        return Err(e).with_context(|| format!("Failed to replace {}", exe.display()));
     }
-    Ok(())
+    result
 }
 
 /// Extracts the hex digest from `sha256sum`/`shasum` output (`<hash>  <file>`).
@@ -257,7 +331,7 @@ async fn sha256_of(path: &Path) -> Result<String> {
             }
         }
     }
-    bail!("Could not compute SHA-256 checksum: neither `sha256sum` nor `shasum` is available")
+    bail!("Could not compute SHA-256 checksum with `sha256sum` or `shasum -a 256`")
 }
 
 #[cfg(test)]
@@ -337,5 +411,46 @@ mod tests {
     #[test]
     fn build_target_is_set() {
         assert!(!BUILD_TARGET.is_empty());
+        assert_ne!(BUILD_TARGET, "unknown");
+    }
+
+    #[test]
+    fn detects_local_build() {
+        for exe in [
+            "/src/gru/target/debug/gru",
+            "/src/gru/target/release/gru",
+            "/src/gru/target/aarch64-apple-darwin/release/gru",
+        ] {
+            assert_eq!(
+                detect_install_method(Path::new(exe), None),
+                InstallMethod::LocalBuild,
+                "{exe}"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_actions() {
+        assert_eq!(decide("0.2.0", "0.1.0", false).unwrap(), Action::Upgrade);
+        assert_eq!(decide("0.2.0", "0.1.0", true).unwrap(), Action::Upgrade);
+        assert_eq!(decide("0.1.0", "0.1.0", false).unwrap(), Action::UpToDate);
+        assert_eq!(decide("0.1.0", "0.1.0", true).unwrap(), Action::Reinstall);
+        assert_eq!(
+            decide("0.1.0", "0.2.0", true).unwrap(),
+            Action::AheadOfRelease
+        );
+    }
+
+    #[test]
+    fn decide_errors_on_unparseable_versions() {
+        assert!(decide("1.0", "0.1.0", false).is_err());
+        assert!(decide("0.1.0", "nightly", false).is_err());
+    }
+
+    #[test]
+    fn reports_version_matches() {
+        assert!(reports_version("gru 0.2.0 (abc1234)\n", "0.2.0"));
+        assert!(!reports_version("gru 0.1.0 (abc1234)\n", "0.2.0"));
+        assert!(!reports_version("", "0.2.0"));
     }
 }

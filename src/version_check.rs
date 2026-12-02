@@ -9,7 +9,7 @@ pub(crate) const RELEASE_REPO: &str = "fotoetienne/gru";
 /// Current version from Cargo.toml.
 pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Maximum time to wait for the GitHub API before giving up.
+/// Maximum time the best-effort startup check waits for the GitHub API.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Spawns a non-blocking version check that runs in the background.
@@ -39,7 +39,7 @@ pub fn print_if_ready(rx: &mut oneshot::Receiver<Option<String>>) {
 /// Returns `Some(message)` if an upgrade is available, `None` otherwise.
 /// Returns `None` on any error (offline, API failure, parse failure, timeout).
 async fn check_latest_version() -> Option<String> {
-    let tag = fetch_latest_release_tag().await.ok()?;
+    let tag = fetch_latest_release_tag(CHECK_TIMEOUT).await.ok()?;
     let latest_version = strip_v(&tag);
 
     if is_newer(latest_version, CURRENT_VERSION) {
@@ -53,9 +53,9 @@ async fn check_latest_version() -> Option<String> {
 }
 
 /// Fetches the tag name of the latest GitHub release (e.g. `v0.2.0`).
-pub(crate) async fn fetch_latest_release_tag() -> Result<String> {
+pub(crate) async fn fetch_latest_release_tag(limit: Duration) -> Result<String> {
     let output = timeout(
-        CHECK_TIMEOUT,
+        limit,
         gh_cli_command("github.com")
             .args([
                 "release",
@@ -72,7 +72,7 @@ pub(crate) async fn fetch_latest_release_tag() -> Result<String> {
     .with_context(|| {
         format!(
             "Timed out after {}s fetching the latest release",
-            CHECK_TIMEOUT.as_secs()
+            limit.as_secs()
         )
     })?
     .context("Failed to run `gh` (is the GitHub CLI installed?)")?;
@@ -111,24 +111,25 @@ struct ReleaseInfo {
 /// Strips pre-release suffixes (e.g., `1.0.0-rc.1` → `1.0.0`) before comparing.
 /// Falls back to false on parse errors.
 pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Option<(u64, u64, u64)> {
-        // Strip pre-release suffix (e.g., "1.0.0-rc.1" → "1.0.0")
-        let v = v.split('-').next().unwrap_or(v);
-        let parts: Vec<&str> = v.split('.').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        Some((
-            parts[0].parse().ok()?,
-            parts[1].parse().ok()?,
-            parts[2].parse().ok()?,
-        ))
-    };
-
-    match (parse(latest), parse(current)) {
+    match (parse_version(latest), parse_version(current)) {
         (Some(l), Some(c)) => l > c,
         _ => false,
     }
+}
+
+/// Parses `major.minor.patch`, ignoring any pre-release suffix
+/// (e.g., `1.0.0-rc.1` → `(1, 0, 0)`). Returns `None` on any other format.
+pub(crate) fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let v = v.split('-').next().unwrap_or(v);
+    let parts: Vec<&str> = v.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Some((
+        parts[0].parse().ok()?,
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+    ))
 }
 
 #[cfg(test)]
