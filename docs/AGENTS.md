@@ -202,7 +202,7 @@ gru tpm --agent pi
 
 ### As default
 
-Set the default in `~/.gru/config.toml`:
+`gru lab` has no `--agent` flag. Each Minion it spawns for a newly claimed issue uses the default backend. Minions it resumes or wakes up keep the backend they started with, so changing the default doesn't affect them. Set the default in `~/.gru/config.toml`:
 
 ```toml
 [agent]
@@ -215,7 +215,7 @@ The `--agent` flag always overrides the config default.
 
 | Feature | Claude Code | Codex | Pi |
 |---------|-------------|-------|----|
-| Autonomous work (`gru do`) | Yes | Yes | Yes |
+| Autonomous work (`gru lab`, `gru do`) | Yes | Yes | Yes |
 | PR review (`gru review`) | Yes | Yes | Yes |
 | Custom prompts (`gru prompt`) | Yes | Yes | Yes |
 | Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes |

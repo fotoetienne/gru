@@ -1,133 +1,159 @@
 # Getting Started with Gru
 
-This guide walks you from zero to your first autonomous PR in about 10 minutes.
+This guide takes you from installing Gru to your first PR opened by a Minion. You'll start the Lab, hand it an issue, and watch a Minion work it.
 
 ## Prerequisites
 
-Before you start, you need:
+You need:
 
-1. **Rust** (1.73 or later)
-   ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   rustc --version  # should print 1.73+
-   ```
-
-2. **GitHub CLI** (`gh`) — authenticated
+1. **GitHub CLI** (`gh`), authenticated:
    ```bash
    brew install gh       # or see https://cli.github.com/
    gh auth login         # follow the prompts
    gh auth status        # confirm: "Logged in to github.com"
    ```
 
-3. **Claude Code** (default agent backend)
+2. **Claude Code**, the default agent backend:
    ```bash
    npm install -g @anthropic-ai/claude-code
    claude --version      # confirm it's installed
    ```
-   Using OpenAI Codex instead? See [AGENTS.md](AGENTS.md).
+   To use OpenAI Codex or Pi instead, see [Agent Backends](AGENTS.md).
+
+3. **Rust** 1.73 or later, only if you build Gru from source.
 
 ## Install Gru
+
+Download a prebuilt binary (macOS Apple Silicon shown; `x86_64-apple-darwin` and `x86_64-unknown-linux-gnu` are also on the [Releases page](https://github.com/fotoetienne/gru/releases/latest)):
+
+```bash
+curl -fL https://github.com/fotoetienne/gru/releases/latest/download/gru-aarch64-apple-darwin.tar.gz | tar xz
+sudo mv gru /usr/local/bin/
+gru --version   # prints the version number
+```
+
+Or build from source:
 
 ```bash
 git clone https://github.com/fotoetienne/gru.git
 cd gru
 cargo install --path .
-gru --version   # confirm: prints version number
+gru --version
 ```
 
-The `gru` binary is now at `~/.cargo/bin/gru`. Make sure `~/.cargo/bin` is on your `$PATH`.
+`cargo install` puts the binary at `~/.cargo/bin/gru`. Make sure `~/.cargo/bin` is on your `$PATH`.
 
-## Initialize a Repo
+## Initialize a repo
 
-Tell Gru about the repo you want to automate:
+Tell Gru about the repo you want it to work on:
 
 ```bash
 gru init owner/repo
 ```
 
-This creates a bare git mirror at `~/.gru/repos/owner/repo.git/`. Gru uses bare repos so Minions can work in isolated worktrees without interfering with each other or your own working directory.
+This does three things:
 
-You only need to run `gru init` once per repo.
+- Creates a bare git mirror at `~/.gru/repos/owner/repo.git/`. Minions work in worktrees created from it, so your own checkout is never touched.
+- Creates the `gru:*` labels in the repo.
+- Adds `owner/repo` to `daemon.repos` in `~/.gru/config.toml`, creating the file if needed.
 
-## Label an Issue
+`gru init` stops with an error if `gh` isn't installed, `gh` isn't authenticated, or the mirror can't be cloned. Other problems show up as warnings, and `gru init` keeps going. A successful `gru init` doesn't mean the Lab can run Minions, so read the warnings before starting it:
 
-Gru picks up issues labeled `gru:todo`. Find a small, well-scoped issue in your repo and add the label:
+- **No agent backend found:** none of `claude`, `codex`, or `pi` (or a configured `[agent.<name>].binary`) is installed. Install one before starting the Lab, or every Minion it spawns will fail. The check passes if any backend is installed, so also make sure the one in `agent.default` (`claude` unless you changed it) is installed.
+- **Can't add the repo to `daemon.repos` because the host has no dot** (such as `localhost`): there's no matching `[github_hosts.<name>]` entry. Add one (see [GitHub Enterprise Setup](GHES_SETUP.md) for the format) and run `gru init` again.
+- **Couldn't read or update the config:** fix `~/.gru/config.toml` (often a TOML syntax error) and run `gru init` again.
+- **Failed to create labels:** you probably need write access to the repo.
+
+Rerunning `gru init` is safe.
+
+Run `gru init` once per repo. Run it from inside a clone of the repo and you can leave off `owner/repo`.
+
+## Start the Lab
+
+```bash
+gru lab
+```
+
+The Lab prints its settings and the repos it's watching, then polls them for issues labeled `gru:todo`. It polls right away, then every 30 seconds, backing off to 5 minutes while there's nothing to do. It runs in the foreground, so leave this terminal open and use another one for the next steps. The Lab itself is what runs in the foreground. Each Minion it starts runs as its own process and keeps going if you stop the Lab (see [Stop the Lab](#stop-the-lab)).
+
+By default the Lab runs up to 2 Minions at once. To change that and other settings, see [Lab Mode](LAB.md).
+
+## Hand it an issue
+
+Gru works on any open issue labeled `gru:todo`. Start with something small and well scoped, such as a bug fix or a docs update with clear acceptance criteria.
+
+The usual way is to have an agent file the issue. In a Claude Code (or other agent) session where you've talked through the change, ask:
+
+> File this as a GitHub issue in owner/repo, labeled `gru:todo`. Include the acceptance criteria we discussed.
+
+To use an existing issue instead, add the label yourself:
 
 ```bash
 gh issue edit 42 --add-label "gru:todo" --repo owner/repo
 ```
 
-**Note:** `gru init` automatically creates all required `gru:*` labels when you initialize a repo, so you normally don't need to create them manually.
+On its next poll, which can take up to 5 minutes on an idle Lab, the Lab terminal shows the Lab claiming the issue and spawning a Minion. On GitHub, the issue's label changes from `gru:todo` to `gru:in-progress`.
 
-**Tip:** Start with a small bug fix or docs update. A focused issue with clear acceptance criteria gives Gru the best chance of getting it right on the first try.
+## Watch the Minion
 
-## Run `gru do`
-
-Now kick off the agent:
+From your second terminal:
 
 ```bash
-# From inside the repo
-gru do 42
-
-# Or from anywhere with a full URL
-gru do https://github.com/owner/repo/issues/42
+gru status
 ```
 
-Here's what happens:
+```
+MINION AGENT  REPO       ISSUE TASK PR  BRANCH               MODE                 UPTIME TOKENS
+M001   claude owner/repo #42   do   -   minion/issue-42-M001 running (autonomous) 2m     -
+```
 
-1. **Worktree created** — Gru creates an isolated git checkout at `~/.gru/work/owner/repo/minion/issue-42-M001/checkout/`. Your working directory is untouched.
-2. **Agent spawned** — Claude Code starts in that worktree with the issue as its task. It has full tool access: reading/writing files, running tests, calling the GitHub API.
-3. **PR created** — When the agent is satisfied, it opens a draft PR and continues monitoring.
-4. **CI and reviews handled** — Gru watches for CI failures and review comments, feeding them back to the agent for fixes.
-
-The terminal shows a live progress stream. You'll see tool calls, test runs, and status updates as they happen.
-
-## Monitor Progress
-
-You can check in on running Minions at any time:
+To follow what the agent is doing, stream its events:
 
 ```bash
-gru status          # list all active Minions
+gru logs M001
 ```
 
-Output looks like:
-```
-MINION   AGENT    REPO        ISSUE    TASK  PR    BRANCH                MODE                   UPTIME   TOKENS
-M001     claude   owner/repo  #42      -     #43   minion/issue-42-M001  monitoring (PR ready)  5m       1.2M
-```
+`gru logs` replays recent events and then follows new ones. Press Ctrl-C to stop watching; the Minion keeps running.
 
-Attach to a running Minion to see the live stream:
-```bash
-gru attach M001
-```
+To take over the session interactively, run `gru attach M001`. Attaching stops the autonomous run. When you exit, Gru asks whether to resume autonomous monitoring. If you say yes, the Minion keeps running in that terminal, as it does with `gru resume`, so Ctrl-C or closing the terminal stops it (both `gru` and the agent receive the signal). That's different from `gru do` (once its worker has started) and `gru logs`, where Ctrl-C only stops your view, and from the Lab, where Ctrl-C stops the Lab but leaves its Minions running. If you stop it while the agent is working, a running Lab resumes it later as an interrupted Minion. If you stop it while it's polling the PR, Gru treats monitoring as finished, so run `gru resume M001` to pick it up again. A running Lab only wakes it for a new review or merge conflict. See [Restarts](LAB.md#restarts) for the details.
 
-Press `Ctrl-C` to exit the interactive session — the Minion is paused. Run `gru resume M001` to let it continue working autonomously.
+## See the PR
 
-If you need to pause:
-```bash
-gru stop M001       # stop the Minion
-gru resume M001     # pick up where it left off
-```
-
-## See the Result
-
-Once the agent finishes its work, you'll have a PR open against your repo. Gru marks it ready for review when CI passes and any requested changes are addressed.
+When the agent is done, it reviews its own changes, commits, and Gru opens a PR. The issue's label changes to `gru:done`, and `gru status` shows the PR number.
 
 ```bash
-gh pr view 43 --repo owner/repo --web   # open in browser
+gh pr view 43 --repo owner/repo --web
 ```
 
-The PR description includes a summary of what changed and a test plan generated by the agent. Review it, request changes if needed — Gru will handle the responses.
+The Minion keeps working on the PR after it opens. It posts a review of its own, fixes CI failures, answers review comments, and rebases when the base branch moves. Review the PR and leave comments as you would for a teammate; the Minion responds to them.
 
-When the PR is merged, the worktree is cleaned up automatically. Or clean up manually:
+Gru doesn't merge the PR unless it's labeled `gru:auto-merge`. Without the label, you merge it. To have Gru merge PRs once they pass its readiness checks, see [Auto-merge](LAB.md#auto-merge). While a Minion is monitoring the PR, an LLM merge judge also has to clear it. PRs no Minion is attached to merge on the readiness checks alone.
+
+After PRs merge or close, remove their worktrees:
+
 ```bash
-gru clean   # removes worktrees for merged/closed PRs
+gru clean
 ```
 
-## Next Steps
+## Stop the Lab
 
-- **GitHub Enterprise Server** — Using GHES instead of github.com? See [docs/GHES_SETUP.md](GHES_SETUP.md) for a step-by-step walkthrough.
-- **Configure defaults** — `~/.gru/config.toml` lets you set a default agent backend, polling intervals, merge thresholds, and more. Copy [docs/config.example.toml](config.example.toml) to `~/.gru/config.toml` and uncomment the sections you need. The example file includes annotated explanations of every option.
-- **Lab mode** — Run `gru lab` to let Gru continuously pick up `gru:todo` issues and work on them unattended. Useful for letting it run overnight.
-- **Multiple backends** — Use `gru do 42 --agent codex` to use OpenAI Codex instead of Claude. See [docs/AGENTS.md](AGENTS.md) for setup.
-- **Architecture** — Curious how it all fits together? [docs/DESIGN.md](DESIGN.md) covers the full system design.
+Press Ctrl-C in the Lab terminal. Running Minions keep working. The next time you start `gru lab`, it picks up where they left off. See [Restarts](LAB.md#restarts).
+
+## Run a single issue
+
+`gru do` runs one Minion without the Lab. The Minion goes through the same lifecycle, and `gru do` streams its progress to your terminal:
+
+```bash
+gru do 42                                        # from inside the repo
+gru do https://github.com/owner/repo/issues/42   # from anywhere
+```
+
+`gru do` claims the issue and sets up the worktree itself, then starts a background worker and streams its progress. Once the worker has started, Ctrl-C stops the stream, not the Minion. Use `gru stop M001` to stop it. If you press Ctrl-C while `gru do` is still starting up, the worker may or may not have been launched yet, so run `gru status` to check, and `gru stop <id>` if it's running.
+
+## Next steps
+
+- [Lab Mode](LAB.md): configuration, dependencies between issues, auto-merge, and what happens when a Minion gets stuck.
+- [Concepts](CONCEPTS.md): the mental model behind Minions, worktrees, and labels.
+- [Agent Backends](AGENTS.md): use Codex or Pi instead of Claude Code.
+- [GitHub Enterprise Setup](GHES_SETUP.md): run Gru against GitHub Enterprise Server.
+- [`config.example.toml`](config.example.toml): every config option, annotated.

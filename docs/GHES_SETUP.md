@@ -134,17 +134,19 @@ gru init myteam/myapp --host github.netflix.com
 
 Alternatively, if you run `gru init` from inside an already-cloned GHES repository, Gru can infer the host from the git remote automatically — no `--host` flag needed in that case.
 
-Then use Gru normally:
+`gru init` adds the repo to `daemon.repos`. When the host matches a `[github_hosts.<name>]` entry, it writes the repo as `name:owner/repo`. The only case it can't handle is a host with no dot in its name (such as `localhost`) and no matching `[github_hosts.*]` entry. Then it prints a warning and skips the repo. To fix that, add the entry (see the full config example below) and run `gru init` again. It's safe to rerun. Then start the Lab, which polls for `gru:todo` issues:
 
 ```bash
-# Work on a single issue (use the full URL for GHES issues)
+gru lab
+```
+
+To run a single issue without the Lab, pass its full URL:
+
+```bash
 gru do https://github.netflix.com/myteam/myapp/issues/42
 
-# Or from within the worktree, just use the issue number
+# Or, from inside a clone of the repo, just the issue number
 gru do 42
-
-# Run lab mode to poll for gru:todo issues
-gru lab
 ```
 
 ## Full config example

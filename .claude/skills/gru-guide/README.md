@@ -7,7 +7,7 @@ An interactive guide that helps users install, configure, and use Gru.
 The skill activates when you ask about Gru setup, commands, or concepts, and walks you through whatever you need — interactively, running checks along the way.
 
 **Capabilities:**
-- **Onboarding** — prerequisites check, install, `gru init`, first `gru do`
+- **Onboarding** — prerequisites check, install, `gru init`, `gru lab`, first `gru:todo` issue
 - **Command reference** — explains any `gru` command with examples
 - **Config help** — reads `~/.gru/config.toml` and explains settings
 - **Concept explanations** — Minions, worktrees, labels-as-state, lifecycle
@@ -32,6 +32,7 @@ docs/
 ├── README.md        → ../../../../README.md
 ├── GETTING_STARTED.md → ../../../../docs/GETTING_STARTED.md
 ├── CONCEPTS.md      → ../../../../docs/CONCEPTS.md
+├── LAB.md           → ../../../../docs/LAB.md
 ├── AGENTS.md        → ../../../../docs/AGENTS.md
 ├── DESIGN.md        → ../../../../docs/DESIGN.md
 ├── DECISIONS.md     → ../../../../docs/DECISIONS.md

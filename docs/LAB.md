@@ -1,0 +1,227 @@
+# Lab Mode
+
+`gru lab` is the main way to run Gru. It is a daemon that runs in the foreground of your terminal. Stopping it with Ctrl-C leaves its Minions running (see [Restarts](#restarts)). It polls your repos for issues labeled `gru:todo`, claims each unblocked one, and spawns a Minion to carry it from issue to merged PR. This page is the reference for how the Lab behaves. For a first run, see [Getting Started](GETTING_STARTED.md).
+
+## Start the Lab
+
+`gru init owner/repo` adds the repo to `daemon.repos` in `~/.gru/config.toml`, so after that you can start the Lab with no arguments:
+
+```bash
+gru lab
+```
+
+Leave it running in a terminal. It prints a line each time it claims an issue, resumes a Minion, or wakes one up.
+
+### Configuration
+
+The Lab reads the `[daemon]` section of `~/.gru/config.toml`:
+
+```toml
+[daemon]
+repos = ["owner/frontend", "owner/backend"]
+max_slots = 2               # Minions running at the same time
+poll_interval_secs = 30     # base polling interval
+poll_interval_max_secs = 300
+label = "gru:todo"          # label that marks an issue as ready
+```
+
+When a poll finds nothing to do, the interval doubles each cycle up to `poll_interval_max_secs`. It drops back to `poll_interval_secs` when the Lab spawns a Minion or all slots are full.
+
+The same section holds the retry and recovery limits described under [When things go wrong](#when-things-go-wrong). [`config.example.toml`](config.example.toml) documents every field.
+
+### Flags
+
+Flags override the config file for one run:
+
+| Flag | Effect |
+|---|---|
+| `--repos owner/a,owner/b` | Repos to watch, instead of `daemon.repos` |
+| `--slots N` | Maximum concurrent Minions, instead of `max_slots` |
+| `--poll-interval SECS` | Base polling interval, instead of `poll_interval_secs` |
+| `--no-resume` | Don't resume interrupted Minions or wake up exited ones |
+| `--stop-minions` | On shutdown, signal the processes this Lab started (see [Restarts](#restarts) for what that stops) |
+| `--config PATH` | Read a config file other than `~/.gru/config.toml` (Minions still read `merge.confidence_threshold` from `~/.gru/config.toml`; see [Auto-merge](#auto-merge)) |
+
+## How the Lab picks issues
+
+On each poll, the Lab works in this order:
+
+1. Marks Minions that have exited, but whose PR has a new review or a merge conflict, to be woken up.
+2. Starts retries queued for Minions that exited with an error.
+3. Resumes interrupted Minions and the ones marked in step 1.
+4. Claims new `gru:todo` issues.
+
+Steps 2 to 4 only use free slots. A slot is taken by any running Minion on the machine, including Minions started with `gru do` and Minions left running by an earlier Lab. When all `max_slots` are busy, the Lab waits for the next poll.
+
+Within a repo, issues with a `priority:critical` label go first, then `priority:high`, then `priority:medium`, then unlabeled issues, then `priority:low`. Claiming an issue swaps `gru:todo` for `gru:in-progress`.
+
+## Dependencies
+
+The Lab skips an issue that has open blockers and checks it again on the next poll. When a blocker's PR merges and closes the blocker, the blocked issue becomes eligible.
+
+Gru reads blockers from GitHub's native issue dependencies ("blocked by" relationships). To set one with `gh`, pass the blocker's internal issue ID, not its number:
+
+```bash
+gh api repos/owner/repo/issues/102/dependencies/blocked_by \
+  -F issue_id="$(gh api repos/owner/repo/issues/101 --jq .id)"
+```
+
+When the dependencies API isn't available (GitHub Enterprise Server versions without it, or an API error), Gru falls back to a line in the issue body:
+
+```markdown
+**Blocked by:** #101, #102
+```
+
+The fallback has these limits:
+
+- Only the first line after the marker is read.
+- Each issue needs a `#` prefix. Bare numbers are ignored.
+- Cross-repo references (`owner/repo#123`) are skipped.
+- When the native API answers, the body line is ignored, even if the API returns no blockers.
+- Gru doesn't check whether the listed issues are closed. Remove the line once the blockers are done.
+
+`gru do` warns about open blockers but runs anyway. Pass `--ignore-deps` to skip the warning.
+
+## Labels
+
+| Label | Applies to | Meaning |
+|---|---|---|
+| `gru:todo` | Issue | Ready for a Minion to pick up |
+| `gru:in-progress` | Issue | Claimed by a Minion |
+| `gru:done` | Issue | PR opened; the Minion keeps monitoring it |
+| `gru:failed` | Issue | The Minion failed: a resumed agent exited with an error, resume attempts ran out, or the Lab found an expired `--timeout` deadline when resuming |
+| `gru:blocked` | Issue | Needs a human; see [When things go wrong](#when-things-go-wrong) |
+| `gru:auto-merge` | Issue or PR | Merge the PR automatically when it's ready |
+| `gru:ready-to-merge` | PR | All merge-readiness checks pass |
+| `gru:needs-human-review` | PR | The merge judge wants a human to look |
+
+`gru init` creates all of these labels in the repo.
+
+## What a Minion does with its PR
+
+After the agent commits, it runs a code-reviewer subagent and addresses what it finds. Gru then opens the PR and the Minion monitors it:
+
+1. **Self-review.** The Minion posts a review on its own PR, then addresses that review like any other.
+2. **Polling.** It polls the PR right away, then waits 60 seconds, doubling the wait each time nothing happens, up to 5 minutes. Any event resets the wait. Each poll checks, in order, for new reviews, new PR comments, merge conflicts, and failed CI checks, then for merge readiness.
+3. **Reviews and comments.** New review feedback or PR comments from anyone go back to the agent, which pushes fixes and replies.
+4. **Merge conflicts.** The Minion rebases onto the base branch, resolves conflicts, and force-pushes.
+5. **CI failures.** The failing logs go back to the agent, up to 2 fix attempts.
+6. **Merge readiness.** When the PR passes the checks below, it gets `gru:ready-to-merge`. If it also has `gru:auto-merge`, the merge judge runs.
+
+The Minion stops when the PR merges or closes, when it queues an auto-merge (see [Auto-merge](#auto-merge)), and after 24 hours of monitoring.
+
+### Merge readiness
+
+A PR is ready to merge when all of these hold:
+
+- It isn't a draft.
+- Every check run has completed with `success`, `skipped`, or `neutral`, and the combined commit status (if the repo uses legacy statuses) is `success`. A PR with no checks and no statuses passes.
+- No reviewer has an outstanding change request. Only that reviewer's later approval, or a dismissal of the review, clears one; a later comment-only review doesn't.
+- Someone has approved the PR, or the PR author has left a review. The second case covers the Minion's self-review, since GitHub doesn't let the PR author approve their own PR.
+- GitHub reports no merge conflicts.
+
+## Auto-merge
+
+Gru merges only PRs labeled `gru:auto-merge`. There are two ways to set it:
+
+- **On the issue, before the Lab claims it.** The Minion reads the issue's labels when it starts and copies `gru:auto-merge` to the PR it opens. If you add the label to the issue after the Minion has started, the running Minion doesn't see it. The label is copied to the PR the next time the Minion is resumed, whether by `gru resume`, the Lab resuming it after an interruption, or the Lab waking it up for a review or conflict.
+- **On the PR, at any time.** `gru adopt --auto-merge` also sets it.
+
+How the PR merges depends on whether a Minion is still monitoring it or has a record of it.
+
+**A Minion is monitoring the PR.** When the PR is ready to merge, the Minion asks an LLM merge judge whether it is safe. The judge answers merge, wait, or escalate, with a confidence score from 1 to 10. `merge.confidence_threshold` (default 8) goes into the judge's prompt as the score it needs before it answers merge. The Minion always reads it from `~/.gru/config.toml`, even when the Lab was started with `--config`. Gru acts on the answer and doesn't compare the score to the threshold itself. When the answer is merge, the Minion runs `gh pr merge --squash --auto` and stops monitoring, even if GitHub holds the merge for required checks or a merge queue. From then on, the PR gets no CI fixes or review replies from that run. If the merge is still pending and the PR gets a new review or merge conflict, the Lab can wake the Minion up (see [Restarts](#restarts)). The judge can also ask to wait and re-check later. If the judge escalates, asks to wait 3 times in a row, or fails 3 times in a row, the PR gets `gru:needs-human-review` and a comment explaining why. The judge doesn't run again until a human removes that label.
+
+**No Minion has a record of the PR.** Every 5 minutes the Lab sweeps open PRs labeled `gru:auto-merge`. It skips any PR that a non-archived Minion in the local registry is attached to, even one that has stopped, and any PR labeled `gru:needs-human-review`. This leaves PRs that never had a Minion, such as one you labeled yourself, and PRs whose Minion record was removed or archived. An archived record doesn't block the sweep, so archiving a Minion hands its PR to the judge-free path. For each of these, it runs the merge-readiness checks and, if they pass, queues `gh pr merge --squash --auto`. The sweep doesn't run the judge.
+
+## When things go wrong
+
+Gru stops and asks for help instead of looping. There are three outcomes.
+
+### `gru:blocked`
+
+The issue gets `gru:blocked` and a comment when:
+
+- CI still fails after 2 auto-fix attempts.
+- The agent gets stuck, or hits the `--timeout` passed to `gru do`. Stuck means no output at all for 5 minutes, or only blank lines for 15 minutes. This applies to resumed runs too.
+- The agent finishes without making any commits.
+- Gru can't push the Minion's commits to the PR. The PR also gets `gru:needs-human-review`, so the auto-merge sweep won't merge it without the fix.
+- The `gru do` process the Lab started for the issue fails more than `daemon.max_retry_attempts` times (default 3), for example because the worktree can't be set up. The Lab retries with backoff before giving up.
+- The agent in a Lab-claimed Minion keeps failing. This doesn't go through the retries above: `gru do` only streams progress from a background worker and exits 0 when the worker finishes, and the worker leaves labeling to the Lab. The issue stays `gru:in-progress` with no live Minion until the recovery scan (next item) resets it to `gru:todo`. If that keeps happening, the issue ends up `gru:blocked`.
+- The issue sits in `gru:in-progress` with no live Minion. Once the issue hasn't been updated for `daemon.recovery_threshold_mins` (default 30), the Lab resets it to `daemon.label` (`gru:todo` by default). The clock runs from the issue's last update on GitHub, so any activity on it, including a comment, starts the wait over. The Lab checks every 5 minutes and skips the first check after it starts, so a reset can come several minutes after the threshold. After `daemon.auto_recovery.max_resets` resets (default 2) within `window_hours` (default 2), the next one marks it `gru:blocked` instead. The Lab keeps this reset count in memory, so restarting the Lab starts the count over.
+
+To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out.
+
+The Minion removes `gru:blocked` on its own in two cases: its own CI auto-fix succeeds, or the PR has `gru:auto-merge` and passes every merge-readiness check. If you fix CI yourself on a PR without `gru:auto-merge`, the label stays, so remove it by hand. The Minion only remembers that it applied the label for the rest of that run. If it is resumed or woken up later, it won't remove the label in either case.
+
+### `gru:failed`
+
+The issue gets `gru:failed` when:
+
+- In a Minion the Lab resumed, the agent exits with a non-zero status. Resumed Minions don't go through the retry queue, so this happens on the first failed resume. Other errors in a resumed run, such as a failure while creating the PR, end the run without changing labels. The issue stays `gru:in-progress` until the recovery scan resets it.
+- The Lab finds a Minion to resume after it has been resumed more than `daemon.max_resume_attempts` times (default 3) without making progress. The Lab posts a comment and labels the issue.
+- The Lab finds a Minion to resume whose `gru do --timeout` deadline has passed. The Lab posts a comment and labels the issue.
+
+Outside the Lab, when a `gru do` Minion's agent exits with a non-zero status, the issue gets `gru:failed` right away. A stuck or timed-out agent gets `gru:blocked` instead, as above. If you run `gru resume` yourself after a Minion's `--timeout` deadline has passed, Gru marks the Minion failed in its registry but doesn't change the issue's labels.
+
+### The Minion stops monitoring without a label change
+
+In these cases the Minion stops monitoring the PR and labels stay as they are:
+
+- The PR gets more than 5 rounds of review feedback, or more than 5 rounds of PR comments.
+- A rebase can't resolve the merge conflicts.
+- Monitoring reaches 24 hours.
+- The Minion queues an auto-merge and GitHub hasn't merged the PR yet.
+- The GitHub API fails 10 polls in a row. Rate-limit errors don't count toward this; the Minion waits 5 minutes and keeps monitoring.
+
+If a rebase failed, the Minion posts an escalation comment on the PR. If reviews are left unaddressed when it stops, it posts a comment saying so, with the `gru resume <id>` command that restarts it.
+
+The PR then waits for you. If the Lab is running, a later review or merge conflict wakes the Minion up again (see below), as long as its resume count is below `max_resume_attempts`. The auto-merge sweep doesn't merge these PRs, because the stopped Minion still has a record of them.
+
+## Restarts
+
+- **Ctrl-C stops the Lab, not the Minions.** Running Minions keep working on their own. A second Ctrl-C exits immediately.
+- **`--stop-minions`** sends SIGTERM (then SIGKILL after 5 seconds) to the `gru` processes this Lab started, and nothing else:
+  - For a Minion the Lab resumed, that's the `gru resume` process running it.
+  - For a newly claimed issue, it's a `gru do` that only streams progress. The background worker doing the work, in its own session, keeps running.
+  - The agent process (`claude`, `codex`, or `pi`) that a `gru` process started isn't signalled, so an agent in the middle of a turn can keep running after its `gru` process exits.
+  - Minions started by hand or by an earlier Lab aren't touched.
+- **`gru stop <id>`** sends SIGTERM (`--force` sends SIGKILL) to whatever process the registry records for the Minion. That depends on the phase:
+  - While the agent is implementing the issue, the registry records the agent's PID, so `gru stop` signals the agent itself.
+  - Before and after that phase (PR creation, monitoring, and the agent turns that answer reviews or fix CI), the registry records the worker or `gru resume` process. `gru stop` stops that process, but an agent turn already in progress can keep running. Check with `ps` if you need it gone right away.
+- **`gru resume` runs in the foreground.** A Minion you resume yourself, or with the auto-resume prompt after `gru attach`, runs in that terminal. Ctrl-C there goes to the whole foreground process group, which includes the agent, so it stops both. Any other way of ending that `gru resume` process, such as `kill <pid>`, can leave the agent running (see above). What happens next depends on the phase:
+  - **While the agent is working** (implementing, or creating the PR), Ctrl-C kills the process partway through. A running Lab resumes the Minion as interrupted on a later poll.
+  - **While the Minion is polling the PR**, Ctrl-C ends monitoring cleanly, and Gru records the Minion as finished (`Completed`). The Lab won't resume it as interrupted. It only wakes it up for a new review or merge conflict. To continue right away, run `gru resume <id>` again.
+- **Interrupted Minions resume.** On startup and on each poll, the Lab resumes Minions whose process died partway through. Each resume adds one to the Minion's resume count, and the count goes back to zero whenever the Minion finishes handling a round of reviews or PR comments. Once the count passes `max_resume_attempts`, the Lab labels the issue `gru:failed` instead of resuming it.
+- **Exited Minions wake up.** If a Minion has already exited and its PR gets a new review or a merge conflict, the Lab starts it again to respond or rebase. Each Minion is checked at most every 5 minutes, and only while its resume count is below `max_resume_attempts`. Since handling a round of feedback resets the count, a Minion that keeps making progress keeps getting woken up.
+- **Orphaned issues reset.** An issue left in `gru:in-progress` with no live Minion goes back to `gru:todo` once it has gone `recovery_threshold_mins` without an update (see [`gru:blocked`](#grublocked)).
+
+`--no-resume` turns off resuming and wake-ups.
+
+## Filing issues from an agent session
+
+You don't need to write issues by hand. Any agent that can run `gh` can file them. Work out the change in a conversation, then ask:
+
+> File this as a GitHub issue in owner/repo, labeled `gru:todo`. Include the acceptance criteria we discussed.
+
+For multi-step work, ask for blocked-by relationships so Minions take the issues in order:
+
+> File this as three GitHub issues in owner/repo, labeled `gru:todo`. The API change goes first; the CLI and docs issues are each blocked by it. Use GitHub's native blocked-by relationship.
+
+To have the PRs merge without you:
+
+> Label all three `gru:auto-merge` as well.
+
+If the agent doesn't know how to set a blocked-by relationship, give it the `gh api` call from [Dependencies](#dependencies).
+
+Small, focused issues with clear acceptance criteria give a Minion the best chance of getting it right on the first try.
+
+## Watching the Lab
+
+```bash
+gru status          # list Minions
+gru status M001     # details for one Minion
+gru logs M001       # event stream
+gru attach M001     # take over a Minion's session interactively
+```
+
+`gru mcp install` registers Gru as an MCP server in Claude Code, so the session you file issues from can also check on the Minions working them.
