@@ -83,10 +83,17 @@ fn minion_dir_name(path: &Path) -> Option<&std::ffi::OsStr> {
 }
 
 /// Minion ID for a discovered worktree, derived from its directory name.
+///
+/// Returns `None` unless the name parses as a minion ID (`M` followed by
+/// alphanumerics, e.g. `issue-42-M0pf` or `M0pf`). Non-standard dirs (e.g. a
+/// prompt's PR-branch dir) have no directory-derived owner; their owners come
+/// from the registry, and no lockfile is created for a non-minion name.
 fn worktree_minion_id(wt: &worktree_scanner::Worktree) -> Option<String> {
-    minion_dir_name(&wt.path)
-        .and_then(|n| n.to_str())
-        .map(|n| extract_minion_id_from_dir(n).to_string())
+    let name = minion_dir_name(&wt.path)?.to_str()?;
+    let id = extract_minion_id_from_dir(name);
+    let looks_like_id =
+        id.len() > 1 && id.starts_with('M') && id.chars().all(|c| c.is_ascii_alphanumeric());
+    looks_like_id.then(|| id.to_string())
 }
 
 /// Returns `true` if the worktree's owning minion process holds its lockfile.
@@ -882,9 +889,11 @@ impl<'a> Claims<'a> {
         ids
     }
 
-    /// Lock every owner of `path` for deletion. Returns the ID of a running
-    /// owner if any, in which case nothing may be deleted.
-    fn claim(&mut self, path: &Path, extra_id: Option<&str>) -> Result<(), String> {
+    /// Lock every owner of `path` for deletion. On success returns the IDs newly
+    /// locked by this call (pass them to [`Claims::release`] if the path is then
+    /// skipped). On failure returns the ID of an owner that is running or whose
+    /// lock couldn't be taken, in which case nothing may be deleted.
+    fn claim(&mut self, path: &Path, extra_id: Option<&str>) -> Result<Vec<String>, String> {
         let ids = self.owner_ids(path, extra_id);
         // Owners that don't take the lock (e.g. `gru prompt` sessions) are only
         // visible by PID, so any live owner blocks deletion. The one exception is
@@ -914,8 +923,17 @@ impl<'a> Claims<'a> {
                 None => return Err(id),
             }
         }
+        let newly: Vec<String> = taken.iter().map(|(id, _)| id.clone()).collect();
         self.held.extend(taken);
-        Ok(())
+        Ok(newly)
+    }
+
+    /// Release locks taken for a path that was then skipped, so a resume or
+    /// attach of that minion isn't refused while the rest of the clean runs.
+    fn release(&mut self, ids: &[String]) {
+        for id in ids {
+            self.held.remove(id);
+        }
     }
 
     fn holds(&self, id: &str) -> bool {
@@ -1014,12 +1032,33 @@ async fn remove_worktrees(
         // the locks through deletion and registry cleanup. A minion may have
         // started (or resumed) since the scan; never remove a worktree whose owner
         // is running, even with --force.
-        if let Err(id) = claims.claim(&wt.path, worktree_minion_id(wt).as_deref()) {
-            println!("skipped");
-            println!("  ⚠ Minion {} is running; not removing", id);
-            skipped_active += 1;
-            continue;
-        }
+        //
+        // Claim the whole directory that may be deleted: for checkout/ layouts that
+        // is the minion dir, so owners of sibling paths inside it are checked too.
+        let deletion_root = match wt.path.parent() {
+            Some(parent)
+                if wt
+                    .path
+                    .file_name()
+                    .map(|n| n == "checkout")
+                    .unwrap_or(false) =>
+            {
+                parent.to_path_buf()
+            }
+            _ => wt.path.clone(),
+        };
+        let newly_claimed = match claims.claim(&deletion_root, worktree_minion_id(wt).as_deref()) {
+            Ok(ids) => ids,
+            Err(id) => {
+                println!("skipped");
+                println!(
+                    "  ⚠ Could not lock minion {} (running or lock unavailable); not removing",
+                    id
+                );
+                skipped_active += 1;
+                continue;
+            }
+        };
 
         // Check if worktree has modified/untracked files
         let file_status = match check_worktree_files(&wt.path).await {
@@ -1027,6 +1066,7 @@ async fn remove_worktrees(
             Err(e) => {
                 println!("✗");
                 log::error!("  Error checking worktree status: {:#}", e);
+                claims.release(&newly_claimed);
                 failed += 1;
                 continue;
             }
@@ -1039,6 +1079,7 @@ async fn remove_worktrees(
         // the minion dir cleanup below can never run for a dirty checkout.
         if !force && has_modified && !only_ephemeral {
             print_dirty_skip(wt, &file_status);
+            claims.release(&newly_claimed);
             skipped += 1;
             continue;
         }
@@ -1169,6 +1210,7 @@ async fn remove_worktrees(
                 log::error!("  Error: {}", stderr.trim());
                 failed += 1;
             }
+            claims.release(&newly_claimed);
         }
     }
 
@@ -1364,11 +1406,17 @@ async fn clean_orphans(
         // The minion (or another registry entry sharing this path) may have
         // started since the scan. Never touch a running one; hold the locks
         // through deletion and registry cleanup.
-        if let Err(id) = claims.claim(path, Some(minion_id)) {
-            println!("skipped (minion {} is running)", id);
-            outcome.skipped_active += 1;
-            continue;
-        }
+        let newly_claimed = match claims.claim(path, Some(minion_id)) {
+            Ok(ids) => ids,
+            Err(id) => {
+                println!(
+                    "skipped (could not lock minion {}: running or lock unavailable)",
+                    id
+                );
+                outcome.skipped_active += 1;
+                continue;
+            }
+        };
 
         let action = classify_orphan_path(path, work_dir);
         let mut kept_reason = action.kept_reason().map(str::to_string);
@@ -1386,6 +1434,7 @@ async fn clean_orphans(
                         if let Some(reason) = orphan_dirty_reason(&canonical_path).await {
                             println!("skipped");
                             println!("    ⚠ {}; use 'gru clean --force' to remove", reason);
+                            claims.release(&newly_claimed);
                             outcome.skipped_dirty += 1;
                             continue;
                         }
@@ -1393,6 +1442,7 @@ async fn clean_orphans(
                     if let Err(e) = tokio::fs::remove_dir_all(&canonical_path).await {
                         println!("✗");
                         log::error!("  Error removing directory: {}", e);
+                        claims.release(&newly_claimed);
                         outcome.failed += 1;
                         continue;
                     }
@@ -1411,6 +1461,7 @@ async fn clean_orphans(
                     path.display(),
                     e
                 );
+                claims.release(&newly_claimed);
                 outcome.failed += 1;
                 continue;
             }
@@ -2265,5 +2316,67 @@ mod tests {
                 "nested checkout must survive"
             );
         }
+    }
+
+    #[test]
+    fn test_claims_release_frees_skipped_locks() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+        let first = claims.claim(dir.path(), Some("M001")).unwrap();
+        assert_eq!(first, vec!["M001".to_string()]);
+        // A second claim of an already-held ID takes nothing new.
+        assert!(claims.claim(dir.path(), Some("M001")).unwrap().is_empty());
+        claims.release(&first);
+        assert!(!claims.holds("M001"));
+        assert!(
+            crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M001").is_ok(),
+            "a skipped minion must be resumable while the clean continues"
+        );
+    }
+
+    #[test]
+    fn test_worktree_minion_id_requires_minion_id_shape() {
+        let wt = |path: &str| worktree_scanner::Worktree {
+            path: PathBuf::from(path),
+            branch: String::new(),
+            repo: "owner/repo".to_string(),
+            host: "github.com".to_string(),
+            bare_repo_path: PathBuf::from("/tmp/repo.git"),
+            pr_number: None,
+            registry_issue: None,
+        };
+        assert_eq!(
+            worktree_minion_id(&wt("/w/minion/issue-42-M0pf/checkout")).as_deref(),
+            Some("M0pf")
+        );
+        assert_eq!(worktree_minion_id(&wt("/w/M0pf")).as_deref(), Some("M0pf"));
+        assert_eq!(worktree_minion_id(&wt("/w/feature-branch/checkout")), None);
+        assert_eq!(worktree_minion_id(&wt("/w/pr-12-fix-M.x/checkout")), None);
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_checks_owners_of_whole_minion_dir() {
+        // A live prompt registered on a sibling path inside the minion dir
+        // (not overlapping checkout/) must still block deleting the minion dir.
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        let notes = minion_dir.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let owners = vec![RegistryOwner {
+            id: "M0pr".to_string(),
+            paths: vec![notes.canonicalize().unwrap()],
+            pid_alive: true,
+        }];
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let checkout = wt.path.clone();
+        let code = remove_worktrees(&ws, &scan_of(wt), true, owners, &acquire)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(checkout.join("main.rs").exists());
+        assert!(notes.exists());
     }
 }
