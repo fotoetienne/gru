@@ -48,7 +48,7 @@ mod worktree_scanner;
 use clap::{CommandFactory, Parser, Subcommand};
 use commands::{
     attach, chat, clean, fix, init, lab, logs, path, pm, prompt, prompts, rebase, resume, review,
-    status, stop, tail,
+    status, stop, tail, upgrade,
 };
 
 /// Version string including git hash (e.g., "0.1.0 (abc1234)")
@@ -509,6 +509,17 @@ be authored by you unless --any-author is given."
         )]
         stop_minions: bool,
     },
+    #[command(about = "Upgrade Gru to the latest GitHub release")]
+    Upgrade {
+        #[arg(
+            long,
+            help = "Only check whether a newer version is available (exits 10 if one is, 0 if not)"
+        )]
+        check: bool,
+
+        #[arg(long, help = "Reinstall even if already on the latest version")]
+        force: bool,
+    },
     #[command(about = "Generate shell completions", hide = true)]
     Completions { shell: clap_complete::Shell },
 }
@@ -706,6 +717,7 @@ async fn main() {
             no_resume,
             stop_minions,
         } => lab::handle_lab(config, repos, poll_interval, slots, no_resume, stop_minions).await,
+        Commands::Upgrade { check, force } => upgrade::handle_upgrade(check, force).await,
         Commands::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "gru", &mut std::io::stdout());
             Ok(0)

@@ -88,7 +88,7 @@ git commit --no-verify
 
 ### Module Structure
 
-- `src/main.rs` - CLI entry point using Clap, defines commands: init, do, review, rebase, path, attach, resume, clean, status, stop, prompt, prompts, lab, chat, logs, tail
+- `src/main.rs` - CLI entry point using Clap, defines commands: init, do, review, rebase, path, attach, resume, clean, status, stop, prompt, prompts, lab, chat, logs, tail, upgrade
 - `src/commands/` - Command handlers
   - `fix/` - Handles `gru do`: directory module with submodules for worktree setup, agent execution, monitoring, PR creation, and resolution
   - `review.rs` - Delegates PR review to Claude CLI
@@ -106,6 +106,7 @@ git commit --no-verify
   - `chat.rs` - Interactive chat with a Minion
   - `logs.rs` - View Minion log files
   - `tail.rs` - Tail Minion event streams
+  - `upgrade.rs` - Install the latest GitHub release (`cargo install` or prebuilt binary swap)
   - `child_process.rs` - Child process management utilities
 - `src/agent.rs` - AgentBackend trait and AgentEvent model for multi-agent support
 - `src/agent_registry.rs` - Backend registration and resolution (maps agent names to backends)
@@ -138,6 +139,7 @@ git commit --no-verify
 - `src/merge_judge.rs` - Merge readiness evaluation
 - `src/merge_readiness.rs` - PR merge readiness assessment
 - `src/session_claim.rs` - Session/workspace claiming logic
+- `src/version_check.rs` - Latest-release lookup and startup "new version available" notice
 - `src/shutdown.rs` - Process-wide shutdown signal; lets long sleeps (e.g. rate-limit backoff) return early on Ctrl-C
 
 ### Key Architectural Decisions

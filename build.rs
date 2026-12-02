@@ -13,6 +13,11 @@ fn main() {
 
     println!("cargo:rustc-env=GRU_GIT_HASH={git_hash}");
 
+    // Target triple (e.g. aarch64-apple-darwin), used by `gru upgrade` to pick
+    // the matching prebuilt release asset.
+    let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
+    println!("cargo:rustc-env=GRU_BUILD_TARGET={target}");
+
     // Rebuild only when the current commit changes.
     // Watch HEAD and the specific ref it points to (e.g. refs/heads/main),
     // NOT the entire refs/ directory which gets touched by `git pull` updating

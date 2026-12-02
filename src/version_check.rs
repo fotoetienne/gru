@@ -1,14 +1,16 @@
 use crate::github::gh_cli_command;
+use anyhow::{Context, Result};
+use std::cmp::Ordering;
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 
 /// The repository to check for new releases (must match github.com host below).
-const RELEASE_REPO: &str = "fotoetienne/gru";
+pub(crate) const RELEASE_REPO: &str = "fotoetienne/gru";
 
 /// Current version from Cargo.toml.
-const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Maximum time to wait for the GitHub API before giving up.
+/// Maximum time the best-effort startup check waits for the GitHub API.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Spawns a non-blocking version check that runs in the background.
@@ -38,8 +40,23 @@ pub fn print_if_ready(rx: &mut oneshot::Receiver<Option<String>>) {
 /// Returns `Some(message)` if an upgrade is available, `None` otherwise.
 /// Returns `None` on any error (offline, API failure, parse failure, timeout).
 async fn check_latest_version() -> Option<String> {
+    let tag = fetch_latest_release_tag(CHECK_TIMEOUT).await.ok()?;
+    let latest_version = strip_v(&tag);
+
+    if is_newer(latest_version, CURRENT_VERSION) {
+        Some(format!(
+            "gru v{} available (current: v{}) — run `gru upgrade` to update",
+            latest_version, CURRENT_VERSION
+        ))
+    } else {
+        None
+    }
+}
+
+/// Fetches the tag name of the latest GitHub release (e.g. `v0.2.0`).
+pub(crate) async fn fetch_latest_release_tag(limit: Duration) -> Result<String> {
     let output = timeout(
-        CHECK_TIMEOUT,
+        limit,
         gh_cli_command("github.com")
             .args([
                 "release",
@@ -49,32 +66,38 @@ async fn check_latest_version() -> Option<String> {
                 "--json",
                 "tagName",
             ])
+            .kill_on_drop(true)
             .output(),
     )
     .await
-    .ok()?
-    .ok()?;
+    .with_context(|| {
+        format!(
+            "Timed out after {}s fetching the latest release",
+            limit.as_secs()
+        )
+    })?
+    .context("Failed to run `gh` (is the GitHub CLI installed?)")?;
 
     if !output.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("release not found") {
+            anyhow::bail!("No releases have been published for {} yet", RELEASE_REPO);
+        }
+        anyhow::bail!(
+            "`gh release view --repo {}` failed: {}",
+            RELEASE_REPO,
+            stderr.trim()
+        );
     }
 
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    let release: ReleaseInfo = serde_json::from_str(&stdout).ok()?;
+    let release: ReleaseInfo = serde_json::from_slice(&output.stdout)
+        .context("Failed to parse `gh release view` output")?;
+    Ok(release.tag_name)
+}
 
-    let latest_version = release
-        .tag_name
-        .strip_prefix('v')
-        .unwrap_or(&release.tag_name);
-
-    if is_newer(latest_version, CURRENT_VERSION) {
-        Some(format!(
-            "gru v{} available (current: v{}) — see GitHub releases to update",
-            latest_version, CURRENT_VERSION
-        ))
-    } else {
-        None
-    }
+/// Strips a leading `v` from a release tag (`v0.2.0` → `0.2.0`).
+pub(crate) fn strip_v(tag: &str) -> &str {
+    tag.strip_prefix('v').unwrap_or(tag)
 }
 
 /// Minimal release info from `gh release view --json`.
@@ -84,34 +107,118 @@ struct ReleaseInfo {
     tag_name: String,
 }
 
-/// Compares two semver-like version strings (major.minor.patch).
-/// Returns true if `latest` is strictly newer than `current`.
-/// Strips pre-release suffixes (e.g., `1.0.0-rc.1` → `1.0.0`) before comparing.
-/// Falls back to false on parse errors.
-fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Option<(u64, u64, u64)> {
-        // Strip pre-release suffix (e.g., "1.0.0-rc.1" → "1.0.0")
-        let v = v.split('-').next().unwrap_or(v);
-        let parts: Vec<&str> = v.split('.').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        Some((
-            parts[0].parse().ok()?,
-            parts[1].parse().ok()?,
-            parts[2].parse().ok()?,
-        ))
-    };
-
-    match (parse(latest), parse(current)) {
+/// Returns true if `latest` is strictly newer than `current` by SemVer
+/// precedence (so `1.0.0` is newer than `1.0.0-rc.1`). False on parse errors.
+pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
+    match (SemVer::parse(latest), SemVer::parse(current)) {
         (Some(l), Some(c)) => l > c,
         _ => false,
+    }
+}
+
+/// A parsed SemVer 2.0 version, ordered by full SemVer precedence:
+/// `1.0.0-alpha < 1.0.0-alpha.1 < 1.0.0-beta.2 < 1.0.0-rc.1 < 1.0.0`.
+/// Build metadata (`+...`) is ignored, as the spec requires.
+///
+/// Shared by the startup notice (`is_newer`) and `gru upgrade`, so both agree.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SemVer {
+    core: (u64, u64, u64),
+    pre: Vec<PreId>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PreId {
+    // Declared first: numeric identifiers sort below alphanumeric ones.
+    Num(u64),
+    Alpha(String),
+}
+
+impl SemVer {
+    /// Strict SemVer 2.0 parse: rejects leading zeros, empty identifiers,
+    /// characters outside `[0-9A-Za-z-]`, and empty build metadata.
+    pub(crate) fn parse(v: &str) -> Option<Self> {
+        let (v, build) = match v.split_once('+') {
+            Some((v, build)) => (v, Some(build)),
+            None => (v, None),
+        };
+        if let Some(build) = build {
+            if !build.split('.').all(is_valid_identifier) {
+                return None;
+            }
+        }
+        let (core, pre) = match v.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (v, None),
+        };
+        let mut parts = core.split('.').map(parse_numeric_identifier);
+        let core = (parts.next()??, parts.next()??, parts.next()??);
+        if parts.next().is_some() {
+            return None;
+        }
+        let pre = match pre {
+            None => Vec::new(),
+            Some(pre) => pre
+                .split('.')
+                .map(|id| {
+                    if !is_valid_identifier(id) {
+                        None
+                    } else if id.bytes().all(|b| b.is_ascii_digit()) {
+                        parse_numeric_identifier(id).map(PreId::Num)
+                    } else {
+                        Some(PreId::Alpha(id.to_string()))
+                    }
+                })
+                .collect::<Option<_>>()?,
+        };
+        Some(Self { core, pre })
+    }
+}
+
+/// Non-empty and only `[0-9A-Za-z-]`.
+fn is_valid_identifier(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Digits only, no leading zero unless the value is exactly `0`.
+fn parse_numeric_identifier(id: &str) -> Option<u64> {
+    let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    if !digits || (id.len() > 1 && id.starts_with('0')) {
+        return None;
+    }
+    id.parse().ok()
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.core.cmp(&other.core).then_with(|| {
+            match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                // A release outranks any pre-release of the same core version.
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                // Lexicographic over identifiers; a shorter prefix sorts first.
+                (false, false) => self.pre.cmp(&other.pre),
+            }
+        })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_strip_v() {
+        assert_eq!(strip_v("v0.2.0"), "0.2.0");
+        assert_eq!(strip_v("0.2.0"), "0.2.0");
+    }
 
     #[test]
     fn test_is_newer_patch_bump() {
@@ -150,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn test_is_newer_prerelease_stripped() {
+    fn test_is_newer_prerelease_of_higher_version() {
         assert!(is_newer("0.2.0-rc.1", "0.1.0"));
     }
 
@@ -162,10 +269,9 @@ mod tests {
 
     #[test]
     fn test_is_newer_current_is_prerelease() {
-        // Same base version after stripping pre-release suffix — not treated as newer.
-        // Conscious trade-off: a pre-release user won't be nagged to "upgrade" to the
-        // same base version; they'll get notified on the next actual bump.
-        assert!(!is_newer("0.2.0", "0.2.0-beta.1"));
+        // The final release supersedes its pre-release, matching `gru upgrade`.
+        assert!(is_newer("0.2.0", "0.2.0-beta.1"));
+        assert!(is_newer("0.2.0-beta.2", "0.2.0-beta.1"));
         // But a higher stable version is newer
         assert!(is_newer("0.3.0", "0.2.0-beta.1"));
     }
