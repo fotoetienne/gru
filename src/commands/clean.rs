@@ -2093,4 +2093,34 @@ mod tests {
         let locked: HashSet<_> = [wt.path.clone()].into_iter().collect();
         assert!(is_lock_protected(&wt, &wt.path, &locked, &|_| false));
     }
+
+    #[tokio::test]
+    async fn test_clean_orphans_holds_lock_through_cleanup() {
+        // A resume during the dirty check or deletion must not be able to take
+        // the minion's lock: clean_orphans claims it first and keeps it until
+        // the caller drops the claims (after registry cleanup).
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().canonicalize().unwrap();
+        let checkout = work_dir.join("owner/repo/minion/issue-1-M001/checkout");
+        init_repo_with_commit(&checkout);
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        for force in [false, true] {
+            let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
+            let orphans = vec![("M001".to_string(), checkout.clone())];
+            clean_orphans(&orphans, &work_dir, force, &mut claims)
+                .await
+                .unwrap();
+            assert!(claims.holds("M001"));
+            assert!(
+                crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M001").is_err(),
+                "resume must not acquire the lock while cleanup holds it (force={force})"
+            );
+            drop(claims);
+            assert!(
+                crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M001").is_ok()
+            );
+        }
+    }
 }
