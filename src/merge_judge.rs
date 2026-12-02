@@ -503,6 +503,9 @@ impl JudgeState {
             self.consecutive_failures = 0;
             self.retry_after = None;
             self.failure_escalated = false;
+            // A policy-file change must always carry the hold: forget that
+            // it was escalated so the next check escalates it again.
+            self.protected_escalated_head = None;
         }
     }
 }
@@ -3154,6 +3157,16 @@ That's my verdict."#;
         state.mark_escalation_cleared();
         assert!(!state.label_was_applied());
         assert!(state.should_invoke(&fp)); // Fingerprint reset, should invoke.
+    }
+
+    #[test]
+    fn test_escalation_cleared_forgets_protected_escalation() {
+        let mut state = JudgeState::default();
+        state.mark_protected_escalated("abc", "main");
+        state.mark_label_applied();
+        state.mark_escalation_cleared();
+        // A removed hold on a policy-file change gets escalated again.
+        assert!(!state.protected_escalated_for("abc", "main"));
     }
 
     #[test]
