@@ -93,9 +93,9 @@ fn worktree_minion_id(wt: &worktree_scanner::Worktree) -> Option<String> {
 ///
 /// Checked independently of the registry, so a running minion is protected
 /// even when its registry entry is missing, stale, or has no PID yet.
-fn worktree_lock_held(wt: &worktree_scanner::Worktree) -> bool {
+fn worktree_lock_held(wt: &worktree_scanner::Worktree, is_running: &dyn Fn(&str) -> bool) -> bool {
     worktree_minion_id(wt)
-        .map(|id| crate::minion_lock::is_held(&id))
+        .map(|id| is_running(&id))
         .unwrap_or(false)
 }
 
@@ -476,7 +476,9 @@ async fn scan_worktrees(
 
         // A held lockfile means the minion's process is definitely running, whether
         // or not the registry knows about it. Always protect these.
-        if locked_minion_worktrees.contains(&canonical_wt_path) || worktree_lock_held(&wt) {
+        if locked_minion_worktrees.contains(&canonical_wt_path)
+            || worktree_lock_held(&wt, &crate::minion_lock::is_held)
+        {
             skipped_active_minions.push(wt);
             continue;
         }
@@ -746,6 +748,7 @@ async fn remove_worktrees(
     ws: &workspace::Workspace,
     scan: &ScanResult,
     force: bool,
+    is_running: &dyn Fn(&str) -> bool,
 ) -> Result<i32> {
     // Prune stale worktree references from bare repos
     if !scan.stale_bare_repos.is_empty() {
@@ -823,7 +826,7 @@ async fn remove_worktrees(
         // Re-check liveness right before deleting: a minion may have started (or
         // resumed) since the scan. Never remove a worktree whose owner is running,
         // even with --force.
-        if worktree_lock_held(wt) {
+        if worktree_lock_held(wt, is_running) {
             println!("skipped");
             println!("  ⚠ Minion is running (lock held); not removing");
             skipped_active += 1;
@@ -929,6 +932,12 @@ async fn remove_worktrees(
                         log::warn!(
                             "  Skipping minion dir cleanup: checkout {} still exists",
                             wt.path.display()
+                        );
+                    } else if worktree_lock_held(wt, is_running) {
+                        // A minion started after the check above; leave its metadata.
+                        log::warn!(
+                            "  Skipping minion dir cleanup: minion for {} is now running",
+                            parent_dir.display()
                         );
                     } else if safe_to_remove && parent_dir.exists() {
                         if let Err(e) = tokio::fs::remove_dir_all(parent_dir).await {
@@ -1168,7 +1177,7 @@ pub(crate) async fn handle_clean(dry_run: bool, force: bool, base_branch: &str) 
         return Ok(0);
     }
 
-    remove_worktrees(&ws, &scan, force).await
+    remove_worktrees(&ws, &scan, force, &crate::minion_lock::is_held).await
 }
 
 #[cfg(test)]
@@ -1562,5 +1571,108 @@ mod tests {
         assert_eq!(outcome.removed, 0);
         assert!(outcome.registry_ids.is_empty());
         assert!(dir.exists());
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {:?}", args, out);
+    }
+
+    /// Workspace with a bare repo and one minion worktree at
+    /// `work/owner/repo/minion/issue-1-M001/checkout`. Returns the workspace,
+    /// the scan entry, and the minion dir.
+    fn setup_minion_worktree(
+        root: &Path,
+    ) -> (workspace::Workspace, worktree_scanner::Worktree, PathBuf) {
+        let ws = workspace::Workspace::new_with_root(root.to_path_buf()).unwrap();
+        let src = root.join("src");
+        init_repo_with_commit(&src);
+        let bare = ws.repos().join("owner/repo.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        run_git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let minion_dir = ws.work().join("owner/repo/minion/issue-1-M001");
+        let checkout = minion_dir.join("checkout");
+        std::fs::create_dir_all(&minion_dir).unwrap();
+        std::fs::write(minion_dir.join("events.jsonl"), "{}\n").unwrap();
+        run_git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "minion/issue-1-M001",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let wt = worktree_scanner::Worktree {
+            path: checkout,
+            branch: "minion/issue-1-M001".to_string(),
+            repo: "owner/repo".to_string(),
+            host: "github.com".to_string(),
+            bare_repo_path: bare,
+            pr_number: None,
+            registry_issue: None,
+        };
+        (ws, wt, minion_dir)
+    }
+
+    fn scan_of(wt: worktree_scanner::Worktree) -> ScanResult {
+        ScanResult {
+            cleanable: vec![(wt, worktree_scanner::WorktreeStatus::RemoteDeleted)],
+            skipped_active_minions: Vec::new(),
+            skipped_open_prs: Vec::new(),
+            orphaned_minions: Vec::new(),
+            stale_bare_repos: HashSet::new(),
+            stale_count: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_skips_dirty_without_force() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        let checkout = wt.path.clone();
+        std::fs::write(checkout.join("main.rs"), "fn main() { todo!() }\n").unwrap();
+        std::fs::write(checkout.join("new.rs"), "// new\n").unwrap();
+
+        let code = remove_worktrees(&ws, &scan_of(wt), false, &|_| false)
+            .await
+            .unwrap();
+        assert_eq!(code, 0, "a dirty skip is not a failure");
+        assert!(checkout.join("new.rs").exists(), "dirty work must survive");
+        assert!(minion_dir.join("events.jsonl").exists(), "minion dir kept");
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_never_removes_running_minion() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        let checkout = wt.path.clone();
+
+        // Clean worktree and --force: still protected because the lock is held.
+        let code = remove_worktrees(&ws, &scan_of(wt), true, &|id| id == "M001")
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(checkout.join("main.rs").exists());
+        assert!(minion_dir.join("events.jsonl").exists());
     }
 }
