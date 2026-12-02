@@ -392,19 +392,25 @@ pub(crate) fn parse_github_remote(
 pub(crate) fn remote_gh_host(url: &str, host_registry: &HostRegistry) -> Option<String> {
     let parts = split_github_url(url)?;
     let canonical = host_registry.canonical_host(parts.host)?;
-    let default_port = match parts.scheme {
-        GitUrlScheme::Https => Some("443"),
-        GitUrlScheme::Http => Some("80"),
-        GitUrlScheme::Ssh => None,
-    };
     match parts.port {
         Some(port)
             if canonical.eq_ignore_ascii_case(parts.host)
-                && Some(port.trim_start_matches('0')) != default_port =>
+                && !is_scheme_default_port(parts.scheme, port) =>
         {
             Some(format!("{}:{}", canonical, port))
         }
         _ => Some(canonical),
+    }
+}
+
+/// Whether `port` is the default for `scheme` (`443` for HTTPS, `80` for
+/// HTTP; leading zeros allowed). SSH-style `git@host:path` has no port slot.
+pub(crate) fn is_scheme_default_port(scheme: GitUrlScheme, port: &str) -> bool {
+    let port = port.trim_start_matches('0');
+    match scheme {
+        GitUrlScheme::Https => port == "443",
+        GitUrlScheme::Http => port == "80",
+        GitUrlScheme::Ssh => false,
     }
 }
 

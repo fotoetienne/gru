@@ -93,10 +93,26 @@ static GH_ENDPOINTS: std::sync::Mutex<std::collections::BTreeMap<String, String>
 /// Uses [`crate::git::remote_gh_host`], so a `web_url` alias's port (which
 /// belongs to the web UI, not the API) is never recorded. Portless URLs record
 /// nothing.
+///
+/// An API-host URL that spells out the scheme's default port (`:443`) is an
+/// explicit statement that the instance is on its default port, so it clears
+/// any port learned earlier rather than being ignored like a portless URL.
 pub(crate) fn record_gh_endpoint_from_url(url: &str, host_registry: &crate::config::HostRegistry) {
-    if let Some(endpoint) = crate::git::remote_gh_host(url, host_registry) {
-        record_gh_endpoint(&endpoint);
+    let Some(endpoint) = crate::git::remote_gh_host(url, host_registry) else {
+        return;
+    };
+    let explicit_default = crate::git::split_github_url(url).is_some_and(|parts| {
+        parts.host.eq_ignore_ascii_case(&endpoint)
+            && parts
+                .port
+                .is_some_and(|p| crate::git::is_scheme_default_port(parts.scheme, p))
+    });
+    if explicit_default {
+        let mut map = GH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&endpoint.to_ascii_lowercase());
+        return;
     }
+    record_gh_endpoint(&endpoint);
 }
 
 /// Records `endpoint` (`host:port`) as the reachable address for its host.
@@ -1232,60 +1248,46 @@ pub(crate) async fn create_draft_pr_via_cli(
     )
     .await?;
 
-    parse_created_pr_number(stdout.trim(), &gh_endpoint(host))
+    parse_created_pr_number(stdout.trim(), owner, repo)
 }
 
 /// Extracts the PR number from the URL `gh pr create` prints.
 ///
-/// `endpoint` is the reachable `host[:port]` (see [`gh_endpoint`]): on a GHES
-/// instance off 443 the URL carries the port, so it is compared against the
-/// endpoint rather than the portless identity.
-fn parse_created_pr_number(pr_url: &str, endpoint: &str) -> Result<String> {
-    // Validate URL format (gh returns URL like https://<host>/owner/repo/pull/123).
-    // Compare host and port rather than a string prefix so an omitted port and
-    // an explicit `:443` count as the same HTTPS endpoint.
-    let matches_endpoint = crate::git::split_github_url(pr_url).is_some_and(|parts| {
-        let endpoint_host = crate::config::strip_host_port(endpoint);
-        let endpoint_port = endpoint
-            .strip_prefix(endpoint_host)
-            .and_then(|p| p.strip_prefix(':'));
-        matches!(parts.scheme, crate::git::GitUrlScheme::Https)
-            && parts.host.eq_ignore_ascii_case(endpoint_host)
-            && parts.rest.starts_with('/')
-            && non_default_https_port(parts.port) == non_default_https_port(endpoint_port)
-    });
-    if !matches_endpoint {
-        return Err(anyhow!(
-            "Expected GitHub HTTPS URL for {}, got: {}",
-            endpoint,
-            pr_url
-        ));
+/// That URL is a *web* URL, and its authority need not match the API endpoint:
+/// an API at `ghe.example.com:8443` can return `https://ghe.example.com/...`,
+/// and a `web_url` alias returns a different host entirely. The host is not
+/// checked: `gh` printed this URL for the `--repo` it was given. What is
+/// checked is that it is an HTTPS URL for `owner/repo`'s pull request.
+fn parse_created_pr_number(pr_url: &str, owner: &str, repo: &str) -> Result<String> {
+    let unexpected = || {
+        anyhow!(
+            "Unexpected GitHub PR URL format: {}. Expected: https://<host>/{}/{}/pull/NUMBER",
+            pr_url,
+            owner,
+            repo
+        )
+    };
+    let parts = crate::git::split_github_url(pr_url).ok_or_else(unexpected)?;
+    if !matches!(parts.scheme, crate::git::GitUrlScheme::Https) {
+        return Err(unexpected());
     }
 
     // Remove any query parameters or fragments before parsing
-    let url_path = pr_url
-        .trim_end_matches('/')
-        .split('?')
+    let path = parts
+        .rest
+        .split(['?', '#'])
         .next()
-        .unwrap()
-        .split('#')
-        .next()
-        .unwrap();
+        .unwrap_or_default()
+        .trim_end_matches('/');
 
-    // Parse PR number from path segments
-    // Expected format: https://<host>/owner/repo/pull/123
-    let segments: Vec<&str> = url_path.split('/').collect();
-
-    // segments should be: ["https:", "", "<host>", "owner", "repo", "pull", "123"]
-    if segments.len() < 7 || segments[5] != "pull" {
-        return Err(anyhow!(
-            "Unexpected GitHub PR URL format: {}. Expected: https://{}/owner/repo/pull/NUMBER",
-            pr_url,
-            endpoint
-        ));
+    // Expected path: /owner/repo/pull/123
+    let segments: Vec<&str> = path.split('/').collect();
+    let [_, url_owner, url_repo, "pull", pr_number] = segments.as_slice() else {
+        return Err(unexpected());
+    };
+    if !url_owner.eq_ignore_ascii_case(owner) || !url_repo.eq_ignore_ascii_case(repo) {
+        return Err(unexpected());
     }
-
-    let pr_number = segments[6];
 
     // Validate it's actually a number
     pr_number
@@ -1293,13 +1295,6 @@ fn parse_created_pr_number(pr_url: &str, endpoint: &str) -> Result<String> {
         .context(format!("PR number '{}' is not a valid integer", pr_number))?;
 
     Ok(pr_number.to_string())
-}
-
-/// Normalizes an HTTPS port for comparison: absent and the default `443`
-/// (leading zeros included) are the same endpoint.
-fn non_default_https_port(port: Option<&str>) -> Option<&str> {
-    port.map(|p| p.trim_start_matches('0'))
-        .filter(|p| *p != "443")
 }
 
 /// Post a comment on an issue or PR using gh CLI
@@ -2222,45 +2217,69 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_created_pr_number_with_port() {
+    fn test_parse_created_pr_number() {
+        let parse = |url| parse_created_pr_number(url, "owner", "repo");
+        assert_eq!(parse("https://github.com/owner/repo/pull/7").unwrap(), "7");
         assert_eq!(
-            parse_created_pr_number(
-                "https://ghe.example.com:8443/owner/repo/pull/12",
-                "ghe.example.com:8443"
-            )
-            .unwrap(),
+            parse("https://github.com/owner/repo/pull/7?x=1").unwrap(),
+            "7"
+        );
+        assert_eq!(parse("https://github.com/Owner/Repo/pull/7/").unwrap(), "7");
+        // The web URL's authority need not match the API endpoint: the API can
+        // be on :8443 while the web URL is portless, ported, on :443, or on a
+        // `web_url` alias host.
+        assert_eq!(
+            parse("https://ghe.example.com/owner/repo/pull/12").unwrap(),
             "12"
         );
         assert_eq!(
-            parse_created_pr_number("https://github.com/owner/repo/pull/7?x=1", "github.com")
-                .unwrap(),
-            "7"
-        );
-        // An explicit default port is the same HTTPS endpoint as none.
-        assert_eq!(
-            parse_created_pr_number("https://github.com/owner/repo/pull/7", "github.com:443")
-                .unwrap(),
-            "7"
+            parse("https://ghe.example.com:8443/owner/repo/pull/12").unwrap(),
+            "12"
         );
         assert_eq!(
-            parse_created_pr_number("https://github.com:443/owner/repo/pull/7", "github.com")
-                .unwrap(),
-            "7"
+            parse("https://ghe.example.com:443/owner/repo/pull/12").unwrap(),
+            "12"
         );
-        // Other hosts and plain HTTP are still rejected.
-        assert!(
-            parse_created_pr_number("https://evil.example/owner/repo/pull/7", "github.com")
-                .is_err()
+        assert_eq!(
+            parse("https://ghe-web.example.com:9443/owner/repo/pull/12").unwrap(),
+            "12"
         );
-        assert!(
-            parse_created_pr_number("http://github.com/owner/repo/pull/7", "github.com").is_err()
+        // Wrong repo, wrong resource, wrong scheme, or a non-number are rejected.
+        assert!(parse("https://github.com/other/repo/pull/7").is_err());
+        assert!(parse("https://github.com/owner/repo/issues/7").is_err());
+        assert!(parse("http://github.com/owner/repo/pull/7").is_err());
+        assert!(parse("https://github.com/owner/repo/pull/x").is_err());
+        assert!(parse("https://github.com/owner/repo/pull/7/files").is_err());
+    }
+
+    #[test]
+    fn test_explicit_default_port_clears_learned_endpoint() {
+        let host = "clears-port.ghe.test";
+        let registry = ghe_registry(host, None);
+        record_gh_endpoint_from_url(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), "clears-port.ghe.test:8443");
+
+        // A portless SSH remote says nothing about the port and leaves it be.
+        record_gh_endpoint_from_url(&format!("git@{host}:owner/repo.git"), &registry);
+        record_gh_endpoint_from_url(&format!("https://{host}/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), "clears-port.ghe.test:8443");
+
+        // An explicit :443 on the API host does.
+        record_gh_endpoint_from_url(&format!("https://{host}:443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), host);
+    }
+
+    #[test]
+    fn test_web_alias_default_port_keeps_learned_endpoint() {
+        let host = "alias-keeps-port.ghe.test";
+        let registry = ghe_registry(host, Some("https://alias-keeps-port-ui.ghe.test"));
+        record_gh_endpoint_from_url(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        // The web UI's :443 is not the API host's port.
+        record_gh_endpoint_from_url(
+            "https://alias-keeps-port-ui.ghe.test:443/owner/repo/pull/1",
+            &registry,
         );
-        // A ported URL doesn't match a portless endpoint, and vice versa.
-        assert!(parse_created_pr_number(
-            "https://ghe.example.com:8443/owner/repo/pull/12",
-            "ghe.example.com"
-        )
-        .is_err());
+        assert_eq!(gh_endpoint(host), "alias-keeps-port.ghe.test:8443");
     }
 
     #[test]
