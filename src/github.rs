@@ -586,6 +586,19 @@ struct RateLimitLookup {
     now: u64,
     /// Summary of all buckets, for logs.
     summary: String,
+    /// The core bucket, kept separately from `info` so its reset can be
+    /// shared with peers even when another bucket drives the local sleep.
+    core: Option<RateLimitInfo>,
+}
+
+/// The core reset to publish to peers, if core is exhausted and its reset is
+/// one we would sleep until ourselves (future and within the stale bound).
+fn core_peer_reset(core: Option<RateLimitInfo>, now: u64) -> Option<u64> {
+    let core = core?;
+    match rate_limit_sleep_plan(core.remaining, core.reset, now) {
+        RateLimitSleep::UntilReset { reset, .. } => Some(reset),
+        _ => None,
+    }
 }
 
 /// Query the GitHub rate limit API and pick the bucket matching `kind`.
@@ -619,6 +632,7 @@ async fn get_rate_limit_reset(host: &str, kind: GhCallKind) -> Option<RateLimitL
         info,
         now,
         summary: parsed.describe(),
+        core: parsed.bucket(RateLimitBucket::Core),
     })
 }
 
@@ -705,7 +719,13 @@ async fn apply_rate_limit_lookup(
     lookup: Option<RateLimitLookup>,
     shutdown: &ShutdownSignal,
 ) -> SleepOutcome {
-    let Some(RateLimitLookup { info, now, summary }) = lookup else {
+    let Some(RateLimitLookup {
+        info,
+        now,
+        summary,
+        core,
+    }) = lookup
+    else {
         log::warn!(
             "Rate limited (could not query reset time). Sleeping {}s as fallback.",
             RATE_LIMIT_FALLBACK_SLEEP_SECS,
@@ -715,6 +735,15 @@ async fn apply_rate_limit_lookup(
             .await;
     };
     let bucket = info.bucket.as_str();
+
+    // Signal peer Minions so they skip their own doomed calls. Only the core
+    // reset is shared: the file is per host and gates every non-GraphQL peer
+    // call, so a GraphQL reset would stall REST calls that would succeed.
+    // Publish it whenever core is exhausted, even if GraphQL (or a secondary
+    // limit) drives the local sleep.
+    if let Some(reset) = core_peer_reset(core, now) {
+        crate::shared_rate_limit::write_rate_limit_until(host, reset);
+    }
 
     match rate_limit_sleep_plan(info.remaining, info.reset, now) {
         RateLimitSleep::UntilReset { sleep_secs, reset } => {
@@ -732,13 +761,6 @@ async fn apply_rate_limit_lookup(
                 sleep_secs / 60,
                 sleep_secs % 60,
             );
-            // Signal peer Minions so they skip their own doomed calls. Only
-            // for core: the shared file is per host and gates every peer
-            // call, and most of those are REST, so a GraphQL reset would
-            // stall calls that would succeed.
-            if info.bucket == RateLimitBucket::Core {
-                crate::shared_rate_limit::write_rate_limit_until(host, reset);
-            }
             return shutdown.sleep(Duration::from_secs(sleep_secs)).await;
         }
         RateLimitSleep::SecondaryFallback => {
@@ -2882,15 +2904,64 @@ mod tests {
     }
 
     fn lookup(bucket: RateLimitBucket, remaining: u64, reset: u64, now: u64) -> RateLimitLookup {
+        let info = RateLimitInfo {
+            bucket,
+            remaining,
+            reset,
+        };
         RateLimitLookup {
-            info: RateLimitInfo {
-                bucket,
-                remaining,
-                reset,
-            },
+            info,
             now,
             summary: String::new(),
+            core: (bucket == RateLimitBucket::Core).then_some(info),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_apply_lookup_graphql_selected_still_publishes_core_reset() {
+        // Both buckets exhausted; GraphQL (later reset) drives the local
+        // sleep, but REST peers must still see the core reset.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let signal = ShutdownSignal::new();
+        let now = wall_now();
+        let core_reset = now + 600;
+        let graphql_reset = now + 1_666;
+        let mut l = lookup(RateLimitBucket::Graphql, 0, graphql_reset, now);
+        l.core = Some(RateLimitInfo {
+            bucket: RateLimitBucket::Core,
+            remaining: 0,
+            reset: core_reset,
+        });
+
+        let start = tokio::time::Instant::now();
+        let outcome = apply_rate_limit_lookup("github.com", Some(l), &signal).await;
+        assert_eq!(outcome, SleepOutcome::Elapsed);
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(1_666 + RATE_LIMIT_JITTER_SECS)
+        );
+        assert_eq!(
+            crate::shared_rate_limit::read_rate_limit_until("github.com"),
+            Some(core_reset)
+        );
+    }
+
+    #[test]
+    fn test_core_peer_reset() {
+        let core = |remaining, reset| {
+            Some(RateLimitInfo {
+                bucket: RateLimitBucket::Core,
+                remaining,
+                reset,
+            })
+        };
+        assert_eq!(core_peer_reset(core(0, 1_600), 1_000), Some(1_600));
+        assert_eq!(core_peer_reset(core(5, 1_600), 1_000), None);
+        assert_eq!(core_peer_reset(core(0, 900), 1_000), None);
+        let stale = 1_000 + crate::shared_rate_limit::STALE_THRESHOLD_SECS + 1;
+        assert_eq!(core_peer_reset(core(0, stale), 1_000), None);
+        assert_eq!(core_peer_reset(None, 1_000), None);
     }
 
     #[tokio::test(start_paused = true)]
