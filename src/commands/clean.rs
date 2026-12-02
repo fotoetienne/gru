@@ -894,14 +894,29 @@ impl<'a> Claims<'a> {
     /// skipped). On failure returns the ID of an owner that is running or whose
     /// lock couldn't be taken, in which case nothing may be deleted.
     fn claim(&mut self, path: &Path, extra_id: Option<&str>) -> Result<Vec<String>, String> {
-        let ids = self.owner_ids(path, extra_id);
+        self.claim_judged(path, path, extra_id)
+    }
+
+    /// Like [`Claims::claim`], but `root` (the directory that may be deleted) is
+    /// used for ownership and locking, while `judged` (the checkout the scan
+    /// classified) decides which PID-only owners were already judged terminal.
+    /// They differ for checkout/ layouts, where the minion dir is deleted.
+    fn claim_judged(
+        &mut self,
+        root: &Path,
+        judged: &Path,
+        extra_id: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let ids = self.owner_ids(root, extra_id);
         // Owners that don't take the lock (e.g. `gru prompt` sessions) are only
         // visible by PID, so any live owner blocks deletion. The one exception is
-        // an owner of exactly this path that was already alive at scan time: the
-        // scan judged it terminal (PR merged / issue closed) for this checkout.
-        // A live owner of an overlapping path (e.g. a prompt on `<checkout>/src`)
-        // was never judged and always blocks.
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // an owner of exactly the judged checkout that was already alive at scan
+        // time: the scan judged it terminal (PR merged / issue closed) for this
+        // checkout. A live owner of an overlapping path (e.g. a prompt on
+        // `<checkout>/src`) was never judged and always blocks.
+        let canonical = judged
+            .canonicalize()
+            .unwrap_or_else(|_| judged.to_path_buf());
         for id in &ids {
             let blocks = self.owners.iter().any(|o| {
                 &o.id == id
@@ -1047,7 +1062,11 @@ async fn remove_worktrees(
             }
             _ => wt.path.clone(),
         };
-        let newly_claimed = match claims.claim(&deletion_root, worktree_minion_id(wt).as_deref()) {
+        let newly_claimed = match claims.claim_judged(
+            &deletion_root,
+            &wt.path,
+            worktree_minion_id(wt).as_deref(),
+        ) {
             Ok(ids) => ids,
             Err(id) => {
                 println!("skipped");
@@ -2378,5 +2397,35 @@ mod tests {
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists());
         assert!(notes.exists());
+    }
+
+    #[test]
+    fn test_claim_judged_exempts_terminal_owner_storing_checkout() {
+        // An entry storing the checkout itself (e.g. `gru prompt --worktree
+        // <checkout>`), alive by PID at scan time and judged terminal, must not
+        // block removal just because the minion dir is what gets deleted.
+        let root = tempfile::tempdir().unwrap();
+        let (_ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        let checkout = wt.path.clone();
+        let canonical = checkout.canonicalize().unwrap();
+        let owners = vec![RegistryOwner {
+            id: "M0pr".to_string(),
+            paths: vec![canonical.clone(), canonical],
+            pid_alive: true,
+        }];
+        let mut scan = scan_of(wt);
+        scan.alive_ids.insert("M0pr".to_string());
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let mut claims = Claims::new(owners.clone(), scan.alive_ids.clone(), &acquire);
+        assert!(claims
+            .claim_judged(&minion_dir, &checkout, Some("M001"))
+            .is_ok());
+        // Judging against the minion dir (the old behaviour) refuses it.
+        let mut claims = Claims::new(owners, scan.alive_ids.clone(), &acquire);
+        assert_eq!(
+            claims.claim_judged(&minion_dir, &minion_dir, Some("M001")),
+            Err("M0pr".to_string())
+        );
     }
 }
