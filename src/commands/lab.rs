@@ -3433,6 +3433,10 @@ async fn sweep_policy_allows_merge(
                 judge_state,
             )
             .await;
+        } else {
+            // Already escalated at this head: keep GitHub from merging it
+            // (e.g. an auto-merge someone enabled). A human merges it by hand.
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
         }
         return None;
     }
