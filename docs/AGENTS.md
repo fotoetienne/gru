@@ -289,6 +289,9 @@ default = "codex"
 
 The `--agent` flag always overrides the config default.
 
+Avoid `default = "antigravity"` for `gru lab` until Antigravity session resume lands: Lab
+Minions watch their PRs, and Antigravity can't yet resume a session to respond to reviews.
+
 ## Feature Comparison
 
 | Feature | Claude Code | Codex | Pi | Antigravity |
