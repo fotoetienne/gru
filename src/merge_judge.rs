@@ -1798,19 +1798,11 @@ pub(crate) async fn escalate_pr_at(
         head_sha,
         base_ref,
         response: response.clone(),
-        cancel_done: !escalation_cancels_github_merge(response, state),
+        cancel_done: false,
         label_done: false,
         comment_done: false,
     };
     run_escalation(host, owner, repo, pr_number, pending, minion_id, state).await;
-}
-
-/// Whether escalating also cancels GitHub's auto-merge / merge-queue entry.
-/// Yes when a policy (may) apply or the verdict is policy-driven (e.g. a
-/// policy-file change). In a repo known to have no policy, escalation stays
-/// as it was before merge policies: label and comment only.
-fn escalation_cancels_github_merge(response: &JudgeResponse, state: &JudgeState) -> bool {
-    response.policy_applied || state.policy_may_apply()
 }
 
 /// Query a PR's node ID, auto-merge request, and merge-queue membership.
@@ -1892,8 +1884,27 @@ fn merge_authorization_withdrawn(labels: &[String]) -> bool {
         || !labels.iter().any(|l| l == labels::AUTO_MERGE)
 }
 
+/// True if the PR no longer has an approving review (e.g. it was dismissed)
+/// or went back to draft. Nothing else signals this to the monitor, and a
+/// queued merge must not outlive the approval it was granted on. Checked
+/// live; a failed check counts as lost, so the merge is withdrawn and the
+/// judge re-runs once the PR is ready again.
+async fn approval_lost(host: &str, owner: &str, repo: &str, pr_number: &str) -> bool {
+    let Ok(pr_num) = pr_number.parse::<u64>() else {
+        return true;
+    };
+    match crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num).await {
+        Ok(r) => !r.readiness.review_approved || !r.readiness.not_draft,
+        Err(e) => {
+            log::warn!("Could not re-check approval for PR #{pr_number}'s pending merge: {e:#}");
+            true
+        }
+    }
+}
+
 /// While a merge is pending or queued on Gru's behalf, check the PR's live
-/// labels. If a human added the hold or removed the opt-in, take the PR
+/// labels and approval. If a human added the hold, removed the opt-in, or
+/// the approval was dismissed, take the PR
 /// out of GitHub's merge queue (and cancel any auto-merge) and drop the
 /// approval: the queue entry would otherwise still merge it. No-op when
 /// nothing is pending. On failure the approval is kept, so it's retried.
@@ -1919,14 +1930,16 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
         state.clear_pending_merge();
         return;
     }
-    if !merge_authorization_withdrawn(&gate.labels) {
+    if !merge_authorization_withdrawn(&gate.labels)
+        && !approval_lost(host, owner, repo, pr_number).await
+    {
         return;
     }
     match cancel_github_merge(host, owner, repo, pr_number).await {
         Ok(()) => {
             log::info!(
-                "PR #{pr_number}: merge authorization withdrawn (hold added or opt-in removed); \
-                 cancelled the queued merge"
+                "PR #{pr_number}: merge authorization withdrawn (hold added, opt-in removed, \
+                 or approval lost); cancelled the queued merge"
             );
             state.clear_pending_merge();
             // The Merge verdict no longer stands. Forget its fingerprint so
@@ -3153,22 +3166,6 @@ That's my verdict."#;
         state.mark_escalation_cleared();
         assert!(!state.label_was_applied());
         assert!(state.should_invoke(&fp)); // Fingerprint reset, should invoke.
-    }
-
-    #[test]
-    fn test_escalation_cancels_github_merge_only_where_policy_may_apply() {
-        let mut state = JudgeState::default();
-        let mut resp = policy_change_escalation("MERGE_POLICY.md");
-        // Unknown policy: fail closed.
-        assert!(escalation_cancels_github_merge(&resp, &state));
-        state.policy_applies = Some(false);
-        // A policy-file change cancels even in a repo without a policy.
-        assert!(escalation_cancels_github_merge(&resp, &state));
-        resp.policy_applied = false;
-        // A plain escalation in a policy-less repo keeps the old behavior.
-        assert!(!escalation_cancels_github_merge(&resp, &state));
-        state.policy_applies = Some(true);
-        assert!(escalation_cancels_github_merge(&resp, &state));
     }
 
     #[test]
