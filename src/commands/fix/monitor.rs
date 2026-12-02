@@ -825,9 +825,10 @@ async fn handle_ready_to_merge(
                 ctx.pr_number
             );
             // Make sure GitHub can't merge it anyway (queue entry or
-            // auto-merge, including ones from before a restart).
+            // auto-merge, including ones from before a restart), once per
+            // hold. A merge a human requests after the hold is left alone.
             let policy_applies = state.judge_state.policy_applies();
-            merge_judge::cancel_unapproved_merge(
+            merge_judge::reconcile_held_merge(
                 &ctx.issue_ctx.host,
                 &ctx.issue_ctx.owner,
                 &ctx.issue_ctx.repo,
@@ -840,6 +841,7 @@ async fn handle_ready_to_merge(
             return LoopAction::Continue;
         }
         Ok(false) => {
+            state.judge_state.clear_hold_reconciled();
             // Only clear escalation if we previously confirmed the
             // label was applied. This prevents premature clearing if
             // the label add previously failed.
@@ -1936,6 +1938,17 @@ async fn handle_pr_event(
             &mut state.judge_state,
         )
         .await;
+        // Retry a failed escalation step on every event, not only on
+        // ReadyToMerge, which stops once the opt-in is removed.
+        merge_judge::retry_pending_escalation(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            Some(&ctx.wt_ctx.minion_id),
+            &mut state.judge_state,
+        )
+        .await;
     }
 
     // The PR stopped being ready (CI failed, new feedback, conflicts), so
@@ -2292,7 +2305,12 @@ pub(crate) async fn monitor_pr_lifecycle(
         // never reaches handle_pr_event. While a merge is pending or queued,
         // bound the wait and check authorization (hold / opt-in) on a fixed
         // cadence, so a withdrawn opt-in is acted on promptly.
-        let event = if state.judge_state.has_pending_merge() {
+        // The same goes for an escalation step (e.g. cancelling GitHub's
+        // merge) that failed: retry it even if ReadyToMerge stops arriving
+        // (opt-in removed) or other events keep arriving.
+        let event = if state.judge_state.has_pending_merge()
+            || state.judge_state.has_pending_escalation()
+        {
             match tokio::time::timeout(PENDING_MERGE_CHECK_INTERVAL, monitor).await {
                 Ok(event) => event,
                 Err(_) => {
@@ -2301,6 +2319,15 @@ pub(crate) async fn monitor_pr_lifecycle(
                         &ctx.issue_ctx.owner,
                         &ctx.issue_ctx.repo,
                         ctx.pr_number,
+                        &mut state.judge_state,
+                    )
+                    .await;
+                    merge_judge::retry_pending_escalation(
+                        &ctx.issue_ctx.host,
+                        &ctx.issue_ctx.owner,
+                        &ctx.issue_ctx.repo,
+                        ctx.pr_number,
+                        Some(&ctx.wt_ctx.minion_id),
                         &mut state.judge_state,
                     )
                     .await;

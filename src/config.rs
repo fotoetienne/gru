@@ -845,7 +845,9 @@ impl LabConfig {
 # confidence_threshold = 8
 #
 # # How to apply a repo's MERGE_POLICY.md: "enforce" (default) or "observe"
-# # (post the would-be verdict once per head SHA, never merge or label)
+# # (post the would-be verdict once per head SHA, never merge or label).
+# # Observe mode turns off Gru's auto-merge in repos with a policy: merge
+# # those PRs by hand.
 # policy_mode = "enforce"
 "#
     }

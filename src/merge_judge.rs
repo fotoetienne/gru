@@ -148,6 +148,10 @@ pub(crate) struct JudgeState {
     retry_after: Option<DateTime<Utc>>,
     /// Whether the judge has escalated and the label was confirmed applied.
     label_applied: bool,
+    /// GitHub's merge state was already reconciled for the current hold, so
+    /// later polls don't repeat the lookups. Nothing Gru does creates a new
+    /// merge while held, and a human's later merge must be left alone.
+    hold_reconciled: bool,
     /// Whether a failure-triggered escalation has already been performed
     /// for the current fingerprint (prevents repeated label/comment spam).
     failure_escalated: bool,
@@ -232,6 +236,7 @@ impl JudgeState {
             wait_until: None,
             retry_after: None,
             label_applied: false,
+            hold_reconciled: false,
             failure_escalated: false,
             observed_head_sha: None,
             own_comments: 0,
@@ -268,6 +273,11 @@ impl JudgeState {
         self.protected_escalated_head
             .as_ref()
             .is_some_and(|(head, base)| head == head_sha && base == base_ref)
+    }
+
+    /// The hold label is absent: the next hold reconciles GitHub again.
+    pub(crate) fn clear_hold_reconciled(&mut self) {
+        self.hold_reconciled = false;
     }
 
     /// Remember an approved merge that GitHub (or the final gate) didn't
@@ -1806,9 +1816,14 @@ pub(crate) async fn escalate_pr_at(
 }
 
 /// Query a PR's node ID, auto-merge request, and merge-queue membership.
+/// Also reads the hold label and when it was last applied, so merges a human
+/// requested after the hold are left alone.
 const MERGE_STATE_QUERY: &str = "query($owner: String!, $repo: String!, $n: Int!) { \
      repository(owner: $owner, name: $repo) { pullRequest(number: $n) { \
-     id isInMergeQueue autoMergeRequest { enabledAt } } } }";
+     id isInMergeQueue autoMergeRequest { enabledAt } mergeQueueEntry { enqueuedAt } \
+     labels(first: 100) { nodes { name } } \
+     timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { \
+     ... on LabeledEvent { createdAt label { name } } } } } } }";
 
 /// What has to be cancelled on a PR before escalating it.
 #[derive(Debug, PartialEq, Eq)]
@@ -1818,6 +1833,11 @@ struct MergeCancellations {
     dequeue: bool,
 }
 
+/// Decide what to cancel. While the PR carries `gru:needs-human-review`,
+/// only merges requested before the hold was (last) applied are cancelled:
+/// one requested after it is a human acting on the escalation ("merge it by
+/// hand", e.g. via the merge queue), and Gru must not undo it. If the hold's
+/// time or a request's time can't be read, the request is cancelled.
 fn parse_merge_cancellations(json: &str) -> Result<MergeCancellations> {
     let val: serde_json::Value =
         serde_json::from_str(json).context("Failed to parse PR merge state")?;
@@ -1830,16 +1850,55 @@ fn parse_merge_cancellations(json: &str) -> Result<MergeCancellations> {
         .and_then(|v| v.as_str())
         .context("PR merge state has no id")?
         .to_string();
+    let held = pr
+        .pointer("/labels/nodes")
+        .and_then(|n| n.as_array())
+        .is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|l| l.get("name").and_then(|n| n.as_str()) == Some(NEEDS_HUMAN_REVIEW_LABEL))
+        });
+    let hold_since = if held {
+        pr.pointer("/timelineItems/nodes")
+            .and_then(|n| n.as_array())
+            .and_then(|nodes| {
+                nodes
+                    .iter()
+                    .filter(|e| {
+                        e.pointer("/label/name").and_then(|n| n.as_str())
+                            == Some(NEEDS_HUMAN_REVIEW_LABEL)
+                    })
+                    .filter_map(|e| parse_github_time(e.get("createdAt")))
+                    .max()
+            })
+    } else {
+        None
+    };
+    // Cancel unless the request provably came after the hold.
+    let predates_hold = |at: Option<&serde_json::Value>| match hold_since {
+        Some(hold) => parse_github_time(at).map_or(true, |t| t < hold),
+        None => true,
+    };
+    let auto_merge = pr.get("autoMergeRequest").filter(|a| !a.is_null());
+    let in_queue = pr.get("isInMergeQueue").and_then(|q| q.as_bool()) == Some(true);
     Ok(MergeCancellations {
         pr_id,
-        disable_auto_merge: pr.get("autoMergeRequest").is_some_and(|a| !a.is_null()),
-        dequeue: pr.get("isInMergeQueue").and_then(|q| q.as_bool()) == Some(true),
+        disable_auto_merge: auto_merge.is_some_and(|a| predates_hold(a.get("enabledAt"))),
+        dequeue: in_queue && predates_hold(pr.pointer("/mergeQueueEntry/enqueuedAt")),
     })
+}
+
+fn parse_github_time(v: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    let s = v?.as_str()?;
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 /// Cancel any GitHub auto-merge request and remove the PR from the merge
 /// queue, so an escalated PR can't merge on GitHub's side regardless of
-/// labels. No-op when neither is active.
+/// labels. No-op when neither is active. While the PR is held, requests a
+/// human made after the hold are kept (see [`parse_merge_cancellations`]).
 pub(crate) async fn cancel_github_merge(
     host: &str,
     owner: &str,
@@ -1969,9 +2028,9 @@ pub(crate) async fn cancel_unapproved_merge(
     observe: bool,
     policy_applies: Option<bool>,
     state: &mut JudgeState,
-) {
+) -> bool {
     if observe {
-        return;
+        return true;
     }
     let applies = match policy_applies {
         Some(a) => a,
@@ -1985,7 +2044,7 @@ pub(crate) async fn cancel_unapproved_merge(
     // restart Gru has no local record of its escalation. Check the files
     // (failing closed) so its hold can't be bypassed by GitHub's auto-merge.
     if !applies && !pr_changes_policy_file(host, owner, repo, pr_number).await {
-        return;
+        return true;
     }
     match cancel_github_merge(host, owner, repo, pr_number).await {
         Ok(()) => {
@@ -1993,8 +2052,34 @@ pub(crate) async fn cancel_unapproved_merge(
                 state.clear_pending_merge();
                 state.invalidate_verdict();
             }
+            true
         }
-        Err(e) => log::warn!("Failed to cancel unapproved GitHub merge for PR #{pr_number}: {e:#}"),
+        Err(e) => {
+            log::warn!("Failed to cancel unapproved GitHub merge for PR #{pr_number}: {e:#}");
+            false
+        }
+    }
+}
+
+/// [`cancel_unapproved_merge`] for a PR carrying `gru:needs-human-review`,
+/// done once per hold: after it succeeds, later polls skip the policy,
+/// file, and merge-state lookups until the hold is removed
+/// ([`JudgeState::clear_hold_reconciled`]). Merges a human requests after
+/// the hold are never cancelled.
+pub(crate) async fn reconcile_held_merge(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    observe: bool,
+    policy_applies: Option<bool>,
+    state: &mut JudgeState,
+) {
+    if state.hold_reconciled {
+        return;
+    }
+    if cancel_unapproved_merge(host, owner, repo, pr_number, observe, policy_applies, state).await {
+        state.hold_reconciled = true;
     }
 }
 
@@ -2180,8 +2265,10 @@ fn format_escalation_comment(response: &JudgeResponse, minion_id: Option<&str>) 
     let footer = if response.policy_rule.as_deref() == Some(PROTECTED_FILE_RULE) {
         // Removing the label would only trigger the same escalation again.
         "_Gru never auto-merges a change to the merge policy. Review this PR and \
-         merge it by hand; removing the `gru:needs-human-review` label will not \
-         change the verdict._"
+         merge it by hand with the `gru:needs-human-review` label still on: merge \
+         directly, or use auto-merge or the merge queue. Gru won't cancel a merge \
+         requested after the label was added. Removing the label will not change \
+         the verdict; Gru re-applies it and cancels pending merges._"
     } else {
         "_To proceed, remove the `gru:needs-human-review` label. \
          The judge will re-evaluate on the next PR state change._"
@@ -4457,6 +4544,67 @@ That's my verdict."#;
         assert!(
             parse_merge_cancellations(r#"{"data":{"repository":{"pullRequest":null}}}"#).is_err()
         );
+    }
+
+    fn held_merge_state(enabled_at: &str, enqueued_at: &str, labeled_at: &str) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"id":"PR_1","isInMergeQueue":true,
+            "autoMergeRequest":{{"enabledAt":"{enabled_at}"}},
+            "mergeQueueEntry":{{"enqueuedAt":"{enqueued_at}"}},
+            "labels":{{"nodes":[{{"name":"gru:needs-human-review"}}]}},
+            "timelineItems":{{"nodes":[
+              {{"createdAt":"2026-01-01T00:00:00Z","label":{{"name":"gru:needs-human-review"}}}},
+              {{"createdAt":"{labeled_at}","label":{{"name":"gru:needs-human-review"}}}},
+              {{"createdAt":"2026-12-31T00:00:00Z","label":{{"name":"other"}}}}]}}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn test_parse_merge_cancellations_keeps_human_merges_after_hold() {
+        // Both requested after the (latest) hold: a human merging by hand.
+        let c = parse_merge_cancellations(&held_merge_state(
+            "2026-06-02T00:00:00Z",
+            "2026-06-03T00:00:00Z",
+            "2026-06-01T00:00:00Z",
+        ))
+        .unwrap();
+        assert!(!c.disable_auto_merge && !c.dequeue);
+        // Both requested before the hold: cancelled.
+        let c = parse_merge_cancellations(&held_merge_state(
+            "2026-05-01T00:00:00Z",
+            "2026-05-02T00:00:00Z",
+            "2026-06-01T00:00:00Z",
+        ))
+        .unwrap();
+        assert!(c.disable_auto_merge && c.dequeue);
+        // Unreadable request time: cancelled.
+        let c = parse_merge_cancellations(&held_merge_state(
+            "garbage",
+            "2026-06-03T00:00:00Z",
+            "2026-06-01T00:00:00Z",
+        ))
+        .unwrap();
+        assert!(c.disable_auto_merge && !c.dequeue);
+    }
+
+    #[test]
+    fn test_parse_merge_cancellations_hold_time_unknown_cancels() {
+        // Labeled, but the labeling event isn't in the timeline window.
+        let json = r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":true,
+            "autoMergeRequest":{"enabledAt":"2026-06-02T00:00:00Z"},
+            "mergeQueueEntry":{"enqueuedAt":"2026-06-02T00:00:00Z"},
+            "labels":{"nodes":[{"name":"gru:needs-human-review"}]},
+            "timelineItems":{"nodes":[]}}}}}"#;
+        let c = parse_merge_cancellations(json).unwrap();
+        assert!(c.disable_auto_merge && c.dequeue);
+        // Not held: the hold's history doesn't matter.
+        let json = r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":true,
+            "autoMergeRequest":{"enabledAt":"2026-06-02T00:00:00Z"},
+            "mergeQueueEntry":{"enqueuedAt":"2026-06-02T00:00:00Z"},
+            "labels":{"nodes":[]},
+            "timelineItems":{"nodes":[{"createdAt":"2026-06-01T00:00:00Z","label":{"name":"gru:needs-human-review"}}]}}}}}"#;
+        let c = parse_merge_cancellations(json).unwrap();
+        assert!(c.disable_auto_merge && c.dequeue);
     }
 
     #[test]

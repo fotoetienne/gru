@@ -179,9 +179,9 @@
 # how the judge applies that policy:
 #   "enforce" (default) - merge or escalate according to the verdict
 #   "observe"           - post the verdict the judge would have reached (once
-#                         per head SHA) without merging or labeling. Gru does
-#                         not auto-merge PRs in a repo with a policy while in
-#                         this mode; merge them by hand. Judge failures,
+#                         per head SHA) without merging or labeling.
+#                         Observe mode turns off Gru's auto-merge in repos
+#                         with a policy: merge those PRs by hand. Judge failures,
 #                         including a policy file Gru can't read, are
 #                         reported in a comment instead of labeling PRs.
 # Repos without a MERGE_POLICY.md are unaffected.

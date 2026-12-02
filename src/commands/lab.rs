@@ -518,7 +518,12 @@ pub(crate) async fn handle_lab(
                         if sweep_task.as_ref().is_some_and(|t| t.is_finished()) {
                             let task = sweep_task.take().expect("checked above");
                             sweep_judge_states = Some(task.await.unwrap_or_else(|e| {
-                                log::warn!("⚠️  Auto-merge sweep task failed: {e}");
+                                // Loses pending merges and escalations (incl.
+                                // failed cancels); make that visible.
+                                log::error!(
+                                    "❌ Auto-merge sweep task failed; pending merge and escalation \
+                                     state was lost: {e}"
+                                );
                                 HashMap::new()
                             }));
                         }
@@ -3100,7 +3105,7 @@ async fn sweep_orphaned_auto_merge_prs(
                     None => None,
                 };
                 let state = judge_states.entry(judge_key.clone()).or_default();
-                merge_judge::cancel_unapproved_merge(
+                merge_judge::reconcile_held_merge(
                     &host,
                     &owner,
                     &repo,
@@ -3120,6 +3125,7 @@ async fn sweep_orphaned_auto_merge_prs(
             // The judge labeled this PR earlier and a human has since removed
             // the hold: reset so the judge re-evaluates with a fresh budget.
             if let Some(state) = judge_states.get_mut(&judge_key) {
+                state.clear_hold_reconciled();
                 if state.label_was_applied() {
                     state.mark_escalation_cleared();
                 }
@@ -3190,7 +3196,7 @@ async fn sweep_orphaned_auto_merge_prs(
                     _ => Some(true),
                 };
                 let state = judge_states.entry(judge_key.clone()).or_default();
-                merge_judge::cancel_unapproved_merge(
+                merge_judge::reconcile_held_merge(
                     &host,
                     &owner,
                     &repo,
@@ -3436,11 +3442,10 @@ async fn sweep_policy_allows_merge(
                 judge_state,
             )
             .await;
-        } else {
-            // Already escalated at this head: keep GitHub from merging it
-            // (e.g. an auto-merge someone enabled). A human merges it by hand.
-            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
         }
+        // Already escalated at this head: a human merges it by hand, so
+        // leave any merge they requested alone. A failed escalation cancel
+        // is retried via the pending escalation.
         return None;
     }
 
