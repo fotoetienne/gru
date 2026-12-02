@@ -1448,8 +1448,10 @@ pub(crate) async fn create_label_via_cli(
 /// * `Ok(())` if authenticated
 /// * `Err(_)` if not authenticated or check failed
 pub(crate) async fn check_auth_via_cli(host: &str) -> Result<()> {
+    // `run_gh` resolves the endpoint again; passing it in keeps the two values
+    // visibly identical (`gh_endpoint` passes a ported value through).
     let endpoint = gh_endpoint(host);
-    run_gh(host, &["auth", "status", "--hostname", &endpoint]).await?;
+    run_gh(&endpoint, &["auth", "status", "--hostname", &endpoint]).await?;
     Ok(())
 }
 
@@ -2166,6 +2168,17 @@ mod tests {
             &registry,
         );
         assert_eq!(gh_endpoint(host), "ported-issue-url.ghe.test:8443");
+    }
+
+    #[test]
+    fn test_gh_endpoint_ignores_explicit_default_port() {
+        let host = "default-port.ghe.test";
+        let registry = ghe_registry(host, None);
+        record_gh_endpoint_from_url(
+            &format!("https://{host}:443/owner/repo/issues/1"),
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), host);
     }
 
     #[test]

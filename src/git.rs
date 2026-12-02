@@ -385,11 +385,23 @@ pub(crate) fn parse_github_remote(
 /// When the remote used a configured `web_url` host, its port belongs to the
 /// web UI and is dropped — the API host's port, if any, is the config's to
 /// state.
+///
+/// A port that merely spells out the scheme's default (`:443` for HTTPS,
+/// `:80` for HTTP) is dropped too: `gh` keys `hosts.yml` by the literal
+/// `GH_HOST`, so `github.com:443` would miss the existing `github.com` login.
 pub(crate) fn remote_gh_host(url: &str, host_registry: &HostRegistry) -> Option<String> {
     let parts = split_github_url(url)?;
     let canonical = host_registry.canonical_host(parts.host)?;
+    let default_port = match parts.scheme {
+        GitUrlScheme::Https => Some("443"),
+        GitUrlScheme::Http => Some("80"),
+        GitUrlScheme::Ssh => None,
+    };
     match parts.port {
-        Some(port) if canonical.eq_ignore_ascii_case(parts.host) => {
+        Some(port)
+            if canonical.eq_ignore_ascii_case(parts.host)
+                && Some(port.trim_start_matches('0')) != default_port =>
+        {
             Some(format!("{}:{}", canonical, port))
         }
         _ => Some(canonical),
@@ -1941,6 +1953,23 @@ mod tests {
                 &hosts_with_ghe()
             ),
             Some("ghe.example.com:8443".to_string())
+        );
+    }
+
+    #[test]
+    fn test_remote_gh_host_drops_scheme_default_port() {
+        assert_eq!(
+            remote_gh_host("https://github.com:443/foo/bar.git", &default_hosts()),
+            Some("github.com".to_string())
+        );
+        assert_eq!(
+            remote_gh_host("http://ghe.example.com:80/foo/bar.git", &hosts_with_ghe()),
+            Some("ghe.example.com".to_string())
+        );
+        // 443 on plain HTTP is not that scheme's default, so it is a real port.
+        assert_eq!(
+            remote_gh_host("http://ghe.example.com:443/foo/bar.git", &hosts_with_ghe()),
+            Some("ghe.example.com:443".to_string())
         );
     }
 
