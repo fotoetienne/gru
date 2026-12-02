@@ -21,7 +21,7 @@ Before answering questions, read the relevant documentation from this skill's `d
 | `docs/README.md` | Full command list, install options |
 | `docs/CLAUDE.md` | Build commands, code structure (for contributors) |
 
-**Always read the docs before answering.** Use `Read` with the path `.claude/skills/gru-guide/docs/<filename>`. If symlinks don't resolve, read the original: `docs/<filename>` or `README.md` or `CLAUDE.md`.
+**Always read the docs before answering.** Use `Read` with the path `.claude/skills/gru-guide/docs/<filename>`. If symlinks don't resolve, read the original: `docs/<filename>` or `README.md` or `CLAUDE.md`. If neither path exists (for example, when this guide is served by `gru mcp` outside a Gru checkout), fetch the published page from the docs site instead (for example with `curl -sL`): `https://fotoetienne.github.io/gru/<NAME>.html` (for example `https://fotoetienne.github.io/gru/LAB.html`), or the README at `https://github.com/fotoetienne/gru#readme`.
 
 ## How to Help Users
 
@@ -214,6 +214,8 @@ If docs can't be read via symlinks, try the original paths:
 - `docs/DECISIONS.md`
 - `README.md`
 - `CLAUDE.md`
+
+If those don't exist either, use the docs site: `https://fotoetienne.github.io/gru/` (pages are `GETTING_STARTED.html`, `LAB.html`, `CONCEPTS.html`, `AGENTS.html`, `GHES_SETUP.html`, `DESIGN.html`, `DECISIONS.html`).
 
 ---
 
