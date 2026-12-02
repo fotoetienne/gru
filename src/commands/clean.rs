@@ -1272,7 +1272,10 @@ async fn remove_worktrees(
 
         // Build command arguments - need to store string values to avoid lifetime issues
         let mut cmd = Command::new("git");
-        cmd.arg("-C")
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
             .arg(&wt.bare_repo_path)
             .arg("worktree")
             .arg("remove");
@@ -1305,6 +1308,9 @@ async fn remove_worktrees(
 
             // Also remove the branch from the bare repository
             let branch_result = Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
                 .arg("-C")
                 .arg(&wt.bare_repo_path)
                 .arg("branch")
@@ -1348,6 +1354,18 @@ async fn remove_worktrees(
                             "  Skipping minion dir cleanup for {}: {}",
                             parent_dir.display(),
                             e
+                        );
+                    } else if let Some(reason) = (!force)
+                        .then(|| untracked_content_reason(parent_dir, &wt.path))
+                        .flatten()
+                    {
+                        // Besides Gru metadata the minion dir holds other files
+                        // (e.g. notes left next to checkout/). Keep it without
+                        // --force; its registry entry stays so a later run sees it.
+                        log::warn!(
+                            "  Skipping minion dir cleanup for {}: {}",
+                            parent_dir.display(),
+                            reason
                         );
                     } else if let Some(reason) = orphan_container_reason(parent_dir) {
                         log::warn!(
@@ -3034,5 +3052,25 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.removed, 1);
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_keeps_minion_dir_with_user_files() {
+        // A clean checkout is removed, but the minion dir also holds a user file
+        // next to checkout/: without --force the dir (and its registry entry)
+        // is kept.
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        std::fs::write(minion_dir.join("notes.md"), "my notes\n").unwrap();
+        let checkout = wt.path.clone();
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let code = remove_worktrees(&ws, &scan_of(wt), false, Vec::new(), &acquire, None)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(!checkout.exists(), "clean checkout removed");
+        assert!(minion_dir.join("notes.md").exists(), "user file kept");
     }
 }
