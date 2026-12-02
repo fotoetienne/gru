@@ -395,12 +395,40 @@ pub(crate) fn remote_gh_host(url: &str, host_registry: &HostRegistry) -> Option<
     match parts.port {
         Some(port)
             if canonical.eq_ignore_ascii_case(parts.host)
-                && !is_scheme_default_port(parts.scheme, port) =>
+                && !is_scheme_default_port(parts.scheme, port)
+                && !is_web_url_authority(&parts, host_registry) =>
         {
             Some(format!("{}:{}", canonical, port))
         }
         _ => Some(canonical),
     }
+}
+
+/// Whether `parts` points at a configured `web_url`'s authority: same
+/// hostname and same effective port (an omitted port counts as the scheme
+/// default).
+///
+/// A `web_url` may share its hostname with the API host and differ only by
+/// port (`web_url = "https://ghe.example.com:443"` with the API on `:8443`).
+/// Comparing hostnames alone can't tell those apart, so callers that treat a
+/// port as the API's must check the full authority first.
+pub(crate) fn is_web_url_authority(parts: &GitUrlParts<'_>, host_registry: &HostRegistry) -> bool {
+    let effective = |p: &GitUrlParts<'_>| -> Option<String> {
+        match (p.port, p.scheme) {
+            (Some(port), _) => Some(port.trim_start_matches('0').to_string()),
+            (None, GitUrlScheme::Https) => Some("443".to_string()),
+            (None, GitUrlScheme::Http) => Some("80".to_string()),
+            (None, GitUrlScheme::Ssh) => None,
+        }
+    };
+    let Some(url_port) = effective(parts) else {
+        return false;
+    };
+    host_registry.web_urls().any(|web_url| {
+        split_github_url(web_url.trim()).is_some_and(|web| {
+            web.host.eq_ignore_ascii_case(parts.host) && effective(&web).as_ref() == Some(&url_port)
+        })
+    })
 }
 
 /// Whether `port` is the default for `scheme` (`443` for HTTPS, `80` for

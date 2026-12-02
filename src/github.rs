@@ -101,11 +101,14 @@ pub(crate) fn record_gh_endpoint_from_url(url: &str, host_registry: &crate::conf
     let Some(endpoint) = crate::git::remote_gh_host(url, host_registry) else {
         return;
     };
+    // A same-host `web_url` on that default port is the web UI speaking, not
+    // the API, so it must not clear the API's port.
     let explicit_default = crate::git::split_github_url(url).is_some_and(|parts| {
         parts.host.eq_ignore_ascii_case(&endpoint)
             && parts
                 .port
                 .is_some_and(|p| crate::git::is_scheme_default_port(parts.scheme, p))
+            && !crate::git::is_web_url_authority(&parts, host_registry)
     });
     if explicit_default {
         let mut map = GH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2267,6 +2270,35 @@ mod tests {
         // An explicit :443 on the API host does.
         record_gh_endpoint_from_url(&format!("https://{host}:443/owner/repo.git"), &registry);
         assert_eq!(gh_endpoint(host), host);
+    }
+
+    #[test]
+    fn test_same_host_web_url_keeps_learned_api_port() {
+        // web_url shares the API's hostname and differs only by port.
+        let host = "same-host-alias.ghe.test";
+        let registry = ghe_registry(host, Some("https://same-host-alias.ghe.test:443"));
+        record_gh_endpoint_from_url(
+            &format!("https://{host}:8443/owner/repo/issues/1"),
+            &registry,
+        );
+        assert_eq!(gh_endpoint(host), "same-host-alias.ghe.test:8443");
+
+        // A web URL on that alias's authority, with or without the explicit
+        // :443, neither clears nor replaces the API port.
+        record_gh_endpoint_from_url(&format!("https://{host}:443/owner/repo/pull/2"), &registry);
+        record_gh_endpoint_from_url(&format!("https://{host}/owner/repo/pull/2"), &registry);
+        assert_eq!(gh_endpoint(host), "same-host-alias.ghe.test:8443");
+    }
+
+    #[test]
+    fn test_same_host_web_url_port_is_not_recorded_as_api_port() {
+        let host = "same-host-web-port.ghe.test";
+        let registry = ghe_registry(host, Some("https://same-host-web-port.ghe.test:9443"));
+        record_gh_endpoint_from_url(&format!("https://{host}:9443/owner/repo/pull/2"), &registry);
+        assert_eq!(gh_endpoint(host), host);
+        // The API's own port on the same hostname is still learned.
+        record_gh_endpoint_from_url(&format!("https://{host}:8443/owner/repo.git"), &registry);
+        assert_eq!(gh_endpoint(host), "same-host-web-port.ghe.test:8443");
     }
 
     #[test]

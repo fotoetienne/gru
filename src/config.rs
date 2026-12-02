@@ -663,6 +663,11 @@ impl HostRegistry {
         result
     }
 
+    /// Every configured `web_url` value, verbatim.
+    pub(crate) fn web_urls(&self) -> impl Iterator<Item = &str> {
+        self.hosts.values().flatten().map(String::as_str)
+    }
+
     /// Maps any recognized hostname back to its canonical API host.
     ///
     /// If `host` is already a known API host, returns it. If it matches a
