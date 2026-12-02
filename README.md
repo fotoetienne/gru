@@ -172,6 +172,16 @@ cargo install --path .
 
 The `gru` binary is installed to `~/.cargo/bin/gru`. Make sure `~/.cargo/bin` is on your `$PATH`.
 
+### Upgrading
+
+```bash
+gru upgrade           # Install the latest release
+gru upgrade --check   # Only report whether a newer version is available
+gru upgrade --force   # Reinstall the latest release even if up to date
+```
+
+`gru upgrade` installs the latest [GitHub release](https://github.com/fotoetienne/gru/releases/latest). If `gru` lives in `~/.cargo/bin`, it rebuilds from the release tag with `cargo install`; otherwise it downloads the prebuilt binary for your platform, verifies its checksum, and replaces the current binary in place (use `sudo gru upgrade` if it lives in a root-owned directory like `/usr/local/bin`). Your existing install is left untouched if anything fails.
+
 For a detailed walkthrough, see [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
 
 ## 🛠️ Other Commands

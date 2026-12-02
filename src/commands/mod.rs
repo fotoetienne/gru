@@ -17,3 +17,4 @@ pub(crate) mod review;
 pub(crate) mod status;
 pub(crate) mod stop;
 pub(crate) mod tail;
+pub(crate) mod upgrade;

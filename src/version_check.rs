@@ -1,12 +1,13 @@
 use crate::github::gh_cli_command;
+use anyhow::{Context, Result};
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 
 /// The repository to check for new releases (must match github.com host below).
-const RELEASE_REPO: &str = "fotoetienne/gru";
+pub(crate) const RELEASE_REPO: &str = "fotoetienne/gru";
 
 /// Current version from Cargo.toml.
-const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Maximum time to wait for the GitHub API before giving up.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,6 +39,21 @@ pub fn print_if_ready(rx: &mut oneshot::Receiver<Option<String>>) {
 /// Returns `Some(message)` if an upgrade is available, `None` otherwise.
 /// Returns `None` on any error (offline, API failure, parse failure, timeout).
 async fn check_latest_version() -> Option<String> {
+    let tag = fetch_latest_release_tag().await.ok()?;
+    let latest_version = strip_v(&tag);
+
+    if is_newer(latest_version, CURRENT_VERSION) {
+        Some(format!(
+            "gru v{} available (current: v{}) — run `gru upgrade` to update",
+            latest_version, CURRENT_VERSION
+        ))
+    } else {
+        None
+    }
+}
+
+/// Fetches the tag name of the latest GitHub release (e.g. `v0.2.0`).
+pub(crate) async fn fetch_latest_release_tag() -> Result<String> {
     let output = timeout(
         CHECK_TIMEOUT,
         gh_cli_command("github.com")
@@ -49,32 +65,38 @@ async fn check_latest_version() -> Option<String> {
                 "--json",
                 "tagName",
             ])
+            .kill_on_drop(true)
             .output(),
     )
     .await
-    .ok()?
-    .ok()?;
+    .with_context(|| {
+        format!(
+            "Timed out after {}s fetching the latest release",
+            CHECK_TIMEOUT.as_secs()
+        )
+    })?
+    .context("Failed to run `gh` (is the GitHub CLI installed?)")?;
 
     if !output.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("release not found") {
+            anyhow::bail!("No releases have been published for {} yet", RELEASE_REPO);
+        }
+        anyhow::bail!(
+            "`gh release view --repo {}` failed: {}",
+            RELEASE_REPO,
+            stderr.trim()
+        );
     }
 
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    let release: ReleaseInfo = serde_json::from_str(&stdout).ok()?;
+    let release: ReleaseInfo = serde_json::from_slice(&output.stdout)
+        .context("Failed to parse `gh release view` output")?;
+    Ok(release.tag_name)
+}
 
-    let latest_version = release
-        .tag_name
-        .strip_prefix('v')
-        .unwrap_or(&release.tag_name);
-
-    if is_newer(latest_version, CURRENT_VERSION) {
-        Some(format!(
-            "gru v{} available (current: v{}) — see GitHub releases to update",
-            latest_version, CURRENT_VERSION
-        ))
-    } else {
-        None
-    }
+/// Strips a leading `v` from a release tag (`v0.2.0` → `0.2.0`).
+pub(crate) fn strip_v(tag: &str) -> &str {
+    tag.strip_prefix('v').unwrap_or(tag)
 }
 
 /// Minimal release info from `gh release view --json`.
@@ -88,7 +110,7 @@ struct ReleaseInfo {
 /// Returns true if `latest` is strictly newer than `current`.
 /// Strips pre-release suffixes (e.g., `1.0.0-rc.1` → `1.0.0`) before comparing.
 /// Falls back to false on parse errors.
-fn is_newer(latest: &str, current: &str) -> bool {
+pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
     let parse = |v: &str| -> Option<(u64, u64, u64)> {
         // Strip pre-release suffix (e.g., "1.0.0-rc.1" → "1.0.0")
         let v = v.split('-').next().unwrap_or(v);
@@ -112,6 +134,12 @@ fn is_newer(latest: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_strip_v() {
+        assert_eq!(strip_v("v0.2.0"), "0.2.0");
+        assert_eq!(strip_v("0.2.0"), "0.2.0");
+    }
 
     #[test]
     fn test_is_newer_patch_bump() {
