@@ -289,12 +289,19 @@ async fn install_with_cargo(
         if promoted && reports_version(&binary_version(exe).await.unwrap_or_default(), version) {
             return Ok(());
         }
+        eprintln!(
+            "warning: cargo could not update {} in place; installing the verified binary \
+             directly. `cargo install --list` may still show the old version.",
+            exe.display()
+        );
+    } else {
+        eprintln!(
+            "warning: {} is not the binary cargo tracks under {}; skipping cargo's \
+             install tracking and installing the verified binary directly.",
+            exe.display(),
+            root.display()
+        );
     }
-    eprintln!(
-        "warning: cargo could not update {} in place; installing the verified binary \
-         directly. `cargo install --list` may still show the old version.",
-        exe.display()
-    );
     replace_verified(tmp, &new_bin, version, exe)
 }
 
@@ -525,16 +532,30 @@ fn replace_binary(new_bin: &Path, exe: &Path) -> std::io::Result<()> {
 }
 
 /// Extracts the hex digest from `sha256sum`/`shasum` output (`<hash>  <file>`).
+///
+/// GNU coreutils prefixes the line with `\` when the file name needed
+/// escaping (e.g. it contains a backslash or newline); that prefix is ignored.
 fn parse_sha256_file(text: &str) -> Option<String> {
     let hash = text.split_whitespace().next()?;
+    let hash = hash.strip_prefix('\\').unwrap_or(hash);
     (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then(|| hash.to_string())
 }
 
 /// Computes the SHA-256 of `path` using `sha256sum`, falling back to `shasum -a 256`.
+///
+/// The file is fed on stdin, so the tool never prints (or escapes) the path:
+/// a `TMPDIR` containing backslashes or newlines can't corrupt the output.
 async fn sha256_of(path: &Path) -> Result<String> {
     let attempts: [(&str, &[&str]); 2] = [("sha256sum", &[]), ("shasum", &["-a", "256"])];
     for (program, args) in attempts {
-        let Ok(output) = Command::new(program).args(args).arg(path).output().await else {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("Failed to open {} for checksumming", path.display()))?;
+        let Ok(output) = Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::from(file))
+            .output()
+            .await
+        else {
             continue;
         };
         if output.status.success() {
@@ -993,6 +1014,30 @@ cp {release}/* "$out"/
             Some(hash.clone())
         );
         assert_eq!(parse_sha256_file(&hash), Some(hash));
+    }
+
+    #[test]
+    fn parses_escaped_sha256_line() {
+        // GNU sha256sum output for a file name containing a backslash.
+        let hash = "b".repeat(64);
+        assert_eq!(
+            parse_sha256_file(&format!("\\{hash}  dir\\\\name/gru.tar.gz\n")),
+            Some(hash)
+        );
+    }
+
+    #[tokio::test]
+    async fn sha256_of_handles_backslashes_in_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("tmp\\dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("asset.tar.gz");
+        std::fs::write(&file, b"abc").unwrap();
+        // Well-known SHA-256 of "abc".
+        assert_eq!(
+            sha256_of(&file).await.unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
