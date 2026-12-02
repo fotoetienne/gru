@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 /// Filename for extra context appended via `--discuss`.
 /// Written by `handle_fix` on user input, read by `run_agent_session` at launch.
-pub(super) const EXTRA_CONTEXT_FILENAME: &str = "extra_context.txt";
+pub(crate) const EXTRA_CONTEXT_FILENAME: &str = "extra_context.txt";
 
 /// Builds the prompt string from issue context using the prompt template system.
 ///
