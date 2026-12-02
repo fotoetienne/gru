@@ -511,7 +511,10 @@ be authored by you unless --any-author is given."
     },
     #[command(about = "Upgrade Gru to the latest GitHub release")]
     Upgrade {
-        #[arg(long, help = "Only check whether a newer version is available")]
+        #[arg(
+            long,
+            help = "Only check whether a newer version is available (exits 10 if one is, 0 if not)"
+        )]
         check: bool,
 
         #[arg(long, help = "Reinstall even if already on the latest version")]

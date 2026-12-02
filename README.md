@@ -176,7 +176,7 @@ The `gru` binary is installed to `~/.cargo/bin/gru`. Make sure `~/.cargo/bin` is
 
 ```bash
 gru upgrade           # Install the latest release
-gru upgrade --check   # Only report whether a newer version is available
+gru upgrade --check   # Only report; exits 10 if a newer version is available
 gru upgrade --force   # Reinstall the latest release even if up to date
 ```
 

@@ -31,6 +31,9 @@ const PREBUILT_TARGETS: &[&str] = &[
     "x86_64-unknown-linux-gnu",
 ];
 
+/// Exit code from `gru upgrade --check` when a newer release is available.
+pub(crate) const UPDATE_AVAILABLE_EXIT_CODE: i32 = 10;
+
 /// How long `gru upgrade` waits for the GitHub API (longer than the startup check).
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -62,15 +65,23 @@ fn decide(latest: &str, current: &str, force: bool) -> Result<Action> {
         .with_context(|| format!("Cannot parse current version '{}'", current))?;
     Ok(match l.cmp(&c) {
         Ordering::Greater => Action::Upgrade,
+        // `1.0.0-rc.1` → `1.0.0`: parse_version drops the suffix, so they compare
+        // equal, but the final release supersedes the pre-release.
+        Ordering::Equal if is_prerelease(current) && !is_prerelease(latest) => Action::Upgrade,
         Ordering::Equal if force => Action::Reinstall,
         Ordering::Equal => Action::UpToDate,
         Ordering::Less => Action::AheadOfRelease,
     })
 }
 
+fn is_prerelease(version: &str) -> bool {
+    version.contains('-')
+}
+
 /// Handles `gru upgrade`.
 ///
-/// - `check`: only report whether an upgrade is available.
+/// - `check`: only report whether an upgrade is available; exits with
+///   [`UPDATE_AVAILABLE_EXIT_CODE`] when one is.
 /// - `force`: reinstall even if already on the latest version.
 pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
     let tag = fetch_latest_release_tag(FETCH_TIMEOUT)
@@ -97,7 +108,7 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
                 "gru v{} available (current: v{}) — run `gru upgrade` to update",
                 latest, CURRENT_VERSION
             );
-            return Ok(0);
+            return Ok(UPDATE_AVAILABLE_EXIT_CODE);
         }
         Action::Upgrade | Action::Reinstall => {}
     }
@@ -107,30 +118,34 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
         .canonicalize()
         .context("Failed to resolve the path of the running gru binary")?;
 
-    println!(
-        "Installing gru v{} (current: v{})...",
-        latest, CURRENT_VERSION
-    );
-    match detect_install_method(&exe, cargo_bin_dir().as_deref()) {
+    // Resolve the install method (and refuse unsupported setups) before
+    // announcing anything, so the user never sees "Installing..." then a refusal.
+    let method = detect_install_method(&exe, cargo_bin_dir().as_deref());
+    match method {
         InstallMethod::LocalBuild => bail!(
             "{} looks like a local cargo build. Update your checkout and rebuild instead:\n  \
              git pull && cargo install --path .",
             exe.display()
         ),
-        InstallMethod::Cargo => install_with_cargo(&tag).await?,
-        InstallMethod::Prebuilt => {
-            if !PREBUILT_TARGETS.contains(&BUILD_TARGET) {
-                bail!(
-                    "No prebuilt release is published for target '{}'.\n\
-                     Upgrade from source instead:\n  \
-                     cargo install --git https://github.com/{} --tag {} --locked --force",
-                    BUILD_TARGET,
-                    RELEASE_REPO,
-                    tag
-                );
-            }
-            install_prebuilt(&tag, latest, &exe).await?;
-        }
+        InstallMethod::Prebuilt if !PREBUILT_TARGETS.contains(&BUILD_TARGET) => bail!(
+            "No prebuilt release is published for target '{}'.\n\
+             Upgrade from source instead:\n  \
+             cargo install --git https://github.com/{} --tag {} --locked --force",
+            BUILD_TARGET,
+            RELEASE_REPO,
+            tag
+        ),
+        InstallMethod::Cargo | InstallMethod::Prebuilt => {}
+    }
+
+    println!(
+        "Installing gru v{} (current: v{})...",
+        latest, CURRENT_VERSION
+    );
+    match method {
+        InstallMethod::Cargo => install_with_cargo(&tag, latest, &exe).await?,
+        InstallMethod::Prebuilt => install_prebuilt(&tag, latest, &exe).await?,
+        InstallMethod::LocalBuild => unreachable!("rejected above"),
     }
 
     if action == Action::Reinstall {
@@ -170,7 +185,7 @@ fn detect_install_method(exe: &Path, cargo_bin: Option<&Path>) -> InstallMethod 
     }
 }
 
-async fn install_with_cargo(tag: &str) -> Result<()> {
+async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> {
     let repo_url = format!("https://github.com/{}", RELEASE_REPO);
     // Inherit stdio so the user sees cargo's build progress.
     let status = Command::new("cargo")
@@ -187,7 +202,34 @@ async fn install_with_cargo(tag: &str) -> Result<()> {
             status
         );
     }
+
+    // cargo can succeed but install elsewhere (e.g. `install.root` in cargo
+    // config), leaving the running binary unchanged. Check it actually updated.
+    let reported = binary_version(exe).await?;
+    if !reports_version(&reported, version) {
+        bail!(
+            "cargo install succeeded, but {} still reports '{}' (expected v{}).\n\
+             cargo may have installed to a different directory (check `install.root` \
+             in your cargo config, or CARGO_INSTALL_ROOT).",
+            exe.display(),
+            reported.trim(),
+            version
+        );
+    }
     Ok(())
+}
+
+/// Runs `<bin> --version` and returns its stdout.
+async fn binary_version(bin: &Path) -> Result<String> {
+    let output = Command::new(bin)
+        .arg("--version")
+        .output()
+        .await
+        .with_context(|| format!("Failed to execute {}", bin.display()))?;
+    if !output.status.success() {
+        bail!("{} --version failed ({})", bin.display(), output.status);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 async fn install_prebuilt(tag: &str, version: &str, exe: &Path) -> Result<()> {
@@ -248,15 +290,9 @@ async fn install_prebuilt(tag: &str, version: &str, exe: &Path) -> Result<()> {
     }
 
     // Sanity check: make sure the new binary actually runs on this machine.
-    let output = Command::new(&new_bin)
-        .arg("--version")
-        .output()
+    let reported = binary_version(&new_bin)
         .await
-        .context("Failed to execute the downloaded gru binary")?;
-    if !output.status.success() {
-        bail!("The downloaded gru binary failed to run `--version`. Aborting upgrade.");
-    }
-    let reported = String::from_utf8_lossy(&output.stdout);
+        .context("The downloaded gru binary failed to run. Aborting upgrade.")?;
     if !reports_version(&reported, version) {
         bail!(
             "The downloaded binary reports '{}', expected v{}. Aborting upgrade.",
@@ -438,6 +474,41 @@ mod tests {
         assert_eq!(
             decide("0.1.0", "0.2.0", true).unwrap(),
             Action::AheadOfRelease
+        );
+    }
+
+    #[test]
+    fn decide_prerelease_upgrades_to_final_release() {
+        assert_eq!(
+            decide("1.0.0", "1.0.0-rc.1", false).unwrap(),
+            Action::Upgrade
+        );
+        // A newer pre-release of the same base version is not offered.
+        assert_eq!(
+            decide("1.0.0-rc.2", "1.0.0-rc.1", false).unwrap(),
+            Action::UpToDate
+        );
+        // Being on the final release never "upgrades" to its pre-release.
+        assert_eq!(
+            decide("1.0.0-rc.1", "1.0.0", false).unwrap(),
+            Action::UpToDate
+        );
+    }
+
+    #[test]
+    fn prebuilt_targets_match_release_workflow() {
+        let workflow = include_str!("../../.github/workflows/release.yml");
+        let mut workflow_targets: Vec<&str> = workflow
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- target:"))
+            .map(str::trim)
+            .collect();
+        workflow_targets.sort_unstable();
+        let mut ours = PREBUILT_TARGETS.to_vec();
+        ours.sort_unstable();
+        assert_eq!(
+            workflow_targets, ours,
+            "PREBUILT_TARGETS must match the target matrix in .github/workflows/release.yml"
         );
     }
 
