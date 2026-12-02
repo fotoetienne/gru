@@ -392,8 +392,9 @@ async fn verify_binary(new_bin: &Path, version: &str) -> Result<()> {
 }
 
 /// Atomically swaps the already-verified `new_bin` over `exe`. On permission
-/// denied, keeps `tmp` (which holds `new_bin`) and prints the `sudo install`
-/// command to finish.
+/// denied, saves just `new_bin` to a fresh `gru-upgrade-*` temp dir and prints
+/// the `sudo install` command to finish. `tmp` (which may hold cargo build
+/// artifacts) is always deleted, so repeated attempts don't pile up disk usage.
 fn replace_verified(
     tmp: tempfile::TempDir,
     new_bin: &Path,
@@ -406,20 +407,38 @@ fn replace_verified(
         }
         // Keep the verified binary around so the user can finish with sudo.
         // (Re-running `gru upgrade` under sudo usually lacks `gh` auth.)
-        let relative = new_bin
-            .strip_prefix(tmp.path())
-            .unwrap_or(new_bin)
-            .to_owned();
-        let kept = tmp.keep();
+        let saved = save_verified_binary(new_bin).with_context(|| {
+            format!(
+                "Permission denied replacing {}, and saving the verified binary failed. \
+                 Your existing gru installation is unchanged.",
+                exe.display()
+            )
+        })?;
+        drop(tmp);
         bail!(
             "Permission denied replacing {exe}. Your existing gru installation is unchanged.\n\
              The verified v{version} binary was saved to {new}. To finish, run:\n  \
              sudo install -m 755 {new} {exe}",
             exe = shell_quote(&exe.to_string_lossy()),
-            new = shell_quote(&kept.join(relative).to_string_lossy()),
+            new = shell_quote(&saved.to_string_lossy()),
         );
     }
     Ok(())
+}
+
+/// Copies `new_bin` alone into a new persistent `gru-upgrade-*` temp dir and
+/// returns the saved path. Only the binary is kept, never build artifacts.
+fn save_verified_binary(new_bin: &Path) -> std::io::Result<PathBuf> {
+    let dir = tempfile::Builder::new().prefix("gru-upgrade-").tempdir()?;
+    let saved = dir.path().join("gru");
+    std::fs::copy(new_bin, &saved)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let dir = dir.keep();
+    Ok(dir.join("gru"))
 }
 
 /// Checks `gru --version` output (`gru 0.2.0 (abc1234)`) names `version`.
@@ -515,16 +534,19 @@ mod tests {
         fn stub_cargo(dir: &Path, staged: &str, promote: &str) -> PathBuf {
             let script = format!(
                 r#"#!/bin/sh
-root=""; mode=""
+root=""; mode=""; tdir=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) root="$2"; shift ;;
+    --target-dir) tdir="$2"; shift ;;
     --no-track) mode=stage ;;
     --force) mode=promote ;;
   esac
   shift
 done
-mkdir -p "$root/bin"
+# Fake build artifacts, to check they're never retained.
+mkdir -p "$tdir/release" && echo artifacts > "$tdir/release/big"
+mkdir -p "$root/bin" 2>/dev/null
 if [ "$mode" = stage ]; then
 cat > "$root/bin/gru" <<'GRU'
 {staged}GRU
@@ -616,6 +638,42 @@ fi
             assert!(format!("{err:#}").contains("unchanged"), "{err:#}");
             assert_eq!(std::fs::read_to_string(&exe).unwrap(), old);
             assert!(!dir.path().join("root/promoted").exists());
+        }
+
+        #[tokio::test]
+        async fn permission_denied_saves_only_the_verified_binary() {
+            // Root bypasses directory permissions, so the scenario can't occur.
+            if unsafe { libc::geteuid() } == 0 {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let exe = old_install(dir.path());
+            let old = std::fs::read_to_string(&exe).unwrap();
+            let good = fake_gru(VERSION);
+            let cargo = stub_cargo(dir.path(), &good, "exit 1");
+            let bin_dir = exe.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let result = install_with_cargo(&cargo, "v9.9.9", VERSION, &exe).await;
+            std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let msg = format!("{:#}", result.unwrap_err());
+
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), old);
+            let saved = PathBuf::from(
+                msg.split("sudo install -m 755 '")
+                    .nth(1)
+                    .and_then(|rest| rest.split('\'').next())
+                    .expect("sudo install command in message"),
+            );
+            assert_eq!(std::fs::read_to_string(&saved).unwrap(), good);
+            // Only the binary is kept: no cargo build artifacts alongside it.
+            let saved_dir = saved.parent().unwrap();
+            let entries: Vec<_> = std::fs::read_dir(saved_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(entries, vec![std::ffi::OsString::from("gru")]);
+            let _ = std::fs::remove_dir_all(saved_dir);
         }
 
         #[tokio::test]
