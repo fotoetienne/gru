@@ -1242,11 +1242,22 @@ pub(crate) async fn create_draft_pr_via_cli(
 /// endpoint rather than the portless identity.
 fn parse_created_pr_number(pr_url: &str, endpoint: &str) -> Result<String> {
     // Validate URL format (gh returns URL like https://<host>/owner/repo/pull/123).
-    let expected_prefix = format!("https://{}/", endpoint);
-    if !pr_url.starts_with(&expected_prefix) {
+    // Compare host and port rather than a string prefix so an omitted port and
+    // an explicit `:443` count as the same HTTPS endpoint.
+    let matches_endpoint = crate::git::split_github_url(pr_url).is_some_and(|parts| {
+        let endpoint_host = crate::config::strip_host_port(endpoint);
+        let endpoint_port = endpoint
+            .strip_prefix(endpoint_host)
+            .and_then(|p| p.strip_prefix(':'));
+        matches!(parts.scheme, crate::git::GitUrlScheme::Https)
+            && parts.host.eq_ignore_ascii_case(endpoint_host)
+            && parts.rest.starts_with('/')
+            && non_default_https_port(parts.port) == non_default_https_port(endpoint_port)
+    });
+    if !matches_endpoint {
         return Err(anyhow!(
-            "Expected GitHub HTTPS URL starting with {}, got: {}",
-            expected_prefix,
+            "Expected GitHub HTTPS URL for {}, got: {}",
+            endpoint,
             pr_url
         ));
     }
@@ -1282,6 +1293,13 @@ fn parse_created_pr_number(pr_url: &str, endpoint: &str) -> Result<String> {
         .context(format!("PR number '{}' is not a valid integer", pr_number))?;
 
     Ok(pr_number.to_string())
+}
+
+/// Normalizes an HTTPS port for comparison: absent and the default `443`
+/// (leading zeros included) are the same endpoint.
+fn non_default_https_port(port: Option<&str>) -> Option<&str> {
+    port.map(|p| p.trim_start_matches('0'))
+        .filter(|p| *p != "443")
 }
 
 /// Post a comment on an issue or PR using gh CLI
@@ -2217,6 +2235,25 @@ mod tests {
             parse_created_pr_number("https://github.com/owner/repo/pull/7?x=1", "github.com")
                 .unwrap(),
             "7"
+        );
+        // An explicit default port is the same HTTPS endpoint as none.
+        assert_eq!(
+            parse_created_pr_number("https://github.com/owner/repo/pull/7", "github.com:443")
+                .unwrap(),
+            "7"
+        );
+        assert_eq!(
+            parse_created_pr_number("https://github.com:443/owner/repo/pull/7", "github.com")
+                .unwrap(),
+            "7"
+        );
+        // Other hosts and plain HTTP are still rejected.
+        assert!(
+            parse_created_pr_number("https://evil.example/owner/repo/pull/7", "github.com")
+                .is_err()
+        );
+        assert!(
+            parse_created_pr_number("http://github.com/owner/repo/pull/7", "github.com").is_err()
         );
         // A ported URL doesn't match a portless endpoint, and vice versa.
         assert!(parse_created_pr_number(
