@@ -89,13 +89,23 @@ enum PreId {
 }
 
 impl SemVer {
+    /// Strict SemVer 2.0 parse: rejects leading zeros, empty identifiers,
+    /// characters outside `[0-9A-Za-z-]`, and empty build metadata.
     fn parse(v: &str) -> Option<Self> {
-        let v = v.split('+').next()?;
+        let (v, build) = match v.split_once('+') {
+            Some((v, build)) => (v, Some(build)),
+            None => (v, None),
+        };
+        if let Some(build) = build {
+            if !build.split('.').all(is_valid_identifier) {
+                return None;
+            }
+        }
         let (core, pre) = match v.split_once('-') {
             Some((core, pre)) => (core, Some(pre)),
             None => (v, None),
         };
-        let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+        let mut parts = core.split('.').map(parse_numeric_identifier);
         let core = (parts.next()??, parts.next()??, parts.next()??);
         if parts.next().is_some() {
             return None;
@@ -105,10 +115,10 @@ impl SemVer {
             Some(pre) => pre
                 .split('.')
                 .map(|id| {
-                    if id.is_empty() {
+                    if !is_valid_identifier(id) {
                         None
-                    } else if let Ok(n) = id.parse() {
-                        Some(PreId::Num(n))
+                    } else if id.bytes().all(|b| b.is_ascii_digit()) {
+                        parse_numeric_identifier(id).map(PreId::Num)
                     } else {
                         Some(PreId::Alpha(id.to_string()))
                     }
@@ -117,6 +127,20 @@ impl SemVer {
         };
         Some(Self { core, pre })
     }
+}
+
+/// Non-empty and only `[0-9A-Za-z-]`.
+fn is_valid_identifier(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Digits only, no leading zero unless the value is exactly `0`.
+fn parse_numeric_identifier(id: &str) -> Option<u64> {
+    let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    if !digits || (id.len() > 1 && id.starts_with('0')) {
+        return None;
+    }
+    id.parse().ok()
 }
 
 impl Ord for SemVer {
@@ -182,7 +206,7 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
 
     // Resolve the install method (and refuse unsupported setups) before
     // announcing anything, so the user never sees "Installing..." then a refusal.
-    let method = detect_install_method(&exe, cargo_bin_dir().as_deref());
+    let method = detect_install_method(&exe, &cargo_bin_dirs());
     match method {
         InstallMethod::LocalBuild => bail!(
             "{} looks like a local cargo build. Update your checkout and rebuild instead:\n  \
@@ -218,21 +242,34 @@ pub(crate) async fn handle_upgrade(check: bool, force: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Directory `cargo install` writes binaries to: `$CARGO_INSTALL_ROOT/bin`,
-/// else `$CARGO_HOME/bin` (default `~/.cargo/bin`). Canonicalized when it exists.
-fn cargo_bin_dir() -> Option<PathBuf> {
-    let root = std::env::var_os("CARGO_INSTALL_ROOT")
-        .or_else(|| std::env::var_os("CARGO_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")))?;
-    let bin = root.join("bin");
-    Some(bin.canonicalize().unwrap_or(bin))
+/// Directories `cargo install` may have written gru to: `$CARGO_INSTALL_ROOT/bin`,
+/// `$CARGO_HOME/bin`, and the default `~/.cargo/bin`. Each is checked, since
+/// the binary may predate a later change to either variable. Canonicalized
+/// when they exist.
+fn cargo_bin_dirs() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = ["CARGO_INSTALL_ROOT", "CARGO_HOME"]
+        .iter()
+        .filter_map(|var| std::env::var_os(var).map(PathBuf::from))
+        .collect();
+    roots.extend(dirs::home_dir().map(|h| h.join(".cargo")));
+    let mut bins: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let bin = root.join("bin");
+        let bin = bin.canonicalize().unwrap_or(bin);
+        if !bins.contains(&bin) {
+            bins.push(bin);
+        }
+    }
+    bins
 }
 
-/// Binaries in cargo's bin dir were installed by `cargo install`; binaries
+/// Binaries in a cargo bin dir were installed by `cargo install`; binaries
 /// under a `target/` directory are local builds; everything else is prebuilt.
-fn detect_install_method(exe: &Path, cargo_bin: Option<&Path>) -> InstallMethod {
-    if cargo_bin.is_some_and(|bin| exe.parent() == Some(bin)) {
+fn detect_install_method(exe: &Path, cargo_bins: &[PathBuf]) -> InstallMethod {
+    if cargo_bins
+        .iter()
+        .any(|bin| exe.parent() == Some(bin.as_path()))
+    {
         return InstallMethod::Cargo;
     }
     let in_target_dir = exe
@@ -247,23 +284,22 @@ fn detect_install_method(exe: &Path, cargo_bin: Option<&Path>) -> InstallMethod 
     }
 }
 
+/// Builds the release with `cargo install` into a temporary root, then
+/// verifies and swaps it in like a prebuilt binary. The running binary is
+/// never touched until the new one has been checked.
 async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> {
     let repo_url = format!("https://github.com/{}", RELEASE_REPO);
-    // Pin `--root` to the running binary's install root so cargo can't pick a
-    // different one from `install.root` config or CARGO_INSTALL_ROOT.
-    let root = exe
-        .parent()
-        .and_then(Path::parent)
-        .with_context(|| format!("Cannot derive cargo install root from {}", exe.display()))?;
+    let tmp = tempfile::tempdir().context("Failed to create a temporary directory")?;
     // Inherit stdio so the user sees cargo's build progress.
     let status = Command::new("cargo")
-        .args([
-            "install", "--git", &repo_url, "--tag", tag, "--locked", "--force",
-        ])
+        .args(["install", "--git", &repo_url, "--tag", tag, "--locked"])
+        // Explicit root: `install.root` config / CARGO_INSTALL_ROOT can't redirect it.
         .arg("--root")
-        .arg(root)
+        .arg(tmp.path())
+        // Throwaway root, so skip cargo's install-tracking metadata.
+        .arg("--no-track")
         // Pin the target to the running binary's, so a `build.target` /
-        // CARGO_BUILD_TARGET cross-compile default can't install a binary
+        // CARGO_BUILD_TARGET cross-compile default can't produce a binary
         // that won't run here.
         .args(["--target", BUILD_TARGET])
         .arg("gru")
@@ -278,18 +314,14 @@ async fn install_with_cargo(tag: &str, version: &str, exe: &Path) -> Result<()> 
         );
     }
 
-    // cargo can succeed but install elsewhere (e.g. `install.root` in cargo
-    // config), leaving the running binary unchanged. Check it actually updated.
-    let reported = binary_version(exe).await?;
-    if !reports_version(&reported, version) {
+    let new_bin = tmp.path().join("bin").join("gru");
+    if !new_bin.is_file() {
         bail!(
-            "cargo install succeeded, but {} still reports '{}' (expected v{}).",
-            exe.display(),
-            reported.trim(),
-            version
+            "cargo install did not produce {}. Your existing gru installation is unchanged.",
+            new_bin.display()
         );
     }
-    Ok(())
+    verify_and_replace(tmp, &new_bin, version, exe).await
 }
 
 /// Runs `<bin> --version` and returns its stdout.
@@ -362,31 +394,48 @@ async fn install_prebuilt(tag: &str, version: &str, exe: &Path) -> Result<()> {
         bail!("Release archive {} did not contain a `gru` binary", asset);
     }
 
+    verify_and_replace(tmp, &new_bin, version, exe).await
+}
+
+/// Checks that `new_bin` runs and reports `version`, then atomically swaps it
+/// over `exe`. On permission denied, keeps `tmp` (which holds `new_bin`) and
+/// prints the `sudo install` command to finish.
+async fn verify_and_replace(
+    tmp: tempfile::TempDir,
+    new_bin: &Path,
+    version: &str,
+    exe: &Path,
+) -> Result<()> {
     // Sanity check: make sure the new binary actually runs on this machine.
-    let reported = binary_version(&new_bin)
-        .await
-        .context("The downloaded gru binary failed to run. Aborting upgrade.")?;
+    let reported = binary_version(new_bin).await.context(
+        "The new gru binary failed to run. Aborting upgrade; your existing gru is unchanged.",
+    )?;
     if !reports_version(&reported, version) {
         bail!(
-            "The downloaded binary reports '{}', expected v{}. Aborting upgrade.",
+            "The new binary reports '{}', expected v{}. Aborting upgrade; \
+             your existing gru is unchanged.",
             reported.trim(),
             version
         );
     }
 
-    if let Err(e) = replace_binary(&new_bin, exe) {
+    if let Err(e) = replace_binary(new_bin, exe) {
         if e.kind() != std::io::ErrorKind::PermissionDenied {
             return Err(e).with_context(|| format!("Failed to replace {}", exe.display()));
         }
         // Keep the verified binary around so the user can finish with sudo.
         // (Re-running `gru upgrade` under sudo usually lacks `gh` auth.)
+        let relative = new_bin
+            .strip_prefix(tmp.path())
+            .unwrap_or(new_bin)
+            .to_owned();
         let kept = tmp.keep();
         bail!(
             "Permission denied replacing {exe}. Your existing gru installation is unchanged.\n\
              The verified v{version} binary was saved to {new}. To finish, run:\n  \
              sudo install -m 755 {new} {exe}",
             exe = shell_quote(&exe.to_string_lossy()),
-            new = shell_quote(&kept.join("gru").to_string_lossy()),
+            new = shell_quote(&kept.join(relative).to_string_lossy()),
         );
     }
     Ok(())
@@ -455,31 +504,31 @@ mod tests {
 
     #[test]
     fn detects_cargo_install() {
-        let bin = Path::new("/home/u/.cargo/bin");
+        let bins = [PathBuf::from("/home/u/.cargo/bin")];
         assert_eq!(
-            detect_install_method(Path::new("/home/u/.cargo/bin/gru"), Some(bin)),
+            detect_install_method(Path::new("/home/u/.cargo/bin/gru"), &bins),
             InstallMethod::Cargo
         );
     }
 
     #[test]
     fn detects_prebuilt_install() {
-        let bin = Path::new("/home/u/.cargo/bin");
+        let bins = [PathBuf::from("/home/u/.cargo/bin")];
         assert_eq!(
-            detect_install_method(Path::new("/usr/local/bin/gru"), Some(bin)),
+            detect_install_method(Path::new("/usr/local/bin/gru"), &bins),
             InstallMethod::Prebuilt
         );
         assert_eq!(
-            detect_install_method(Path::new("/usr/local/bin/gru"), None),
+            detect_install_method(Path::new("/usr/local/bin/gru"), &[]),
             InstallMethod::Prebuilt
         );
     }
 
     #[test]
     fn nested_dir_under_cargo_bin_is_not_cargo() {
-        let bin = Path::new("/home/u/.cargo/bin");
+        let bins = [PathBuf::from("/home/u/.cargo/bin")];
         assert_eq!(
-            detect_install_method(Path::new("/home/u/.cargo/bin/sub/gru"), Some(bin)),
+            detect_install_method(Path::new("/home/u/.cargo/bin/sub/gru"), &bins),
             InstallMethod::Prebuilt
         );
     }
@@ -537,7 +586,7 @@ mod tests {
             "/src/gru/target/aarch64-apple-darwin/release/gru",
         ] {
             assert_eq!(
-                detect_install_method(Path::new(exe), None),
+                detect_install_method(Path::new(exe), &[]),
                 InstallMethod::LocalBuild,
                 "{exe}"
             );
@@ -604,6 +653,53 @@ mod tests {
         );
         assert!(SemVer::parse("1.0.0-").is_none());
         assert!(SemVer::parse("1.0.0.0").is_none());
+    }
+
+    #[test]
+    fn detects_cargo_install_in_any_cargo_bin_dir() {
+        // e.g. CARGO_INSTALL_ROOT=/opt/tools set after installing to ~/.cargo/bin.
+        let bins = [
+            PathBuf::from("/opt/tools/bin"),
+            PathBuf::from("/home/u/.cargo/bin"),
+        ];
+        assert_eq!(
+            detect_install_method(Path::new("/home/u/.cargo/bin/gru"), &bins),
+            InstallMethod::Cargo
+        );
+        assert_eq!(
+            detect_install_method(Path::new("/opt/tools/bin/gru"), &bins),
+            InstallMethod::Cargo
+        );
+    }
+
+    #[test]
+    fn semver_rejects_invalid_strings() {
+        for v in [
+            "1.0.0+",
+            "1.0.0+build..1",
+            "1.0.0+bad_meta",
+            "1.0.0-rc_1",
+            "1.0.0-01",
+            "1.0.0-rc..1",
+            "01.0.0",
+            "1.00.0",
+            "1.0.0-",
+            "1.0.0.0",
+            "1.0",
+            "",
+        ] {
+            assert!(SemVer::parse(v).is_none(), "{v} should be rejected");
+        }
+        for v in [
+            "0.0.0",
+            "1.0.0-0",
+            "1.0.0-0a",
+            "1.0.0-x-y.1",
+            "1.0.0+001",
+            "1.0.0-rc.1+build.5",
+        ] {
+            assert!(SemVer::parse(v).is_some(), "{v} should be accepted");
+        }
     }
 
     #[test]
