@@ -57,7 +57,13 @@ This does three things:
 - Creates the `gru:*` labels in the repo.
 - Adds `owner/repo` to `daemon.repos` in `~/.gru/config.toml`, creating the file if needed.
 
-If `gru init` warns that it can't add the repo to `daemon.repos`, the host has no dot in its name (such as `localhost`) and no matching `[github_hosts.<name>]` entry. Define the host in a `[github_hosts.<name>]` section and run `gru init` again. [GitHub Enterprise Setup](GHES_SETUP.md) shows the format.
+`gru init` stops with an error if a prerequisite is missing, `gh` isn't authenticated, or the mirror can't be cloned. Other problems, such as a config file it can't create, read or update, or labels it can't create, show up as warnings, and `gru init` keeps going. Read the warnings before starting the Lab:
+
+- **Can't add the repo to `daemon.repos` because the host has no dot** (such as `localhost`): there's no matching `[github_hosts.<name>]` entry. Add one (see [GitHub Enterprise Setup](GHES_SETUP.md) for the format) and run `gru init` again.
+- **Couldn't read or update the config:** fix `~/.gru/config.toml` (often a TOML syntax error) and run `gru init` again.
+- **Failed to create labels:** you probably need write access to the repo.
+
+Rerunning `gru init` is safe.
 
 Run `gru init` once per repo. Run it from inside a clone of the repo and you can leave off `owner/repo`.
 
@@ -120,7 +126,7 @@ gh pr view 43 --repo owner/repo --web
 
 The Minion keeps working on the PR after it opens. It posts a review of its own, fixes CI failures, answers review comments, and rebases when the base branch moves. Review the PR and leave comments as you would for a teammate; the Minion responds to them.
 
-Gru doesn't merge the PR unless it's labeled `gru:auto-merge`. Without the label, you merge it. To have Gru merge PRs once checks pass and an LLM merge judge clears them, see [Auto-merge](LAB.md#auto-merge).
+Gru doesn't merge the PR unless it's labeled `gru:auto-merge`. Without the label, you merge it. To have Gru merge PRs once they pass its readiness checks, see [Auto-merge](LAB.md#auto-merge). While a Minion is monitoring the PR, an LLM merge judge also has to clear it. PRs no Minion is attached to merge on the readiness checks alone.
 
 After PRs merge or close, remove their worktrees:
 
