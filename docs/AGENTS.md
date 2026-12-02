@@ -194,10 +194,10 @@ Gemini models.
 > **Status: single-turn only.** Fresh, non-resuming runs work with `--agent antigravity`:
 > `gru do --no-watch` (initial implementation and PR creation), `gru review`, and
 > `gru prompt`. The backend can also build CI-fix and merge-judge commands, but Gru only
-> runs those while watching a PR, which isn't recommended yet (see below). Session resume is not wired up yet, so watched `gru do`
-> (PR review responses, including the automated self-review), `gru lab` review/interruption
-> resumes, `gru resume`, and `gru attach` land in a follow-up PR. Until then, use
-> `gru do <issue> --agent antigravity --no-watch`.
+> runs those while watching a PR, which isn't recommended yet (see below). Session resume
+> is not wired up yet, so watched `gru do` (PR review responses, including the automated
+> self-review), `gru lab` review/interruption resumes, `gru resume`, and `gru attach` land
+> in a follow-up PR. Until then, use `gru do <issue> --agent antigravity --no-watch`.
 
 ### Install
 
