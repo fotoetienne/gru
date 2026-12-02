@@ -65,7 +65,7 @@ Run `gru init` once per repo. Run it from inside a clone of the repo and you can
 gru lab
 ```
 
-The Lab prints its settings and the repos it's watching, then polls them every 30 seconds for issues labeled `gru:todo`. It runs in the foreground, so leave this terminal open and use another one for the next steps.
+The Lab prints its settings and the repos it's watching, then polls them for issues labeled `gru:todo`. It polls right away, then every 30 seconds, backing off to 5 minutes while there's nothing to do. It runs in the foreground, so leave this terminal open and use another one for the next steps.
 
 By default the Lab runs up to 2 Minions at once. To change that and other settings, see [Lab Mode](LAB.md).
 
@@ -83,7 +83,7 @@ To use an existing issue instead, add the label yourself:
 gh issue edit 42 --add-label "gru:todo" --repo owner/repo
 ```
 
-Within one poll, the Lab terminal shows the Lab claiming the issue and spawning a Minion. On GitHub, the issue's label changes from `gru:todo` to `gru:in-progress`.
+On its next poll, which can take up to 5 minutes on an idle Lab, the Lab terminal shows the Lab claiming the issue and spawning a Minion. On GitHub, the issue's label changes from `gru:todo` to `gru:in-progress`.
 
 ## Watch the Minion
 

@@ -39,7 +39,7 @@ Flags override the config file for one run:
 | `--slots N` | Maximum concurrent Minions, instead of `max_slots` |
 | `--poll-interval SECS` | Base polling interval, instead of `poll_interval_secs` |
 | `--no-resume` | Don't resume interrupted Minions or wake up exited ones |
-| `--stop-minions` | Kill running Minions when the Lab shuts down |
+| `--stop-minions` | Kill the Minions this Lab started or resumed when it shuts down |
 | `--config PATH` | Read a config file other than `~/.gru/config.toml` |
 
 ## How the Lab picks issues
@@ -102,7 +102,7 @@ The fallback has these limits:
 After the agent commits, it runs a code-reviewer subagent and addresses what it finds. Gru then opens the PR and the Minion monitors it:
 
 1. **Self-review.** The Minion posts a review on its own PR, then addresses that review like any other.
-2. **Polling.** Every 30 seconds it checks, in order, for new reviews, new PR comments, merge conflicts, and failed CI checks, then for merge readiness.
+2. **Polling.** It polls the PR right away, then waits 60 seconds, doubling the wait each time nothing happens, up to 5 minutes. Any event resets the wait. Each poll checks, in order, for new reviews, new PR comments, merge conflicts, and failed CI checks, then for merge readiness.
 3. **Reviews and comments.** New review feedback or PR comments from anyone go back to the agent, which pushes fixes and replies.
 4. **Merge conflicts.** The Minion rebases onto the base branch, resolves conflicts, and force-pushes.
 5. **CI failures.** The failing logs go back to the agent, up to 2 fix attempts.
@@ -126,11 +126,11 @@ Gru merges only PRs labeled `gru:auto-merge`. There are two ways to set it:
 - **On the issue, before the Lab claims it.** The Minion reads the issue's labels when it starts and copies `gru:auto-merge` to the PR it opens. Adding the label to the issue after the Minion has started has no effect.
 - **On the PR, at any time.** `gru adopt --auto-merge` also sets it.
 
-How the PR merges depends on whether a Minion is still monitoring it.
+How the PR merges depends on whether a Minion is still monitoring it or has a record of it.
 
 **A Minion is monitoring the PR.** When the PR is ready to merge, the Minion asks an LLM merge judge whether it is safe. The judge returns a confidence score from 1 to 10. If the score meets `merge.confidence_threshold` (default 8), the Minion runs `gh pr merge --squash --auto`. The judge can also ask to wait and re-check later. If the judge isn't confident, or fails several times in a row, the PR gets `gru:needs-human-review` and a comment explaining why. The judge doesn't run again until a human removes that label.
 
-**No Minion is monitoring the PR.** Every 5 minutes the Lab sweeps open PRs labeled `gru:auto-merge`. For each one with no live Minion and no `gru:needs-human-review` label, it runs the merge-readiness checks and, if they pass, queues `gh pr merge --squash --auto`. The sweep doesn't run the judge.
+**No Minion has a record of the PR.** Every 5 minutes the Lab sweeps open PRs labeled `gru:auto-merge`. It skips any PR that a Minion in the local registry is attached to, even one that has stopped, and any PR labeled `gru:needs-human-review`. This leaves PRs that never had a Minion, such as one you labeled yourself, and PRs whose Minion record was removed. For each of these, it runs the merge-readiness checks and, if they pass, queues `gh pr merge --squash --auto`. The sweep doesn't run the judge.
 
 ## When things go wrong
 
@@ -164,16 +164,17 @@ In these cases the Minion stops monitoring the PR and labels stay as they are:
 - The PR gets more than 5 rounds of review feedback, or more than 5 rounds of PR comments.
 - A rebase can't resolve the merge conflicts.
 - Monitoring reaches 24 hours.
+- The GitHub API fails 10 polls in a row.
 
 If a rebase failed, the Minion posts an escalation comment on the PR. If reviews are left unaddressed when it stops, it posts a comment saying so, with the `gru resume <id>` command that restarts it.
 
-The PR then waits for you. If the Lab is running, a later review or merge conflict wakes the Minion up again (see below).
+The PR then waits for you. If the Lab is running, a later review or merge conflict wakes the Minion up again (see below), up to `max_resume_attempts` times in total. The auto-merge sweep doesn't merge these PRs, because the stopped Minion still has a record of them.
 
 ## Restarts
 
-- **Ctrl-C stops the Lab, not the Minions.** Running Minions keep working on their own. Pass `--stop-minions` to kill them on shutdown instead. A second Ctrl-C exits immediately.
+- **Ctrl-C stops the Lab, not the Minions.** Running Minions keep working on their own. Pass `--stop-minions` to kill the Minions this Lab started or resumed instead. It doesn't touch Minions started with `gru do` or by an earlier Lab. A second Ctrl-C exits immediately.
 - **Interrupted Minions resume.** On startup and on each poll, the Lab resumes Minions whose process died partway through, up to `max_resume_attempts`.
-- **Exited Minions wake up.** If a Minion has already exited and its PR gets a new review or a merge conflict, the Lab starts it again to respond or rebase. Each Minion is checked at most every 5 minutes.
+- **Exited Minions wake up.** If a Minion has already exited and its PR gets a new review or a merge conflict, the Lab starts it again to respond or rebase. Each Minion is checked at most every 5 minutes, and a Minion stops being woken up once it has been resumed `max_resume_attempts` times.
 - **Orphaned issues reset.** An issue left in `gru:in-progress` with no live Minion goes back to `gru:todo` after `recovery_threshold_mins`.
 
 `--no-resume` turns off resuming and wake-ups.

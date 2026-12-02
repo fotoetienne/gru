@@ -58,13 +58,13 @@ This means Gru's task state is visible in the GitHub UI, survives restarts, and 
 
 ## Lab Mode
 
-`gru lab` is how Gru normally runs. It's a foreground daemon that polls the repos in `daemon.repos` (every 30 seconds by default), skips issues with open blockers, and claims `gru:todo` issues up to `max_slots` (default 2) at a time.
+`gru lab` is how Gru normally runs. It's a foreground daemon that polls the repos in `daemon.repos` (every 30 seconds by default, backing off to 5 minutes when idle), skips issues with open blockers, and claims `gru:todo` issues up to `max_slots` (default 2) at a time.
 
 ```bash
 gru lab   # watches all repos in ~/.gru/config.toml
 ```
 
-`gru init owner/repo` adds a repo to `daemon.repos`. Besides claiming issues, the Lab resumes interrupted Minions, wakes up exited Minions when their PR gets a new review or merge conflict, and merges `gru:auto-merge` PRs that no Minion is monitoring. [Lab Mode](LAB.md) has the details.
+`gru init owner/repo` adds a repo to `daemon.repos`. Besides claiming issues, the Lab resumes interrupted Minions, wakes up exited Minions when their PR gets a new review or merge conflict, and merges `gru:auto-merge` PRs that no Minion is attached to. [Lab Mode](LAB.md) has the details.
 
 To run one issue without the Lab, use `gru do 42`. The Minion goes through the same lifecycle.
 
@@ -93,7 +93,7 @@ PR opened (gru:done)
 Minion posts its own review on the PR
         │
         ▼
-Minion polls the PR every 30s ◄──────────────────────────────────┐
+Minion polls the PR (backs off to 5m) ◄───────────────────────────┐
         │                                                         │
         ├─ new review or PR comment ──► agent fixes and replies ──┤
         │                                                         │
@@ -119,6 +119,6 @@ The Minion also stops monitoring, without changing labels, when:
 - a rebase can't resolve the merge conflicts, or
 - monitoring reaches 24 hours.
 
-If a rebase failed, it posts an escalation comment on the PR. If reviews are left unaddressed when it stops, it posts a comment saying so, with the `gru resume` command to restart it. If the Lab is running, a later review or merge conflict wakes the Minion up again.
+If a rebase failed, it posts an escalation comment on the PR. If reviews are left unaddressed when it stops, it posts a comment saying so, with the `gru resume` command to restart it. If the Lab is running, a later review or merge conflict wakes the Minion up again, up to `max_resume_attempts` times.
 
 A PR is ready to merge when it isn't a draft, CI passes, no reviewer has outstanding requested changes, it has an approval (or the author's own review), and GitHub reports no conflicts. For the full list of failure paths and what to do about each, see [When things go wrong](LAB.md#when-things-go-wrong).
