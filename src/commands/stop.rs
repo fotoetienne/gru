@@ -581,18 +581,12 @@ mod tests {
     async fn test_fallback_scan_against_real_antigravity_processes() {
         use std::process::{Child, Command as StdCommand, Stdio};
 
-        let yes = ["/usr/bin/yes", "/bin/yes"]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| p.exists());
-        let (Some(yes), true, true) = (
-            yes,
-            StdCommand::new("pgrep").arg("-V").output().is_ok(),
-            StdCommand::new("ps").arg("-p").arg("1").output().is_ok(),
-        ) else {
-            eprintln!("skipping: needs yes, pgrep and ps");
+        if StdCommand::new("pgrep").arg("-V").output().is_err()
+            || StdCommand::new("ps").arg("-p").arg("1").output().is_err()
+        {
+            eprintln!("skipping: needs pgrep and ps");
             return;
-        };
+        }
 
         let root = tempfile::tempdir().unwrap();
         let worktree = root.path().join("minion/issue-1-M001/checkout");
@@ -602,7 +596,8 @@ mod tests {
         let bin_dir = root.path().join("My Apps/antigravity");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let agy = bin_dir.join("antigravity");
-        std::os::unix::fs::symlink(yes, &agy).unwrap();
+        let fixture = make_long_running_fixture(&agy);
+        eprintln!("fixture: {fixture}");
 
         let spawn = |args: &[&str], cwd: &Path| -> Child {
             StdCommand::new(&agy)
@@ -622,6 +617,20 @@ mod tests {
         let mut ide_in_worktree = spawn(&[], &worktree);
         let mut headless_elsewhere = spawn(&["--output-format", "stream-json"], &elsewhere);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        // Guard against a fixture that exits on its own, which would make
+        // "exited" meaningless and "alive" assertions fail for the wrong reason.
+        for (name, child) in [
+            ("headless", &mut headless),
+            ("ide", &mut ide),
+            ("ide_in_worktree", &mut ide_in_worktree),
+            ("headless_elsewhere", &mut headless_elsewhere),
+        ] {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{fixture} fixture process '{name}' exited before the scan"
+            );
+        }
 
         let terminated = terminate_agent_in_worktree(&worktree, false).await.unwrap();
 
@@ -669,6 +678,47 @@ mod tests {
         );
         assert!(has_headless_agy_flag(&norm));
         assert!(!is_non_headless_antigravity(&norm));
+    }
+
+    /// Creates an executable at `path` (named `antigravity`) that runs until
+    /// killed and ignores its arguments. Prefers a symlink to `yes`, which
+    /// matches how Homebrew installs `agy` (argv[0] is the symlink path). Some
+    /// systems ship a multicall coreutils (uutils, busybox) that dispatches on
+    /// argv[0] and exits when invoked as `antigravity`, and macOS kills copied
+    /// system binaries, so the symlink is probed first and a `/bin/sh` script
+    /// is used if it doesn't stay alive. Returns which fixture was chosen.
+    #[cfg(unix)]
+    fn make_long_running_fixture(path: &Path) -> &'static str {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command as StdCommand, Stdio};
+
+        if let Some(yes) = ["/usr/bin/yes", "/bin/yes"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+        {
+            std::os::unix::fs::symlink(yes, path).unwrap();
+            let mut probe = StdCommand::new(path)
+                .args(["--output-format", "probe"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let alive = probe.try_wait().unwrap().is_none();
+            let _ = probe.kill();
+            let _ = probe.wait();
+            if alive {
+                return "yes-symlink";
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+
+        // argv[0] becomes `/bin/sh`, with the script path as the next token;
+        // the name-token, cwd and executable-basename checks still apply.
+        std::fs::write(path, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "sh-script"
     }
 
     #[test]
