@@ -1943,7 +1943,8 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
 /// (failing CI, new review feedback, conflicts): make sure GitHub can't
 /// merge it anyway. Any approval Gru had no longer stands. In enforce mode,
 /// for repos with a merge policy (or when that is unknown, e.g. right after
-/// a restart, when local approval state is gone), cancel any merge-queue
+/// a restart, when local approval state is gone), and for PRs that change
+/// the policy file, cancel any merge-queue
 /// entry or auto-merge, even ones Gru has no local record of. Observe mode
 /// takes no action. `policy_applies` is the caller's knowledge; `None`
 /// looks the policy up (a failed lookup counts as "applies", erring toward
@@ -1967,7 +1968,11 @@ pub(crate) async fn cancel_unapproved_merge(
             .map(|p| p.is_some())
             .unwrap_or(true),
     };
-    if !applies {
+    // With no policy on the default branch, the PR may still add or change
+    // one: that is a protected change a human must merge, and after a
+    // restart Gru has no local record of its escalation. Check the files
+    // (failing closed) so its hold can't be bypassed by GitHub's auto-merge.
+    if !applies && !pr_changes_policy_file(host, owner, repo, pr_number).await {
         return;
     }
     match cancel_github_merge(host, owner, repo, pr_number).await {
@@ -1978,6 +1983,17 @@ pub(crate) async fn cancel_unapproved_merge(
             }
         }
         Err(e) => log::warn!("Failed to cancel unapproved GitHub merge for PR #{pr_number}: {e:#}"),
+    }
+}
+
+/// True if the PR changes a policy file, or if its files can't be listed.
+async fn pr_changes_policy_file(host: &str, owner: &str, repo: &str, pr_number: &str) -> bool {
+    match fetch_pr_changed_files(host, owner, repo, pr_number).await {
+        Ok(files) => find_policy_file_change(&files).is_some(),
+        Err(e) => {
+            log::warn!("Failed to list changed files for PR #{pr_number}: {e:#}");
+            true
+        }
     }
 }
 
