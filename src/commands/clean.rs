@@ -924,6 +924,29 @@ impl std::fmt::Display for ClaimError {
     }
 }
 
+/// The checkout a scan judged terminal (PR merged / issue closed), carried
+/// through every claim for one worktree.
+///
+/// The canonical path is captured while the checkout still exists. Owners
+/// exempted on the first claim are remembered in `ids`, so later claims (after
+/// `git worktree remove`, when a refreshed entry's `checkout_path()` falls back
+/// to the minion dir) still treat them as judged.
+struct JudgedCheckout {
+    path: PathBuf,
+    ids: HashSet<String>,
+}
+
+impl JudgedCheckout {
+    fn new(checkout: &Path) -> Self {
+        Self {
+            path: checkout
+                .canonicalize()
+                .unwrap_or_else(|_| checkout.to_path_buf()),
+            ids: HashSet::new(),
+        }
+    }
+}
+
 /// Reloads registry owners; `None` if the registry can't be read.
 type RefreshFn<'a> = Box<dyn Fn() -> Option<Vec<RegistryOwner>> + 'a>;
 
@@ -999,6 +1022,17 @@ impl<'a> Claims<'a> {
         self.claim_judged(path, None, extra_id)
     }
 
+    /// [`Claims::claim_judged`] with a one-off [`JudgedCheckout`] (tests).
+    #[cfg(test)]
+    fn claim_judged_path(
+        &mut self,
+        root: &Path,
+        judged: &Path,
+        extra_id: Option<&str>,
+    ) -> Result<Vec<String>, ClaimError> {
+        self.claim_judged(root, Some(&mut JudgedCheckout::new(judged)), extra_id)
+    }
+
     /// Like [`Claims::claim`], but `root` (the directory that may be deleted) is
     /// used for ownership and locking, while `judged` (the checkout the scan
     /// classified as PR merged / issue closed) decides which PID-only owners
@@ -1007,7 +1041,7 @@ impl<'a> Claims<'a> {
     fn claim_judged(
         &mut self,
         root: &Path,
-        judged: Option<&Path>,
+        mut judged: Option<&mut JudgedCheckout>,
         extra_id: Option<&str>,
     ) -> Result<Vec<String>, ClaimError> {
         if let Some(refresh) = &self.refresh {
@@ -1035,16 +1069,18 @@ impl<'a> Claims<'a> {
         // time: the scan judged it terminal (PR merged / issue closed) for this
         // checkout. A live owner of an overlapping path (e.g. a prompt on
         // `<checkout>/src`) was never judged and always blocks.
-        let judged = judged.map(|j| j.canonicalize().unwrap_or_else(|_| j.to_path_buf()));
         for id in &ids {
-            let blocks = self.owners.iter().any(|o| {
-                &o.id == id
-                    && o.pid_alive
-                    && !(self.scan_alive_ids.contains(id)
-                        && judged.as_ref().is_some_and(|j| o.paths.contains(j)))
-            });
-            if blocks {
-                return Err(blocked(id));
+            for o in self.owners.iter().filter(|o| &o.id == id && o.pid_alive) {
+                let exempt = self.scan_alive_ids.contains(id)
+                    && judged
+                        .as_deref()
+                        .is_some_and(|j| j.ids.contains(id) || o.paths.contains(&j.path));
+                if !exempt {
+                    return Err(blocked(id));
+                }
+                if let Some(j) = judged.as_deref_mut() {
+                    j.ids.insert(id.clone());
+                }
             }
         }
         let mut taken = Vec::new();
@@ -1171,9 +1207,10 @@ async fn remove_worktrees(
         let deletion_root = minion_dir_of(wt)
             .map(Path::to_path_buf)
             .unwrap_or_else(|| wt.path.clone());
-        let newly_claimed = match claims.claim_judged(
+        let mut judged = JudgedCheckout::new(&wt.path);
+        let mut newly_claimed = match claims.claim_judged(
             &deletion_root,
-            Some(&wt.path),
+            Some(&mut judged),
             worktree_minion_id(wt).as_deref(),
         ) {
             Ok(ids) => ids,
@@ -1212,16 +1249,21 @@ async fn remove_worktrees(
         // Re-check owners right before the first destructive step: the status
         // check above awaited, and a lockless owner (e.g. a `gru prompt`) may have
         // registered on this checkout meanwhile.
-        if let Err(e) = claims.claim_judged(
+        match claims.claim_judged(
             &deletion_root,
-            Some(&wt.path),
+            Some(&mut judged),
             worktree_minion_id(wt).as_deref(),
         ) {
-            println!("skipped");
-            println!("  ⚠ {}; not removing", e);
-            claims.release(&newly_claimed);
-            skipped_active += 1;
-            continue;
+            // Owners discovered by this re-check are released with the rest if
+            // the removal below fails.
+            Ok(more) => newly_claimed.extend(more),
+            Err(e) => {
+                println!("skipped");
+                println!("  ⚠ {}; not removing", e);
+                claims.release(&newly_claimed);
+                skipped_active += 1;
+                continue;
+            }
         }
 
         // Decide whether to use --force flag
@@ -1293,11 +1335,14 @@ async fn remove_worktrees(
                             "  Skipping minion dir cleanup: checkout {} still exists",
                             wt.path.display()
                         );
-                    } else if let Err(e) = claims.claim_judged(
-                        parent_dir,
-                        Some(&wt.path),
-                        worktree_minion_id(wt).as_deref(),
-                    ) {
+                    } else if let Err(e) = claims
+                        .claim_judged(
+                            parent_dir,
+                            Some(&mut judged),
+                            worktree_minion_id(wt).as_deref(),
+                        )
+                        .map(|more| newly_claimed.extend(more))
+                    {
                         // An owner appeared during removal; keep its metadata.
                         log::warn!(
                             "  Skipping minion dir cleanup for {}: {}",
@@ -1325,6 +1370,21 @@ async fn remove_worktrees(
                         );
                     }
                 }
+            }
+
+            // If the minion dir was kept (an owner appeared, it holds other
+            // checkouts, or deletion failed), keep the registry entries too: a
+            // later run then finds the dir as an orphan instead of losing track
+            // of it. Release this worktree's locks, since nothing else is removed.
+            let minion_dir_retained = minion_dir_of(wt).is_some_and(|d| {
+                d.exists()
+                    && d.canonicalize()
+                        .map(|c| c.starts_with(&work_dir))
+                        .unwrap_or(false)
+            });
+            if minion_dir_retained {
+                claims.release(&newly_claimed);
+                continue;
             }
 
             // Queue minion ID for batch registry removal.
@@ -1571,7 +1631,7 @@ async fn clean_orphans(
                 None => Ok(ids),
             }
         });
-        let newly_claimed = match claimed {
+        let mut newly_claimed = match claimed {
             Ok(ids) => ids,
             Err(e) => {
                 println!("skipped ({})", e);
@@ -1602,11 +1662,14 @@ async fn clean_orphans(
                         }
                     }
                     // Re-check owners after the awaited dirty check, right before deleting.
-                    if let Err(e) = claims.claim(path, Some(minion_id)) {
-                        println!("skipped ({})", e);
-                        claims.release(&newly_claimed);
-                        outcome.skipped_active += 1;
-                        continue;
+                    match claims.claim(path, Some(minion_id)) {
+                        Ok(more) => newly_claimed.extend(more),
+                        Err(e) => {
+                            println!("skipped ({})", e);
+                            claims.release(&newly_claimed);
+                            outcome.skipped_active += 1;
+                            continue;
+                        }
                     }
                     if let Err(e) = tokio::fs::remove_dir_all(&canonical_path).await {
                         println!("✗");
@@ -2291,7 +2354,7 @@ mod tests {
         let scan_alive: HashSet<String> = ["M001".to_string()].into_iter().collect();
         let mut claims = Claims::new(owners.clone(), scan_alive.clone(), &acquire);
         assert!(claims
-            .claim_judged(dir.path(), Some(dir.path()), None)
+            .claim_judged_path(dir.path(), dir.path(), None)
             .is_ok());
         drop(claims);
         // Orphan claims judge nobody: the same live owner blocks.
@@ -2589,13 +2652,13 @@ mod tests {
         let acquire = locker(state.path());
         let mut claims = Claims::new(owners.clone(), scan.alive_ids.clone(), &acquire);
         assert!(claims
-            .claim_judged(&minion_dir, Some(&checkout), Some("M001"))
+            .claim_judged_path(&minion_dir, &checkout, Some("M001"))
             .is_ok());
         // Judging against the minion dir (the old behaviour) refuses it.
         let mut claims = Claims::new(owners, scan.alive_ids.clone(), &acquire);
         assert_eq!(
             claims
-                .claim_judged(&minion_dir, Some(&minion_dir), Some("M001"))
+                .claim_judged_path(&minion_dir, &minion_dir, Some("M001"))
                 .unwrap_err()
                 .id(),
             Some("M0pr")
@@ -2754,6 +2817,66 @@ mod tests {
         assert!(
             err.to_string().contains("owns enclosing directory"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn test_judged_owner_stays_exempt_through_checkout_removal() {
+        // Full removal sequence for a PID-only terminal owner whose registry entry
+        // stores the minion dir: claim, remove checkout/, re-claim the minion dir.
+        // After checkout/ is gone, a refreshed entry's checkout_path() falls back
+        // to the minion dir, so only the remembered judgement keeps it exempt.
+        use crate::minion_registry::tests::test_minion_info;
+        let root = tempfile::tempdir().unwrap();
+        let (_ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        let checkout = wt.path.clone();
+
+        let mut info = test_minion_info();
+        info.worktree = minion_dir.clone();
+        let pid = std::process::id();
+        info.pid = Some(pid);
+        info.pid_start_time = crate::minion_registry::get_process_start_time(pid);
+        assert!(registry_pid_alive(&info), "precondition: owner looks alive");
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let scan_alive: HashSet<String> = ["M001".to_string()].into_iter().collect();
+        let refreshed = info.clone();
+        let refresh: RefreshFn<'_> = Box::new(move || {
+            Some(registry_owners(vec![(
+                "M001".to_string(),
+                refreshed.clone(),
+            )]))
+        });
+        let mut claims =
+            Claims::new(Vec::new(), scan_alive.clone(), &acquire).with_refresh(refresh);
+
+        let mut judged = JudgedCheckout::new(&checkout);
+        claims
+            .claim_judged(&minion_dir, Some(&mut judged), Some("M001"))
+            .expect("judged terminal owner is exempt");
+        std::fs::remove_dir_all(&checkout).unwrap();
+        claims
+            .claim_judged(&minion_dir, Some(&mut judged), Some("M001"))
+            .expect("still exempt after checkout/ is removed");
+
+        // Without the remembered judgement the same owner would block (by PID,
+        // not by lock: release the first claims' locks first).
+        drop(claims);
+        let refreshed = info.clone();
+        let refresh: RefreshFn<'_> = Box::new(move || {
+            Some(registry_owners(vec![(
+                "M001".to_string(),
+                refreshed.clone(),
+            )]))
+        });
+        let mut fresh = Claims::new(Vec::new(), scan_alive, &acquire).with_refresh(refresh);
+        assert_eq!(
+            fresh
+                .claim_judged(&minion_dir, Some(&mut JudgedCheckout::new(&checkout)), None)
+                .unwrap_err()
+                .id(),
+            Some("M001")
         );
     }
 }
