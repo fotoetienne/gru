@@ -230,6 +230,22 @@ pub(crate) struct DaemonConfig {
     #[serde(default = "default_recovery_threshold_mins")]
     pub(crate) recovery_threshold_mins: u64,
 
+    /// Size in MB at which `~/.gru/state/logs/lab.log` rotates (default: 10).
+    #[serde(default = "default_lab_log_max_size_mb")]
+    pub(crate) lab_log_max_size_mb: u64,
+
+    /// Number of lab log files kept, counting `lab.log` itself (default: 5,
+    /// i.e. `lab.log` plus `lab.log.1`..`lab.log.4`). Set to 0 to disable the
+    /// lab log file.
+    #[serde(default = "default_lab_log_max_files")]
+    pub(crate) lab_log_max_files: usize,
+
+    /// Days to keep per-Minion worker logs in `~/.gru/state/logs/`. On startup
+    /// the lab deletes older logs of Minions that are not running (default: 30).
+    /// Set to 0 to disable pruning.
+    #[serde(default = "default_worker_log_retention_days")]
+    pub(crate) worker_log_retention_days: u64,
+
     /// Auto-recovery escalation settings — tracks repeated resets and escalates
     /// to gru:blocked when an issue loops too many times.
     #[serde(default)]
@@ -267,6 +283,9 @@ impl Default for DaemonConfig {
             poll_interval_max_secs: default_poll_interval_max(),
             archive_ttl_hours: default_archive_ttl_hours(),
             recovery_threshold_mins: default_recovery_threshold_mins(),
+            lab_log_max_size_mb: default_lab_log_max_size_mb(),
+            lab_log_max_files: default_lab_log_max_files(),
+            worker_log_retention_days: default_worker_log_retention_days(),
             auto_recovery: AutoRecoveryConfig::default(),
         }
     }
@@ -435,6 +454,18 @@ pub(crate) const DEFAULT_ARCHIVE_TTL_HOURS: u64 = 24;
 
 fn default_archive_ttl_hours() -> u64 {
     DEFAULT_ARCHIVE_TTL_HOURS
+}
+
+fn default_lab_log_max_size_mb() -> u64 {
+    10
+}
+
+fn default_lab_log_max_files() -> usize {
+    5
+}
+
+fn default_worker_log_retention_days() -> u64 {
+    30
 }
 
 /// Default recovery threshold in minutes before a stuck gru:in-progress issue is reset.
@@ -774,6 +805,15 @@ impl LabConfig {
 #
 # # Hours before a stopped Minion with no signal is auto-archived (default: 24)
 # archive_ttl_hours = 24
+#
+# # Lab log (~/.gru/state/logs/lab.log): rotate at this size in MB (default: 10)
+# lab_log_max_size_mb = 10
+#
+# # Lab log files to keep, including lab.log (default: 5, 0 = no lab log file)
+# lab_log_max_files = 5
+#
+# # Days to keep worker logs of stopped Minions; pruned on startup (default: 30, 0 = keep all)
+# worker_log_retention_days = 30
 
 # [daemon.auto_recovery]
 # # Maximum resets within the window before escalating to gru:blocked (0 = disabled).
@@ -997,6 +1037,13 @@ impl LabConfig {
 
         if self.daemon.max_resume_attempts == 0 {
             anyhow::bail!("max_resume_attempts must be at least 1");
+        }
+
+        if self.daemon.lab_log_max_size_mb == 0 {
+            anyhow::bail!(
+                "lab_log_max_size_mb must be at least 1 (set lab_log_max_files = 0 \
+                 to disable the lab log)"
+            );
         }
 
         if self.daemon.auto_recovery.max_resets > 0 && self.daemon.auto_recovery.window_hours == 0 {

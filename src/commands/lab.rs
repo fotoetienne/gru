@@ -18,12 +18,15 @@ use tokio::process::Child;
 use tokio::sync::Notify;
 use tokio::time::sleep;
 
-/// Prints a timestamped message to stdout in `[HH:MM:SS] <message>` format.
+/// Prints a timestamped message to stdout in `[HH:MM:SS] <message>` format
+/// and mirrors it to the lab log (see [`crate::lab_log`]).
 macro_rules! tprintln {
     () => { println!() };
-    ($($arg:tt)*) => {
-        println!("[{}] {}", Local::now().format("%H:%M:%S"), format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        let msg = format!($($arg)*);
+        println!("[{}] {}", Local::now().format("%H:%M:%S"), msg);
+        crate::lab_log::write_line(&msg);
+    }};
 }
 
 /// How often the lab runs the periodic recovery scan for orphaned in-progress issues.
@@ -206,6 +209,8 @@ pub(crate) async fn handle_lab(
     // Validate final configuration
     config.validate()?;
 
+    let lab_log_path = init_lab_log(&config);
+
     // Rename tmux window for the lab daemon
     let _tmux_guard = TmuxGuard::new("gru:lab");
 
@@ -220,6 +225,9 @@ pub(crate) async fn handle_lab(
     tprintln!("🔄 Poll interval: {}s", config.daemon.poll_interval_secs);
     tprintln!("🎰 Max concurrent slots: {}", config.daemon.max_slots);
     tprintln!("🏷️  Watching for label: {}", config.daemon.label);
+    if let Some(path) = &lab_log_path {
+        tprintln!("📝 Lab log: {}", path.display());
+    }
     tprintln!();
 
     for repo in &config.daemon.repos {
@@ -244,6 +252,8 @@ pub(crate) async fn handle_lab(
             e
         ),
     }
+
+    prune_old_worker_logs(config.daemon.worker_log_retention_days).await;
 
     // Track child processes for graceful shutdown
     let mut children: Vec<SpawnedChild> = Vec::new();
@@ -2315,6 +2325,61 @@ async fn is_issue_claimed(repo: &str, issue_number: Option<u64>) -> Result<bool>
         Ok(claimed)
     })
     .await
+}
+
+/// Activates the rotating lab log per config. Returns its path, or `None`
+/// when disabled or when it could not be opened (a warning is logged; the lab
+/// keeps running with terminal output only).
+fn init_lab_log(config: &LabConfig) -> Option<PathBuf> {
+    let max_files = config.daemon.lab_log_max_files;
+    if max_files == 0 {
+        return None;
+    }
+    let max_bytes = config
+        .daemon
+        .lab_log_max_size_mb
+        .saturating_mul(1024 * 1024);
+    let result =
+        crate::lab_log::logs_dir().and_then(|dir| crate::lab_log::init(&dir, max_bytes, max_files));
+    match result {
+        Ok(path) => Some(path),
+        Err(e) => {
+            log::warn!("⚠️  Failed to open lab log file: {}", e);
+            None
+        }
+    }
+}
+
+/// Deletes worker logs older than `retention_days` for Minions that are not
+/// running. Errors are logged and never stop the lab.
+async fn prune_old_worker_logs(retention_days: u64) {
+    if retention_days == 0 {
+        return;
+    }
+    let retention = Duration::from_secs(retention_days.saturating_mul(86_400));
+    let result = tokio::task::spawn_blocking(move || -> Result<usize> {
+        // If the registry can't be read we can't tell which Minions are
+        // running, so skip pruning rather than risk deleting a live log.
+        let protected = crate::lab_log::running_minion_logs()?;
+        let dir = crate::lab_log::logs_dir()?;
+        Ok(crate::lab_log::prune_worker_logs(
+            &dir,
+            retention,
+            &protected,
+            std::time::SystemTime::now(),
+        )?)
+    })
+    .await;
+    match result {
+        Ok(Ok(0)) => {}
+        Ok(Ok(n)) => tprintln!(
+            "🧹 Deleted {} worker log(s) older than {} days",
+            n,
+            retention_days
+        ),
+        Ok(Err(e)) => log::warn!("⚠️  Failed to prune old worker logs: {:#}", e),
+        Err(e) => log::warn!("⚠️  Worker log pruning task failed: {}", e),
+    }
 }
 
 /// Build a log filename for a minion working on an issue.

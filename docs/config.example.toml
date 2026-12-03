@@ -81,6 +81,18 @@
 # machine may hold the issue).
 # recovery_threshold_mins = 30
 
+# `gru lab` mirrors its terminal output to ~/.gru/state/logs/lab.log.
+# The file rotates when it reaches lab_log_max_size_mb, keeping
+# lab_log_max_files files in total (lab.log, lab.log.1, ...).
+# Set lab_log_max_files = 0 to disable the lab log file.
+# lab_log_max_size_mb = 10
+# lab_log_max_files = 5
+
+# Per-Minion worker logs also live in ~/.gru/state/logs/. On startup the
+# lab deletes worker logs older than this many days, skipping Minions that
+# are still running. Set to 0 to keep all worker logs.
+# worker_log_retention_days = 30
+
 # Auto-recovery escalation: when an issue is reset too many times without
 # making forward progress, escalate it to gru:blocked instead of resetting.
 # Remove gru:blocked and re-add the daemon pickup label (for example

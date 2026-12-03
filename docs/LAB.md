@@ -224,4 +224,12 @@ gru logs M001       # event stream
 gru attach M001     # take over a Minion's session interactively
 ```
 
+### Log files
+
+Everything the Lab prints in its terminal is also appended to `~/.gru/state/logs/lab.log`, with full timestamps, so you can see what happened after the terminal is gone. The file rotates at 10 MB and the Lab keeps 5 files (`lab.log`, `lab.log.1`, ... `lab.log.4`).
+
+Each worker process the Lab spawns writes its own log in the same directory (`owner-repo-issue-42.log`, `resume-M001.log`). On startup the Lab deletes worker logs older than 30 days, skipping any Minion that is still running.
+
+The rotation size, file count, and retention period are set with `lab_log_max_size_mb`, `lab_log_max_files`, and `worker_log_retention_days` under `[daemon]`. See [`config.example.toml`](config.example.toml).
+
 `gru mcp install` registers Gru as an MCP server in Claude Code, so the session you file issues from can also check on the Minions working them.
