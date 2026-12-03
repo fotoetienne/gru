@@ -72,36 +72,59 @@ impl RotatingFile {
 
     /// Shift `lab.log.N` → `lab.log.N+1` (dropping the oldest), move the live
     /// file to `lab.log.1`, and start a new empty live file.
+    ///
+    /// Always tries to reopen `self.path` at the end, even if an earlier step
+    /// failed, so the handle points back at the live file name. This recovers
+    /// when `lab.log` was deleted or moved while the lab was running (the old
+    /// handle would otherwise keep writing to an unlinked or rotated file).
+    /// Returns the first error hit, if any.
     fn rotate(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        if self.max_files > 1 {
-            let oldest = self.rotated_path(self.max_files - 1);
-            match fs::remove_file(&oldest) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+        let mut first_err: Option<io::Error> = None;
+        let mut note = |r: io::Result<()>| {
+            if let Err(e) = r {
+                if e.kind() != io::ErrorKind::NotFound {
+                    first_err.get_or_insert(e);
+                }
             }
+        };
+
+        note(self.file.flush());
+        let reopened = if self.max_files > 1 {
+            note(fs::remove_file(self.rotated_path(self.max_files - 1)));
             for i in (1..self.max_files - 1).rev() {
                 let from = self.rotated_path(i);
                 if from.exists() {
-                    fs::rename(&from, self.rotated_path(i + 1))?;
+                    note(fs::rename(&from, self.rotated_path(i + 1)));
                 }
             }
-            fs::rename(&self.path, self.rotated_path(1))?;
-            self.file = OpenOptions::new()
+            // NotFound here means lab.log vanished; reopening below recreates it.
+            note(fs::rename(&self.path, self.rotated_path(1)));
+            OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&self.path)?;
+                .open(&self.path)
         } else {
             // Only one file allowed: start over in place.
-            self.file = OpenOptions::new()
+            OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(&self.path)?;
+                .open(&self.path)
+        };
+
+        match reopened {
+            Ok(file) => {
+                self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                self.file = file;
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
         }
-        self.size = 0;
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Append `buf`, rotating first if it would push the file past the limit.
@@ -197,7 +220,9 @@ impl log::Log for TeeLogger {
 ///
 /// Worker logs are named `resume-<id>.log` or `[<host>-]<owner>-<repo>-issue-<n>.log`
 /// (see `format_log_name` in `commands/lab.rs`). The host prefix is not
-/// recorded in the registry, so issue logs are matched by suffix.
+/// recorded in the registry, so issue logs are matched by suffix. That can
+/// over-match (a running `o/r#1` also protects `x-o-r-issue-1.log`), which is
+/// intended: a wrongly kept log costs nothing, a wrongly deleted one is lost.
 pub(crate) struct ProtectedLogs {
     exact: HashSet<String>,
     suffixes: Vec<String>,
@@ -260,6 +285,8 @@ fn select_logs_to_prune(
     entries
         .iter()
         .filter(|(name, modified)| {
+            // `is_lab_log` can't match a worker log name today; it stays as a
+            // guard in case worker log naming changes.
             is_worker_log(name)
                 && !is_lab_log(name)
                 && !protected.contains(name)
@@ -422,6 +449,25 @@ mod tests {
         assert!(!is_worker_log("repo-issue-1.txt"));
         assert!(!is_worker_log("debug.log"));
         assert!(!is_worker_log("lab.log"));
+    }
+
+    #[test]
+    fn rotating_file_recovers_when_live_file_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.log");
+        let mut f = RotatingFile::open(path.clone(), 4, 3).unwrap();
+
+        f.write_all(b"aaa\n").unwrap();
+        fs::remove_file(&path).unwrap();
+        // Triggers rotation: the rename finds no lab.log, so rotation must
+        // recreate it rather than keep writing to the unlinked file.
+        f.write_all(b"bbb\n").unwrap();
+        assert_eq!(read(&path), "bbb\n");
+
+        // Later rotations work normally again.
+        f.write_all(b"cc\n").unwrap();
+        assert_eq!(read(&path), "cc\n");
+        assert_eq!(read(&dir.path().join("lab.log.1")), "bbb\n");
     }
 
     #[test]
