@@ -993,10 +993,11 @@ async fn handle_ready_to_merge(
                         confidence: 0,
                         action: JudgeAction::Escalate,
                         reasoning: format!(
-                            "Merge judge failed {} consecutive times (last error: {}). \
-                             Unable to evaluate merge readiness automatically.",
+                            "Merge judge failed {} consecutive times. \
+                             Unable to evaluate merge readiness automatically.\n\n\
+                             Last error:\n\n{}",
                             state.judge_state.consecutive_failures(),
-                            e
+                            merge_judge::markdown_code_fence(&e.to_string())
                         ),
                     },
                     &ctx.wt_ctx.minion_id,

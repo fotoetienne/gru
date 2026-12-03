@@ -815,6 +815,83 @@ fn truncate_if_needed(s: &str, max_bytes: usize) -> String {
     }
 }
 
+/// Maximum bytes of stdout/stderr tail included in a judge failure error.
+const JUDGE_FAILURE_OUTPUT_TAIL_BYTES: usize = 1000;
+
+/// Returns true for the Claude Code warning about an untrusted workspace
+/// ignoring `permissions.allow` entries. It is printed on every run in an
+/// untrusted checkout and is never the cause of a failure.
+fn is_untrusted_workspace_warning(line: &str) -> bool {
+    line.contains("Ignoring")
+        && line.contains("permissions.allow")
+        && line.contains("not been trusted")
+}
+
+/// Return the last `max_bytes` of `s` (on a UTF-8 boundary), prefixed with
+/// an ellipsis marker when truncated.
+fn tail_of(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &s[start..])
+}
+
+/// Build the error message for a judge backend that exited non-zero.
+///
+/// Includes the exit status, stderr with the known untrusted-workspace
+/// warning removed, and a tail of stdout. Claude Code prints some failures
+/// (max turns, usage limits) to stdout, so stderr alone can be misleading.
+fn format_judge_failure(backend_name: &str, status: &str, stderr: &str, stdout: &str) -> String {
+    let filtered_stderr = stderr
+        .lines()
+        .filter(|l| !is_untrusted_workspace_warning(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let filtered_stderr = filtered_stderr.trim();
+    let stdout = stdout.trim();
+
+    let mut msg = format!("Agent backend '{}' exited with {}", backend_name, status);
+    if filtered_stderr.is_empty() && stdout.is_empty() {
+        msg.push_str(" and produced no error output");
+        return msg;
+    }
+    if !filtered_stderr.is_empty() {
+        msg.push_str(&format!(
+            "\nstderr: {}",
+            tail_of(filtered_stderr, JUDGE_FAILURE_OUTPUT_TAIL_BYTES)
+        ));
+    }
+    if !stdout.is_empty() {
+        msg.push_str(&format!(
+            "\nstdout (tail): {}",
+            tail_of(stdout, JUDGE_FAILURE_OUTPUT_TAIL_BYTES)
+        ));
+    }
+    msg
+}
+
+/// Wrap `text` in a markdown code fence for a GitHub comment. The fence is
+/// longer than any backtick run inside `text`, so the content cannot close
+/// it early, and mentions or issue references in it do not render.
+pub(crate) fn markdown_code_fence(text: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}text\n{}\n{fence}", text.trim_end())
+}
+
 /// Invoke the LLM judge via the agent backend, passing the prompt via stdin.
 /// Returns the response text — passed through `backend.sanitize_oneshot_output`
 /// to strip any backend-specific wrapper preamble — on success (even if not
@@ -827,6 +904,7 @@ async fn invoke_judge_cli_raw(
 ) -> Result<String> {
     let mut cmd = backend.build_oneshot_command(worktree_path, "-", github_host);
     cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
     let mut child = cmd
@@ -849,11 +927,20 @@ async fn invoke_judge_cli_raw(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "Agent backend '{}' exited with error: {}",
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        log::debug!(
+            "Judge backend '{}' failed ({}). Full stderr:\n{}\nFull stdout:\n{}",
             backend.name(),
-            stderr.trim()
+            output.status,
+            stderr,
+            stdout
         );
+        anyhow::bail!(format_judge_failure(
+            backend.name(),
+            &output.status.to_string(),
+            &stderr,
+            &stdout
+        ));
     }
 
     let raw_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1163,6 +1250,73 @@ pub(crate) async fn post_judge_escalation_comment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const UNTRUSTED_WARNING: &str = "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted.";
+
+    #[test]
+    fn test_format_judge_failure_uses_stdout_when_stderr_only_has_warning() {
+        let msg = format_judge_failure(
+            "claude",
+            "exit status: 1",
+            &format!("{}\n", UNTRUSTED_WARNING),
+            "Error: Reached max turns (1)\n",
+        );
+        assert!(msg.contains("exit status: 1"), "{msg}");
+        assert!(msg.contains("Reached max turns"), "{msg}");
+        assert!(!msg.contains("permissions.allow"), "{msg}");
+        assert!(!msg.contains("stderr:"), "{msg}");
+    }
+
+    #[test]
+    fn test_format_judge_failure_keeps_real_stderr() {
+        let msg = format_judge_failure(
+            "claude",
+            "exit status: 2",
+            &format!("{}\nAPI error: overloaded", UNTRUSTED_WARNING),
+            "",
+        );
+        assert!(msg.contains("exit status: 2"), "{msg}");
+        assert!(msg.contains("stderr: API error: overloaded"), "{msg}");
+        assert!(!msg.contains("permissions.allow"), "{msg}");
+        assert!(!msg.contains("stdout"), "{msg}");
+    }
+
+    #[test]
+    fn test_format_judge_failure_no_output() {
+        let msg = format_judge_failure("codex", "signal: 9 (SIGKILL)", UNTRUSTED_WARNING, "  ");
+        assert_eq!(
+            msg,
+            "Agent backend 'codex' exited with signal: 9 (SIGKILL) and produced no error output"
+        );
+    }
+
+    #[test]
+    fn test_format_judge_failure_truncates_stdout_tail() {
+        let stdout = format!("{}END", "x".repeat(5000));
+        let msg = format_judge_failure("claude", "exit status: 1", "", &stdout);
+        assert!(msg.ends_with("END"), "{msg}");
+        assert!(msg.len() < 1200, "len {}", msg.len());
+    }
+
+    #[test]
+    fn test_markdown_code_fence_basic() {
+        assert_eq!(markdown_code_fence("boom\n"), "```text\nboom\n```");
+    }
+
+    #[test]
+    fn test_markdown_code_fence_outgrows_inner_backticks() {
+        let fenced = markdown_code_fence("a ```` b");
+        assert!(fenced.starts_with("`````text\n"), "{fenced}");
+        assert!(fenced.ends_with("\n`````"), "{fenced}");
+    }
+
+    #[test]
+    fn test_tail_of_respects_char_boundaries() {
+        let s = "é".repeat(10); // 20 bytes
+        let t = tail_of(&s, 5);
+        assert!(t.starts_with('…'));
+        assert_eq!(t.trim_start_matches('…'), "éé");
+    }
 
     #[test]
     fn test_parse_judge_response_merge() {
