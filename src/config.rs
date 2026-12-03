@@ -1039,7 +1039,7 @@ impl LabConfig {
             anyhow::bail!("max_resume_attempts must be at least 1");
         }
 
-        if self.daemon.lab_log_max_size_mb == 0 {
+        if self.daemon.lab_log_max_files > 0 && self.daemon.lab_log_max_size_mb == 0 {
             anyhow::bail!(
                 "lab_log_max_size_mb must be at least 1 (set lab_log_max_files = 0 \
                  to disable the lab log)"
@@ -1509,6 +1509,40 @@ repos = ["owner/repo"]
         assert_eq!(config.daemon.label, "gru:todo");
         assert_eq!(config.daemon.max_resume_attempts, 3);
         assert_eq!(config.daemon.archive_ttl_hours, 24);
+        assert_eq!(config.daemon.lab_log_max_size_mb, 10);
+        assert_eq!(config.daemon.lab_log_max_files, 5);
+        assert_eq!(config.daemon.worker_log_retention_days, 30);
+    }
+
+    #[test]
+    fn test_lab_log_fields_custom() {
+        let config_toml = r#"
+[daemon]
+repos = ["owner/repo"]
+lab_log_max_size_mb = 2
+lab_log_max_files = 3
+worker_log_retention_days = 7
+"#;
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(config_toml.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+
+        let config = LabConfig::load(temp_file.path()).unwrap();
+        assert_eq!(config.daemon.lab_log_max_size_mb, 2);
+        assert_eq!(config.daemon.lab_log_max_files, 3);
+        assert_eq!(config.daemon.worker_log_retention_days, 7);
+    }
+
+    #[test]
+    fn test_validate_zero_lab_log_max_size() {
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["owner/repo".to_string()];
+        config.daemon.lab_log_max_size_mb = 0;
+        assert!(config.validate().is_err());
+
+        // Allowed when the lab log is disabled.
+        config.daemon.lab_log_max_files = 0;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -50,14 +51,60 @@ impl RotatingFile {
     /// Appends `line` plus a newline, rotating first if the write would push
     /// a non-empty file past the size limit.
     pub(crate) fn write_line(&mut self, line: &str) -> io::Result<()> {
-        let len = line.len() as u64 + 1;
+        self.follow_path();
+        let mut buf = String::with_capacity(line.len() + 1);
+        buf.push_str(line);
+        buf.push('\n');
+        let len = buf.len() as u64;
         if self.size > 0 && self.size + len > self.max_bytes {
-            self.rotate()?;
+            if let Err(e) = self.rotate() {
+                // Whatever step failed, write to `path` from here on rather
+                // than a half-rotated file, and retry rotation next time.
+                self.reopen();
+                return Err(e);
+            }
         }
-        self.file.write_all(line.as_bytes())?;
-        self.file.write_all(b"\n")?;
+        // One write per line so lines from another process sharing the file
+        // don't interleave mid-line.
+        self.file.write_all(buf.as_bytes())?;
         self.size += len;
         Ok(())
+    }
+
+    /// Makes sure `self.file` is the file currently at `path`, and refreshes
+    /// the tracked size. Another process (e.g. an overlapping lab restart)
+    /// may have appended to or rotated the file.
+    fn follow_path(&mut self) {
+        match fs::metadata(&self.path) {
+            Ok(meta) if self.is_current(&meta) => self.size = meta.len(),
+            _ => self.reopen(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn is_current(&self, path_meta: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match self.file.metadata() {
+            Ok(m) => m.dev() == path_meta.dev() && m.ino() == path_meta.ino(),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn is_current(&self, _path_meta: &fs::Metadata) -> bool {
+        true
+    }
+
+    /// Best-effort reopen of `path`. On failure the old handle is kept.
+    fn reopen(&mut self) {
+        if let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            self.file = file;
+        }
     }
 
     fn rotated_path(&self, n: usize) -> PathBuf {
@@ -74,25 +121,25 @@ impl RotatingFile {
             self.size = 0;
             return Ok(());
         }
-        let oldest = self.rotated_path(self.max_files - 1);
-        match fs::remove_file(&oldest) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        ignore_not_found(fs::remove_file(self.rotated_path(self.max_files - 1)))?;
         for n in (1..self.max_files - 1).rev() {
-            let from = self.rotated_path(n);
-            if from.exists() {
-                fs::rename(&from, self.rotated_path(n + 1))?;
-            }
+            ignore_not_found(fs::rename(self.rotated_path(n), self.rotated_path(n + 1)))?;
         }
-        fs::rename(&self.path, self.rotated_path(1))?;
+        // NotFound here means another process just rotated the file.
+        ignore_not_found(fs::rename(&self.path, self.rotated_path(1)))?;
         self.file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
-        self.size = 0;
+        self.size = self.file.metadata()?.len();
         Ok(())
+    }
+}
+
+fn ignore_not_found(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -129,9 +176,16 @@ pub(crate) fn write_line(msg: &str) {
     };
     let line = format!("[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
     if let Ok(mut file) = lock.lock() {
-        let _ = file.write_line(&line);
+        if let Err(e) = file.write_line(&line) {
+            // Warn once on stderr (not via `log`, which would recurse here).
+            if !WRITE_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+                eprintln!("⚠️  Failed to write lab log: {e}");
+            }
+        }
     }
 }
+
+static WRITE_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Wraps the terminal logger so records it prints are also written to the
 /// lab log (when active). Terminal output is untouched.
@@ -212,9 +266,26 @@ pub(crate) fn running_minion_logs() -> anyhow::Result<ProtectedLogs> {
     Ok(protected)
 }
 
-/// Deletes `*.log` worker logs in `dir` whose modification time is older than
-/// `retention`, skipping the lab log (and its rotations) and any protected
-/// file. Returns the number of files deleted.
+/// Returns `true` for filenames the lab gives worker logs:
+/// `resume-<id>.log` and `[<host>-]<owner>-<repo>-issue-<n>.log`.
+fn is_worker_log_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".log") else {
+        return false;
+    };
+    if let Some(id) = stem.strip_prefix("resume-") {
+        return !id.is_empty();
+    }
+    match stem.rsplit_once("-issue-") {
+        Some((prefix, num)) => {
+            !prefix.is_empty() && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Deletes worker logs in `dir` whose modification time is older than
+/// `retention`, skipping anything that isn't a worker log (including the lab
+/// log) and any protected file. Returns the number of files deleted.
 pub(crate) fn prune_worker_logs(
     dir: &Path,
     retention: Duration,
@@ -232,7 +303,7 @@ pub(crate) fn prune_worker_logs(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.ends_with(".log") || name == LAB_LOG_NAME || protected.contains(name) {
+        if !is_worker_log_name(name) || protected.contains(name) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -350,8 +421,9 @@ mod tests {
             ("resume-M001.log", old),
             ("owner-repo-issue-2.log", recent),
             ("lab.log", old),
-            ("lab.log.1", old),
             ("notes.txt", old),
+            ("my-notes.log", old),
+            ("owner-repo-issue-x.log", old),
         ] {
             let p = dir.path().join(name);
             fs::write(&p, "x").unwrap();
@@ -371,8 +443,53 @@ mod tests {
         assert!(!dir.path().join("resume-M001.log").exists());
         assert!(dir.path().join("owner-repo-issue-2.log").exists());
         assert!(dir.path().join("lab.log").exists());
-        assert!(dir.path().join("lab.log.1").exists());
         assert!(dir.path().join("notes.txt").exists());
+        assert!(dir.path().join("my-notes.log").exists());
+        assert!(dir.path().join("owner-repo-issue-x.log").exists());
+    }
+
+    #[test]
+    fn prune_keeps_log_exactly_at_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let retention = Duration::from_secs(30 * 86_400);
+        let p = dir.path().join("resume-M001.log");
+        fs::write(&p, "x").unwrap();
+        set_mtime(&p, now - retention);
+
+        let removed =
+            prune_worker_logs(dir.path(), retention, &ProtectedLogs::default(), now).unwrap();
+        assert_eq!(removed, 0);
+        assert!(p.exists());
+    }
+
+    #[test]
+    fn worker_log_name_patterns() {
+        assert!(is_worker_log_name("resume-M00a.log"));
+        assert!(is_worker_log_name("owner-repo-issue-42.log"));
+        assert!(is_worker_log_name("ghe-example-com-org-app-issue-7.log"));
+        assert!(!is_worker_log_name("lab.log"));
+        assert!(!is_worker_log_name("resume-.log"));
+        assert!(!is_worker_log_name("-issue-1.log"));
+        assert!(!is_worker_log_name("owner-repo-issue-.log"));
+        assert!(!is_worker_log_name("owner-repo-issue-42.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotating_file_follows_rotation_by_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LAB_LOG_NAME);
+        let mut a = RotatingFile::open(path.clone(), 1024, 3).unwrap();
+        a.write_line("from-a").unwrap();
+        // Simulate another process rotating the file underneath us.
+        fs::rename(&path, dir.path().join("lab.log.1")).unwrap();
+        a.write_line("after").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after\n");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lab.log.1")).unwrap(),
+            "from-a\n"
+        );
     }
 
     #[test]
