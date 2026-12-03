@@ -816,7 +816,7 @@ fn truncate_if_needed(s: &str, max_bytes: usize) -> String {
 }
 
 /// Maximum bytes of stdout/stderr included in a judge failure error.
-const JUDGE_ERROR_OUTPUT_TAIL_BYTES: usize = 1000;
+const JUDGE_ERROR_OUTPUT_TAIL_BYTES: usize = 500;
 
 /// Return at most the last `max_bytes` of `s` (on a UTF-8 boundary), prefixed
 /// with an ellipsis marker when truncated. The tail is kept because CLI
@@ -840,6 +840,17 @@ fn is_benign_judge_stderr_line(line: &str) -> bool {
     line.contains("permissions.allow") && line.contains("not been trusted")
 }
 
+/// Make agent output safe to embed in a single-line error that may be posted
+/// as a PR comment: collapse whitespace, neutralize `@mentions`, and replace
+/// backticks so the snippet cannot break surrounding markdown.
+fn sanitize_output_snippet(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('@', "@\u{200B}")
+        .replace('`', "'")
+}
+
 /// Build the error message for a judge agent that exited non-zero.
 ///
 /// Includes the exit code, stderr with known-benign warnings removed, and a
@@ -852,18 +863,18 @@ fn format_judge_exit_error(
     stdout: &str,
 ) -> String {
     let status = match exit_code {
-        Some(code) => format!("exit code {}", code),
-        None => "no exit code (terminated by signal)".to_string(),
+        Some(code) => format!("exited with code {}", code),
+        None => "was terminated by a signal".to_string(),
     };
 
     let filtered_stderr: Vec<&str> = stderr
         .lines()
-        .filter(|l| !l.trim().is_empty() && !is_benign_judge_stderr_line(l))
+        .filter(|l| !is_benign_judge_stderr_line(l))
         .collect();
-    let filtered_stderr = filtered_stderr.join("\n");
-    let stdout = stdout.trim();
+    let filtered_stderr = sanitize_output_snippet(&filtered_stderr.join("\n"));
+    let stdout = sanitize_output_snippet(stdout);
 
-    let mut msg = format!("Agent backend '{}' exited with {}", backend_name, status);
+    let mut msg = format!("Agent backend '{}' {}", backend_name, status);
     if !filtered_stderr.is_empty() {
         msg.push_str("; stderr: ");
         msg.push_str(&tail_if_needed(
@@ -873,7 +884,7 @@ fn format_judge_exit_error(
     }
     if !stdout.is_empty() {
         msg.push_str("; stdout: ");
-        msg.push_str(&tail_if_needed(stdout, JUDGE_ERROR_OUTPUT_TAIL_BYTES));
+        msg.push_str(&tail_if_needed(&stdout, JUDGE_ERROR_OUTPUT_TAIL_BYTES));
     }
     if filtered_stderr.is_empty() && stdout.is_empty() {
         msg.push_str(" (no output on stdout or stderr)");
@@ -1244,7 +1255,7 @@ mod tests {
         let stderr = "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted.\n";
         let stdout = "Error: Reached max turns (1)\n";
         let msg = format_judge_exit_error("claude", Some(1), stderr, stdout);
-        assert!(msg.contains("exit code 1"), "{msg}");
+        assert!(msg.contains("exited with code 1"), "{msg}");
         assert!(
             msg.contains("stdout: Error: Reached max turns (1)"),
             "{msg}"
@@ -1259,7 +1270,7 @@ mod tests {
         let msg = format_judge_exit_error("claude", Some(2), stderr, "");
         assert_eq!(
             msg,
-            "Agent backend 'claude' exited with exit code 2; stderr: API Error: 529 overloaded"
+            "Agent backend 'claude' exited with code 2; stderr: API Error: 529 overloaded"
         );
     }
 
@@ -1268,7 +1279,7 @@ mod tests {
         let msg = format_judge_exit_error("codex", None, "  \n", "");
         assert_eq!(
             msg,
-            "Agent backend 'codex' exited with no exit code (terminated by signal) (no output on stdout or stderr)"
+            "Agent backend 'codex' was terminated by a signal (no output on stdout or stderr)"
         );
     }
 
@@ -1278,7 +1289,28 @@ mod tests {
         let msg = format_judge_exit_error("claude", Some(1), "", &stdout);
         assert!(msg.ends_with("END"), "{msg}");
         assert!(msg.contains("[...truncated]"), "{msg}");
-        assert!(msg.len() < 1200, "len {}", msg.len());
+        assert!(msg.len() < 600, "len {}", msg.len());
+    }
+
+    #[test]
+    fn test_format_judge_exit_error_sanitizes_output() {
+        let stderr = "line one\n  line `two` @someone\n";
+        let msg = format_judge_exit_error("claude", Some(1), stderr, "");
+        assert!(!msg.contains('\n'), "{msg}");
+        assert!(!msg.contains('`'), "{msg}");
+        assert!(!msg.contains("@someone"), "{msg}");
+        assert!(
+            msg.contains("stderr: line one line 'two' @\u{200B}someone"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn test_format_judge_exit_error_truncates_stderr_tail() {
+        let stderr = format!("{}LAST", "é".repeat(1000));
+        let msg = format_judge_exit_error("claude", Some(1), &stderr, "");
+        assert!(msg.ends_with("LAST"), "{msg}");
+        assert!(msg.contains("[...truncated]"), "{msg}");
     }
 
     #[test]
