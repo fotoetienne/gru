@@ -815,6 +815,72 @@ fn truncate_if_needed(s: &str, max_bytes: usize) -> String {
     }
 }
 
+/// Maximum bytes of stdout/stderr included in a judge failure error.
+const JUDGE_ERROR_OUTPUT_TAIL_BYTES: usize = 1000;
+
+/// Return at most the last `max_bytes` of `s` (on a UTF-8 boundary), prefixed
+/// with an ellipsis marker when truncated. The tail is kept because CLI
+/// failure messages (max turns, usage limits) are usually printed last.
+fn tail_if_needed(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("[...truncated] {}", &s[start..])
+}
+
+/// Returns true for stderr lines that are known-harmless noise and should not
+/// be presented as the cause of a judge failure.
+fn is_benign_judge_stderr_line(line: &str) -> bool {
+    // Claude Code: "Ignoring N permissions.allow entry from .claude/settings.json:
+    // this workspace has not been trusted."
+    line.contains("permissions.allow") && line.contains("not been trusted")
+}
+
+/// Build the error message for a judge agent that exited non-zero.
+///
+/// Includes the exit code, stderr with known-benign warnings removed, and a
+/// truncated tail of stdout (some CLIs, e.g. Claude Code, print failures such
+/// as "max turns reached" to stdout rather than stderr).
+fn format_judge_exit_error(
+    backend_name: &str,
+    exit_code: Option<i32>,
+    stderr: &str,
+    stdout: &str,
+) -> String {
+    let status = match exit_code {
+        Some(code) => format!("exit code {}", code),
+        None => "no exit code (terminated by signal)".to_string(),
+    };
+
+    let filtered_stderr: Vec<&str> = stderr
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !is_benign_judge_stderr_line(l))
+        .collect();
+    let filtered_stderr = filtered_stderr.join("\n");
+    let stdout = stdout.trim();
+
+    let mut msg = format!("Agent backend '{}' exited with {}", backend_name, status);
+    if !filtered_stderr.is_empty() {
+        msg.push_str("; stderr: ");
+        msg.push_str(&tail_if_needed(
+            &filtered_stderr,
+            JUDGE_ERROR_OUTPUT_TAIL_BYTES,
+        ));
+    }
+    if !stdout.is_empty() {
+        msg.push_str("; stdout: ");
+        msg.push_str(&tail_if_needed(stdout, JUDGE_ERROR_OUTPUT_TAIL_BYTES));
+    }
+    if filtered_stderr.is_empty() && stdout.is_empty() {
+        msg.push_str(" (no output on stdout or stderr)");
+    }
+    msg
+}
+
 /// Invoke the LLM judge via the agent backend, passing the prompt via stdin.
 /// Returns the response text — passed through `backend.sanitize_oneshot_output`
 /// to strip any backend-specific wrapper preamble — on success (even if not
@@ -849,11 +915,20 @@ async fn invoke_judge_cli_raw(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "Agent backend '{}' exited with error: {}",
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        log::debug!(
+            "Judge agent '{}' failed ({}). Full stderr:\n{}\nFull stdout:\n{}",
             backend.name(),
-            stderr.trim()
+            output.status,
+            stderr,
+            stdout
         );
+        anyhow::bail!(format_judge_exit_error(
+            backend.name(),
+            output.status.code(),
+            &stderr,
+            &stdout
+        ));
     }
 
     let raw_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1163,6 +1238,56 @@ pub(crate) async fn post_judge_escalation_comment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_format_judge_exit_error_uses_stdout_when_stderr_is_benign() {
+        let stderr = "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted.\n";
+        let stdout = "Error: Reached max turns (1)\n";
+        let msg = format_judge_exit_error("claude", Some(1), stderr, stdout);
+        assert!(msg.contains("exit code 1"), "{msg}");
+        assert!(
+            msg.contains("stdout: Error: Reached max turns (1)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("permissions.allow"), "{msg}");
+        assert!(!msg.contains("stderr:"), "{msg}");
+    }
+
+    #[test]
+    fn test_format_judge_exit_error_keeps_real_stderr() {
+        let stderr = "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted.\nAPI Error: 529 overloaded\n";
+        let msg = format_judge_exit_error("claude", Some(2), stderr, "");
+        assert_eq!(
+            msg,
+            "Agent backend 'claude' exited with exit code 2; stderr: API Error: 529 overloaded"
+        );
+    }
+
+    #[test]
+    fn test_format_judge_exit_error_no_output_and_signal() {
+        let msg = format_judge_exit_error("codex", None, "  \n", "");
+        assert_eq!(
+            msg,
+            "Agent backend 'codex' exited with no exit code (terminated by signal) (no output on stdout or stderr)"
+        );
+    }
+
+    #[test]
+    fn test_format_judge_exit_error_truncates_stdout_tail() {
+        let stdout = format!("{}END", "x".repeat(5000));
+        let msg = format_judge_exit_error("claude", Some(1), "", &stdout);
+        assert!(msg.ends_with("END"), "{msg}");
+        assert!(msg.contains("[...truncated]"), "{msg}");
+        assert!(msg.len() < 1200, "len {}", msg.len());
+    }
+
+    #[test]
+    fn test_tail_if_needed_respects_char_boundary() {
+        // Each 'é' is 2 bytes; a 3-byte tail must not split a character.
+        let s = "ééé";
+        assert_eq!(tail_if_needed(s, 3), "[...truncated] é");
+        assert_eq!(tail_if_needed(s, 10), "ééé");
+    }
 
     #[test]
     fn test_parse_judge_response_merge() {
