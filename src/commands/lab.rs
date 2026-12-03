@@ -2426,14 +2426,16 @@ async fn setup_log_file(log_name: &str) -> Result<(std::fs::File, std::fs::File,
         .with_context(|| format!("Failed to create log directory: {}", log_dir.display()))?;
 
     let log_path = log_dir.join(log_name);
-    let log_file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .await
-        .with_context(|| format!("Failed to open log file: {}", log_path.display()))?
-        .try_into_std()
-        .expect("no in-flight I/O immediately after open");
+    // Opens under the logs-dir lock and refreshes the mtime, so a concurrent
+    // startup prune (from this or another lab) can't unlink it (issue #986).
+    let log_file = {
+        let dir = log_dir.clone();
+        let name = log_name.to_string();
+        tokio::task::spawn_blocking(move || crate::lab_log::open_worker_log(&dir, &name))
+            .await
+            .context("Log open task panicked")?
+            .with_context(|| format!("Failed to open log file: {}", log_path.display()))?
+    };
     let stdout_file = log_file
         .try_clone()
         .context("Failed to clone log file handle")?;

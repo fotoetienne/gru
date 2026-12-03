@@ -35,6 +35,73 @@ pub(crate) fn logs_dir() -> io::Result<PathBuf> {
     Ok(home.join(".gru").join("state").join("logs"))
 }
 
+/// Lock file in the logs directory that serializes worker-log opening
+/// (shared) against pruning (exclusive), across all `gru lab` processes.
+const LOGS_LOCK_FILE_NAME: &str = ".logs.lock";
+
+fn lock_logs_dir(dir: &Path, exclusive: bool) -> io::Result<File> {
+    use fs2::FileExt;
+    fs::create_dir_all(dir)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOGS_LOCK_FILE_NAME))?;
+    // Fully qualified: std's inherent `File::lock*` methods are newer than
+    // the crate's MSRV.
+    if exclusive {
+        FileExt::lock_exclusive(&lock)?;
+    } else {
+        FileExt::lock_shared(&lock)?;
+    }
+    Ok(lock)
+}
+
+/// Open (or create) a worker log in `dir` for appending and set its
+/// modification time to now.
+///
+/// Holds the shared logs-dir lock while doing so. Together with the recheck
+/// in [`prune_minion_logs`], this means a log reopened by any lab (for
+/// example `resume-<id>.log` from an earlier run) is either removed before
+/// the open, so the open creates a fresh file, or is seen as fresh and kept.
+/// Pruning can never unlink a log a worker is about to write to.
+pub(crate) fn open_worker_log(dir: &Path, name: &str) -> io::Result<File> {
+    let _lock = lock_logs_dir(dir, false)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(name))?;
+    set_mtime(&file, SystemTime::now())?;
+    Ok(file)
+}
+
+/// Set a file's access and modification times. (`File::set_modified` is
+/// newer than the crate's MSRV.)
+#[cfg(unix)]
+fn set_mtime(file: &File, time: SystemTime) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let since_epoch = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let ts = libc::timespec {
+        tv_sec: since_epoch.as_secs() as libc::time_t,
+        tv_nsec: since_epoch.subsec_nanos() as _,
+    };
+    let times = [ts, ts];
+    // SAFETY: the fd is valid for the lifetime of `file`, and `times` points
+    // to two initialized timespecs as futimens requires.
+    if unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn set_mtime(_file: &File, _time: SystemTime) -> io::Result<()> {
+    Ok(())
+}
+
 /// Size-rotated append-only log file.
 pub(crate) struct RotatingFile {
     path: PathBuf,
@@ -55,13 +122,45 @@ impl RotatingFile {
         }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let size = file.metadata()?.len();
-        Ok(Self {
+        let this = Self {
             path,
             max_bytes: max_bytes.max(1),
             max_files: max_files.max(1),
             file,
             size,
-        })
+        };
+        this.remove_excess_archives();
+        Ok(this)
+    }
+
+    /// Delete `lab.log.N` for every `N >= max_files`, so lowering
+    /// `lab_log_max_files` also drops archives left over from the old limit.
+    /// Best-effort: a file that can't be removed is left alone.
+    fn remove_excess_archives(&self) {
+        let (Some(dir), Some(base)) = (
+            self.path.parent(),
+            self.path.file_name().and_then(|n| n.to_str()),
+        ) else {
+            return;
+        };
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let Some(index) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(base))
+                .and_then(|rest| rest.strip_prefix('.'))
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            if index >= self.max_files {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     fn rotated_path(&self, index: usize) -> PathBuf {
@@ -331,9 +430,25 @@ pub(crate) fn prune_minion_logs(
         }
     }
 
+    let candidates = select_logs_to_prune(&entries, protected, cutoff);
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    // Exclusive lock: no lab can open a worker log while we delete. Recheck
+    // each file's age under the lock, since another lab may have reopened
+    // (and touched) it after the scan above. See `open_worker_log`.
+    let _lock = lock_logs_dir(dir, true)?;
     let mut removed = 0;
-    for name in select_logs_to_prune(&entries, protected, cutoff) {
-        match fs::remove_file(dir.join(&name)) {
+    for name in candidates {
+        let path = dir.join(&name);
+        let still_old = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|modified| modified < cutoff);
+        if !still_old {
+            continue;
+        }
+        match fs::remove_file(&path) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => log::warn!("⚠️  Failed to remove old log {}: {}", name, e),
@@ -468,6 +583,86 @@ mod tests {
         f.write_all(b"cc\n").unwrap();
         assert_eq!(read(&path), "cc\n");
         assert_eq!(read(&dir.path().join("lab.log.1")), "bbb\n");
+    }
+
+    #[test]
+    fn rotating_file_open_removes_archives_beyond_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.log");
+        for name in [
+            "lab.log.1",
+            "lab.log.2",
+            "lab.log.4",
+            "lab.log.bak",
+            "other.log.3",
+        ] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+
+        let _f = RotatingFile::open(path, 1024, 2).unwrap();
+
+        assert!(dir.path().join("lab.log.1").exists());
+        assert!(!dir.path().join("lab.log.2").exists());
+        assert!(!dir.path().join("lab.log.4").exists());
+        assert!(dir.path().join("lab.log.bak").exists());
+        assert!(dir.path().join("other.log.3").exists());
+    }
+
+    #[test]
+    fn rotating_file_open_with_one_file_removes_all_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.log");
+        fs::write(&path, "live").unwrap();
+        fs::write(dir.path().join("lab.log.1"), "x").unwrap();
+
+        let _f = RotatingFile::open(path.clone(), 1024, 1).unwrap();
+
+        assert_eq!(read(&path), "live");
+        assert!(!dir.path().join("lab.log.1").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_worker_log_refreshes_mtime_so_pruning_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resume-M001.log");
+        fs::write(&path, "old\n").unwrap();
+        let long_ago = SystemTime::now() - 90 * DAY;
+        set_mtime(&File::options().write(true).open(&path).unwrap(), long_ago).unwrap();
+
+        // Another lab reopens the log for a resumed worker.
+        let mut f = open_worker_log(dir.path(), "resume-M001.log").unwrap();
+        f.write_all(b"new\n").unwrap();
+
+        let removed = prune_minion_logs(
+            dir.path(),
+            30 * DAY,
+            &ProtectedLogs::new(),
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(read(&path), "old\nnew\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_keeps_files_touched_after_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a-issue-1.log"), "x").unwrap();
+
+        let now = SystemTime::now() + 31 * DAY;
+        fs::write(dir.path().join("b-issue-2.log"), "x").unwrap();
+        let b = File::options()
+            .write(true)
+            .open(dir.path().join("b-issue-2.log"))
+            .unwrap();
+        set_mtime(&b, now).unwrap();
+
+        let removed = prune_minion_logs(dir.path(), 30 * DAY, &ProtectedLogs::new(), now).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!dir.path().join("a-issue-1.log").exists());
+        assert!(dir.path().join("b-issue-2.log").exists());
     }
 
     #[test]
