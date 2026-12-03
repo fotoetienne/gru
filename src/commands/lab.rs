@@ -19,9 +19,12 @@ use tokio::sync::Notify;
 use tokio::time::sleep;
 
 /// Prints a timestamped message to stdout in `[HH:MM:SS] <message>` format
-/// and copies it into the lab log file (see [`crate::lab_log`]).
+/// and copies it (or a blank line) into the lab log file (see [`crate::lab_log`]).
 macro_rules! tprintln {
-    () => { println!() };
+    () => {{
+        println!();
+        crate::lab_log::record_blank();
+    }};
     ($($arg:tt)*) => {{
         let message = format!($($arg)*);
         println!("[{}] {}", Local::now().format("%H:%M:%S"), message);

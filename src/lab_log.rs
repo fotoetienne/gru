@@ -1,7 +1,11 @@
 //! Persistent log file for `gru lab` (issue #986).
 //!
-//! The lab daemon writes everything it shows on the terminal (`tprintln!`
-//! output and `log` records) to `~/.gru/state/logs/lab.log` as well. The file
+//! The lab daemon copies its `tprintln!` output (blank lines included) and
+//! its `log` records to `~/.gru/state/logs/lab.log`. Each non-blank line in
+//! the file carries a full date-and-time prefix instead of the terminal's
+//! `[HH:MM:SS]`, and log records are written as `LEVEL target: message`
+//! instead of env_logger's terminal format. Bare `println!`/`eprintln!`
+//! output from other modules is not copied. The file
 //! rotates by size: when a write would push it past the limit, `lab.log`
 //! becomes `lab.log.1`, `lab.log.1` becomes `lab.log.2`, and so on, keeping at
 //! most `max_files` files in total.
@@ -107,7 +111,9 @@ pub(crate) struct RotatingFile {
     path: PathBuf,
     max_bytes: u64,
     max_files: usize,
-    file: File,
+    /// `None` only between closing the old handle in [`Self::rotate`] and a
+    /// successful reopen; [`Self::write_all`] retries the open.
+    file: Option<File>,
     size: u64,
 }
 
@@ -126,7 +132,7 @@ impl RotatingFile {
             path,
             max_bytes: max_bytes.max(1),
             max_files: max_files.max(1),
-            file,
+            file: Some(file),
             size,
         };
         this.remove_excess_archives();
@@ -176,6 +182,10 @@ impl RotatingFile {
     /// failed, so the handle points back at the live file name. This recovers
     /// when `lab.log` was deleted or moved while the lab was running (the old
     /// handle would otherwise keep writing to an unlinked or rotated file).
+    ///
+    /// The old handle is closed before any rename or delete: Windows refuses
+    /// to rename or remove a file that is still open.
+    ///
     /// Returns the first error hit, if any.
     fn rotate(&mut self) -> io::Result<()> {
         let mut first_err: Option<io::Error> = None;
@@ -187,7 +197,10 @@ impl RotatingFile {
             }
         };
 
-        note(self.file.flush());
+        if let Some(mut old) = self.file.take() {
+            note(old.flush());
+            drop(old);
+        }
         let reopened = if self.max_files > 1 {
             note(fs::remove_file(self.rotated_path(self.max_files - 1)));
             for i in (1..self.max_files - 1).rev() {
@@ -214,7 +227,7 @@ impl RotatingFile {
         match reopened {
             Ok(file) => {
                 self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
-                self.file = file;
+                self.file = Some(file);
             }
             Err(e) => {
                 first_err.get_or_insert(e);
@@ -237,7 +250,19 @@ impl RotatingFile {
         {
             self.size = 0;
         }
-        self.file.write_all(buf)?;
+        let file = match self.file.as_mut() {
+            Some(file) => file,
+            None => {
+                // A previous rotation closed the handle but couldn't reopen it.
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?;
+                self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                self.file.insert(file)
+            }
+        };
+        file.write_all(buf)?;
         self.size += buf.len() as u64;
         Ok(())
     }
@@ -248,6 +273,15 @@ pub(crate) fn init(path: PathBuf, max_bytes: u64, max_files: usize) -> io::Resul
     let file = RotatingFile::open(path, max_bytes, max_files)?;
     let _ = LAB_LOG.set(Mutex::new(file));
     Ok(())
+}
+
+/// Append an empty line to the lab log, mirroring a blank `tprintln!()`.
+/// Does nothing when the lab log is not initialized.
+pub(crate) fn record_blank() {
+    if let Some(lock) = LAB_LOG.get() {
+        let mut file = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = file.write_all(b"\n");
+    }
 }
 
 /// Append one line to the lab log, prefixed with a local timestamp.
@@ -663,6 +697,20 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!dir.path().join("a-issue-1.log").exists());
         assert!(dir.path().join("b-issue-2.log").exists());
+    }
+
+    #[test]
+    fn rotating_file_reopens_after_handle_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.log");
+        let mut f = RotatingFile::open(path.clone(), 1024, 2).unwrap();
+        f.write_all(b"a\n").unwrap();
+
+        // Simulate a rotation that closed the handle but failed to reopen.
+        f.file = None;
+        f.write_all(b"b\n").unwrap();
+
+        assert_eq!(read(&path), "a\nb\n");
     }
 
     #[test]
