@@ -845,6 +845,10 @@ fn tail_of(s: &str, max_bytes: usize) -> String {
 /// Includes the exit status, stderr with the known untrusted-workspace
 /// warning removed, and a tail of stdout. Claude Code prints some failures
 /// (max turns, usage limits) to stdout, so stderr alone can be misleading.
+///
+/// This message is posted publicly in the PR escalation comment, so the
+/// stdout tail is public on purpose: on failure the judge's stdout is its own
+/// output about the PR. The full stderr and stdout go only to debug logs.
 fn format_judge_failure(backend_name: &str, status: &str, stderr: &str, stdout: &str) -> String {
     let filtered_stderr = stderr
         .lines()
@@ -911,19 +915,30 @@ async fn invoke_judge_cli_raw(
         .spawn()
         .with_context(|| crate::agent::spawn_error_context(backend, &cmd, "for merge judge"))?;
 
-    // Write prompt to stdin.
+    // Write prompt to stdin. A write error is held rather than returned:
+    // if the backend exited early (auth failure, bad flag, usage limit), the
+    // write fails with EPIPE and the real cause is in its output and exit
+    // status, which we only get by waiting.
+    let mut write_err = None;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .context("Failed to write prompt to agent stdin")?;
+        if let Err(e) = stdin.write_all(prompt.as_bytes()).await {
+            write_err = Some(e);
+        }
         // Drop closes stdin, signaling EOF.
     }
 
-    let output = child
-        .wait_with_output()
-        .await
-        .with_context(|| format!("Failed to wait for agent backend '{}'", backend.name()))?;
+    let output = match child.wait_with_output().await {
+        Ok(output) => output,
+        Err(wait_err) => {
+            if let Some(e) = write_err {
+                return Err(anyhow::Error::new(e).context("Failed to write prompt to agent stdin"));
+            }
+            return Err(anyhow::Error::new(wait_err).context(format!(
+                "Failed to wait for agent backend '{}'",
+                backend.name()
+            )));
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -941,6 +956,10 @@ async fn invoke_judge_cli_raw(
             &stderr,
             &stdout
         ));
+    }
+
+    if let Some(e) = write_err {
+        return Err(anyhow::Error::new(e).context("Failed to write prompt to agent stdin"));
     }
 
     let raw_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1296,6 +1315,33 @@ mod tests {
         let msg = format_judge_failure("claude", "exit status: 1", "", &stdout);
         assert!(msg.ends_with("END"), "{msg}");
         assert!(msg.len() < 1200, "len {}", msg.len());
+    }
+
+    #[tokio::test]
+    async fn test_invoke_judge_reports_output_when_backend_exits_before_reading_stdin() {
+        use crate::agent::test_support::ScriptBackend;
+        // Exit without reading stdin; a 1 MiB prompt overflows the pipe
+        // buffer, so the write fails with EPIPE.
+        let backend = ScriptBackend::new("echo 'Usage limit reached'; exit 3", false);
+        let prompt = "x".repeat(1 << 20);
+        let dir = std::env::temp_dir();
+        let err = invoke_judge_cli_raw(&backend, &dir, &prompt, "github.com")
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("exit status: 3"), "{msg}");
+        assert!(msg.contains("Usage limit reached"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_invoke_judge_success_returns_stdout() {
+        use crate::agent::test_support::ScriptBackend;
+        let backend = ScriptBackend::new("cat >/dev/null; echo verdict", false);
+        let dir = std::env::temp_dir();
+        let out = invoke_judge_cli_raw(&backend, &dir, "prompt", "github.com")
+            .await
+            .unwrap();
+        assert_eq!(out.trim(), "verdict");
     }
 
     #[test]

@@ -997,7 +997,7 @@ async fn handle_ready_to_merge(
                              Unable to evaluate merge readiness automatically.\n\n\
                              Last error:\n\n{}",
                             state.judge_state.consecutive_failures(),
-                            merge_judge::markdown_code_fence(&e.to_string())
+                            merge_judge::markdown_code_fence(&format!("{e:#}"))
                         ),
                     },
                     &ctx.wt_ctx.minion_id,
