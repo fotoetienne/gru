@@ -106,9 +106,14 @@ impl RotatingFile {
 
     /// Append `buf`, rotating first if it would push the file past the limit.
     /// A single write larger than the limit still goes into one file.
+    ///
+    /// If rotation fails, the write goes to the current file and the size
+    /// counter restarts, so the next attempt waits for another `max_bytes`
+    /// instead of failing on every line.
     pub(crate) fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        if self.size > 0 && self.size + buf.len() as u64 > self.max_bytes {
-            self.rotate()?;
+        if self.size > 0 && self.size + buf.len() as u64 > self.max_bytes && self.rotate().is_err()
+        {
+            self.size = 0;
         }
         self.file.write_all(buf)?;
         self.size += buf.len() as u64;
@@ -132,9 +137,8 @@ pub(crate) fn record(message: &str) {
         return;
     };
     let line = format_line(&chrono::Local::now(), message);
-    if let Ok(mut file) = lock.lock() {
-        let _ = file.write_all(line.as_bytes());
-    }
+    let mut file = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = file.write_all(line.as_bytes());
 }
 
 fn format_line<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, message: &str) -> String
@@ -229,8 +233,25 @@ fn is_lab_log(name: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Pick the worker logs to delete: `.log` files last modified before
-/// `cutoff`, excluding the lab log and logs of running Minions.
+/// True for names lab gives worker logs: `resume-<id>.log` or
+/// `...-issue-<n>.log`. Pruning leaves every other file alone.
+fn is_worker_log(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".log") else {
+        return false;
+    };
+    if stem
+        .strip_prefix("resume-")
+        .is_some_and(|id| !id.is_empty())
+    {
+        return true;
+    }
+    stem.rsplit_once("-issue-").is_some_and(|(prefix, n)| {
+        !prefix.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Pick the worker logs to delete: worker log files last modified before
+/// `cutoff`, excluding logs of running Minions.
 fn select_logs_to_prune(
     entries: &[(String, SystemTime)],
     protected: &ProtectedLogs,
@@ -239,7 +260,7 @@ fn select_logs_to_prune(
     entries
         .iter()
         .filter(|(name, modified)| {
-            name.ends_with(".log")
+            is_worker_log(name)
                 && !is_lab_log(name)
                 && !protected.contains(name)
                 && *modified < cutoff
@@ -249,7 +270,7 @@ fn select_logs_to_prune(
 }
 
 /// Delete worker logs in `dir` older than `retention`, skipping running
-/// Minions' logs and the lab log. Returns the number of files removed.
+/// Minions' logs, the lab log, and files that aren't worker logs. Returns the number of files removed.
 /// A `retention` of zero disables pruning.
 pub(crate) fn prune_minion_logs(
     dir: &Path,
@@ -391,6 +412,37 @@ mod tests {
     }
 
     #[test]
+    fn is_worker_log_matches_lab_naming_only() {
+        assert!(is_worker_log("resume-M25h.log"));
+        assert!(is_worker_log("fotoetienne-gru-issue-271.log"));
+        assert!(is_worker_log("ghe-corp-org-app-issue-7.log"));
+        assert!(!is_worker_log("resume-.log"));
+        assert!(!is_worker_log("-issue-1.log"));
+        assert!(!is_worker_log("repo-issue-.log"));
+        assert!(!is_worker_log("repo-issue-1.txt"));
+        assert!(!is_worker_log("debug.log"));
+        assert!(!is_worker_log("lab.log"));
+    }
+
+    #[test]
+    fn rotating_file_skips_gaps_in_rotation_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.log");
+        fs::write(&path, "live").unwrap();
+        fs::write(dir.path().join("lab.log.1"), "one").unwrap();
+        fs::write(dir.path().join("lab.log.3"), "three").unwrap();
+
+        let mut f = RotatingFile::open(path.clone(), 4, 5).unwrap();
+        f.write_all(b"x").unwrap();
+
+        assert_eq!(read(&path), "x");
+        assert_eq!(read(&dir.path().join("lab.log.1")), "live");
+        assert_eq!(read(&dir.path().join("lab.log.2")), "one");
+        assert!(!dir.path().join("lab.log.3").exists());
+        assert_eq!(read(&dir.path().join("lab.log.4")), "three");
+    }
+
+    #[test]
     fn select_logs_to_prune_respects_age_running_minions_and_lab_log() {
         let now = SystemTime::now();
         let old = now - 40 * DAY;
@@ -412,6 +464,8 @@ mod tests {
             ("lab.log".into(), old),                                // lab log
             ("lab.log.3".into(), old),                              // lab log
             ("notes.txt".into(), old),                              // not a .log
+            ("debug.log".into(), old),                              // not a worker log
+            ("x-issue-abc.log".into(), old),                        // not a worker log
         ];
 
         let mut pruned = select_logs_to_prune(&entries, &protected, cutoff);
@@ -425,7 +479,13 @@ mod tests {
     #[test]
     fn prune_minion_logs_deletes_only_old_unprotected_files() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["old.log", "running-issue-1.log", "lab.log", "lab.log.1"] {
+        for name in [
+            "old-issue-7.log",
+            "running-issue-1.log",
+            "lab.log",
+            "lab.log.1",
+            "user.log",
+        ] {
             fs::write(dir.path().join(name), "x").unwrap();
         }
         let mut protected = ProtectedLogs::new();
@@ -436,7 +496,8 @@ mod tests {
         let removed = prune_minion_logs(dir.path(), 30 * DAY, &protected, now).unwrap();
 
         assert_eq!(removed, 1);
-        assert!(!dir.path().join("old.log").exists());
+        assert!(!dir.path().join("old-issue-7.log").exists());
+        assert!(dir.path().join("user.log").exists());
         assert!(dir.path().join("running-issue-1.log").exists());
         assert!(dir.path().join("lab.log").exists());
         assert!(dir.path().join("lab.log.1").exists());
@@ -445,7 +506,7 @@ mod tests {
     #[test]
     fn prune_minion_logs_keeps_files_newer_than_retention() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("fresh.log"), "x").unwrap();
+        fs::write(dir.path().join("fresh-issue-1.log"), "x").unwrap();
 
         let removed = prune_minion_logs(
             dir.path(),
@@ -456,20 +517,20 @@ mod tests {
         .unwrap();
 
         assert_eq!(removed, 0);
-        assert!(dir.path().join("fresh.log").exists());
+        assert!(dir.path().join("fresh-issue-1.log").exists());
     }
 
     #[test]
     fn prune_minion_logs_zero_retention_disables_pruning() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("old.log"), "x").unwrap();
+        fs::write(dir.path().join("resume-M001.log"), "x").unwrap();
 
         let now = SystemTime::now() + 365 * DAY;
         let removed =
             prune_minion_logs(dir.path(), Duration::ZERO, &ProtectedLogs::new(), now).unwrap();
 
         assert_eq!(removed, 0);
-        assert!(dir.path().join("old.log").exists());
+        assert!(dir.path().join("resume-M001.log").exists());
     }
 
     #[test]

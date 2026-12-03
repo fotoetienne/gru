@@ -1611,6 +1611,36 @@ archive_ttl_hours = 48
     }
 
     #[test]
+    fn test_daemon_logs_defaults_and_overrides() {
+        let config: LabConfig = toml::from_str("[daemon]\nrepos = [\"o/r\"]\n").unwrap();
+        assert_eq!(config.daemon.logs.lab_log_max_size_mb, 10);
+        assert_eq!(config.daemon.logs.lab_log_max_files, 5);
+        assert_eq!(config.daemon.logs.minion_log_retention_days, 30);
+
+        let config: LabConfig = toml::from_str(
+            "[daemon]\nrepos = [\"o/r\"]\n[daemon.logs]\nlab_log_max_size_mb = 2\n\
+             lab_log_max_files = 3\nminion_log_retention_days = 0\n",
+        )
+        .unwrap();
+        assert_eq!(config.daemon.logs.lab_log_max_size_mb, 2);
+        assert_eq!(config.daemon.logs.lab_log_max_files, 3);
+        assert_eq!(config.daemon.logs.minion_log_retention_days, 0);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_zero_lab_log_limits() {
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["owner/repo".to_string()];
+        config.daemon.logs.lab_log_max_size_mb = 0;
+        assert!(config.validate().is_err());
+
+        config.daemon.logs.lab_log_max_size_mb = 10;
+        config.daemon.logs.lab_log_max_files = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn test_validate_poll_interval_max_less_than_base() {
         let mut config = LabConfig::default();
         config.daemon.repos = vec!["owner/repo".to_string()];
