@@ -2156,6 +2156,63 @@ async fn pr_changes_policy_file(host: &str, owner: &str, repo: &str, pr_number: 
     }
 }
 
+/// Before Gru pushes to a PR (fix, CI fix, rebase): if the commits about to
+/// be published change a merge policy file, that change must be merged by
+/// hand, but GitHub's merge checks only the remote PR, so an auto-merge or
+/// queue entry enabled earlier would take it before Gru escalates. In
+/// enforce mode, cancel it first; false (don't push) if that keeps failing
+/// or shutdown began. A path list that can't be computed counts as touching
+/// the policy. Merges a human requested after a hold are kept.
+pub(crate) async fn guard_policy_push(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    worktree: &std::path::Path,
+    branch: &str,
+) -> bool {
+    let observe = crate::config::try_load_config()
+        .is_some_and(|c| c.merge.policy_mode == crate::config::PolicyMode::Observe);
+    if observe {
+        return true;
+    }
+    let touches_policy = match crate::git::outgoing_changed_paths(worktree, branch).await {
+        Ok(paths) if paths.is_empty() => return true,
+        Ok(paths) => find_policy_file_change(&paths).is_some(),
+        Err(e) => {
+            log::warn!("Could not list outgoing changes for PR #{pr_number}: {e:#}");
+            true
+        }
+    };
+    if !touches_policy {
+        return true;
+    }
+    for attempt in 0..POLICY_PUSH_CANCEL_ATTEMPTS {
+        if attempt > 0
+            && crate::shutdown::global()
+                .sleep(std::time::Duration::from_secs(5 << attempt))
+                .await
+                == crate::shutdown::SleepOutcome::Cancelled
+        {
+            return false;
+        }
+        match cancel_github_merge(host, owner, repo, pr_number).await {
+            Ok(()) => return true,
+            Err(e) => log::warn!(
+                "Could not cancel GitHub merge before pushing a policy change to PR #{pr_number}: {e:#}"
+            ),
+        }
+    }
+    log::warn!(
+        "⚠️  Not pushing: the commits change a merge policy file and GitHub's merge for PR \
+         #{pr_number} couldn't be cancelled"
+    );
+    false
+}
+
+/// Cancel attempts in [`guard_policy_push`] (backoff 10s, 20s, 40s).
+const POLICY_PUSH_CANCEL_ATTEMPTS: u32 = 4;
+
 /// Retry a cancel of GitHub's merge that failed earlier and isn't covered
 /// by a pending approval or escalation. No-op if nothing is pending.
 pub(crate) async fn retry_pending_cancel(

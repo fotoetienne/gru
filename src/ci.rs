@@ -1202,6 +1202,23 @@ pub(crate) async fn monitor_and_fix_ci(
         // refused push. Otherwise CI would be awaited on a SHA GitHub has
         // never seen, find no checks, and report success while the fix
         // isn't on the PR.
+        // Leftover commits that add a policy file mustn't reach a PR GitHub
+        // would auto-merge. If that can't be ruled out, retry on a later poll.
+        if !crate::merge_judge::guard_policy_push(
+            host,
+            owner,
+            repo,
+            &pr_number.to_string(),
+            worktree_path,
+            branch,
+        )
+        .await
+        {
+            anyhow::bail!(
+                "Not pushing: local commits change a merge policy file and GitHub's merge \
+                 couldn't be cancelled"
+            );
+        }
         let synced = crate::git::sync_and_push(worktree_path, branch).await;
         if let Ok(crate::git::SyncedPush::Pushed) = synced {
             eprintln!("📤 Pushed local commits that weren't on the PR yet");
@@ -1724,13 +1741,34 @@ async fn run_ci_fix_attempt(
     // integrated. If that fails (conflict, or the author rewound the branch
     // under our fix) nothing is pushed and the attempt escalates.
     eprintln!("📤 Pushing CI fix...");
-    let pushed = match crate::git::sync_and_push(worktree_path, branch).await {
-        Ok(crate::git::SyncedPush::RemoteBranchMissing) => Err(anyhow::anyhow!(
-            "origin/{} no longer exists (deleted, e.g. after merge); not recreating it",
-            branch
-        )),
-        Ok(_) => Ok(()),
+    // A fix that touches a policy file mustn't reach a PR GitHub would
+    // auto-merge: cancel that first, or don't push (the attempt escalates).
+    let guarded = crate::merge_judge::guard_policy_push(
+        host,
+        owner,
+        repo,
+        &pr_number.to_string(),
+        worktree_path,
+        branch,
+    )
+    .await;
+    let pushed = if !guarded {
+        Err(anyhow::anyhow!(
+            "the fix changes a merge policy file and GitHub's merge couldn't be cancelled"
+        ))
+    } else {
+        Ok(())
+    };
+    let pushed = match pushed {
         Err(e) => Err(e),
+        Ok(()) => match crate::git::sync_and_push(worktree_path, branch).await {
+            Ok(crate::git::SyncedPush::RemoteBranchMissing) => Err(anyhow::anyhow!(
+                "origin/{} no longer exists (deleted, e.g. after merge); not recreating it",
+                branch
+            )),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        },
     };
     if let Err(e) = pushed {
         let msg = format!("{:#}", e);
