@@ -220,7 +220,7 @@ Or pick one per command with `--agent`:
 ```bash
 gru do 42 --agent codex     # OpenAI Codex
 gru do 42 --agent pi        # Pi
-gru do 42 --agent antigravity --no-watch   # Antigravity (single-turn for now)
+gru do 42 --agent antigravity  # Antigravity
 gru review 42 --agent codex
 gru prompt my-prompt --agent codex
 gru chat --agent pi         # Interactive sessions: claude or pi only

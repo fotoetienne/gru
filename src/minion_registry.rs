@@ -1341,13 +1341,13 @@ impl MinionRegistry {
     }
 }
 
+/// Test fixtures shared by modules that build registry entries.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
-    use tempfile::tempdir;
 
-    /// Creates a test MinionInfo with sensible defaults
-    fn test_minion_info() -> MinionInfo {
+    /// A Stopped `claude` Minion for issue #42 with sensible defaults.
+    pub(crate) fn minion_info() -> MinionInfo {
         let now = Utc::now();
         MinionInfo {
             repo: "fotoetienne/gru".to_string(),
@@ -1362,7 +1362,7 @@ mod tests {
             session_id: uuid::Uuid::new_v4().to_string(),
             pid: None,
             pid_start_time: None,
-            mode: MinionMode::Autonomous,
+            mode: MinionMode::Stopped,
             last_activity: now,
             orchestration_phase: OrchestrationPhase::Setup,
             token_usage: None,
@@ -1375,6 +1375,20 @@ mod tests {
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// Registry tests default to a running (Autonomous) Minion.
+    fn test_minion_info() -> MinionInfo {
+        MinionInfo {
+            mode: MinionMode::Autonomous,
+            ..test_support::minion_info()
         }
     }
 
