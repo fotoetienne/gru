@@ -1881,6 +1881,13 @@ fn handle_interrupted(ctx: &MonitorContext<'_>) -> LoopAction {
 
 /// Sleep for `backoff` (capped at the remaining monitor timeout), aborting on
 /// Ctrl+C. Returns `Some(LoopAction::Break)` if interrupted, `None` otherwise.
+/// True once the monitor's overall time budget is used up.
+fn monitor_deadline_passed(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> bool {
+    ctx.monitor_timeout
+        .checked_sub(state.monitor_start.elapsed())
+        .map_or(true, |r| r.is_zero())
+}
+
 async fn sleep_with_timeout(
     backoff: Duration,
     state: &MonitorLoopState,
@@ -2023,6 +2030,13 @@ async fn handle_pr_event(
                 {
                     return action;
                 }
+            }
+            // sleep_with_timeout returns None both after a full sleep and
+            // when the deadline has passed: stop retrying once the monitor
+            // budget is spent (or shutdown began). The loop's timeout guard
+            // then exits; the event was not handled, so nothing is pushed.
+            if monitor_deadline_passed(state, ctx) || crate::shutdown::global().is_triggered() {
+                return LoopAction::Continue;
             }
             let policy_applies = state.judge_state.policy_applies();
             if merge_judge::cancel_unapproved_merge(
@@ -2846,6 +2860,24 @@ mod tests {
             Some(check_time),
             "MonitorLoopState holds the advanced baseline value"
         );
+    }
+
+    #[test]
+    fn test_monitor_deadline_passed() {
+        let backend = DummyBackend;
+        let (issue_ctx, wt_ctx) = make_test_fixtures();
+        let mut ctx = MonitorContext {
+            backend: &backend,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "123",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
+        assert!(!monitor_deadline_passed(&state, &ctx));
+        ctx.monitor_timeout = Duration::ZERO;
+        assert!(monitor_deadline_passed(&state, &ctx));
     }
 
     /// Baseline must be advanced during cooldown cycles so a Minion that exits
