@@ -3386,6 +3386,42 @@ async fn sweep_orphaned_auto_merge_prs(
                 continue;
             }
 
+            // A judged merge must not take feedback the judge never saw:
+            // comments or COMMENTED reviews added while it ran change no pin
+            // and don't clear an approval. Re-judge on the next sweep.
+            if pending.direct {
+                match merge_judge::comments_unchanged_since_verdict(
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    judge_state,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::info!(
+                            "Auto-merge sweep: PR #{} in {} got new comments or reviews during judging; re-judging next sweep",
+                            pr.number,
+                            repo_spec,
+                        );
+                        judge_state.clear_pending_merge();
+                        judge_state.invalidate_verdict();
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "⚠️  Auto-merge sweep: could not re-check comments on PR #{} in {}: {:#}",
+                            pr.number,
+                            repo_spec,
+                            e
+                        );
+                        continue;
+                    }
+                }
+            }
+
             tprintln!(
                 "🔀 Auto-merge sweep: {} orphaned PR #{} in {}",
                 if pending.direct {
@@ -3463,16 +3499,22 @@ async fn with_pending_merge_reconcile<F: std::future::Future>(
 }
 
 /// Withdraw any pending merge whose authorization is gone (see
-/// [`merge_judge::revoke_pending_merge_if_withdrawn`]).
+/// [`merge_judge::revoke_pending_merge_if_withdrawn`]), and retry failed
+/// escalation steps and cancels.
 async fn reconcile_pending_merges(states: &mut HashMap<String, JudgeState>) {
     for (key, state) in states.iter_mut() {
-        if !state.has_pending_merge() {
+        if !state.has_pending_merge()
+            && !state.has_pending_cancel()
+            && !state.has_pending_escalation()
+        {
             continue;
         }
         let Some((host, owner, repo, pr)) = parse_sweep_judge_key(key) else {
             continue;
         };
         merge_judge::revoke_pending_merge_if_withdrawn(host, owner, repo, pr, state).await;
+        merge_judge::retry_pending_escalation(host, owner, repo, pr, None, state).await;
+        merge_judge::retry_pending_cancel(host, owner, repo, pr, state).await;
     }
 }
 
@@ -3550,6 +3592,12 @@ async fn sweep_cancel_unjudged_merge(
 ) {
     if config.merge.policy_mode == PolicyMode::Observe {
         return;
+    }
+    // No verdict covers the PR now: an earlier approval must not survive
+    // (it would make `retry_pending_cancel` skip the retry).
+    if state.has_pending_merge() {
+        state.clear_pending_merge();
+        state.invalidate_verdict();
     }
     let result = merge_judge::cancel_github_merge(host, owner, repo, pr_number).await;
     if let Err(e) = &result {
@@ -3956,7 +4004,9 @@ async fn judge_workdir() -> Result<tempfile::TempDir> {
         .output()
         .await
     {
-        log::debug!("git init in merge judge workdir failed: {e}");
+        log::warn!(
+            "git init in merge judge workdir failed (backends that need a repo will fail): {e}"
+        );
     }
     Ok(dir)
 }

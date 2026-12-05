@@ -135,6 +135,21 @@ impl CurrentFacts {
 
 /// Tracks the judge's state across poll iterations.
 #[derive(Debug)]
+///
+/// # Merge-state invariants (policy repos, enforce mode)
+///
+/// - A GitHub auto-merge request or merge-queue entry may be active only if
+///   `pending_merge` holds an approval for the PR's current head and base,
+///   or a human requested it after the `gru:needs-human-review` hold was
+///   last applied (see `parse_merge_cancellations`).
+/// - Every path that skips judging (input failure, not ready, unknown
+///   readiness, hold, head moved, startup) cancels any other GitHub merge.
+///   A failed cancel is kept as `pending_cancel` (or in `pending_escalation`)
+///   and retried until it succeeds, even after the PR leaves the sweep.
+/// - A newer approval (`set_pending_merge`) or a successful reconcile
+///   retires older cancel work.
+/// - Gru never pushes commits that change a policy file while GitHub could
+///   merge them (`guard_policy_push`).
 pub(crate) struct JudgeState {
     /// Last PR state we evaluated.
     last_fingerprint: Option<PrStateFingerprint>,
@@ -801,6 +816,53 @@ pub(crate) async fn get_pr_snapshot(
     };
 
     Ok((fingerprint, facts))
+}
+
+/// True if no comment or review was added since the judged snapshot
+/// (ignoring Gru's own comments). Uncached. A reviewer can comment, or
+/// leave a COMMENTED review that doesn't clear an approval, while the judge
+/// runs; that feedback must be judged before merging.
+pub(crate) async fn comments_unchanged_since_verdict(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    state: &JudgeState,
+) -> Result<bool> {
+    let Some(last) = &state.last_fingerprint else {
+        return Ok(false);
+    };
+    let repo_full = github::repo_slug(owner, repo);
+    let endpoints = [
+        format!("repos/{repo_full}/issues/{pr_number}/comments"),
+        format!("repos/{repo_full}/pulls/{pr_number}/reviews"),
+        format!("repos/{repo_full}/pulls/{pr_number}/comments"),
+    ];
+    let outputs = run_gh_parallel(
+        host,
+        endpoints
+            .iter()
+            .map(|e| {
+                vec![
+                    "api".into(),
+                    e.clone(),
+                    "--paginate".into(),
+                    "--jq".into(),
+                    "length".into(),
+                ]
+            })
+            .collect(),
+    )
+    .await?;
+    let count: usize = outputs
+        .iter()
+        .map(|o| parse_paginated_lengths(o.as_bytes()))
+        .sum();
+    Ok(state.same_state(&PrStateFingerprint {
+        head_sha: last.head_sha.clone(),
+        comment_count: count,
+        ci_label_hash: last.ci_label_hash,
+    }))
 }
 
 /// Fetch check-runs for `head_sha` and roll them up into a single conclusion.
@@ -1650,6 +1712,9 @@ pub(crate) async fn evaluate(
     }
 
     response.policy_applied = policy.is_some();
+    if let Some(p) = &policy {
+        label_unquoted_rule(&mut response, p);
+    }
     if policy.is_none() {
         // Without a policy there is no rule to cite. (The protected-file
         // verdict keeps its rule because it returns before this point; if
@@ -2559,7 +2624,21 @@ fn select_policy(json: &str) -> Result<Option<MergePolicy>> {
         .filter(|v| !v.is_null())
         .context("Merge policy query returned no repository")?;
 
+    // The root listing (from the root-level path's parent lookup) shows
+    // whether `.github` or `docs` is a symlink. `HEAD:<link>/MERGE_POLICY.md`
+    // resolves to nothing, which would otherwise read as "no policy there".
+    let root_listing = MERGE_POLICY_PATHS
+        .iter()
+        .position(|p| policy_parent_dir(p).is_empty())
+        .and_then(|i| repository.get(format!("d{i}")));
     for (i, path) in MERGE_POLICY_PATHS.iter().enumerate() {
+        let parent = policy_parent_dir(path);
+        if !parent.is_empty() && policy_is_symlink(root_listing, parent) {
+            anyhow::bail!(
+                "`{parent}` is a symlink on the default branch, so Gru can't check it for \
+                 {path}; make it a regular directory"
+            );
+        }
         let Some(blob) = repository.get(format!("p{i}")).filter(|v| !v.is_null()) else {
             continue;
         };
@@ -2703,6 +2782,34 @@ pub(crate) fn policy_change_escalation(path: &str) -> JudgeResponse {
 
 /// At most this many changed paths go into the judge prompt.
 const MAX_PROMPT_CHANGED_FILES: usize = 500;
+
+/// True if `rule` appears in `policy` verbatim, ignoring case, whitespace,
+/// and surrounding quotes or list markers.
+fn rule_quoted_from_policy(rule: &str, policy: &str) -> bool {
+    let norm = |t: &str| {
+        t.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let rule = norm(rule.trim().trim_matches(|c: char| {
+        c == '"' || c == '\'' || c == '`' || c == '“' || c == '”' || c == '-' || c == '*'
+    }));
+    !rule.is_empty() && norm(policy).contains(&rule)
+}
+
+/// Mark a cited rule the judge didn't quote from the policy, so maintainers
+/// don't take a paraphrase (or text picked up from the PR) as policy.
+fn label_unquoted_rule(response: &mut JudgeResponse, policy: &MergePolicy) {
+    if let Some(rule) = &response.policy_rule {
+        if rule != PROTECTED_FILE_RULE && !rule_quoted_from_policy(rule, &policy.content) {
+            response.policy_rule = Some(format!(
+                "{rule} (judge's paraphrase; not found verbatim in {})",
+                policy.path
+            ));
+        }
+    }
+}
 
 /// Render the `## Repository merge policy` prompt section.
 fn format_policy_section(
@@ -3425,6 +3532,37 @@ That's my verdict."#;
         assert!(!state.has_pending_cancel());
         assert!(state.pending_merge_covers("abc", "main"));
         assert!(!state.pending_merge_covers("abc", "release"));
+    }
+
+    #[test]
+    fn test_rule_quoted_from_policy() {
+        let policy =
+            "- Docs-only changes   can auto-merge.\n- Anything under migrations/ needs a human.";
+        assert!(rule_quoted_from_policy(
+            "\"docs-only changes can auto-merge\"",
+            policy
+        ));
+        assert!(rule_quoted_from_policy(
+            "Anything under migrations/ needs a human.",
+            policy
+        ));
+        assert!(!rule_quoted_from_policy("Small changes can merge", policy));
+        assert!(!rule_quoted_from_policy("\"\"", policy));
+    }
+
+    #[test]
+    fn test_select_policy_rejects_symlinked_parent_dir() {
+        let json = r#"{"data":{"repository":{
+            "p0":null,"d0":null,
+            "p1":null,"d1":{"entries":[{"name":".github","mode":40960}]},
+            "p2":null,"d2":null}}}"#;
+        let err = select_policy(json).unwrap_err().to_string();
+        assert!(err.contains("`.github` is a symlink"), "{err}");
+        let json = r#"{"data":{"repository":{
+            "p0":null,"d0":null,
+            "p1":null,"d1":{"entries":[{"name":".github","mode":16384}]},
+            "p2":null,"d2":null}}}"#;
+        assert!(select_policy(json).unwrap().is_none());
     }
 
     #[test]
