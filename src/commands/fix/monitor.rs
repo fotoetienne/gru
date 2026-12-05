@@ -1141,6 +1141,41 @@ async fn try_judged_merge(
     ctx: &MonitorContext<'_>,
     pending: merge_judge::PendingMerge,
 ) -> bool {
+    // A judged (policy) merge must not take feedback the judge never saw: a
+    // comment or COMMENTED review added while it ran changes no pin. On a
+    // change, or if that can't be checked, withdraw the approval and any
+    // queue entry; the next poll re-judges.
+    if pending.direct {
+        let unchanged = merge_judge::comments_unchanged_since_verdict(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            &state.judge_state,
+        )
+        .await;
+        if !matches!(unchanged, Ok(true)) {
+            match unchanged {
+                Ok(_) => println!(
+                    "💬 PR #{} got new comments or reviews during judging; re-judging",
+                    ctx.pr_number
+                ),
+                Err(e) => log::warn!(
+                    "Could not re-check comments on PR #{} before merging: {e:#}",
+                    ctx.pr_number
+                ),
+            }
+            merge_judge::withdraw_approval(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                &mut state.judge_state,
+            )
+            .await;
+            return false;
+        }
+    }
     // merge_pr re-checks head, base, the human-review hold, and readiness
     // for the approved head right before merging. On any mismatch it fails
     // and the approval stays pending (a real change triggers a new
