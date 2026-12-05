@@ -2115,6 +2115,47 @@ async fn handle_pr_event(
 /// Returns `Some(Merged)` or `Some(Closed)` when the PR reaches a terminal
 /// state. Returns `None` for all other exit paths (timeout, user interrupt,
 /// review-round cap, rebase failure, consecutive errors).
+/// Attempts at reconciling GitHub's merge state when monitoring starts
+/// (backoff 10s, 20s, 40s between them).
+const STARTUP_RECONCILE_ATTEMPTS: u32 = 4;
+
+/// Cancel a GitHub auto-merge / queue entry not backed by a current verdict
+/// (see [`merge_judge::cancel_unapproved_merge`]: enforce mode only, where a
+/// policy may apply or the PR changes a policy file; merges a human requested
+/// after a hold are kept). Retries with backoff; false if it never succeeded
+/// or shutdown began.
+async fn reconcile_merge_at_startup(
+    issue_ctx: &IssueContext,
+    pr_number: &str,
+    observe: bool,
+) -> bool {
+    let mut scratch = merge_judge::JudgeState::default();
+    for attempt in 0..STARTUP_RECONCILE_ATTEMPTS {
+        if attempt > 0
+            && crate::shutdown::global()
+                .sleep(Duration::from_secs(5 << attempt))
+                .await
+                == crate::shutdown::SleepOutcome::Cancelled
+        {
+            return false;
+        }
+        if merge_judge::cancel_unapproved_merge(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            pr_number,
+            observe,
+            None,
+            &mut scratch,
+        )
+        .await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) async fn monitor_pr_lifecycle(
     backend: &dyn AgentBackend,
     issue_ctx: &IssueContext,
@@ -2147,7 +2188,33 @@ pub(crate) async fn monitor_pr_lifecycle(
         );
         true
     });
-    if pr_open && !push_pending_commits(issue_ctx, wt_ctx, pr_number, "local commits").await {
+    // Load merge judge settings from config (falls back to defaults).
+    // try_load_config honors GRU_CONFIG_PATH, so a worker spawned by
+    // `gru lab --config <path>` uses the same policy_mode as the Lab.
+    let merge_config = crate::config::try_load_config().map(|c| c.merge);
+    let confidence_threshold = merge_config
+        .as_ref()
+        .map(|m| m.confidence_threshold.clamp(1, 10))
+        .unwrap_or(merge_judge::DEFAULT_CONFIDENCE_THRESHOLD);
+    let policy_mode = merge_config.map(|m| m.policy_mode).unwrap_or_default();
+
+    // After a restart Gru has no record of approvals, so a GitHub auto-merge
+    // or queue entry still active on a policy-governed PR isn't backed by a
+    // current verdict. Reconcile it before pushing anything or polling: a
+    // quiet PR may produce no event that would otherwise trigger the cancel.
+    let reconciled = !pr_open
+        || reconcile_merge_at_startup(issue_ctx, pr_number, policy_mode == PolicyMode::Observe)
+            .await;
+    if !reconciled {
+        // Pushing now could hand unjudged commits to that merge. Keep them
+        // local (the next session pushes them) and keep monitoring: every
+        // later push goes through the pre-dispatch cancel gate.
+        log::warn!(
+            "⚠️  Could not cancel GitHub merge for PR #{}; not pushing leftover local commits this session",
+            pr_number
+        );
+    } else if pr_open && !push_pending_commits(issue_ctx, wt_ctx, pr_number, "local commits").await
+    {
         return Some(MonitorResult::PushRefused);
     }
 
@@ -2287,16 +2354,6 @@ pub(crate) async fn monitor_pr_lifecycle(
     // Start monitoring the PR for review comments, CI failures, and merge/close events
     println!("\n👀 Monitoring PR for updates (polling every 30s)...");
     println!("   Press Ctrl+C to stop monitoring\n");
-
-    // Load merge judge settings from config (falls back to defaults).
-    // try_load_config honors GRU_CONFIG_PATH, so a worker spawned by
-    // `gru lab --config <path>` uses the same policy_mode as the Lab.
-    let merge_config = crate::config::try_load_config().map(|c| c.merge);
-    let confidence_threshold = merge_config
-        .as_ref()
-        .map(|m| m.confidence_threshold.clamp(1, 10))
-        .unwrap_or(merge_judge::DEFAULT_CONFIDENCE_THRESHOLD);
-    let policy_mode = merge_config.map(|m| m.policy_mode).unwrap_or_default();
 
     // Track review baseline across monitor_pr re-entries so reviews posted
     // before/during event handling (e.g. rebase) are not silently dropped.
