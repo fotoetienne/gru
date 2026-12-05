@@ -286,6 +286,13 @@ impl JudgeState {
         self.pending_cancel = !ok;
     }
 
+    /// True if an approved merge is pending for exactly this head and base.
+    pub(crate) fn pending_merge_covers(&self, head_sha: &str, base_ref: &str) -> bool {
+        self.pending_merge
+            .as_ref()
+            .is_some_and(|p| p.head_sha == head_sha && p.base_ref == base_ref)
+    }
+
     /// True if a failed cancel of GitHub's merge still needs retrying.
     pub(crate) fn has_pending_cancel(&self) -> bool {
         self.pending_cancel
@@ -305,6 +312,9 @@ impl JudgeState {
     /// accept yet, and back off before the next attempt: 1, 2, 4, 8, then
     /// 15 minutes. A blocked merge isn't retried on every 30s poll.
     pub(crate) fn set_pending_merge(&mut self, pending: PendingMerge) {
+        // A newer approval supersedes earlier cancel work: evaluate already
+        // reconciled GitHub's side before judging.
+        self.pending_cancel = false;
         if self.pending_merge.as_ref() == Some(&pending) {
             self.pending_merge_attempts = self.pending_merge_attempts.saturating_add(1);
         } else {
@@ -1479,6 +1489,7 @@ pub(crate) async fn evaluate(
         }
         log::info!("PR #{pr_number} changed since its merge was queued; withdrew the old approval");
         state.clear_pending_merge();
+        state.note_cancel_result(true);
     }
     state.last_base_ref = Some(facts.base_ref.clone());
     // Policy applicability is per head (the new head may add a policy file).
@@ -1543,9 +1554,12 @@ pub(crate) async fn evaluate(
     if policy.is_some() && !observe {
         if let Err(e) = cancel_github_merge(host, owner, repo, pr_number).await {
             log::warn!("Failed to cancel stale GitHub merge for PR #{pr_number}: {e:#}");
+            state.note_cancel_result(false);
             state.record_failure(fingerprint);
             return Err(e.context("Could not cancel a merge not backed by a current approval"));
         }
+        // Reconciled: earlier failed cancel work is done.
+        state.note_cancel_result(true);
     }
     if let Some(p) = &policy {
         println!(
@@ -2143,7 +2157,10 @@ pub(crate) async fn retry_pending_cancel(
     pr_number: &str,
     state: &mut JudgeState,
 ) {
-    if !state.pending_cancel {
+    // An approval made after the failed cancel is current: don't cancel
+    // the merge it queued.
+    if !state.pending_cancel || state.has_pending_merge() {
+        state.pending_cancel = state.pending_cancel && !state.has_pending_merge();
         return;
     }
     match cancel_github_merge(host, owner, repo, pr_number).await {
@@ -2619,6 +2636,9 @@ pub(crate) fn policy_change_escalation(path: &str) -> JudgeResponse {
     }
 }
 
+/// At most this many changed paths go into the judge prompt.
+const MAX_PROMPT_CHANGED_FILES: usize = 500;
+
 /// Render the `## Repository merge policy` prompt section.
 fn format_policy_section(
     policy: &MergePolicy,
@@ -2630,13 +2650,25 @@ fn format_policy_section(
     // file, not just the ones that fit.
     // File names are PR-controlled, so they go in a fenced JSON array like
     // the diff, not as free text.
-    let files = serde_json::to_string_pretty(changed_files).unwrap_or_else(|_| "[]".to_string());
-    let truncation_note = if diff_truncated {
-        "\n\nThe PR diff below is truncated. If a policy rule could apply to a part of \
-         the change you cannot see, choose \"escalate\"."
-    } else {
-        ""
-    };
+    // Capped so a huge PR can't blow up the prompt; the judge is told to
+    // escalate if it can't see every path.
+    let shown = &changed_files[..changed_files.len().min(MAX_PROMPT_CHANGED_FILES)];
+    let files = serde_json::to_string_pretty(shown).unwrap_or_else(|_| "[]".to_string());
+    let mut truncation_note = String::new();
+    if shown.len() < changed_files.len() {
+        truncation_note.push_str(&format!(
+            "\n\nOnly the first {} of {} changed paths are listed. If a policy rule could \
+             apply to a path you cannot see, choose \"escalate\".",
+            shown.len(),
+            changed_files.len()
+        ));
+    }
+    if diff_truncated {
+        truncation_note.push_str(
+            "\n\nThe PR diff below is truncated. If a policy rule could apply to a part of \
+             the change you cannot see, choose \"escalate\".",
+        );
+    }
     format!(
         "\n## Repository merge policy\n\n\
          The maintainers of this repository wrote the rules below in `{path}` (read from \
@@ -3314,6 +3346,20 @@ That's my verdict."#;
         state.mark_escalation_cleared();
         assert!(!state.label_was_applied());
         assert!(state.should_invoke(&fp)); // Fingerprint reset, should invoke.
+    }
+
+    #[test]
+    fn test_new_approval_retires_pending_cancel() {
+        let mut state = JudgeState::default();
+        state.note_cancel_result(false);
+        state.set_pending_merge(PendingMerge {
+            head_sha: "abc".to_string(),
+            base_ref: "main".to_string(),
+            direct: true,
+        });
+        assert!(!state.has_pending_cancel());
+        assert!(state.pending_merge_covers("abc", "main"));
+        assert!(!state.pending_merge_covers("abc", "release"));
     }
 
     #[test]
@@ -4296,6 +4342,25 @@ That's my verdict."#;
         let section = format_policy_section(&policy, &files, false);
         assert!(section.contains("```json\n[\n  \"docs/a.md\",\n  \"migrations/001.sql\"\n]\n```"));
         assert!(!section.contains("diff below is truncated"));
+    }
+
+    #[test]
+    fn test_policy_section_caps_changed_files() {
+        let policy = MergePolicy {
+            path: "MERGE_POLICY.md",
+            content: "rules".to_string(),
+        };
+        let files: Vec<String> = (0..MAX_PROMPT_CHANGED_FILES + 5)
+            .map(|i| format!("f{i}.txt"))
+            .collect();
+        let section = format_policy_section(&policy, &files, false);
+        assert!(section.contains(&format!("\"f{}.txt\"", MAX_PROMPT_CHANGED_FILES - 1)));
+        assert!(!section.contains(&format!("\"f{}.txt\"", MAX_PROMPT_CHANGED_FILES)));
+        assert!(section.contains(&format!(
+            "Only the first {} of {} changed paths",
+            MAX_PROMPT_CHANGED_FILES,
+            MAX_PROMPT_CHANGED_FILES + 5
+        )));
     }
 
     #[test]
