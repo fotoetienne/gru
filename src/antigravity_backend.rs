@@ -23,8 +23,13 @@
 //! `output_tokens` and is not added on top; `cache_read_tokens` is excluded
 //! from `input_tokens` and maps to `cache_read_input_tokens`.
 //!
-//! Resume, interactive attach, and `gru chat` support land in later PRs once
-//! Gru can capture `agy`'s self-assigned `conversation_id`.
+//! ## Sessions
+//!
+//! `agy` ignores Gru's pre-generated session ID and assigns its own
+//! `conversation_id`, reported in the `init` event. The backend records it
+//! (see `captured_session_id`) so the runner can persist it; resume and
+//! `gru attach` then continue that conversation via `--conversation <uuid>`.
+//! `gru chat` stays unsupported: `agy` has no system-prompt flag.
 
 use crate::agent::{AgentBackend, AgentEvent, TokenUsage};
 use crate::display_utils::{shorten_path, truncate_string};
@@ -88,6 +93,9 @@ pub(crate) struct AntigravityBackend {
     /// runner calls `reset_usage()`, so clearing it there would lose the
     /// signal that suppresses the cumulative `result.usage` fallback.
     command_is_resume: AtomicBool,
+    /// `conversation_id` reported by the current invocation's `init` event.
+    /// Cleared by `reset_session()`, not `reset_usage()`.
+    captured_session_id: Mutex<Option<String>>,
     state: Mutex<StreamState>,
 }
 
@@ -102,16 +110,21 @@ impl AntigravityBackend {
             model,
             effort,
             command_is_resume: AtomicBool::new(false),
+            captured_session_id: Mutex::new(None),
             state: Mutex::new(StreamState::default()),
         }
     }
 
     /// Starts a headless command with the flags shared by every invocation.
     ///
-    /// `--model`/`--effort` are appended here so they always precede the
-    /// prompt (`--print=<prompt>`), which callers add last.
-    fn base_command(&self, output_format: &str) -> TokioCommand {
+    /// `conversation`, when set, continues that conversation via
+    /// `--conversation <uuid>`. `--model`/`--effort` are appended here so they
+    /// always precede the prompt (`--print=<prompt>`), which callers add last.
+    fn base_command(&self, conversation: Option<&Uuid>, output_format: &str) -> TokioCommand {
         let mut cmd = TokioCommand::new(&self.binary);
+        if let Some(id) = conversation {
+            cmd.arg("--conversation").arg(id.to_string());
+        }
         cmd.arg("--output-format")
             .arg(output_format)
             .arg("--dangerously-skip-permissions")
@@ -120,24 +133,31 @@ impl AntigravityBackend {
             .arg("--disable-slash-commands")
             .arg("--settings")
             .arg(SANDBOX_OVERRIDE_SETTINGS);
+        self.add_model_args(&mut cmd);
+        cmd
+    }
+
+    fn add_model_args(&self, cmd: &mut TokioCommand) {
         if let Some(model) = &self.model {
             cmd.arg("--model").arg(model);
         }
         if let Some(effort) = &self.effort {
             cmd.arg("--effort").arg(effort);
         }
-        cmd
     }
 
-    /// Builds a fresh (non-resumed) stream-json command.
+    /// Builds a stream-json command: a fresh run when `conversation` is
+    /// `None`, otherwise a resume of that conversation.
     fn build_stream_command(
         &self,
+        conversation: Option<&Uuid>,
         worktree_path: &Path,
         prompt: &str,
         github_host: &str,
     ) -> TokioCommand {
-        self.command_is_resume.store(false, Ordering::SeqCst);
-        let mut cmd = self.base_command("stream-json");
+        self.command_is_resume
+            .store(conversation.is_some(), Ordering::SeqCst);
+        let mut cmd = self.base_command(conversation, "stream-json");
         // `--print` takes a value; the `=` form keeps prompts that start with
         // `-` (e.g. YAML frontmatter `---`) from being parsed as flags.
         cmd.arg(format!("--print={prompt}"));
@@ -156,7 +176,12 @@ impl AntigravityBackend {
             return Vec::new();
         };
         match value.get("event").and_then(Value::as_str) {
-            Some("init") => parse_init(value.get("init")),
+            Some("init") => {
+                if let Some(id) = non_empty_str(value.get("conversation_id")) {
+                    *self.captured_session_id.lock().unwrap() = Some(id.to_string());
+                }
+                parse_init(value.get("init"))
+            }
             Some("step_update") => match value.get("step_update") {
                 Some(step) if step.is_object() => self.parse_step_update(step),
                 _ => Vec::new(),
@@ -300,32 +325,42 @@ impl AgentBackend for AntigravityBackend {
         prompt: &str,
         github_host: &str,
     ) -> TokioCommand {
-        self.build_stream_command(worktree_path, prompt, github_host)
+        self.build_stream_command(None, worktree_path, prompt, github_host)
     }
 
     fn parse_events(&self, line: &str) -> Vec<AgentEvent> {
         self.parse_line(line.trim())
     }
 
+    /// `session_id` must be the captured `conversation_id`; callers check
+    /// `is_session_established` before resuming.
     fn build_resume_command(
         &self,
-        _worktree_path: &Path,
-        _session_id: &Uuid,
-        _prompt: &str,
-        _github_host: &str,
+        worktree_path: &Path,
+        session_id: &Uuid,
+        prompt: &str,
+        github_host: &str,
     ) -> Option<TokioCommand> {
-        // Needs `conversation_id` capture; lands in a later PR.
-        None
+        Some(self.build_stream_command(Some(session_id), worktree_path, prompt, github_host))
     }
 
+    /// Opens `agy`'s TUI on the captured conversation. Headless-only flags
+    /// (`--print`, `--output-format`, the sandbox override) are omitted;
+    /// `gru attach --yolo` appends `yolo_args()`.
     fn build_interactive_resume_command(
         &self,
-        _worktree_path: &Path,
-        _session_id: &Uuid,
-        _github_host: &str,
+        worktree_path: &Path,
+        session_id: &Uuid,
+        github_host: &str,
     ) -> Option<TokioCommand> {
-        // Needs `conversation_id` capture; lands in a later PR.
-        None
+        let mut cmd = TokioCommand::new(&self.binary);
+        cmd.arg("--conversation").arg(session_id.to_string());
+        self.add_model_args(&mut cmd);
+        cmd.stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+        apply_common_env(&mut cmd, worktree_path, github_host);
+        Some(cmd)
     }
 
     /// `agy` has no system-prompt flag or settings key, so a fresh
@@ -350,7 +385,7 @@ impl AgentBackend for AntigravityBackend {
         github_host: &str,
     ) -> TokioCommand {
         self.command_is_resume.store(false, Ordering::SeqCst);
-        let mut cmd = self.base_command("text");
+        let mut cmd = self.base_command(None, "text");
         if prompt_arg == "-" {
             cmd.arg("--input-format").arg("text");
             cmd.stdin(std::process::Stdio::piped());
@@ -372,7 +407,11 @@ impl AgentBackend for AntigravityBackend {
         prompt: &str,
         github_host: &str,
     ) -> TokioCommand {
-        self.build_stream_command(worktree_path, prompt, github_host)
+        self.build_stream_command(None, worktree_path, prompt, github_host)
+    }
+
+    fn yolo_args(&self) -> Vec<&'static str> {
+        vec!["--dangerously-skip-permissions"]
     }
 
     fn install_url(&self) -> Option<&'static str> {
@@ -390,6 +429,18 @@ impl AgentBackend for AntigravityBackend {
     /// describes the command already built for this invocation.
     fn reset_usage(&self) {
         *self.state.lock().unwrap() = StreamState::default();
+    }
+
+    fn captured_session_id(&self) -> Option<String> {
+        self.captured_session_id.lock().unwrap().clone()
+    }
+
+    fn reset_session(&self) {
+        *self.captured_session_id.lock().unwrap() = None;
+    }
+
+    fn assigns_session_id(&self) -> bool {
+        true
     }
 }
 
@@ -786,19 +837,86 @@ mod tests {
     }
 
     #[test]
-    fn test_resume_and_interactive_unsupported() {
-        let b = backend();
-        let id = Uuid::new_v4();
-        assert!(b
-            .build_resume_command(&worktree(), &id, "p", "github.com")
-            .is_none());
-        assert!(b
+    fn test_build_resume_command() {
+        let b = AntigravityBackend::new(
+            Some("/opt/agy".to_string()),
+            Some("gemini-4-neon-high".to_string()),
+            Some("high".to_string()),
+        );
+        let id = Uuid::parse_str(CONV).unwrap();
+        let cmd = b
+            .build_resume_command(&worktree(), &id, "-continue", "ghe.example.com")
+            .expect("resume is supported");
+        assert_eq!(cmd.as_std().get_program(), "/opt/agy");
+        let a = args(&cmd);
+        assert_eq!(a[0], "--conversation");
+        assert_eq!(a[1], CONV);
+        assert_headless_flags(&a, "stream-json");
+        let pos = a.iter().position(|x| x == "--model").unwrap();
+        assert_eq!(a[pos + 1], "gemini-4-neon-high");
+        let pos = a.iter().position(|x| x == "--effort").unwrap();
+        assert_eq!(a[pos + 1], "high");
+        assert_eq!(a.last().unwrap(), "--print=-continue");
+        assert!(b.command_is_resume.load(Ordering::SeqCst));
+        assert!(cmd.as_std().get_current_dir().is_some());
+        assert_common_env(&cmd, "ghe.example.com");
+    }
+
+    #[test]
+    fn test_build_interactive_resume_command() {
+        let b = AntigravityBackend::new(None, Some("m".to_string()), Some("low".to_string()));
+        let id = Uuid::parse_str(CONV).unwrap();
+        let cmd = b
             .build_interactive_resume_command(&worktree(), &id, "github.com")
-            .is_none());
+            .expect("interactive resume is supported");
+        assert_eq!(cmd.as_std().get_program(), "agy");
+        assert_eq!(
+            args(&cmd),
+            vec!["--conversation", CONV, "--model", "m", "--effort", "low"]
+        );
+        assert_common_env(&cmd, "github.com");
+
+        let cmd = backend()
+            .build_interactive_resume_command(&worktree(), &id, "github.com")
+            .unwrap();
+        assert_eq!(args(&cmd), vec!["--conversation", CONV]);
+    }
+
+    #[test]
+    fn test_yolo_args_and_fresh_interactive_unsupported() {
+        let b = backend();
+        assert_eq!(b.yolo_args(), vec!["--dangerously-skip-permissions"]);
         assert!(b
             .build_interactive_command(&worktree(), "sys", Some("hi"), None)
             .is_none());
-        assert!(b.yolo_args().is_empty());
+    }
+
+    #[test]
+    fn test_session_capture_and_reset() {
+        let b = backend();
+        assert!(b.assigns_session_id());
+        assert_eq!(b.captured_session_id(), None);
+
+        // Non-init events don't capture, even with a conversation_id.
+        b.parse_events(&step(
+            r#""step_index":0,"state":"DONE","step_type":"user_input""#,
+        ));
+        assert_eq!(b.captured_session_id(), None);
+
+        b.parse_events(&format!(
+            r#"{{"event":"init","conversation_id":"{CONV}","init":{{"model":"m"}}}}"#
+        ));
+        assert_eq!(b.captured_session_id().as_deref(), Some(CONV));
+
+        // reset_usage leaves the captured ID alone; reset_session clears it.
+        b.reset_usage();
+        assert_eq!(b.captured_session_id().as_deref(), Some(CONV));
+        b.reset_session();
+        assert_eq!(b.captured_session_id(), None);
+
+        // An init without a conversation_id captures nothing.
+        b.parse_events(r#"{"event":"init","init":{}}"#);
+        assert_eq!(b.captured_session_id(), None);
     }
 
     #[test]
@@ -1468,13 +1586,8 @@ mod tests {
     #[test]
     fn test_command_is_resume_survives_reset_then_fresh_build_restores_fallback() {
         let b = backend();
+        let id = Uuid::parse_str(CONV).unwrap();
         let result_only = result_line("SUCCESS", 1, &usage_json(41918, 1131, 700, 73533), "");
-
-        // Resumed command built, then runner resets before spawn.
-        b.command_is_resume.store(true, Ordering::SeqCst);
-        b.reset_usage();
-        assert!(b.command_is_resume.load(Ordering::SeqCst));
-        assert_eq!(finished_usage(&b.parse_events(&result_only)), None);
 
         for build in [
             |b: &AntigravityBackend| {
@@ -1484,7 +1597,15 @@ mod tests {
                 b.build_ci_fix_command(&worktree(), "p", "github.com");
             },
         ] {
-            b.command_is_resume.store(true, Ordering::SeqCst);
+            // Resumed command built, then the runner resets before spawn: a
+            // result-only exit must not report cumulative `result.usage`.
+            b.build_resume_command(&worktree(), &id, "p", "github.com")
+                .unwrap();
+            b.reset_usage();
+            assert!(b.command_is_resume.load(Ordering::SeqCst));
+            assert_eq!(finished_usage(&b.parse_events(&result_only)), None);
+
+            // A fresh build restores the fallback.
             build(&b);
             b.reset_usage();
             assert_eq!(

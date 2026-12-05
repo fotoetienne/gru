@@ -9,7 +9,7 @@ Gru uses a pluggable agent architecture. Each backend implements the `AgentBacke
 | Claude Code | `claude` | `--agent claude` | Default |
 | OpenAI Codex | `codex` | `--agent codex` | Supported |
 | Pi | `pi` | `--agent pi` | Supported |
-| Antigravity | `agy` | `--agent antigravity` | Single-turn only (see below) |
+| Antigravity | `agy` | `--agent antigravity` | Supported |
 
 ## Claude Code (default)
 
@@ -191,13 +191,10 @@ There is no `--dangerously-skip-permissions` equivalent for Pi; `bash` and `edit
 [Antigravity](https://antigravity.google/docs/install) ships a coding agent CLI, `agy`, backed by
 Gemini models.
 
-> **Status: single-turn only.** Fresh, non-resuming runs work with `--agent antigravity`:
-> `gru do --no-watch` (initial implementation and PR creation), `gru review`, and
-> `gru prompt`. The backend can also build CI-fix and merge-judge commands, but Gru only
-> runs those while watching a PR, which isn't recommended yet (see below). Session resume
-> is not wired up yet, so watched `gru do` (PR review responses, including the automated
-> self-review), `gru lab` review/interruption resumes, `gru resume`, and `gru attach` land
-> in a follow-up PR. Until then, use `gru do <issue> --agent antigravity --no-watch`.
+Antigravity supports the full Minion lifecycle: `gru do` (including PR monitoring, CI
+auto-fix, and review responses), `gru lab`, `gru review`, `gru prompt`, `gru resume`, and
+`gru attach` / `gru attach --yolo`. Only the fresh interactive sessions (`gru chat`,
+`gru pm`, `gru tpm`) are unsupported; see [Sessions](#sessions).
 
 ### Install
 
@@ -247,9 +244,32 @@ Key flags:
 One-shot calls (such as the merge judge) use `--output-format text`; when the prompt comes
 from stdin, Gru passes `--input-format text` instead of `--print`.
 
-`agy` assigns its own `conversation_id`; Gru's pre-generated session ID is not passed.
+### Sessions
 
-Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) are not supported: `agy` has no
+`agy` assigns its own `conversation_id` and reports it in its first (`init`) event; Gru's
+pre-generated session ID is never passed. Gru records the reported ID in the Minion registry
+and marks the session established. Resumes (`gru resume`, review responses, Lab
+interruption/review wake-ups) continue that conversation:
+
+```bash
+agy --conversation <uuid> --output-format stream-json --dangerously-skip-permissions \
+  --disable-slash-commands --settings '{"enableTerminalSandbox":false}' \
+  [--model <m>] [--effort <e>] --print=<prompt>
+```
+
+`gru attach` opens `agy`'s TUI on the same conversation, with `--dangerously-skip-permissions`
+appended under `--yolo`:
+
+```bash
+agy --conversation <uuid> [--model <m>] [--effort <e>]
+```
+
+If `agy` exits before emitting `init` (for example, an auth failure), there is no conversation
+to continue, so Gru never passes a placeholder ID: `gru resume` restarts an interrupted
+`gru do` run from scratch, while review responses, review-Minion resumes, and `gru attach`
+fail with an error. Minions started before session capture existed are treated the same way.
+
+Fresh interactive sessions (`gru chat`, `gru pm`, `gru tpm`) are not supported: `agy` has no
 system-prompt flag or setting.
 
 ### Caveats
@@ -277,7 +297,7 @@ Use the `--agent` flag on any command that spawns an agent:
 gru do 42 --agent codex
 gru review 42 --agent codex
 gru prompt my-prompt --agent codex
-gru do 42 --agent antigravity --no-watch
+gru do 42 --agent antigravity
 gru chat --agent pi
 gru pm --agent pi "write a PRD for hooks"
 gru tpm --agent pi
@@ -294,20 +314,17 @@ default = "codex"
 
 The `--agent` flag always overrides the config default.
 
-Avoid `default = "antigravity"` for `gru lab` until Antigravity session resume lands: Lab
-Minions watch their PRs, and Antigravity can't yet resume a session to respond to reviews.
-
 ## Feature Comparison
 
 | Feature | Claude Code | Codex | Pi | Antigravity |
 |---------|-------------|-------|----|-------------|
-| Autonomous work (`gru do`) | Yes | Yes | Yes | `--no-watch` only (pending) |
-| PR review responses (watched `gru do`, `gru lab`) | Yes | Yes | Yes | No (pending) |
+| Autonomous work (`gru do`) | Yes | Yes | Yes | Yes |
+| PR review responses (watched `gru do`, `gru lab`) | Yes | Yes | Yes | Yes |
 | PR review (`gru review`) | Yes | Yes | Yes | Yes |
 | Custom prompts (`gru prompt`) | Yes | Yes | Yes | Yes |
-| CI auto-fix | Yes | Yes | Yes | Watched mode only (not recommended yet) |
-| Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes | No (pending) |
-| Interactive attach (`gru attach`) | Yes | No | Yes | No (pending) |
+| CI auto-fix | Yes | Yes | Yes | Yes |
+| Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes | Yes |
+| Interactive attach (`gru attach`) | Yes | No | Yes | Yes |
 | Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) | Yes | No | Yes | No |
 | Token usage tracking | Yes | Yes | Yes | Yes |
 | Stream monitoring | Yes | Yes | Yes | Yes |

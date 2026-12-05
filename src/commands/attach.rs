@@ -1,7 +1,9 @@
+use crate::agent::AgentBackend;
 use crate::agent_registry;
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{
-    is_process_alive_with_start_time, revert_to_stopped, with_registry, MinionMode,
+    is_process_alive_with_start_time, is_session_established, revert_to_stopped, with_registry,
+    MinionMode, MinionRegistry,
 };
 use crate::minion_resolver;
 use crate::session_claim::{self, SessionClaimError};
@@ -61,6 +63,17 @@ pub(crate) async fn handle_attach(
     }
 
     let checkout_path = minion.checkout_path();
+
+    // Refuse before claiming (or auto-stopping a running worker) when the
+    // backend never reported its own session ID — e.g. an Antigravity run that
+    // crashed before `init`. Best-effort: an unreadable registry falls through
+    // to the claim, and the post-claim check below still applies.
+    let mid = minion.minion_id.clone();
+    if let Ok(Some(msg)) =
+        with_registry(move |reg| Ok(unestablished_session_message(reg, &mid))).await
+    {
+        anyhow::bail!(msg);
+    }
 
     // Atomically check registry state, get session_id + agent_name, and claim as Interactive.
     // This prevents TOCTOU races where two `gru attach` calls could both see
@@ -145,9 +158,14 @@ pub(crate) async fn handle_attach(
     };
 
     // Extract session_id, agent_name, and repo; default to "claude" when not in registry
-    let (session_id, agent_name, repo_str) = match registry_data {
-        Some(info) => (Some(info.session_id), info.agent_name, Some(info.repo)),
-        None => (None, agent_registry::DEFAULT_AGENT.to_string(), None),
+    let (session_id, session_established, agent_name, repo_str) = match registry_data {
+        Some(info) => (
+            Some(info.session_id),
+            info.session_established,
+            info.agent_name,
+            Some(info.repo),
+        ),
+        None => (None, None, agent_registry::DEFAULT_AGENT.to_string(), None),
     };
 
     // Resolve the agent backend from the stored agent name
@@ -161,6 +179,12 @@ pub(crate) async fn handle_attach(
             ));
         }
     };
+
+    // Re-checked on the claimed entry: the pre-claim read above is best-effort.
+    if session_id.is_some() && !is_session_established(&*backend, session_established) {
+        revert_if_claimed().await;
+        anyhow::bail!(unestablished_session_text(&*backend, &minion.minion_id));
+    }
 
     // Rename tmux window for the attach session
     let _tmux_guard = TmuxGuard::new(&format!("gru:{}", minion.minion_id));
@@ -326,8 +350,30 @@ pub(crate) async fn handle_attach(
     Ok(if status.success() { 0 } else { 1 })
 }
 
+/// Returns an error message when `minion_id`'s registry entry uses a backend
+/// that assigns its own session ID but never reported one, so there is no
+/// conversation to attach to. `None` when attach may proceed (including when
+/// the minion or its backend is unknown — later steps report those).
+fn unestablished_session_message(reg: &MinionRegistry, minion_id: &str) -> Option<String> {
+    let info = reg.get(minion_id)?;
+    let backend = agent_registry::resolve_backend(&info.agent_name).ok()?;
+    if is_session_established(&*backend, info.session_established) {
+        return None;
+    }
+    Some(unestablished_session_text(&*backend, minion_id))
+}
+
+fn unestablished_session_text(backend: &dyn AgentBackend, minion_id: &str) -> String {
+    format!(
+        "Cannot attach to Minion {minion_id}: its {} session is not established (the agent \
+         has not reported its session ID yet, or exited before doing so), so there is no \
+         conversation to attach to. Check 'gru logs {minion_id}', or start a new Minion.",
+        backend.name()
+    )
+}
+
 /// Returns an error message when `agent_name`'s backend has no interactive
-/// resume entry point (e.g. Codex, Antigravity), or `None` when attach is
+/// resume entry point (e.g. Codex), or `None` when attach is
 /// supported. Unknown agent names also return an error message, since attach
 /// would fail on them anyway.
 ///
@@ -456,6 +502,7 @@ async fn prompt_auto_resume() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::minion_registry::{MinionInfo, OrchestrationPhase};
 
     #[tokio::test]
     async fn test_handle_attach_with_invalid_id() {
@@ -491,19 +538,17 @@ mod tests {
     }
 
     #[test]
-    fn test_unsupported_attach_message_for_backends_without_interactive_resume() {
-        for agent in ["antigravity", "codex"] {
-            let msg = unsupported_attach_message(agent, "M001")
-                .unwrap_or_else(|| panic!("{agent} should be rejected"));
-            assert!(msg.contains(agent), "{msg}");
-            assert!(msg.contains("left running"), "{msg}");
-        }
+    fn test_unsupported_attach_message_for_backend_without_interactive_resume() {
+        let msg = unsupported_attach_message("codex", "M001").expect("codex should be rejected");
+        assert!(msg.contains("codex"), "{msg}");
+        assert!(msg.contains("left running"), "{msg}");
     }
 
     #[test]
     fn test_unsupported_attach_message_allows_interactive_backends() {
         assert!(unsupported_attach_message("claude", "M001").is_none());
         assert!(unsupported_attach_message("pi", "M001").is_none());
+        assert!(unsupported_attach_message("antigravity", "M001").is_none());
     }
 
     #[test]
@@ -512,6 +557,80 @@ mod tests {
             .expect("unknown agents should be rejected before auto-stop");
         assert!(msg.contains("unknown-agent"), "{msg}");
         assert!(msg.contains("left running"), "{msg}");
+    }
+
+    fn registry_entry(agent_name: &str, session_established: Option<bool>) -> MinionInfo {
+        let now = Utc::now();
+        MinionInfo {
+            repo: "fotoetienne/gru".to_string(),
+            issue: Some(42),
+            command: "do".to_string(),
+            prompt: "Do issue #42".to_string(),
+            started_at: now,
+            branch: "minion/issue-42-M001".to_string(),
+            worktree: std::path::PathBuf::from("/tmp/test"),
+            status: "active".to_string(),
+            pr: None,
+            session_id: Uuid::new_v4().to_string(),
+            pid: None,
+            pid_start_time: None,
+            mode: MinionMode::Stopped,
+            last_activity: now,
+            orchestration_phase: OrchestrationPhase::Setup,
+            token_usage: None,
+            agent_name: agent_name.to_string(),
+            timeout_deadline: None,
+            attempt_count: 0,
+            no_watch: false,
+            last_review_check_time: None,
+            wake_reason: None,
+            archived_at: None,
+            pending_review_sha: None,
+            session_established,
+        }
+    }
+
+    /// An Antigravity Minion that crashed before `init` (or predates session
+    /// capture) must be refused before the Interactive claim, leaving the
+    /// registry entry Stopped.
+    #[test]
+    fn test_unestablished_backend_assigned_session_refused_without_claim() {
+        for established in [Some(false), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut reg = MinionRegistry::load(Some(dir.path())).unwrap();
+            reg.register(
+                "M001".to_string(),
+                registry_entry("antigravity", established),
+            )
+            .unwrap();
+
+            let msg = unestablished_session_message(&reg, "M001")
+                .unwrap_or_else(|| panic!("{established:?} should be refused"));
+            assert!(msg.contains("M001"), "{msg}");
+            assert!(msg.contains("antigravity"), "{msg}");
+            drop(reg); // release the registry lock before reloading
+
+            let reg = MinionRegistry::load(Some(dir.path())).unwrap();
+            assert_eq!(reg.get("M001").unwrap().mode, MinionMode::Stopped);
+        }
+    }
+
+    #[test]
+    fn test_established_or_preassigned_sessions_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = MinionRegistry::load(Some(dir.path())).unwrap();
+        reg.register(
+            "M001".to_string(),
+            registry_entry("antigravity", Some(true)),
+        )
+        .unwrap();
+        reg.register("M002".to_string(), registry_entry("claude", None))
+            .unwrap();
+        reg.register("M003".to_string(), registry_entry("unknown-agent", None))
+            .unwrap();
+        for id in ["M001", "M002", "M003", "M404"] {
+            assert_eq!(unestablished_session_message(&reg, id), None, "{id}");
+        }
     }
 
     #[tokio::test]
