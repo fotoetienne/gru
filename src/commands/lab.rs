@@ -3371,6 +3371,21 @@ async fn sweep_orphaned_auto_merge_prs(
                 return;
             }
 
+            // The registry was checked before a judge run that can take
+            // minutes. A Minion that adopted or resumed the PR meanwhile owns
+            // it now and may have fixes that aren't pushed yet (which the
+            // head-SHA pin can't see): leave the merge to its monitor.
+            if is_pr_monitored_by_live_minion(&full_repo, pr.number).await {
+                log::info!(
+                    "Auto-merge sweep: PR #{} in {} was adopted by a Minion during judging; not merging",
+                    pr.number,
+                    repo_spec,
+                );
+                // Keep pending cancel/escalation work; only the approval goes.
+                judge_state.clear_pending_merge();
+                continue;
+            }
+
             tprintln!(
                 "🔀 Auto-merge sweep: {} orphaned PR #{} in {}",
                 if pending.direct {
