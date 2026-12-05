@@ -1342,12 +1342,12 @@ impl MinionRegistry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tempfile::tempdir;
 
     /// Creates a test MinionInfo with sensible defaults
-    fn test_minion_info() -> MinionInfo {
+    pub(crate) fn test_minion_info() -> MinionInfo {
         let now = Utc::now();
         MinionInfo {
             repo: "fotoetienne/gru".to_string(),
