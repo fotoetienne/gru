@@ -18,12 +18,18 @@ use tokio::process::Child;
 use tokio::sync::Notify;
 use tokio::time::sleep;
 
-/// Prints a timestamped message to stdout in `[HH:MM:SS] <message>` format.
+/// Prints a timestamped message to stdout in `[HH:MM:SS] <message>` format
+/// and copies it (or a blank line) into the lab log file (see [`crate::lab_log`]).
 macro_rules! tprintln {
-    () => { println!() };
-    ($($arg:tt)*) => {
-        println!("[{}] {}", Local::now().format("%H:%M:%S"), format_args!($($arg)*))
-    };
+    () => {{
+        println!();
+        crate::lab_log::record_blank();
+    }};
+    ($($arg:tt)*) => {{
+        let message = format!($($arg)*);
+        println!("[{}] {}", Local::now().format("%H:%M:%S"), message);
+        crate::lab_log::record(&message);
+    }};
 }
 
 /// How often the lab runs the periodic recovery scan for orphaned in-progress issues.
@@ -212,6 +218,16 @@ pub(crate) async fn handle_lab(
     // Spawn non-blocking version check in background
     let mut version_rx = crate::version_check::spawn_version_check();
 
+    // Persist lab output to ~/.gru/state/logs/lab.log (issue #986). Failure
+    // here only loses the file copy, so warn and keep going.
+    let lab_log_path = match open_lab_log(&config.daemon.logs) {
+        Ok(path) => Some(path),
+        Err(e) => {
+            log::warn!("⚠️  Failed to open lab log file: {:#}", e);
+            None
+        }
+    };
+
     tprintln!("🚀 Starting Gru Lab daemon");
     tprintln!(
         "📋 Monitoring {} repository(ies)",
@@ -220,6 +236,9 @@ pub(crate) async fn handle_lab(
     tprintln!("🔄 Poll interval: {}s", config.daemon.poll_interval_secs);
     tprintln!("🎰 Max concurrent slots: {}", config.daemon.max_slots);
     tprintln!("🏷️  Watching for label: {}", config.daemon.label);
+    if let Some(path) = &lab_log_path {
+        tprintln!("📝 Lab log: {}", path.display());
+    }
     tprintln!();
 
     for repo in &config.daemon.repos {
@@ -232,6 +251,8 @@ pub(crate) async fn handle_lab(
     tprintln!();
     tprintln!("Press Ctrl-C to stop...");
     tprintln!();
+
+    prune_old_minion_logs(config.daemon.logs.minion_log_retention_days).await;
 
     // One-time fixup: clear pid/pid_start_time on archived registry entries.
     // Pre-#857 lab versions stamped live PIDs onto archived entries, causing the
@@ -2342,26 +2363,82 @@ fn format_log_name(host: &str, repo: &str, issue_number: u64) -> String {
     format!("{}{}-issue-{}.log", safe_host, safe_repo, issue_number)
 }
 
+/// Open `~/.gru/state/logs/lab.log` as the lab's persistent log, returning its path.
+fn open_lab_log(cfg: &crate::config::LabLogsConfig) -> Result<PathBuf> {
+    let path = crate::lab_log::logs_dir()?.join(crate::lab_log::LAB_LOG_FILE_NAME);
+    let max_bytes = cfg.lab_log_max_size_mb.saturating_mul(1024 * 1024);
+    crate::lab_log::init(path.clone(), max_bytes, cfg.lab_log_max_files)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    Ok(path)
+}
+
+/// Delete per-Minion worker logs older than `retention_days`, skipping the
+/// logs of Minions whose process is still alive. Best-effort: errors are
+/// logged and never stop the lab.
+async fn prune_old_minion_logs(retention_days: u64) {
+    if retention_days == 0 {
+        return;
+    }
+    let minions = match with_registry(|reg| Ok(reg.list())).await {
+        Ok(m) => m,
+        Err(e) => {
+            // Without the registry we can't tell which Minions are running,
+            // so skip pruning rather than risk deleting a live log.
+            log::warn!("⚠️  Skipping old log cleanup: {:#}", e);
+            return;
+        }
+    };
+    let mut protected = crate::lab_log::ProtectedLogs::new();
+    for (id, info) in &minions {
+        if info.is_running() {
+            protected.add_minion(id, &info.repo, info.issue);
+        }
+    }
+
+    let result = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let dir = crate::lab_log::logs_dir()?;
+        let retention = Duration::from_secs(retention_days.saturating_mul(86_400));
+        Ok(crate::lab_log::prune_minion_logs(
+            &dir,
+            retention,
+            &protected,
+            std::time::SystemTime::now(),
+        )?)
+    })
+    .await;
+    match result {
+        Ok(Ok(0)) => {}
+        Ok(Ok(n)) => tprintln!(
+            "🧹 Removed {} Minion log(s) older than {} days",
+            n,
+            retention_days
+        ),
+        Ok(Err(e)) => log::warn!("⚠️  Failed to clean up old Minion logs: {:#}", e),
+        Err(e) => log::warn!("⚠️  Old log cleanup task panicked: {}", e),
+    }
+}
+
 /// Create the log directory and open a log file, returning cloned handles for
 /// stdout and stderr redirection.
 ///
 /// The returned `PathBuf` is the resolved log file path (for display purposes).
 async fn setup_log_file(log_name: &str) -> Result<(std::fs::File, std::fs::File, PathBuf)> {
-    let home = dirs::home_dir().context("Failed to determine home directory")?;
-    let log_dir = home.join(".gru").join("state").join("logs");
+    let log_dir = crate::lab_log::logs_dir().context("Failed to determine log directory")?;
     tokio::fs::create_dir_all(&log_dir)
         .await
         .with_context(|| format!("Failed to create log directory: {}", log_dir.display()))?;
 
     let log_path = log_dir.join(log_name);
-    let log_file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .await
-        .with_context(|| format!("Failed to open log file: {}", log_path.display()))?
-        .try_into_std()
-        .expect("no in-flight I/O immediately after open");
+    // Opens under the logs-dir lock and refreshes the mtime, so a concurrent
+    // startup prune (from this or another lab) can't unlink it (issue #986).
+    let log_file = {
+        let dir = log_dir.clone();
+        let name = log_name.to_string();
+        tokio::task::spawn_blocking(move || crate::lab_log::open_worker_log(&dir, &name))
+            .await
+            .context("Log open task panicked")?
+            .with_context(|| format!("Failed to open log file: {}", log_path.display()))?
+    };
     let stdout_file = log_file
         .try_clone()
         .context("Failed to clone log file handle")?;
