@@ -275,6 +275,11 @@ impl JudgeState {
             .is_some_and(|(head, base)| head == head_sha && base == base_ref)
     }
 
+    /// True once GitHub's merge state was reconciled for the current hold.
+    pub(crate) fn hold_reconciled(&self) -> bool {
+        self.hold_reconciled
+    }
+
     /// The hold label is absent: the next hold reconciles GitHub again.
     pub(crate) fn clear_hold_reconciled(&mut self) {
         self.hold_reconciled = false;
@@ -288,6 +293,16 @@ impl JudgeState {
             self.pending_merge_attempts = self.pending_merge_attempts.saturating_add(1);
         } else {
             self.pending_merge_attempts = 1;
+        }
+        if self.pending_merge_attempts == PENDING_MERGE_ERROR_AFTER {
+            // E.g. the repo disallows squash merges: make it visible instead
+            // of retrying quietly forever.
+            log::error!(
+                "❌ Approved merge of {} has failed {} times; still retrying every 15 minutes. \
+                 Check the repo's allowed merge methods and branch protection.",
+                pending.head_sha,
+                self.pending_merge_attempts
+            );
         }
         let mins = pending_merge_backoff_minutes(self.pending_merge_attempts);
         self.pending_merge_retry_after = Some(Utc::now() + chrono::Duration::minutes(mins));
@@ -519,6 +534,9 @@ impl JudgeState {
         }
     }
 }
+
+/// After this many failed attempts at an approved merge, log an error.
+const PENDING_MERGE_ERROR_AFTER: u32 = 5;
 
 /// Run multiple `gh` commands in parallel, returning results in input order.
 ///
