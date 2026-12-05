@@ -221,9 +221,11 @@
 #   "observe"           - post the verdict the judge would have reached (once
 #                         per head SHA) without merging or labeling.
 #                         Observe mode turns off Gru's auto-merge in repos
-#                         with a policy: merge those PRs by hand. Judge failures,
-#                         including a policy file Gru can't read, are
-#                         reported in a comment instead of labeling PRs.
+#                         with a policy: merge those PRs by hand. A Minion's
+#                         judge failures, including a policy file Gru can't
+#                         read, are reported in a comment instead of
+#                         labeling PRs. The Lab's sweep skips such PRs and
+#                         retries on the next sweep without commenting.
 # policy_mode applies to every repo the Lab watches; there is no per-repo
 # override yet.
 #
@@ -231,8 +233,9 @@
 # differences, all erring toward not merging:
 #   - Gru lists each ready PR's changed files (one extra API call per PR per
 #     check or sweep). If that listing fails, Gru cancels any GitHub
-#     auto-merge and counts it as a judge failure, so repeated failures
-#     escalate the PR with gru:needs-human-review.
+#     auto-merge. A Minion counts it as a judge failure, so repeated failures
+#     escalate the PR with gru:needs-human-review; the Lab's sweep skips the
+#     PR and retries on the next sweep.
 #   - A PR that adds a MERGE_POLICY.md is always escalated for human review.
 # policy_mode = "enforce"
 
