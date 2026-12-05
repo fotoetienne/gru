@@ -265,6 +265,10 @@ appended under `--yolo`. The headless-only flags are left off, so the TUI uses y
 agy --conversation <uuid> [--model <m>] [--effort <e>]
 ```
 
+The first time you attach to a Minion, `agy`'s TUI asks whether you trust the worktree folder,
+even under `--yolo`. Answer yes to continue the conversation. Headless runs never show this
+prompt.
+
 If `agy` exits before emitting `init` (for example, an auth failure), there is no conversation
 to continue, so Gru never passes a placeholder ID: `gru resume` restarts a `gru do` run
 interrupted during the agent phase from scratch, while review responses, review-Minion
