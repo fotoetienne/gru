@@ -183,7 +183,13 @@ pub(crate) async fn handle_attach(
     // Re-checked on the claimed entry: the pre-claim read above is best-effort.
     if !is_session_established(&*backend, session_established) {
         revert_if_claimed().await;
-        anyhow::bail!(unestablished_session_text(&*backend, &minion.minion_id));
+        // Any worker was stopped by the claim, so it can no longer report an ID.
+        anyhow::bail!(unestablished_session_text(
+            &*backend,
+            &minion.minion_id,
+            session_established,
+            false
+        ));
     }
 
     // Rename tmux window for the attach session
@@ -360,17 +366,42 @@ fn unestablished_session_message(reg: &MinionRegistry, minion_id: &str) -> Optio
     if is_session_established(&*backend, info.session_established) {
         return None;
     }
-    Some(unestablished_session_text(&*backend, minion_id))
+    let running = info
+        .pid
+        .is_some_and(|pid| is_process_alive_with_start_time(pid, info.pid_start_time));
+    Some(unestablished_session_text(
+        &*backend,
+        minion_id,
+        info.session_established,
+        running,
+    ))
 }
 
-fn unestablished_session_text(backend: &dyn AgentBackend, minion_id: &str) -> String {
-    format!(
-        "Cannot attach to Minion {minion_id}: its {} session is not established (the agent \
-         has not reported its session ID yet, or exited before doing so), so there is no \
-         conversation to attach to. If the Minion just started, retry in a moment; \
-         otherwise check 'gru logs {minion_id}' or start a new Minion.",
-        backend.name()
-    )
+/// Explains why there is no session to attach to. `None` means the entry
+/// predates session capture; `Some(false)` means the agent hasn't reported
+/// its ID — still starting if `running`, otherwise it exited first.
+fn unestablished_session_text(
+    backend: &dyn AgentBackend,
+    minion_id: &str,
+    session_established: Option<bool>,
+    running: bool,
+) -> String {
+    let agent = backend.name();
+    let reason = match (session_established, running) {
+        (None, _) => format!(
+            "it was started before Gru recorded {agent} session IDs, so there is no \
+             conversation to attach to. Start a new Minion."
+        ),
+        (_, true) => format!(
+            "its {agent} agent is still starting and hasn't reported its session ID. \
+             Retry in a moment."
+        ),
+        (_, false) => format!(
+            "its {agent} agent exited before reporting its session ID, so there is no \
+             conversation to attach to. Check 'gru logs {minion_id}' or start a new Minion."
+        ),
+    };
+    format!("Cannot attach to Minion {minion_id}: {reason}")
 }
 
 /// Returns an error message when `agent_name`'s backend has no interactive
@@ -503,7 +534,7 @@ async fn prompt_auto_resume() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::minion_registry::{MinionInfo, OrchestrationPhase};
+    use crate::minion_registry::MinionInfo;
 
     #[tokio::test]
     async fn test_handle_attach_with_invalid_id() {
@@ -561,33 +592,10 @@ mod tests {
     }
 
     fn registry_entry(agent_name: &str, session_established: Option<bool>) -> MinionInfo {
-        let now = Utc::now();
         MinionInfo {
-            repo: "fotoetienne/gru".to_string(),
-            issue: Some(42),
-            command: "do".to_string(),
-            prompt: "Do issue #42".to_string(),
-            started_at: now,
-            branch: "minion/issue-42-M001".to_string(),
-            worktree: std::path::PathBuf::from("/tmp/test"),
-            status: "active".to_string(),
-            pr: None,
-            session_id: Uuid::new_v4().to_string(),
-            pid: None,
-            pid_start_time: None,
-            mode: MinionMode::Stopped,
-            last_activity: now,
-            orchestration_phase: OrchestrationPhase::Setup,
-            token_usage: None,
             agent_name: agent_name.to_string(),
-            timeout_deadline: None,
-            attempt_count: 0,
-            no_watch: false,
-            last_review_check_time: None,
-            wake_reason: None,
-            archived_at: None,
-            pending_review_sha: None,
             session_established,
+            ..crate::minion_registry::test_support::minion_info()
         }
     }
 
@@ -611,6 +619,19 @@ mod tests {
             assert!(msg.contains("M001"), "{msg}");
             assert!(msg.contains("antigravity"), "{msg}");
         }
+    }
+
+    #[test]
+    fn test_unestablished_session_text_matches_cause() {
+        let b = agent_registry::resolve_backend("antigravity").unwrap();
+        let legacy = unestablished_session_text(&*b, "M001", None, true);
+        assert!(legacy.contains("started before"), "{legacy}");
+        let starting = unestablished_session_text(&*b, "M001", Some(false), true);
+        assert!(starting.contains("Retry in a moment"), "{starting}");
+        let exited = unestablished_session_text(&*b, "M001", Some(false), false);
+        assert!(exited.contains("exited before"), "{exited}");
+        assert!(exited.contains("gru logs M001"), "{exited}");
+        assert!(!exited.contains("Retry"), "{exited}");
     }
 
     #[test]

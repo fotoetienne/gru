@@ -278,13 +278,15 @@ system-prompt flag or setting.
 - **5-minute per-step silence.** Gru treats 5 minutes without a stdout line as a stuck stream
   (`STREAM_TIMEOUT_SECS`). `agy` emits one line when a tool step starts and another when it
   finishes, with nothing in between, so a single shell command or `--effort xhigh`/`max`
-  reasoning step that runs longer than 5 minutes will trip the timeout.
+  reasoning step that runs longer than 5 minutes will trip the timeout. This applies to every
+  headless run: initial `gru do`, review responses, CI auto-fix, and `gru lab` resumes.
 - `ps` shows the process as `antigravity` (the Homebrew `agy` is a symlink), so `gru stop`
   matches both `agy` and `antigravity`, plus the basename of any `[agent.antigravity] binary`.
 - On Linux, the Antigravity IDE binary is usually also named `antigravity`. `gru stop`'s
   fallback scan (used when no PID is recorded) skips any `antigravity` process that lacks the
   flags Gru passes to `agy` (`--output-format` or `--conversation`), so an IDE with a Minion's
-  worktree open is left alone.
+  worktree open is left alone. A `gru attach` TUI carries `--conversation`, so the fallback scan
+  does match it; that is intended, since it is the Minion's own agent process.
 - Concurrent `agy` processes (e.g. `gru lab` with `max_slots > 1`) share
   `~/.gemini/antigravity-cli/`.
 
