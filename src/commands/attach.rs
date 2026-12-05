@@ -83,6 +83,33 @@ pub(crate) async fn handle_attach(
                     // Don't auto-stop interactive sessions — only autonomous ones
                     return Err(e);
                 }
+                // Refuse before stopping anything if this Minion's backend
+                // can't attach interactively — otherwise we'd kill the
+                // running autonomous work and then fail.
+                let mid = minion.minion_id.clone();
+                // Fail closed: if we can't confirm attach support, leave the
+                // worker running rather than risk stopping it for nothing.
+                let agent_name =
+                    with_registry(move |reg| Ok(reg.get(&mid).map(|info| info.agent_name.clone())))
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Could not read Minion {} from the registry to check attach \
+                                 support; it was left running",
+                                minion.minion_id
+                            )
+                        })?
+                        .with_context(|| {
+                            format!(
+                                "Minion {} disappeared from the registry before attach support \
+                                 could be checked; it was left running",
+                                minion.minion_id
+                            )
+                        })?;
+                if let Some(msg) = unsupported_attach_message(&agent_name, &minion.minion_id) {
+                    anyhow::bail!(msg);
+                }
+
                 // Auto-stop the running autonomous minion, then retry the claim
                 auto_stop_minion(&minion.minion_id, &minion.worktree_path).await?;
 
@@ -299,6 +326,36 @@ pub(crate) async fn handle_attach(
     Ok(if status.success() { 0 } else { 1 })
 }
 
+/// Returns an error message when `agent_name`'s backend has no interactive
+/// resume entry point (e.g. Codex, Antigravity), or `None` when attach is
+/// supported. Unknown agent names also return an error message, since attach
+/// would fail on them anyway.
+///
+/// Probes `build_interactive_resume_command` with a placeholder session, which
+/// only builds a command and never spawns it, so support is defined by the
+/// same method the real attach path uses.
+fn unsupported_attach_message(agent_name: &str, minion_id: &str) -> Option<String> {
+    let backend = match agent_registry::resolve_backend(agent_name) {
+        Ok(b) => b,
+        Err(e) => {
+            return Some(format!(
+                "Cannot attach to Minion {minion_id}: {e}. It was left running."
+            ))
+        }
+    };
+    let supported = backend
+        .build_interactive_resume_command(std::path::Path::new("."), &Uuid::nil(), "github.com")
+        .is_some();
+    if supported {
+        return None;
+    }
+    Some(format!(
+        "Agent backend '{agent_name}' does not support interactive mode, so Minion \
+         {minion_id} was left running. Follow it with 'gru tail {minion_id}', or stop it \
+         with 'gru stop {minion_id}'."
+    ))
+}
+
 /// Graceful stop timeout before escalating to hard kill.
 const AUTO_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -431,6 +488,30 @@ mod tests {
 
         let err_msg = format!("{:#}", result.unwrap_err());
         assert!(err_msg.contains("Could not resolve ID"));
+    }
+
+    #[test]
+    fn test_unsupported_attach_message_for_backends_without_interactive_resume() {
+        for agent in ["antigravity", "codex"] {
+            let msg = unsupported_attach_message(agent, "M001")
+                .unwrap_or_else(|| panic!("{agent} should be rejected"));
+            assert!(msg.contains(agent), "{msg}");
+            assert!(msg.contains("left running"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn test_unsupported_attach_message_allows_interactive_backends() {
+        assert!(unsupported_attach_message("claude", "M001").is_none());
+        assert!(unsupported_attach_message("pi", "M001").is_none());
+    }
+
+    #[test]
+    fn test_unsupported_attach_message_rejects_unknown_agent() {
+        let msg = unsupported_attach_message("unknown-agent", "M001")
+            .expect("unknown agents should be rejected before auto-stop");
+        assert!(msg.contains("unknown-agent"), "{msg}");
+        assert!(msg.contains("left running"), "{msg}");
     }
 
     #[tokio::test]

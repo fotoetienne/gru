@@ -136,9 +136,9 @@ fn check_prerequisites() -> Result<i32> {
     }
 
     // 2. Check for at least one agent backend
-    // All three backends support a `[agent.<name>].binary` override (see
+    // All four backends support a `[agent.<name>].binary` override (see
     // docs/AGENTS.md); check whatever that resolves to, not just the literal
-    // `claude`/`codex`/`pi` on $PATH, so a custom-path-only install doesn't
+    // `claude`/`codex`/`pi`/`agy` on $PATH, so a custom-path-only install doesn't
     // get misreported as "no agent backend found".
     let claude_binary = crate::agent_registry::configured_claude_binary();
     let has_claude = check_binary(&claude_binary);
@@ -146,6 +146,8 @@ fn check_prerequisites() -> Result<i32> {
     let has_codex = check_binary(&codex_binary);
     let pi_binary = crate::agent_registry::configured_pi_binary();
     let has_pi = check_binary(&pi_binary);
+    let antigravity_binary = crate::agent_registry::configured_antigravity_binary();
+    let has_antigravity = check_binary(&antigravity_binary);
 
     if has_claude {
         println!("  ✓ {} (Claude Code CLI)", claude_binary);
@@ -156,13 +158,17 @@ fn check_prerequisites() -> Result<i32> {
     if has_pi {
         println!("  ✓ {} (Pi CLI)", pi_binary);
     }
-    if !has_claude && !has_codex && !has_pi {
-        println!("  ⚠ No agent backend found (claude, codex, or pi)");
+    if has_antigravity {
+        println!("  ✓ {} (Antigravity CLI)", antigravity_binary);
+    }
+    if !has_claude && !has_codex && !has_pi && !has_antigravity {
+        println!("  ⚠ No agent backend found (claude, codex, pi, or agy)");
         println!(
             "    Install Claude Code: https://docs.anthropic.com/en/docs/claude-code/overview"
         );
         println!("    Install Codex: https://github.com/openai/codex");
         println!("    Install Pi: https://github.com/earendil-works/pi-mono");
+        println!("    Install Antigravity: https://antigravity.google/docs/install");
     }
 
     if has_errors {

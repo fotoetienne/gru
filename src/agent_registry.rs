@@ -4,12 +4,13 @@
 //! user-provided agent names (e.g., `--agent claude`).
 
 use crate::agent::AgentBackend;
+use crate::antigravity_backend::AntigravityBackend;
 use crate::claude_backend::ClaudeBackend;
 use crate::codex_backend::CodexBackend;
 use crate::pi_backend::PiBackend;
 
 /// Known agent backend names.
-pub(crate) const AVAILABLE_AGENTS: &[&str] = &["claude", "codex", "pi"];
+pub(crate) const AVAILABLE_AGENTS: &[&str] = &["antigravity", "claude", "codex", "pi"];
 
 /// Default agent name when none is specified.
 pub(crate) const DEFAULT_AGENT: &str = "claude";
@@ -28,6 +29,9 @@ struct AgentOverrides {
     pi_thinking: Option<String>,
     codex_binary: Option<String>,
     codex_model: Option<String>,
+    antigravity_binary: Option<String>,
+    antigravity_model: Option<String>,
+    antigravity_effort: Option<String>,
 }
 
 /// Constructs a backend for `agent_name` with the given per-backend config overrides.
@@ -51,6 +55,11 @@ fn construct_backend(agent_name: &str, overrides: AgentOverrides) -> Option<Box<
             overrides.pi_binary,
             overrides.pi_model,
             overrides.pi_thinking,
+        ))),
+        "antigravity" => Some(Box::new(AntigravityBackend::new(
+            overrides.antigravity_binary,
+            overrides.antigravity_model,
+            overrides.antigravity_effort,
         ))),
         _ => None,
     }
@@ -143,6 +152,19 @@ pub(crate) fn configured_codex_binary() -> String {
         .unwrap_or_else(|| "codex".to_string())
 }
 
+/// Resolves the Antigravity CLI binary path/name to invoke.
+///
+/// Mirrors `configured_codex_binary` so a custom `[agent.antigravity] binary`
+/// basename is included in `gru stop`'s `pgrep -f` fallback pattern and
+/// checked by `gru init`'s prerequisite check. Reads `[agent.antigravity]
+/// binary` from config, falling back to `"agy"` (resolved via `$PATH`) when
+/// unset or no config is present.
+pub(crate) fn configured_antigravity_binary() -> String {
+    crate::config::try_load_config()
+        .and_then(|c| c.agent.antigravity.binary)
+        .unwrap_or_else(|| "agy".to_string())
+}
+
 /// Builds the error for an agent that has no interactive entry point.
 ///
 /// Used by the REPL commands (`gru chat`, `gru pm`, `gru tpm`) when the
@@ -169,11 +191,7 @@ pub(crate) fn resolve_backend(agent_name: &str) -> anyhow::Result<Box<dyn AgentB
 
     // Load config once and reuse it for every field below — don't call
     // try_load_config() a second time here.
-    let config = if agent_name == "claude" || agent_name == "pi" || agent_name == "codex" {
-        crate::config::try_load_config()
-    } else {
-        None
-    };
+    let config = crate::config::try_load_config();
     let overrides = AgentOverrides {
         claude_ci_fix_max_turns: config
             .as_ref()
@@ -184,7 +202,14 @@ pub(crate) fn resolve_backend(agent_name: &str) -> anyhow::Result<Box<dyn AgentB
         pi_model: config.as_ref().and_then(|c| c.agent.pi.model.clone()),
         pi_thinking: config.as_ref().and_then(|c| c.agent.pi.thinking.clone()),
         codex_binary: config.as_ref().and_then(|c| c.agent.codex.binary.clone()),
-        codex_model: config.and_then(|c| c.agent.codex.model),
+        codex_model: config.as_ref().and_then(|c| c.agent.codex.model.clone()),
+        antigravity_binary: config
+            .as_ref()
+            .and_then(|c| c.agent.antigravity.binary.clone()),
+        antigravity_model: config
+            .as_ref()
+            .and_then(|c| c.agent.antigravity.model.clone()),
+        antigravity_effort: config.and_then(|c| c.agent.antigravity.effort),
     };
     Ok(construct_backend(agent_name, overrides)
         .expect("agent_name validated against AVAILABLE_AGENTS above"))
@@ -213,6 +238,12 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_antigravity() {
+        let backend = resolve_backend("antigravity").unwrap();
+        assert_eq!(backend.name(), "antigravity");
+    }
+
+    #[test]
     fn test_interactive_unsupported_error_names_command_and_agent() {
         let msg = interactive_unsupported_error("tpm", "codex").to_string();
         assert!(msg.contains("codex"), "{msg}");
@@ -225,7 +256,7 @@ mod tests {
         assert!(result.is_err());
         let msg = format!("{}", result.err().unwrap());
         assert!(msg.contains("Unknown agent 'foo'"));
-        assert!(msg.contains("Available: claude, codex, pi"));
+        assert!(msg.contains("Available: antigravity, claude, codex, pi"));
     }
 
     #[test]
@@ -402,5 +433,66 @@ mod tests {
             .position(|a| *a == "-m")
             .expect("-m should be present when agent.codex.model is set");
         assert_eq!(args[pos + 1], "gpt-6-sol");
+    }
+
+    #[test]
+    fn test_resolve_backend_forwards_configured_antigravity_settings() {
+        use std::io::Write;
+        use uuid::Uuid;
+
+        let mut temp_file = tempfile::NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(
+                b"[agent.antigravity]\nbinary = \"/opt/tools/agy\"\nmodel = \"gemini-4-neon\"\neffort = \"high\"\n",
+            )
+            .unwrap();
+        temp_file.flush().unwrap();
+
+        let _guard = crate::config::set_test_config_path(temp_file.path().to_path_buf());
+
+        let backend = resolve_backend("antigravity").unwrap();
+        let cmd = backend.build_command(
+            std::path::Path::new("/tmp/worktree"),
+            &Uuid::nil(),
+            "prompt",
+            "github.com",
+        );
+        let inner = cmd.as_std();
+        assert_eq!(inner.get_program(), "/opt/tools/agy");
+        let args: Vec<&std::ffi::OsStr> = inner.get_args().collect();
+        let model_pos = args
+            .iter()
+            .position(|a| *a == "--model")
+            .expect("--model should be present when agent.antigravity.model is set");
+        assert_eq!(args[model_pos + 1], "gemini-4-neon");
+        let effort_pos = args
+            .iter()
+            .position(|a| *a == "--effort")
+            .expect("--effort should be present when agent.antigravity.effort is set");
+        assert_eq!(args[effort_pos + 1], "high");
+    }
+
+    #[test]
+    fn test_configured_antigravity_binary_falls_back_to_agy() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("never-created.toml");
+        let _guard = crate::config::set_test_config_path(missing);
+
+        assert_eq!(configured_antigravity_binary(), "agy");
+    }
+
+    #[test]
+    fn test_configured_antigravity_binary_uses_override() {
+        use std::io::Write;
+
+        let mut temp_file = tempfile::NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(b"[agent.antigravity]\nbinary = \"/opt/tools/agy-wrapper\"\n")
+            .unwrap();
+        temp_file.flush().unwrap();
+
+        let _guard = crate::config::set_test_config_path(temp_file.path().to_path_buf());
+
+        assert_eq!(configured_antigravity_binary(), "/opt/tools/agy-wrapper");
     }
 }

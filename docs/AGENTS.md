@@ -9,6 +9,7 @@ Gru uses a pluggable agent architecture. Each backend implements the `AgentBacke
 | Claude Code | `claude` | `--agent claude` | Default |
 | OpenAI Codex | `codex` | `--agent codex` | Supported |
 | Pi | `pi` | `--agent pi` | Supported |
+| Antigravity | `agy` | `--agent antigravity` | Single-turn only (see below) |
 
 ## Claude Code (default)
 
@@ -185,6 +186,87 @@ pi --system-prompt "<role/project prompt>" --no-approve [--model <model>] [--thi
 
 There is no `--dangerously-skip-permissions` equivalent for Pi; `bash` and `edit` tool calls run without approval prompts by default under `-p`.
 
+## Antigravity
+
+[Antigravity](https://antigravity.google/docs/install) ships a coding agent CLI, `agy`, backed by
+Gemini models.
+
+> **Status: single-turn only.** Fresh, non-resuming runs work with `--agent antigravity`:
+> `gru do --no-watch` (initial implementation and PR creation), `gru review`, and
+> `gru prompt`. The backend can also build CI-fix and merge-judge commands, but Gru only
+> runs those while watching a PR, which isn't recommended yet (see below). Session resume
+> is not wired up yet, so watched `gru do` (PR review responses, including the automated
+> self-review), `gru lab` review/interruption resumes, `gru resume`, and `gru attach` land
+> in a follow-up PR. Until then, use `gru do <issue> --agent antigravity --no-watch`.
+
+### Install
+
+Follow the [Antigravity install guide](https://antigravity.google/docs/install). Authentication
+belongs to `agy`'s own configuration, not Gru's.
+
+### Verify
+
+```bash
+agy --version
+agy --help
+```
+
+### Configure
+
+All keys are optional and independent:
+
+```toml
+[agent.antigravity]
+binary = "/opt/homebrew/bin/agy"   # defaults to "agy" on $PATH
+model = "<model slug>"             # see `agy models`; unset uses agy's own default
+effort = "high"                    # low | medium | high | xhigh | max
+```
+
+When `model`/`effort` are unset, `agy` uses the defaults from
+`~/.gemini/antigravity-cli/settings.json`.
+
+### How Gru Uses It
+
+Gru spawns `agy` in headless mode with NDJSON output:
+
+```bash
+agy --output-format stream-json --dangerously-skip-permissions --disable-slash-commands \
+  --settings '{"enableTerminalSandbox":false}' [--model <m>] [--effort <e>] --print=<prompt>
+```
+
+Key flags:
+- `--print=<prompt>` — headless mode. The prompt is attached with `=` and placed last, because
+  `-p` consumes the next token even when it looks like a flag.
+- `--disable-slash-commands` — without it, prompts starting with `/` are handled by the CLI
+  and never reach the model.
+- `--settings '{"enableTerminalSandbox":false}'` — overrides a global `enableTerminalSandbox`
+  for this session only (never saved). The sandbox otherwise blocks `gh` config and the
+  worktree's gitdir under `~/.gru/repos/`.
+- `--dangerously-skip-permissions` — autonomous operation.
+
+One-shot calls (such as the merge judge) use `--output-format text`; when the prompt comes
+from stdin, Gru passes `--input-format text` instead of `--print`.
+
+`agy` assigns its own `conversation_id`; Gru's pre-generated session ID is not passed.
+
+Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) are not supported: `agy` has no
+system-prompt flag or setting.
+
+### Caveats
+
+- **5-minute per-step silence.** Gru treats 5 minutes without a stdout line as a stuck stream
+  (`STREAM_TIMEOUT_SECS`). `agy` emits one line when a tool step starts and another when it
+  finishes, with nothing in between, so a single shell command or `--effort xhigh`/`max`
+  reasoning step that runs longer than 5 minutes will trip the timeout.
+- `ps` shows the process as `antigravity` (the Homebrew `agy` is a symlink), so `gru stop`
+  matches both `agy` and `antigravity`, plus the basename of any `[agent.antigravity] binary`.
+- On Linux, the Antigravity IDE binary is usually also named `antigravity`. `gru stop`'s
+  fallback scan (used when no PID is recorded) skips any `antigravity` process that lacks the
+  flags Gru passes to `agy` (`--output-format` or `--conversation`), so an IDE with a Minion's
+  worktree open is left alone.
+- Concurrent `agy` processes (e.g. `gru lab` with `max_slots > 1`) share
+  `~/.gemini/antigravity-cli/`.
+
 ## Selecting a Backend
 
 ### Per-command
@@ -195,6 +277,7 @@ Use the `--agent` flag on any command that spawns an agent:
 gru do 42 --agent codex
 gru review 42 --agent codex
 gru prompt my-prompt --agent codex
+gru do 42 --agent antigravity --no-watch
 gru chat --agent pi
 gru pm --agent pi "write a PRD for hooks"
 gru tpm --agent pi
@@ -211,18 +294,23 @@ default = "codex"
 
 The `--agent` flag always overrides the config default.
 
+Avoid `default = "antigravity"` for `gru lab` until Antigravity session resume lands: Lab
+Minions watch their PRs, and Antigravity can't yet resume a session to respond to reviews.
+
 ## Feature Comparison
 
-| Feature | Claude Code | Codex | Pi |
-|---------|-------------|-------|----|
-| Autonomous work (`gru lab`, `gru do`) | Yes | Yes | Yes |
-| PR review (`gru review`) | Yes | Yes | Yes |
-| Custom prompts (`gru prompt`) | Yes | Yes | Yes |
-| Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes |
-| Interactive attach (`gru attach`) | Yes | No | Yes |
-| Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) | Yes | No | Yes |
-| Token usage tracking | Yes | Yes | Yes |
-| Stream monitoring | Yes | Yes | Yes |
+| Feature | Claude Code | Codex | Pi | Antigravity |
+|---------|-------------|-------|----|-------------|
+| Autonomous work (`gru do`) | Yes | Yes | Yes | `--no-watch` only (pending) |
+| PR review responses (watched `gru do`, `gru lab`) | Yes | Yes | Yes | No (pending) |
+| PR review (`gru review`) | Yes | Yes | Yes | Yes |
+| Custom prompts (`gru prompt`) | Yes | Yes | Yes | Yes |
+| CI auto-fix | Yes | Yes | Yes | Watched mode only (not recommended yet) |
+| Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes | No (pending) |
+| Interactive attach (`gru attach`) | Yes | No | Yes | No (pending) |
+| Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) | Yes | No | Yes | No |
+| Token usage tracking | Yes | Yes | Yes | Yes |
+| Stream monitoring | Yes | Yes | Yes | Yes |
 
 ## Adding a New Backend
 

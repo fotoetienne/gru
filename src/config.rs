@@ -1982,6 +1982,18 @@ default = "codex"
     }
 
     #[test]
+    fn test_agent_config_antigravity_default_accepted() {
+        let config_toml =
+            "[daemon]\nrepos = [\"owner/repo\"]\n\n[agent]\ndefault = \"antigravity\"\n";
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(config_toml.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+
+        let config = LabConfig::load(temp_file.path()).unwrap();
+        assert_eq!(config.agent.default, "antigravity");
+    }
+
+    #[test]
     fn test_agent_config_unknown_default_rejected_by_load() {
         let config_toml = r#"
 [daemon]
