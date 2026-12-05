@@ -1961,8 +1961,9 @@ fn merge_authorization_withdrawn(labels: &[String]) -> bool {
         || !labels.iter().any(|l| l == labels::AUTO_MERGE)
 }
 
-/// True if the PR no longer has an approving review (e.g. it was dismissed)
-/// or went back to draft. Nothing else signals this to the monitor, and a
+/// True if the PR no longer has an approving review (e.g. it was dismissed),
+/// went back to draft, or no longer passes CI (check runs and legacy
+/// commit statuses). Nothing else signals this to the monitor, and a
 /// queued merge must not outlive the approval it was granted on. Checked
 /// live; a failed check counts as lost, so the merge is withdrawn and the
 /// judge re-runs once the PR is ready again.
@@ -1971,7 +1972,9 @@ async fn approval_lost(host: &str, owner: &str, repo: &str, pr_number: &str) -> 
         return true;
     };
     match crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num).await {
-        Ok(r) => !r.readiness.review_approved || !r.readiness.not_draft,
+        // CI too: the monitor's FailedChecks covers only check runs, so a
+        // failed legacy commit status would otherwise go unnoticed.
+        Ok(r) => !r.readiness.review_approved || !r.readiness.not_draft || !r.readiness.ci_passing,
         Err(e) => {
             log::warn!("Could not re-check approval for PR #{pr_number}'s pending merge: {e:#}");
             true

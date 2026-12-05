@@ -681,6 +681,10 @@ const REBASE_COOLDOWN_SLEEP_SECS: u64 = 30;
 /// PR is otherwise quiet.
 const PENDING_MERGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Attempts to cancel GitHub's merge before handling a not-ready event
+/// (backoff 10s, 20s between them).
+const CANCEL_BEFORE_DISPATCH_ATTEMPTS: u32 = 3;
+
 /// 10 consecutive monitor_pr invocation failures before giving up.
 const MAX_CONSECUTIVE_ERRORS: u32 = 10;
 
@@ -1966,17 +1970,46 @@ async fn handle_pr_event(
             | Ok((MonitorResult::FailedChecks(_), _))
             | Ok((MonitorResult::MergeConflict, _))
     ) {
-        let policy_applies = state.judge_state.policy_applies();
-        merge_judge::cancel_unapproved_merge(
-            &ctx.issue_ctx.host,
-            &ctx.issue_ctx.owner,
-            &ctx.issue_ctx.repo,
-            ctx.pr_number,
-            state.policy_mode == PolicyMode::Observe,
-            policy_applies,
-            &mut state.judge_state,
-        )
-        .await;
+        // Handling the event may push commits, which a still-active GitHub
+        // auto-merge would take unjudged. Retry a failed cancel a few times;
+        // if it still fails, defer the event (its baseline isn't advanced,
+        // so the next poll reports it again) rather than push.
+        let mut cancelled = false;
+        for attempt in 0..CANCEL_BEFORE_DISPATCH_ATTEMPTS {
+            if attempt > 0 {
+                if let Some(action) =
+                    sleep_with_timeout(Duration::from_secs(5 << attempt), state, ctx).await
+                {
+                    return action;
+                }
+            }
+            let policy_applies = state.judge_state.policy_applies();
+            if merge_judge::cancel_unapproved_merge(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                state.policy_mode == PolicyMode::Observe,
+                policy_applies,
+                &mut state.judge_state,
+            )
+            .await
+            {
+                cancelled = true;
+                break;
+            }
+        }
+        if !cancelled {
+            log::warn!(
+                "Could not cancel GitHub merge for PR #{}; deferring the event so no unjudged \
+                 commit is pushed",
+                ctx.pr_number
+            );
+            if let Some(action) = sleep_with_timeout(Duration::from_secs(30), state, ctx).await {
+                return action;
+            }
+            return LoopAction::Continue;
+        }
     }
 
     match event {
@@ -2785,7 +2818,9 @@ mod tests {
 
         let stale_baseline = Utc::now() - chrono::Duration::seconds(60);
         let check_time = Utc::now();
-        let mut state = MonitorLoopState::new(stale_baseline, 0, PolicyMode::Enforce);
+        // Observe mode: the pre-dispatch GitHub merge cancel is a no-op, so
+        // this test doesn't depend on (unreachable) GitHub calls.
+        let mut state = MonitorLoopState::new(stale_baseline, 0, PolicyMode::Observe);
         state.review_baseline = Some(stale_baseline);
         state.rebase_cooldown_cycles = 2; // active cooldown
 
