@@ -2041,7 +2041,15 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
         state.clear_pending_merge();
         return;
     }
-    if !merge_authorization_withdrawn(&gate.labels)
+    // A push or retarget supersedes the approval: what GitHub would merge
+    // now was never judged (and the normal loop may not see this PR, e.g.
+    // past the sweep's listing limit).
+    let superseded = state
+        .pending_merge
+        .as_ref()
+        .is_some_and(|p| p.head_sha != gate.head || p.base_ref != gate.base);
+    if !superseded
+        && !merge_authorization_withdrawn(&gate.labels)
         && !approval_lost(host, owner, repo, pr_number).await
     {
         return;

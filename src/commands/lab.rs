@@ -3624,6 +3624,10 @@ async fn sweep_policy_allows_merge(
                         minion_id,
                     )
                     .await;
+                    // A failed cancel is retried even while the judge is
+                    // skipped (e.g. its Wait timer hasn't expired).
+                    merge_judge::retry_pending_cancel(host, owner, repo, pr_number, judge_state)
+                        .await;
                     // Retry an approved merge GitHub didn't accept yet, as
                     // long as the head is still the one the judge approved.
                     if let Some(pending) = judge_state.due_pending_merge() {
