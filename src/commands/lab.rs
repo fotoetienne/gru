@@ -3010,7 +3010,9 @@ async fn sweep_orphaned_auto_merge_prs(
             .iter()
             .filter(|(key, state)| {
                 key.starts_with(&repo_key_prefix)
-                    && (state.has_pending_merge() || state.has_pending_escalation())
+                    && (state.has_pending_merge()
+                        || state.has_pending_escalation()
+                        || state.has_pending_cancel())
                     && !listed_keys.contains(key.as_str())
             })
             .map(|(key, _)| key.clone())
@@ -3031,6 +3033,9 @@ async fn sweep_orphaned_auto_merge_prs(
                     &host, &owner, &repo, &pr_number, None, state,
                 )
                 .await;
+                // A cancel that failed (e.g. after a failed policy lookup)
+                // must be retried even after the opt-in is removed.
+                merge_judge::retry_pending_cancel(&host, &owner, &repo, &pr_number, state).await;
             }
         }
 
@@ -3040,6 +3045,7 @@ async fn sweep_orphaned_auto_merge_prs(
             // or a cancel that failed) keep their state.
             state.has_pending_merge()
                 || state.has_pending_escalation()
+                || state.has_pending_cancel()
                 || !key.starts_with(&repo_key_prefix)
                 || listed_keys.contains(key.as_str())
         });
@@ -3370,11 +3376,13 @@ async fn sweep_cancel_unjudged_merge(
     owner: &str,
     repo: &str,
     pr_number: &str,
+    state: &mut JudgeState,
 ) {
     if config.merge.policy_mode == PolicyMode::Observe {
         return;
     }
-    if let Err(e) = merge_judge::cancel_github_merge(host, owner, repo, pr_number).await {
+    let result = merge_judge::cancel_github_merge(host, owner, repo, pr_number).await;
+    if let Err(e) = &result {
         log::warn!(
             "⚠️  Auto-merge sweep: could not cancel GitHub merge for PR #{} in {}/{}: {:#}",
             pr_number,
@@ -3383,6 +3391,8 @@ async fn sweep_cancel_unjudged_merge(
             e
         );
     }
+    // A failure is retried on later sweeps, even if the PR leaves the listing.
+    state.note_cancel_result(result.is_ok());
 }
 
 /// Decide whether the sweeper may queue a merge for a deterministically
@@ -3429,23 +3439,24 @@ async fn sweep_policy_allows_merge(
                 .map_err(|e| format!("{e:#}")),
         );
     }
-    let changed_files =
-        match merge_judge::fetch_pr_changed_files(host, owner, repo, pr_number).await {
-            Ok(files) => files,
-            Err(e) => {
-                log::warn!(
-                    "⚠️  Auto-merge sweep: could not list changed files for PR #{} in {}/{}: {:#}",
-                    pr_number,
-                    owner,
-                    repo,
-                    e
-                );
-                // Without the file list a policy-file change can't be ruled
-                // out, so no merge (old or new) may stand.
-                sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
-                return None;
-            }
-        };
+    let changed_files = match merge_judge::fetch_pr_changed_files(host, owner, repo, pr_number)
+        .await
+    {
+        Ok(files) => files,
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: could not list changed files for PR #{} in {}/{}: {:#}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            // Without the file list a policy-file change can't be ruled
+            // out, so no merge (old or new) may stand.
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+            return None;
+        }
+    };
     // A PR that changes the policy file always escalates and needs no LLM,
     // so handle it here: a missing backend or temp dir, or an unreadable
     // policy on the default branch, must not leave it silently unmerged
@@ -3506,7 +3517,8 @@ async fn sweep_policy_allows_merge(
                 e
             );
             if judge_state.policy_may_apply() {
-                sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
+                sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state)
+                    .await;
             }
             return None;
         }
@@ -3532,7 +3544,7 @@ async fn sweep_policy_allows_merge(
                 repo,
                 e
             );
-            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
             return None;
         }
     };
@@ -3540,7 +3552,7 @@ async fn sweep_policy_allows_merge(
         Ok(d) => d,
         Err(e) => {
             log::warn!("⚠️  Auto-merge sweep: {:#}", e);
-            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
             return None;
         }
     };

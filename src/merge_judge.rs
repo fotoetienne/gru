@@ -152,6 +152,10 @@ pub(crate) struct JudgeState {
     /// later polls don't repeat the lookups. Nothing Gru does creates a new
     /// merge while held, and a human's later merge must be left alone.
     hold_reconciled: bool,
+    /// A cancel of GitHub's merge failed and no approval or escalation
+    /// tracks it: retried (even after the PR leaves the sweep's listing)
+    /// until it succeeds. See [`JudgeState::note_cancel_result`].
+    pending_cancel: bool,
     /// Whether a failure-triggered escalation has already been performed
     /// for the current fingerprint (prevents repeated label/comment spam).
     failure_escalated: bool,
@@ -237,6 +241,7 @@ impl JudgeState {
             retry_after: None,
             label_applied: false,
             hold_reconciled: false,
+            pending_cancel: false,
             failure_escalated: false,
             observed_head_sha: None,
             own_comments: 0,
@@ -273,6 +278,17 @@ impl JudgeState {
         self.protected_escalated_head
             .as_ref()
             .is_some_and(|(head, base)| head == head_sha && base == base_ref)
+    }
+
+    /// Record the outcome of a cancel of GitHub's merge: a failure stays
+    /// pending until a later cancel succeeds.
+    pub(crate) fn note_cancel_result(&mut self, ok: bool) {
+        self.pending_cancel = !ok;
+    }
+
+    /// True if a failed cancel of GitHub's merge still needs retrying.
+    pub(crate) fn has_pending_cancel(&self) -> bool {
+        self.pending_cancel
     }
 
     /// True once GitHub's merge state was reconciled for the current hold.
@@ -1487,7 +1503,7 @@ pub(crate) async fn evaluate(
                 // The new head may add a policy file; don't let an earlier
                 // "no policy" result stand (observe mode would then label).
                 state.policy_applies = None;
-                cancel_on_policy_input_failure(host, owner, repo, pr_number, observe).await;
+                cancel_on_policy_input_failure(host, owner, repo, pr_number, observe, state).await;
                 state.record_failure(fingerprint);
                 return Err(e);
             }
@@ -1511,7 +1527,7 @@ pub(crate) async fn evaluate(
             Err(e) => {
                 log::warn!("Failed to load merge policy: {:#}", e);
                 state.policy_applies = None;
-                cancel_on_policy_input_failure(host, owner, repo, pr_number, observe).await;
+                cancel_on_policy_input_failure(host, owner, repo, pr_number, observe, state).await;
                 state.record_failure(fingerprint);
                 return Err(e);
             }
@@ -2070,6 +2086,7 @@ pub(crate) async fn cancel_unapproved_merge(
     }
     match cancel_github_merge(host, owner, repo, pr_number).await {
         Ok(()) => {
+            state.note_cancel_result(true);
             if state.has_pending_merge() {
                 state.clear_pending_merge();
                 state.invalidate_verdict();
@@ -2078,6 +2095,7 @@ pub(crate) async fn cancel_unapproved_merge(
         }
         Err(e) => {
             log::warn!("Failed to cancel unapproved GitHub merge for PR #{pr_number}: {e:#}");
+            state.note_cancel_result(false);
             false
         }
     }
@@ -2113,6 +2131,24 @@ async fn pr_changes_policy_file(host: &str, owner: &str, repo: &str, pr_number: 
             log::warn!("Failed to list changed files for PR #{pr_number}: {e:#}");
             true
         }
+    }
+}
+
+/// Retry a cancel of GitHub's merge that failed earlier and isn't covered
+/// by a pending approval or escalation. No-op if nothing is pending.
+pub(crate) async fn retry_pending_cancel(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    state: &mut JudgeState,
+) {
+    if !state.pending_cancel {
+        return;
+    }
+    match cancel_github_merge(host, owner, repo, pr_number).await {
+        Ok(()) => state.note_cancel_result(true),
+        Err(e) => log::warn!("Retrying GitHub merge cancel for PR #{pr_number} failed: {e:#}"),
     }
 }
 
@@ -2349,15 +2385,18 @@ async fn cancel_on_policy_input_failure(
     repo: &str,
     pr_number: &str,
     observe: bool,
+    state: &mut JudgeState,
 ) {
     if observe {
         return;
     }
-    if let Err(e) = cancel_github_merge(host, owner, repo, pr_number).await {
+    let result = cancel_github_merge(host, owner, repo, pr_number).await;
+    if let Err(e) = &result {
         log::warn!(
             "Failed to cancel GitHub merge for PR #{pr_number} after policy input failure: {e:#}"
         );
     }
+    state.note_cancel_result(result.is_ok());
 }
 
 /// Use preloaded changed files only if they were fetched for `judged_head`.
@@ -3275,6 +3314,16 @@ That's my verdict."#;
         state.mark_escalation_cleared();
         assert!(!state.label_was_applied());
         assert!(state.should_invoke(&fp)); // Fingerprint reset, should invoke.
+    }
+
+    #[test]
+    fn test_pending_cancel_tracks_last_result() {
+        let mut state = JudgeState::default();
+        assert!(!state.has_pending_cancel());
+        state.note_cancel_result(false);
+        assert!(state.has_pending_cancel());
+        state.note_cancel_result(true);
+        assert!(!state.has_pending_cancel());
     }
 
     #[test]
