@@ -2165,13 +2165,26 @@ pub(crate) async fn monitor_pr_lifecycle(
         || reconcile_merge_at_startup(issue_ctx, pr_number, policy_mode == PolicyMode::Observe)
             .await;
     if !reconciled {
-        // Pushing now could hand unjudged commits to that merge. Keep them
-        // local (the next session pushes them) and keep monitoring: every
-        // later push goes through the pre-dispatch cancel gate.
-        log::warn!(
-            "⚠️  Could not cancel GitHub merge for PR #{}; not pushing leftover local commits this session",
-            pr_number
-        );
+        // Pushing now could hand unjudged commits to that merge, and
+        // monitoring without them would judge (and maybe merge) a remote
+        // head missing them. With commits pending, stop for a human; with
+        // none, there's nothing stale, so keep monitoring (every later push
+        // goes through the pre-dispatch cancel gate).
+        match crate::git::has_unpushed_commits(&wt_ctx.checkout_path, &wt_ctx.branch_name).await
+        {
+            Ok(false) => log::warn!(
+                "⚠️  Could not cancel GitHub merge for PR #{}; no local commits pending, continuing",
+                pr_number
+            ),
+            _ => {
+                log::warn!(
+                    "⚠️  Could not cancel GitHub merge for PR #{} and local commits are unpushed; \
+                     stopping instead of judging a PR that is missing them",
+                    pr_number
+                );
+                return Some(MonitorResult::PushRefused);
+            }
+        }
     } else if pr_open && !push_pending_commits(issue_ctx, wt_ctx, pr_number, "local commits").await
     {
         return Some(MonitorResult::PushRefused);
