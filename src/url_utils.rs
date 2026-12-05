@@ -198,7 +198,7 @@ fn build_pr_view_args(pr_num: &str, repo: Option<&str>) -> Vec<String> {
         "view".to_string(),
         pr_num.to_string(),
         "--json".to_string(),
-        "headRefName,headRepository,headRepositoryOwner".to_string(),
+        "url,headRefName,headRepository,headRepositoryOwner".to_string(),
     ];
     if let Some(repo) = repo {
         args.push("--repo".to_string());
@@ -207,17 +207,21 @@ fn build_pr_view_args(pr_num: &str, repo: Option<&str>) -> Vec<String> {
     args
 }
 
-/// Extracts owner, repo, PR number, and branch name from a PR argument.
-///
-/// Supports both plain PR numbers and GitHub URLs.
-/// `host_registry` defines all recognized hosts. The returned `host` is always
-/// the canonical API host, even when a URL used a configured web UI host.
-/// For plain numbers, fetches metadata from GitHub to get branch info.
-/// Returns `(owner, repo, pr_number, branch, host)`.
-pub(crate) async fn parse_pr_info(
-    pr: &str,
-    host_registry: &HostRegistry,
-) -> Result<(String, String, String, String, String)> {
+/// The PR number belongs to the base repository; the branch belongs to the head repository.
+#[derive(Debug)]
+pub(crate) struct PrInfo {
+    pub(crate) owner: String,
+    pub(crate) repo: String,
+    pub(crate) number: String,
+    pub(crate) url: String,
+    pub(crate) head_owner: String,
+    pub(crate) head_repo: String,
+    pub(crate) branch: String,
+    pub(crate) host: String,
+}
+
+/// Resolves a PR number or URL, using GitHub CLI's selected repository for a plain number.
+pub(crate) async fn parse_pr_info(pr: &str, host_registry: &HostRegistry) -> Result<PrInfo> {
     // Extract PR number, gh command, and optional repo qualifier
     let (pr_num, detected_host, repo_flag) = if pr.parse::<u32>().is_ok() {
         // Plain number: detect repo from current directory to pick gh vs ghe
@@ -269,20 +273,48 @@ pub(crate) async fn parse_pr_info(
     let json: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout))
         .context("Failed to parse PR metadata JSON")?;
 
+    parse_pr_metadata(&json, &pr_num, &detected_host, host_registry)
+}
+
+fn parse_pr_metadata(
+    json: &serde_json::Value,
+    pr_num: &str,
+    host: &str,
+    host_registry: &HostRegistry,
+) -> Result<PrInfo> {
+    let url = json["url"].as_str().context("Missing URL in PR metadata")?;
+    let base = parse_github_url(url, host_registry)
+        .context("Invalid base repository URL in PR metadata")?;
+    anyhow::ensure!(
+        base.resource_type == GitHubResourceType::Pull
+            && Some(base.number) == pr_num.parse().ok()
+            && base.host == host,
+        "PR metadata URL does not match the requested pull request"
+    );
+
     let branch = json["headRefName"]
         .as_str()
-        .context("Missing branch name in PR metadata")?
-        .to_string();
-    let repo = json["headRepository"]["name"]
+        .filter(|value| !value.is_empty())
+        .context("Missing branch name in PR metadata")?;
+    let head_repo = json["headRepository"]["name"]
         .as_str()
-        .context("Missing repo name in PR metadata")?
-        .to_string();
-    let owner = json["headRepositoryOwner"]["login"]
+        .filter(|value| !value.is_empty())
+        .context("Missing head repository name in PR metadata")?;
+    let head_owner = json["headRepositoryOwner"]["login"]
         .as_str()
-        .context("Missing owner in PR metadata")?
-        .to_string();
+        .filter(|value| !value.is_empty())
+        .context("Missing head repository owner in PR metadata")?;
 
-    Ok((owner, repo, pr_num, branch, detected_host))
+    Ok(PrInfo {
+        owner: base.owner,
+        repo: base.repo,
+        number: pr_num.to_string(),
+        url: url.to_string(),
+        head_owner: head_owner.to_string(),
+        head_repo: head_repo.to_string(),
+        branch: branch.to_string(),
+        host: host.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -709,7 +741,7 @@ mod tests {
                 "view",
                 "42",
                 "--json",
-                "headRefName,headRepository,headRepositoryOwner"
+                "url,headRefName,headRepository,headRepositoryOwner"
             ]
         );
         assert!(!args.contains(&"--repo".to_string()));
@@ -723,6 +755,44 @@ mod tests {
         // --repo should come after the base args
         let repo_idx = args.iter().position(|a| a == "--repo").unwrap();
         assert_eq!(args[repo_idx + 1], "fotoetienne/gru");
+    }
+
+    #[test]
+    fn test_parse_pr_metadata_keeps_fork_separate_from_base() {
+        let metadata = serde_json::json!({
+            "url": "https://github.com/upstream/project/pull/42",
+            "headRefName": "review/branch",
+            "headRepository": { "name": "renamed-project" },
+            "headRepositoryOwner": { "login": "contributor" }
+        });
+        let info = parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).unwrap();
+        assert_eq!(
+            (info.owner.as_str(), info.repo.as_str()),
+            ("upstream", "project")
+        );
+        assert_eq!(
+            (info.head_owner.as_str(), info.head_repo.as_str()),
+            ("contributor", "renamed-project")
+        );
+        assert_eq!(info.branch, "review/branch");
+        assert_eq!(info.number, "42");
+        assert_eq!(info.url, "https://github.com/upstream/project/pull/42");
+        assert!(parse_pr_metadata(&metadata, "43", "github.com", &default_hosts()).is_err());
+    }
+
+    #[test]
+    fn test_parse_pr_metadata_accepts_same_repository_and_rejects_missing_head() {
+        let mut metadata = serde_json::json!({
+            "url": "https://github.com/upstream/project/pull/42",
+            "headRefName": "feature",
+            "headRepository": { "name": "project" },
+            "headRepositoryOwner": { "login": "upstream" }
+        });
+        let info = parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).unwrap();
+        assert_eq!(info.owner, info.head_owner);
+        assert_eq!(info.repo, info.head_repo);
+        metadata["headRepository"] = serde_json::Value::Null;
+        assert!(parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).is_err());
     }
 
     // --- parse_pr_info validation tests (only format validation; gh calls need network) ---

@@ -17,7 +17,7 @@ use crate::progress::{ProgressConfig, ProgressDisplay};
 use crate::prompt_loader;
 use crate::prompt_renderer::{render_template, PromptContext};
 use crate::tmux::TmuxGuard;
-use crate::url_utils::parse_pr_info;
+use crate::url_utils::{parse_pr_info, PrInfo};
 use crate::workspace;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -32,7 +32,16 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
     let backend = agent_registry::resolve_backend(agent_name)?;
 
     // Resolve PR information from various input formats
-    let (owner, repo, pr_num, branch, host) = match pr_arg {
+    let PrInfo {
+        owner,
+        repo,
+        number: pr_num,
+        url: pr_url,
+        head_owner,
+        head_repo,
+        branch,
+        host,
+    } = match pr_arg {
         None => resolve_pr_from_current_worktree().await?,
         Some(arg) => resolve_pr_from_arg(&arg).await?,
     };
@@ -52,9 +61,12 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
     let minion_id =
         minion::generate_minion_id().context("Failed to generate Minion ID for review")?;
 
-    // Create bare repository path
-    let bare_path = workspace.repos().join(&owner).join(format!("{}.git", repo));
-    let git_repo = git::GitRepo::new(&owner, &repo, &host, bare_path);
+    // Only the worktree uses the head repository, including reuse of a fork's worktree.
+    let bare_path = workspace
+        .repos()
+        .join(&head_owner)
+        .join(format!("{}.git", head_repo));
+    let git_repo = git::GitRepo::new(&head_owner, &head_repo, &host, bare_path);
 
     // Ensure bare repository is cloned/updated
     println!("📦 Ensuring repository is cloned...");
@@ -97,7 +109,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
             .await
             .with_context(|| format!("Failed to fetch PR branch '{}'", branch))?;
 
-        let repo_name = github::repo_slug(&owner, &repo);
+        let repo_name = github::repo_slug(&head_owner, &head_repo);
         let minion_dir = workspace
             .work_dir(&repo_name, &minion_id)
             .context("Failed to compute minion directory path")?;
@@ -150,6 +162,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
         &owner,
         &repo,
         &pr_num,
+        &pr_url,
         pr_details.as_ref(),
         &checkout_path,
         &minion_id,
@@ -296,7 +309,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
 
 /// Resolves PR information from the current worktree directory
 /// Reads the .gru_pr_state.json file to get the PR number
-async fn resolve_pr_from_current_worktree() -> Result<(String, String, String, String, String)> {
+async fn resolve_pr_from_current_worktree() -> Result<PrInfo> {
     // Detect current directory as git repository
     let current_dir = env::current_dir().context("Failed to get current directory")?;
 
@@ -319,7 +332,7 @@ async fn resolve_pr_from_current_worktree() -> Result<(String, String, String, S
 
 /// Resolves PR information from a user-provided argument
 /// Handles Minion IDs, issue numbers, PR numbers, and URLs
-async fn resolve_pr_from_arg(arg: &str) -> Result<(String, String, String, String, String)> {
+async fn resolve_pr_from_arg(arg: &str) -> Result<PrInfo> {
     let mut errors = Vec::new();
 
     // Strategy 1: Try as Minion ID (only if it looks like one — avoids
@@ -366,9 +379,7 @@ async fn resolve_pr_from_arg(arg: &str) -> Result<(String, String, String, Strin
 }
 
 /// Resolves PR information from a Minion ID
-async fn resolve_pr_from_minion_id(
-    minion_id: &str,
-) -> Result<(String, String, String, String, String)> {
+async fn resolve_pr_from_minion_id(minion_id: &str) -> Result<PrInfo> {
     let minion = minion_resolver::resolve_minion(minion_id).await?;
 
     // Load PR state from the minion's worktree
@@ -383,8 +394,8 @@ async fn resolve_pr_from_minion_id(
     get_pr_info_from_number(&pr_state.pr_number).await
 }
 
-/// Fetches PR information (owner, repo, pr_num, branch) given a PR number
-async fn get_pr_info_from_number(pr_num: &str) -> Result<(String, String, String, String, String)> {
+/// Fetches PR information given a PR number
+async fn get_pr_info_from_number(pr_num: &str) -> Result<PrInfo> {
     // Validate that pr_num is actually a number to provide better error messages
     pr_num
         .parse::<u64>()
@@ -553,17 +564,18 @@ where
 ///
 /// Loads the "review" prompt template (built-in or overridden via `.gru/prompts/review.md`),
 /// builds a `PromptContext` from the PR details, and renders the template.
-/// Falls back to `/pr_review <pr_num>` when PR details are unavailable or no prompt is found.
+/// Falls back to `/pr_review <pr_url>` when PR details are unavailable or no prompt is found.
 fn build_review_prompt(
     owner: &str,
     repo: &str,
     pr_num: &str,
+    pr_url: &str,
     details: Option<&PrDetails>,
     worktree_path: &Path,
     minion_id: &str,
 ) -> String {
     let Some(details) = details else {
-        return format!("/pr_review {}", pr_num);
+        return format!("/pr_review {}", pr_url);
     };
 
     let prompt_template = match prompt_loader::resolve_prompt("review", Some(worktree_path)) {
@@ -580,7 +592,7 @@ fn build_review_prompt(
             log::warn!(
                 "No 'review' prompt found (built-in or override), using /pr_review fallback"
             );
-            return format!("/pr_review {}", pr_num);
+            return format!("/pr_review {}", pr_url);
         }
     };
 
@@ -613,6 +625,7 @@ mod tests {
             "octocat",
             "hello-world",
             "456",
+            "https://github.com/octocat/hello-world/pull/456",
             Some(&details),
             tmp.path(),
             "M042",
@@ -664,8 +677,19 @@ mod tests {
     #[test]
     fn test_build_review_prompt_without_details() {
         let tmp = tempfile::tempdir().unwrap();
-        let prompt = build_review_prompt("octocat", "hello-world", "456", None, tmp.path(), "M042");
-        assert_eq!(prompt, "/pr_review 456");
+        let prompt = build_review_prompt(
+            "octocat",
+            "hello-world",
+            "456",
+            "https://github.com/octocat/hello-world/pull/456",
+            None,
+            tmp.path(),
+            "M042",
+        );
+        assert_eq!(
+            prompt,
+            "/pr_review https://github.com/octocat/hello-world/pull/456"
+        );
     }
 
     #[test]
@@ -680,6 +704,7 @@ mod tests {
             "myorg",
             "myproject",
             "99",
+            "https://github.com/myorg/myproject/pull/99",
             Some(&details),
             tmp.path(),
             "M042",
@@ -722,7 +747,15 @@ CUSTOM: Review PR #{{ pr_number }} - {{ pr_title }}"#,
             body: "Custom body".to_string(),
         };
 
-        let prompt = build_review_prompt("owner", "repo", "55", Some(&details), tmp.path(), "M042");
+        let prompt = build_review_prompt(
+            "owner",
+            "repo",
+            "55",
+            "https://github.com/octocat/hello-world/pull/55",
+            Some(&details),
+            tmp.path(),
+            "M042",
+        );
         assert_eq!(prompt, "CUSTOM: Review PR #55 - Custom test");
     }
 }
