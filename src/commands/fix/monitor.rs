@@ -122,6 +122,32 @@ enum AutoRebaseResult {
     ConflictUnresolved,
 }
 
+/// Before force-pushing a rebase: if it would publish a policy-file change,
+/// GitHub's merge must be cancelled first ([`merge_judge::guard_policy_push`]).
+async fn guard_rebase_push(
+    checkout_path: &Path,
+    branch: &str,
+    (issue_ctx, pr_number): (&IssueContext, &str),
+) -> Result<()> {
+    if merge_judge::guard_policy_push(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+        pr_number,
+        checkout_path,
+        branch,
+    )
+    .await
+    {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "Not force-pushing the rebase: it changes a merge policy file and GitHub's merge \
+             couldn't be cancelled"
+        )
+    }
+}
+
 /// Attempts to auto-rebase the worktree branch onto its base branch.
 ///
 /// `checkout_path` is the git worktree where all git operations and the
@@ -135,7 +161,11 @@ const AUTO_REBASE_NO_PUSH_NOTE: &str = "\n\n## Do not push\n\
 Skip the force-push step. Gru pushes the rebased branch itself, after checking that nobody \
 else pushed to it while you were working. Do not run `git push` at all.\n";
 
-async fn auto_rebase_pr(checkout_path: &Path, minion_dir: &Path) -> Result<AutoRebaseResult> {
+async fn auto_rebase_pr(
+    checkout_path: &Path,
+    minion_dir: &Path,
+    merge_guard: (&IssueContext, &str),
+) -> Result<AutoRebaseResult> {
     use super::super::rebase::{
         abort_rebase, attempt_rebase, check_clean_worktree, detect_base_branch, ensure_on_branch,
         get_current_branch, is_rebase_in_progress, run_agent_rebase, RebaseOutcome,
@@ -216,6 +246,7 @@ async fn auto_rebase_pr(checkout_path: &Path, minion_dir: &Path) -> Result<AutoR
                 commit_count,
                 if commit_count == 1 { "" } else { "s" }
             );
+            guard_rebase_push(checkout_path, &pr_branch, merge_guard).await?;
             log::info!("Auto force-pushing rebased branch (autonomous mode, --force-with-lease)");
             crate::git::force_push_rebased(
                 checkout_path,
@@ -319,6 +350,7 @@ async fn auto_rebase_pr(checkout_path: &Path, minion_dir: &Path) -> Result<AutoR
                 }
                 // The rebase agent is told not to push; Gru pushes, after
                 // checking nobody else pushed to the branch during the rebase.
+                guard_rebase_push(checkout_path, &pr_branch, merge_guard).await?;
                 log::info!("Auto force-pushing after conflict resolution (autonomous mode, --force-with-lease)");
                 crate::git::force_push_rebased(
                     checkout_path,
@@ -1400,6 +1432,13 @@ async fn push_pending_commits(
     what: &str,
 ) -> bool {
     if !cancel_merge_before_policy_push(issue_ctx, wt_ctx, pr_number).await {
+        post_merge_cancel_failure(
+            issue_ctx,
+            wt_ctx,
+            pr_number,
+            &format!("The commits for {what} change a merge policy file."),
+        )
+        .await;
         return false;
     }
     let mut outage_waited = Duration::ZERO;
@@ -1731,7 +1770,13 @@ async fn handle_merge_conflict(
         ctx.pr_number, state.rebase_attempts, MAX_REBASE_ATTEMPTS
     );
 
-    match auto_rebase_pr(&ctx.wt_ctx.checkout_path, &ctx.wt_ctx.minion_dir).await {
+    match auto_rebase_pr(
+        &ctx.wt_ctx.checkout_path,
+        &ctx.wt_ctx.minion_dir,
+        (ctx.issue_ctx, ctx.pr_number),
+    )
+    .await
+    {
         Ok(AutoRebaseResult::RebasedAndPushed) => {
             // Reset counter on success — GitHub may still report
             // mergeable: false for a few poll cycles after force-push
@@ -2086,67 +2131,54 @@ async fn handle_pr_event(
 /// Returns `Some(Merged)` or `Some(Closed)` when the PR reaches a terminal
 /// state. Returns `None` for all other exit paths (timeout, user interrupt,
 /// review-round cap, rebase failure, consecutive errors).
-/// The commits about to be pushed change a merge policy file: that change
-/// must be merged by hand, but GitHub's merge checks only the remote PR, so
-/// an auto-merge (or queue entry) enabled earlier would take it before Gru
-/// escalates. In enforce mode, cancel it first and refuse to push if the
-/// cancel fails. A path list that can't be computed counts as touching the
-/// policy. Merges a human requested after a hold are kept.
+/// See [`merge_judge::guard_policy_push`].
 async fn cancel_merge_before_policy_push(
     issue_ctx: &IssueContext,
     wt_ctx: &WorktreeContext,
     pr_number: &str,
 ) -> bool {
-    let observe = crate::config::try_load_config()
-        .is_some_and(|c| c.merge.policy_mode == PolicyMode::Observe);
-    if observe {
-        return true;
-    }
-    let touches_policy = match crate::git::outgoing_changed_paths(
+    merge_judge::guard_policy_push(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+        pr_number,
         &wt_ctx.checkout_path,
         &wt_ctx.branch_name,
     )
     .await
-    {
-        Ok(paths) if paths.is_empty() => return true,
-        Ok(paths) => merge_judge::find_policy_file_change(&paths).is_some(),
-        Err(e) => {
-            log::warn!("Could not list outgoing changes for PR #{pr_number}: {e:#}");
-            true
-        }
+}
+
+/// Comment on the PR why the Minion stopped and how to continue, unless
+/// the process is shutting down (then nothing failed). Best effort.
+async fn post_merge_cancel_failure(
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    pr_number: &str,
+    reason: &str,
+) {
+    if crate::shutdown::global().is_triggered() {
+        return;
+    }
+    let Ok(pr_num) = pr_number.parse::<u64>() else {
+        return;
     };
-    if !touches_policy {
-        return true;
-    }
-    for attempt in 0..STARTUP_RECONCILE_ATTEMPTS {
-        if attempt > 0
-            && crate::shutdown::global()
-                .sleep(Duration::from_secs(5 << attempt))
-                .await
-                == crate::shutdown::SleepOutcome::Cancelled
-        {
-            return false;
-        }
-        match merge_judge::cancel_github_merge(
-            &issue_ctx.host,
-            &issue_ctx.owner,
-            &issue_ctx.repo,
-            pr_number,
-        )
-        .await
-        {
-            Ok(()) => return true,
-            Err(e) => log::warn!(
-                "Could not cancel GitHub merge before pushing a policy change to PR #{pr_number}: {e:#}"
-            ),
-        }
-    }
-    log::warn!(
-        "⚠️  Not pushing: the commits change a merge policy file and GitHub's merge for PR #{} \
-         couldn't be cancelled",
-        pr_number
+    let body = format!(
+        "⚠️ **Minion {id} stopped.** {reason}\n\n\
+         Gru couldn't cancel GitHub's auto-merge or merge-queue entry for this PR, so it \
+         didn't push its local commits: they could have been merged without a merge-policy \
+         verdict. The commits are still in the Minion's worktree.\n\n\
+         **To continue:** check that GitHub is reachable (or disable auto-merge / remove the \
+         PR from the merge queue yourself), then run `gru resume {id}`.",
+        id = wt_ctx.minion_id,
     );
-    false
+    super::helpers::try_post_issue_comment(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+        pr_num,
+        &body,
+    )
+    .await;
 }
 
 /// Attempts at reconciling GitHub's merge state when monitoring starts
@@ -2257,6 +2289,13 @@ pub(crate) async fn monitor_pr_lifecycle(
                      stopping instead of judging a PR that is missing them",
                     pr_number
                 );
+                post_merge_cancel_failure(
+                    issue_ctx,
+                    wt_ctx,
+                    pr_number,
+                    "Local commits from an earlier session aren't on the PR yet.",
+                )
+                .await;
                 return Some(MonitorResult::PushRefused);
             }
         }
