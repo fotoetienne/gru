@@ -181,7 +181,7 @@ pub(crate) async fn handle_attach(
     };
 
     // Re-checked on the claimed entry: the pre-claim read above is best-effort.
-    if session_id.is_some() && !is_session_established(&*backend, session_established) {
+    if !is_session_established(&*backend, session_established) {
         revert_if_claimed().await;
         anyhow::bail!(unestablished_session_text(&*backend, &minion.minion_id));
     }
@@ -367,7 +367,8 @@ fn unestablished_session_text(backend: &dyn AgentBackend, minion_id: &str) -> St
     format!(
         "Cannot attach to Minion {minion_id}: its {} session is not established (the agent \
          has not reported its session ID yet, or exited before doing so), so there is no \
-         conversation to attach to. Check 'gru logs {minion_id}', or start a new Minion.",
+         conversation to attach to. If the Minion just started, retry in a moment; \
+         otherwise check 'gru logs {minion_id}' or start a new Minion.",
         backend.name()
     )
 }
@@ -591,8 +592,9 @@ mod tests {
     }
 
     /// An Antigravity Minion that crashed before `init` (or predates session
-    /// capture) must be refused before the Interactive claim, leaving the
-    /// registry entry Stopped.
+    /// capture) is refused by the pre-claim check. It takes `&MinionRegistry`,
+    /// so it cannot claim the Minion as Interactive; `handle_attach` runs it
+    /// before `check_and_claim_session`.
     #[test]
     fn test_unestablished_backend_assigned_session_refused_without_claim() {
         for established in [Some(false), None] {
@@ -608,10 +610,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("{established:?} should be refused"));
             assert!(msg.contains("M001"), "{msg}");
             assert!(msg.contains("antigravity"), "{msg}");
-            drop(reg); // release the registry lock before reloading
-
-            let reg = MinionRegistry::load(Some(dir.path())).unwrap();
-            assert_eq!(reg.get("M001").unwrap().mode, MinionMode::Stopped);
         }
     }
 

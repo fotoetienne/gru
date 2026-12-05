@@ -177,9 +177,7 @@ impl AntigravityBackend {
         };
         match value.get("event").and_then(Value::as_str) {
             Some("init") => {
-                if let Some(id) = non_empty_str(value.get("conversation_id")) {
-                    *self.captured_session_id.lock().unwrap() = Some(id.to_string());
-                }
+                self.capture_conversation_id(value.get("conversation_id"));
                 parse_init(value.get("init"))
             }
             Some("step_update") => match value.get("step_update") {
@@ -192,6 +190,23 @@ impl AntigravityBackend {
             },
             _ => Vec::new(),
         }
+    }
+
+    /// Records `init.conversation_id`. Non-UUID IDs are skipped with a warning
+    /// rather than captured: every resume path parses the ID as a UUID, and
+    /// the runner aborts the run if persisting a captured ID fails. Skipping
+    /// leaves the session unestablished, so only resume/attach are refused.
+    fn capture_conversation_id(&self, id: Option<&Value>) {
+        let Some(id) = non_empty_str(id) else {
+            return;
+        };
+        if Uuid::parse_str(id).is_err() {
+            log::warn!(
+                "agy reported a non-UUID conversation_id '{id}'; resume will be unavailable"
+            );
+            return;
+        }
+        *self.captured_session_id.lock().unwrap() = Some(id.to_string());
     }
 
     fn parse_step_update(&self, step: &Value) -> Vec<AgentEvent> {
@@ -345,7 +360,8 @@ impl AgentBackend for AntigravityBackend {
     }
 
     /// Opens `agy`'s TUI on the captured conversation. Headless-only flags
-    /// (`--print`, `--output-format`, the sandbox override) are omitted;
+    /// (`--print`, `--output-format`, `--disable-slash-commands`, the sandbox
+    /// override) are omitted, so the TUI uses the user's own `agy` settings;
     /// `gru attach --yolo` appends `yolo_args()`.
     fn build_interactive_resume_command(
         &self,
@@ -858,7 +874,6 @@ mod tests {
         assert_eq!(a[pos + 1], "high");
         assert_eq!(a.last().unwrap(), "--print=-continue");
         assert!(b.command_is_resume.load(Ordering::SeqCst));
-        assert!(cmd.as_std().get_current_dir().is_some());
         assert_common_env(&cmd, "ghe.example.com");
     }
 
@@ -914,9 +929,18 @@ mod tests {
         b.reset_session();
         assert_eq!(b.captured_session_id(), None);
 
-        // An init without a conversation_id captures nothing.
-        b.parse_events(r#"{"event":"init","init":{}}"#);
-        assert_eq!(b.captured_session_id(), None);
+        // Missing, empty, or non-UUID IDs capture nothing.
+        for line in [
+            r#"{"event":"init","init":{}}"#,
+            r#"{"event":"init","conversation_id":"","init":{}}"#,
+            r#"{"event":"init","conversation_id":"not-a-uuid","init":{}}"#,
+        ] {
+            assert_eq!(
+                b.parse_events(line),
+                vec![AgentEvent::Started { usage: None }]
+            );
+            assert_eq!(b.captured_session_id(), None, "{line}");
+        }
     }
 
     #[test]

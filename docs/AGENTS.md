@@ -258,16 +258,17 @@ agy --conversation <uuid> --output-format stream-json --dangerously-skip-permiss
 ```
 
 `gru attach` opens `agy`'s TUI on the same conversation, with `--dangerously-skip-permissions`
-appended under `--yolo`:
+appended under `--yolo`. The headless-only flags are left off, so the TUI uses your own
+`agy` settings (including `enableTerminalSandbox`):
 
 ```bash
 agy --conversation <uuid> [--model <m>] [--effort <e>]
 ```
 
 If `agy` exits before emitting `init` (for example, an auth failure), there is no conversation
-to continue, so Gru never passes a placeholder ID: `gru resume` restarts an interrupted
-`gru do` run from scratch, while review responses, review-Minion resumes, and `gru attach`
-fail with an error. Minions started before session capture existed are treated the same way.
+to continue, so Gru never passes a placeholder ID: `gru resume` restarts a `gru do` run
+interrupted during the agent phase from scratch, while review responses, review-Minion
+resumes, and `gru attach` fail with an error. Minions started before session capture existed are treated the same way.
 
 Fresh interactive sessions (`gru chat`, `gru pm`, `gru tpm`) are not supported: `agy` has no
 system-prompt flag or setting.
