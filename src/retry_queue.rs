@@ -231,7 +231,6 @@ impl RetryQueue {
     }
 
     /// Check if an issue has a pending retry.
-    #[allow(dead_code)] // Used in tests; useful for callers to check before enqueuing
     pub fn has_pending(&self, host: &str, owner: &str, repo: &str, issue_number: u64) -> bool {
         let key = entry_key(host, owner, repo, issue_number);
         self.entries.contains_key(&key)

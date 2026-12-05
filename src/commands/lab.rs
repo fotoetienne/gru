@@ -568,9 +568,10 @@ async fn reap_children(children: &mut Vec<SpawnedChild>, retry_queue: &mut Retry
 
 /// Handle a non-zero exit from a spawned `gru do` process.
 ///
-/// All non-success exits route through `RetryQueue::enqueue_failure`. When
-/// retries remain, the ready label is restored. When max attempts have been
-/// reached, the issue is marked `gru:blocked` instead of being respawned —
+/// Non-success exits without a no-retry label route through
+/// `RetryQueue::enqueue_failure`. When retries remain, the ready label is
+/// restored. When max attempts have been reached, the issue is marked
+/// `gru:blocked` instead of being respawned —
 /// this is the circuit breaker that prevents the respawn loop in #857.
 ///
 /// `EXIT_ALREADY_RUNNING` (3) short-circuits: if `gru do` detected a duplicate
@@ -603,14 +604,14 @@ async fn handle_failed_exit(
         return;
     }
 
-    // Check for terminal labels first — a long-running minion may have finished
-    // (gru:done or gru:failed) before the process actually exited.
+    // A worker may have finished or marked the issue as needing human
+    // intervention before the process exited. Do not retry those issues.
     let terminal_label = match github::has_any_label_via_cli(
         &meta.host,
         &meta.owner,
         &meta.repo,
         meta.issue_number,
-        &[labels::DONE, labels::FAILED],
+        labels::NO_RETRY,
     )
     .await
     {
@@ -1818,6 +1819,21 @@ async fn spawn_for_candidate_issues(
         for candidate in &candidates {
             if *available == 0 || shutdown_flag.load(Ordering::Acquire) {
                 break;
+            }
+
+            // The ready label is restored during backoff. An already-spawned
+            // retry may also still be setting up its registry entry.
+            if retry_queue.has_pending(&ctx.host, &ctx.owner, &ctx.repo, candidate.number)
+                || children.iter().any(|child| {
+                    child.spawn_meta.as_ref().is_some_and(|meta| {
+                        meta.host == ctx.host
+                            && meta.owner == ctx.owner
+                            && meta.repo == ctx.repo
+                            && meta.issue_number == candidate.number
+                    })
+                })
+            {
+                continue;
             }
 
             // Prune dead entries first so a recycled PID doesn't cause
@@ -3152,6 +3168,90 @@ mod tests {
         let mut retry_queue = RetryQueue::new(3, 300);
         reap_children(&mut children, &mut retry_queue).await;
         assert!(children.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_blocked_worker_exit_does_not_restore_ready_or_retry() {
+        use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+
+        // Set PATH only in a subprocess so concurrent tests cannot use the fake gh.
+        const FIXTURE_LOG: &str = "GRU_BLOCKED_WORKER_TEST_GH_LOG";
+        if std::env::var_os(FIXTURE_LOG).is_none() {
+            let fixture = tempfile::tempdir().unwrap();
+            let gh = fixture.path().join("gh");
+            let log = fixture.path().join("gh.log");
+            std::fs::write(
+                &gh,
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$GRU_BLOCKED_WORKER_TEST_GH_LOG"
+case "$1 $2" in
+    "issue view") printf '%s\n' '{"labels":[{"name":"gru:blocked"},{"name":"gru:in-progress"}]}' ;;
+    "issue edit") ;;
+    *) exit 1 ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("PATH", fixture.path())
+                .env(FIXTURE_LOG, &log)
+                .args([
+                    "--exact",
+                    "commands::lab::tests::test_blocked_worker_exit_does_not_restore_ready_or_retry",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let calls = std::fs::read_to_string(log).unwrap();
+            let calls: Vec<_> = calls.lines().collect();
+            assert_eq!(
+                calls,
+                [
+                    "issue view 42 --repo fixture/gru --json labels",
+                    "issue edit 42 --repo fixture/gru --remove-label gru:in-progress",
+                ],
+            );
+            return;
+        }
+
+        let meta = SpawnMeta {
+            host: "github.com".into(),
+            owner: "fixture".into(),
+            repo: "gru".into(),
+            issue_number: 42,
+            ready_label: labels::TODO.into(),
+            spawned_at: Instant::now(),
+            retry_attempt: 1,
+        };
+        let mut retries = RetryQueue::new(3, 300);
+        assert!(retries.enqueue_failure(
+            &meta.host,
+            &meta.owner,
+            &meta.repo,
+            meta.issue_number,
+            0,
+            "prior failure",
+            None,
+            None,
+            &meta.ready_label,
+        ));
+        handle_failed_exit(
+            &meta,
+            std::process::ExitStatus::from_raw(1 << 8),
+            Duration::from_secs(60),
+            &mut retries,
+        )
+        .await;
+        assert!(!retries.has_pending(&meta.host, &meta.owner, &meta.repo, meta.issue_number));
     }
 
     // --- gru do / gru resume command construction (the lab -> worker handoff) ---

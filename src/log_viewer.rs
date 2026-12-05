@@ -16,6 +16,12 @@ use tokio::signal;
 /// Poll interval for checking new events in tail mode.
 const TAIL_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Why following a worker's events stopped.
+pub(crate) enum TailEnd {
+    Detached,
+    WorkerExited,
+}
+
 /// Output mode for tail follow loops. Determines how events are replayed and streamed.
 enum TailOutput<'a> {
     /// Formatted output through ProgressDisplay.
@@ -68,7 +74,7 @@ async fn tail_follow(
     minion_id: &str,
     last_n: Option<usize>,
     output: &TailOutput<'_>,
-) -> Result<()> {
+) -> Result<TailEnd> {
     let mid = minion_id.to_string();
     let (worker_pid, worker_start_time) = with_registry(move |reg| {
         Ok(reg
@@ -104,7 +110,7 @@ async fn tail_follow(
         tokio::select! {
             _ = signal::ctrl_c() => {
                 output.on_detach();
-                break;
+                return Ok(TailEnd::Detached);
             }
             _ = tokio::time::sleep(TAIL_POLL_INTERVAL) => {
                 position = output.read_new(events_path, position)?;
@@ -113,13 +119,11 @@ async fn tail_follow(
                     // Read any final events
                     let _ = output.read_new(events_path, position);
                     output.on_finish();
-                    break;
+                    return Ok(TailEnd::WorkerExited);
                 }
             }
         }
     }
-
-    Ok(())
 }
 
 /// Replays all existing events from an events.jsonl file through a ProgressDisplay.
@@ -166,7 +170,7 @@ pub(crate) async fn tail_events(
     minion_id: &str,
     issue_num: &str,
     quiet: bool,
-) -> Result<()> {
+) -> Result<TailEnd> {
     let config = ProgressConfig {
         minion_id: minion_id.to_string(),
         issue: issue_num.to_string(),
@@ -333,7 +337,8 @@ pub(crate) async fn tail_events_raw(
     last_n: Option<usize>,
 ) -> Result<()> {
     let output = TailOutput::Raw;
-    tail_follow(&events_path, minion_id, last_n, &output).await
+    tail_follow(&events_path, minion_id, last_n, &output).await?;
+    Ok(())
 }
 
 /// Reads new raw events from a file starting at the given byte position.
@@ -388,7 +393,8 @@ pub(crate) async fn tail_events_last_n(
     let output = TailOutput::Formatted {
         progress: &progress,
     };
-    tail_follow(&events_path, minion_id, last_n, &output).await
+    tail_follow(&events_path, minion_id, last_n, &output).await?;
+    Ok(())
 }
 
 /// Checks if a worker process is alive using a cached PID and start time.

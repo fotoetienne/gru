@@ -637,9 +637,22 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
     let issue_str = issue_ctx
         .issue_num
         .map_or("?".to_string(), |n| n.to_string());
-    crate::log_viewer::tail_events(events_path, &wt_ctx.minion_id, &issue_str, quiet).await?;
+    let tail_end =
+        crate::log_viewer::tail_events(events_path, &wt_ctx.minion_id, &issue_str, quiet).await?;
+    if matches!(tail_end, crate::log_viewer::TailEnd::Detached) {
+        return Ok(0);
+    }
 
-    Ok(0)
+    // Report a recorded worker failure without leaking the backend's exit
+    // code into the Lab's reserved gru do exit codes.
+    let minion_id = wt_ctx.minion_id;
+    let failed = with_registry(move |registry| {
+        Ok(registry
+            .get(&minion_id)
+            .is_some_and(|info| info.orchestration_phase == OrchestrationPhase::Failed))
+    })
+    .await?;
+    Ok(i32::from(failed))
 }
 
 #[cfg(test)]
