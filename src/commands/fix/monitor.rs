@@ -1434,6 +1434,9 @@ async fn push_pending_commits(
     pr_number: &str,
     what: &str,
 ) -> bool {
+    if !cancel_merge_before_policy_push(issue_ctx, wt_ctx, pr_number).await {
+        return false;
+    }
     let mut outage_waited = Duration::ZERO;
     let result = loop {
         let result = crate::git::sync_and_push(&wt_ctx.checkout_path, &wt_ctx.branch_name).await;
@@ -2124,6 +2127,69 @@ async fn handle_pr_event(
 /// Returns `Some(Merged)` or `Some(Closed)` when the PR reaches a terminal
 /// state. Returns `None` for all other exit paths (timeout, user interrupt,
 /// review-round cap, rebase failure, consecutive errors).
+/// The commits about to be pushed change a merge policy file: that change
+/// must be merged by hand, but GitHub's merge checks only the remote PR, so
+/// an auto-merge (or queue entry) enabled earlier would take it before Gru
+/// escalates. In enforce mode, cancel it first and refuse to push if the
+/// cancel fails. A path list that can't be computed counts as touching the
+/// policy. Merges a human requested after a hold are kept.
+async fn cancel_merge_before_policy_push(
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    pr_number: &str,
+) -> bool {
+    let observe = crate::config::try_load_config()
+        .is_some_and(|c| c.merge.policy_mode == PolicyMode::Observe);
+    if observe {
+        return true;
+    }
+    let touches_policy = match crate::git::outgoing_changed_paths(
+        &wt_ctx.checkout_path,
+        &wt_ctx.branch_name,
+    )
+    .await
+    {
+        Ok(paths) if paths.is_empty() => return true,
+        Ok(paths) => merge_judge::find_policy_file_change(&paths).is_some(),
+        Err(e) => {
+            log::warn!("Could not list outgoing changes for PR #{pr_number}: {e:#}");
+            true
+        }
+    };
+    if !touches_policy {
+        return true;
+    }
+    for attempt in 0..STARTUP_RECONCILE_ATTEMPTS {
+        if attempt > 0
+            && crate::shutdown::global()
+                .sleep(Duration::from_secs(5 << attempt))
+                .await
+                == crate::shutdown::SleepOutcome::Cancelled
+        {
+            return false;
+        }
+        match merge_judge::cancel_github_merge(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            pr_number,
+        )
+        .await
+        {
+            Ok(()) => return true,
+            Err(e) => log::warn!(
+                "Could not cancel GitHub merge before pushing a policy change to PR #{pr_number}: {e:#}"
+            ),
+        }
+    }
+    log::warn!(
+        "⚠️  Not pushing: the commits change a merge policy file and GitHub's merge for PR #{} \
+         couldn't be cancelled",
+        pr_number
+    );
+    false
+}
+
 /// Attempts at reconciling GitHub's merge state when monitoring starts
 /// (backoff 10s, 20s, 40s between them).
 const STARTUP_RECONCILE_ATTEMPTS: u32 = 4;
@@ -2438,6 +2504,11 @@ pub(crate) async fn monitor_pr_lifecycle(
     };
 
     let mut state = MonitorLoopState::new(initial_baseline, confidence_threshold, policy_mode);
+    // A failed startup reconcile stays pending, so it's retried on the
+    // bounded periodic check even if the PR stays quiet.
+    if !reconciled {
+        state.judge_state.note_cancel_result(false);
+    }
     let ctx = MonitorContext {
         backend,
         issue_ctx,
