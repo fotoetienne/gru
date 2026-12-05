@@ -1214,10 +1214,21 @@ pub(crate) async fn monitor_and_fix_ci(
         )
         .await
         {
-            anyhow::bail!(
-                "Not pushing: local commits change a merge policy file and GitHub's merge \
-                 couldn't be cancelled"
+            // Stop like a refused push: monitoring on could let the judge
+            // merge the remote PR while these commits stay local.
+            let reason = format!(
+                "Local commits on `{}` change a merge policy file, and GitHub's auto-merge \
+                 or merge-queue entry for this PR couldn't be cancelled, so they weren't \
+                 pushed and no CI fix was attempted (attempt {}/{}). Check that GitHub is \
+                 reachable (or disable auto-merge yourself), then run `gru resume {}`.",
+                branch, attempt, MAX_CI_FIX_ATTEMPTS, minion_id
             );
+            post_exhaustion_escalation_comment(
+                host, owner, repo, pr_number, &reason, attempt, minion_id,
+            )
+            .await
+            .unwrap_or_else(|e| eprintln!("⚠️  Failed to post escalation: {}", e));
+            return Err(CiPushRefused.into());
         }
         let synced = crate::git::sync_and_push(worktree_path, branch).await;
         if let Ok(crate::git::SyncedPush::Pushed) = synced {
