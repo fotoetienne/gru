@@ -2278,6 +2278,26 @@ pub(crate) async fn guard_policy_push(
 /// Cancel attempts in [`guard_policy_push`] (backoff 10s, 20s, 40s).
 const POLICY_PUSH_CANCEL_ATTEMPTS: u32 = 4;
 
+/// Drop Gru's approval for this PR and cancel the GitHub merge it may have
+/// queued (or any other one GitHub would still run). A failed cancel stays
+/// pending ([`retry_pending_cancel`]). Returns whether the cancel succeeded.
+pub(crate) async fn withdraw_approval(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    state: &mut JudgeState,
+) -> bool {
+    state.clear_pending_merge();
+    state.invalidate_verdict();
+    let result = cancel_github_merge(host, owner, repo, pr_number).await;
+    if let Err(e) = &result {
+        log::warn!("Failed to cancel GitHub merge for PR #{pr_number}: {e:#}");
+    }
+    state.note_cancel_result(result.is_ok());
+    result.is_ok()
+}
+
 /// Retry a cancel of GitHub's merge that failed earlier and isn't covered
 /// by a pending approval or escalation. No-op if nothing is pending.
 pub(crate) async fn retry_pending_cancel(

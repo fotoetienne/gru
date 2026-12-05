@@ -3070,6 +3070,17 @@ async fn sweep_orphaned_auto_merge_prs(
                     pr.number,
                     repo_spec,
                 );
+                // Finish cancel/escalation work left from before the Minion
+                // took over (e.g. a handoff whose cancel failed).
+                let key = sweep_judge_key(&host, &full_repo, pr.number);
+                let pr_num = pr.number.to_string();
+                if let Some(state) = judge_states.get_mut(&key) {
+                    merge_judge::retry_pending_cancel(&host, &owner, &repo, &pr_num, state).await;
+                    merge_judge::retry_pending_escalation(
+                        &host, &owner, &repo, &pr_num, None, state,
+                    )
+                    .await;
+                }
                 continue;
             }
 
@@ -3288,8 +3299,12 @@ async fn sweep_orphaned_auto_merge_prs(
                     pr.number,
                     repo_spec,
                 );
-                // Keep pending cancel/escalation work; only the approval goes.
-                judge_state.clear_pending_merge();
+                // Hand off cleanly: the sweeper's approval (and any queue
+                // entry it made) must not merge while the Minion may have
+                // unpushed fixes. A failed cancel stays pending and is
+                // retried by the owned-PR branch above on later sweeps.
+                merge_judge::withdraw_approval(&host, &owner, &repo, &pr_num_str, judge_state)
+                    .await;
                 continue;
             }
 
@@ -3313,8 +3328,16 @@ async fn sweep_orphaned_auto_merge_prs(
                             pr.number,
                             repo_spec,
                         );
-                        judge_state.clear_pending_merge();
-                        judge_state.invalidate_verdict();
+                        // This may be a retry of a PR already in the merge
+                        // queue: dequeue it, not just forget the approval.
+                        merge_judge::withdraw_approval(
+                            &host,
+                            &owner,
+                            &repo,
+                            &pr_num_str,
+                            judge_state,
+                        )
+                        .await;
                         continue;
                     }
                     Err(e) => {
@@ -3324,6 +3347,14 @@ async fn sweep_orphaned_auto_merge_prs(
                             repo_spec,
                             e
                         );
+                        merge_judge::withdraw_approval(
+                            &host,
+                            &owner,
+                            &repo,
+                            &pr_num_str,
+                            judge_state,
+                        )
+                        .await;
                         continue;
                     }
                 }
