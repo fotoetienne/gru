@@ -3338,21 +3338,29 @@ async fn sweep_orphaned_auto_merge_prs(
                 continue;
             }
 
-            let judge_state = judge_states.entry(judge_key.clone()).or_default();
-            let Some(pending) = sweep_policy_allows_merge(
-                config,
-                &host,
-                &owner,
-                &repo,
-                &pr_num_str,
-                &pr.head_ref_oid,
-                &pr.base_ref_name,
-                &mut repo_policy,
-                merge_judge::minion_id_from_branch(&pr.head_ref_name),
-                judge_state,
+            // A judge run can take minutes. Take this PR's state out of the
+            // map so the other PRs' pending merges can be reconciled (hold
+            // added, opt-in removed, head moved) on a bounded cadence while
+            // it runs, instead of after the whole sweep.
+            let mut this_state = judge_states.remove(&judge_key).unwrap_or_default();
+            let verdict = with_pending_merge_reconcile(
+                sweep_policy_allows_merge(
+                    config,
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &pr.head_ref_oid,
+                    &pr.base_ref_name,
+                    &mut repo_policy,
+                    merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                    &mut this_state,
+                ),
+                judge_states,
             )
-            .await
-            else {
+            .await;
+            let judge_state = judge_states.entry(judge_key.clone()).or_insert(this_state);
+            let Some(pending) = verdict else {
                 continue;
             };
 
@@ -3416,6 +3424,54 @@ async fn sweep_orphaned_auto_merge_prs(
             }
         }
     }
+}
+
+/// How often pending merges of other PRs are re-checked while the sweeper
+/// waits on a judge run.
+const SWEEP_PENDING_MERGE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Drive `fut` (a judge run) to completion, reconciling every pending merge
+/// in `states` each [`SWEEP_PENDING_MERGE_CHECK_INTERVAL`] meanwhile.
+async fn with_pending_merge_reconcile<F: std::future::Future>(
+    fut: F,
+    states: &mut HashMap<String, JudgeState>,
+) -> F::Output {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            out = &mut fut => return out,
+            _ = tokio::time::sleep(SWEEP_PENDING_MERGE_CHECK_INTERVAL) => {
+                reconcile_pending_merges(states).await;
+            }
+        }
+    }
+}
+
+/// Withdraw any pending merge whose authorization is gone (see
+/// [`merge_judge::revoke_pending_merge_if_withdrawn`]).
+async fn reconcile_pending_merges(states: &mut HashMap<String, JudgeState>) {
+    for (key, state) in states.iter_mut() {
+        if !state.has_pending_merge() {
+            continue;
+        }
+        let Some((host, owner, repo, pr)) = parse_sweep_judge_key(key) else {
+            continue;
+        };
+        merge_judge::revoke_pending_merge_if_withdrawn(host, owner, repo, pr, state).await;
+    }
+}
+
+/// Inverse of [`sweep_judge_key`]: `(host, owner, repo, pr_number)`.
+fn parse_sweep_judge_key(key: &str) -> Option<(&str, &str, &str, &str)> {
+    let (rest, pr) = key.rsplit_once('#')?;
+    let mut parts = rest.splitn(3, '/');
+    let host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if host.is_empty() || owner.is_empty() || repo.is_empty() || pr.is_empty() {
+        return None;
+    }
+    Some((host, owner, repo, pr))
 }
 
 /// Key for per-PR sweeper judge state. Includes the host because one Lab can
@@ -3951,6 +4007,17 @@ fn classify_interrupt(shutdown_flag: &AtomicBool) -> InterruptAction {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_parse_sweep_judge_key_roundtrip() {
+        let key = sweep_judge_key("github.com", "acme/widgets", 42);
+        assert_eq!(
+            parse_sweep_judge_key(&key),
+            Some(("github.com", "acme", "widgets", "42"))
+        );
+        assert_eq!(parse_sweep_judge_key("nohash"), None);
+        assert_eq!(parse_sweep_judge_key("host/owner#1"), None);
+    }
+
     use super::*;
     use crate::minion_registry::is_process_alive;
 
