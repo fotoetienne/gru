@@ -141,6 +141,8 @@ Because a policy has to hold, Gru cancels any GitHub auto-merge request or merge
 
 Repos without a `MERGE_POLICY.md` keep their merge behavior, with a few differences that all err toward not merging. Gru lists each ready PR's changed files, one extra API call per PR per check or sweep. If that listing fails, Gru cancels any GitHub auto-merge. A Minion's monitor counts it as a judge failure, so repeated failures escalate the PR; the Lab's sweep skips the PR and retries on the next sweep, without labeling or commenting. A PR that adds a `MERGE_POLICY.md` is always escalated for human review.
 
+When a policy applies, Gru merges through the REST merge API (or the merge queue) instead of `gh pr merge --auto`. Gru's own checks cover the head and base, labels, CI, approval and draft status, but not every branch protection rule or ruleset, such as required conversation resolution, signed commits or required deployments. GitHub enforces those for ordinary tokens. If the token the Lab uses belongs to an admin or a ruleset bypass actor, GitHub lets the merge through anyway, so run the Lab with a token that has no bypass rights on policy repos.
+
 To trial a policy, set `policy_mode = "observe"` under `[merge]` in `~/.gru/config.toml`: the judge then posts the verdict it would have reached, once per head commit, without merging or labeling, so PRs in that repo wait for you to merge them. The setting applies to every repo the Lab watches; there is no per-repo override yet, so you can't observe a new policy in one repo while enforcing another.
 
 ## When things go wrong

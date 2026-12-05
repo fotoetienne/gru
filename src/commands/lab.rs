@@ -3311,11 +3311,17 @@ async fn sweep_orphaned_auto_merge_prs(
                 // approval covers it, so a queue entry or auto-merge left
                 // from earlier (or from before a restart) must not merge it.
                 // Conflicts / "mergeable still computing" alone don't
-                // trigger this: GitHub's queue rejects conflicts itself, and
-                // a transient unknown mustn't dequeue a healthy PR.
+                // withdraw an approval Gru holds for this exact head and
+                // base: GitHub's queue rejects conflicts itself, and a
+                // transient unknown mustn't dequeue a healthy PR. Without
+                // such an approval (e.g. after a restart), nothing covers a
+                // GitHub merge that may be active, so reconcile it.
                 let withdraws_approval =
                     !readiness.ci_passing || !readiness.review_approved || !readiness.not_draft;
-                if !withdraws_approval {
+                let approved_here = judge_states
+                    .get(&judge_key)
+                    .is_some_and(|s| s.pending_merge_covers(&pr.head_ref_oid, &pr.base_ref_name));
+                if !withdraws_approval && approved_here {
                     continue;
                 }
                 let state = judge_states.entry(judge_key.clone()).or_default();
@@ -3692,8 +3698,10 @@ async fn sweep_policy_allows_merge(
                         repo
                     );
                     // Forget the verdict so the next sweep judges again
-                    // after re-running readiness on the new head.
-                    *judge_state = JudgeState::default();
+                    // after re-running readiness on the new head. Only the
+                    // verdict: pending cancel/escalation work must survive.
+                    judge_state.invalidate_verdict();
+                    judge_state.clear_pending_merge();
                     None
                 }
             }
@@ -3802,7 +3810,7 @@ async fn sweep_policy_allows_merge(
                         e
                     ),
                     policy_rule: None,
-                    policy_applied: false,
+                    policy_applied: judge_state.policy_may_apply(),
                 };
                 merge_judge::escalate_pr(
                     host,

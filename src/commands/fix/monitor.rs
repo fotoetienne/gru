@@ -1073,7 +1073,7 @@ async fn handle_ready_to_merge(
                         merge_judge::markdown_code_fence(&format!("{e:#}"))
                     ),
                     policy_rule: None,
-                    policy_applied: false,
+                    policy_applied: state.judge_state.policy_may_apply(),
                 };
                 // Cancels any GitHub auto-merge/queue entry, labels, and
                 // comments; whatever fails is retried on later polls.
@@ -2006,6 +2006,15 @@ async fn handle_pr_event(
             &mut state.judge_state,
         )
         .await;
+        // Likewise a failed cancel (e.g. after a policy-input failure).
+        merge_judge::retry_pending_cancel(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            &mut state.judge_state,
+        )
+        .await;
     }
 
     // The PR stopped being ready (CI failed, new feedback, conflicts), so
@@ -2473,6 +2482,7 @@ pub(crate) async fn monitor_pr_lifecycle(
         // (opt-in removed) or other events keep arriving.
         let event = if state.judge_state.has_pending_merge()
             || state.judge_state.has_pending_escalation()
+            || state.judge_state.has_pending_cancel()
         {
             match tokio::time::timeout(PENDING_MERGE_CHECK_INTERVAL, monitor).await {
                 Ok(event) => event,
@@ -2492,6 +2502,14 @@ pub(crate) async fn monitor_pr_lifecycle(
                         &ctx.issue_ctx.repo,
                         ctx.pr_number,
                         Some(&ctx.wt_ctx.minion_id),
+                        &mut state.judge_state,
+                    )
+                    .await;
+                    merge_judge::retry_pending_cancel(
+                        &ctx.issue_ctx.host,
+                        &ctx.issue_ctx.owner,
+                        &ctx.issue_ctx.repo,
+                        ctx.pr_number,
                         &mut state.judge_state,
                     )
                     .await;
