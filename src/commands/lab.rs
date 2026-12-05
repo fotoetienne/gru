@@ -3099,12 +3099,21 @@ async fn sweep_orphaned_auto_merge_prs(
                 // A human hold must also stop a merge GitHub would still run:
                 // one Gru queued, or one left from before a Lab restart (no
                 // local state). Observe mode takes no action.
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                // Load the repo policy into the per-sweep cache (once per
+                // repo), but only when this hold still needs reconciling.
+                if !state.hold_reconciled() && repo_policy.is_none() {
+                    repo_policy = Some(
+                        merge_judge::load_merge_policy(&host, &owner, &repo)
+                            .await
+                            .map_err(|e| format!("{e:#}")),
+                    );
+                }
                 let policy_applies = match &repo_policy {
                     Some(Ok(p)) => Some(p.is_some()),
                     Some(Err(_)) => Some(true),
                     None => None,
                 };
-                let state = judge_states.entry(judge_key.clone()).or_default();
                 merge_judge::reconcile_held_merge(
                     &host,
                     &owner,

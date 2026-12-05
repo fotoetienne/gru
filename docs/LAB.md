@@ -137,7 +137,11 @@ How the PR merges depends on whether a Minion is still monitoring it or has a re
 
 Write merge rules in prose in a `MERGE_POLICY.md` file (looked up in `.github/`, then the repo root, then `docs/`), for example "docs-only changes can auto-merge" or "anything touching `migrations/` needs a human". The file must be a regular text file (not a symlink) of at most 20 KB. The judge reads it from the default branch, so a PR can't loosen its own rules, and cites the rule it relied on in its verdict. The policy adds to the readiness checks and never overrides them. When a policy applies, Gru merges the approved commit directly instead of enabling GitHub auto-merge, so a later push can't merge without being judged. A PR that changes `MERGE_POLICY.md` always gets `gru:needs-human-review`. All of this applies the same way whether a Minion's monitor or the Lab's sweep handles the PR.
 
-To trial a policy, set `policy_mode = "observe"` under `[merge]` in `~/.gru/config.toml`: the judge then posts the verdict it would have reached, once per head commit, without merging or labeling, so PRs in that repo wait for you to merge them.
+Because a policy has to hold, Gru cancels any GitHub auto-merge request or merge-queue entry on a `gru:auto-merge` PR in a policy repo, including one a maintainer enabled, unless the PR carries `gru:needs-human-review`. To override the judge, add `gru:needs-human-review` first and then merge by hand, enable auto-merge, or use the merge queue: Gru never cancels a merge requested after the hold was added.
+
+Repos without a `MERGE_POLICY.md` keep their merge behavior, with a few differences that all err toward not merging. Gru lists each ready PR's changed files, one extra API call per PR per check or sweep. If that listing fails, Gru cancels any GitHub auto-merge and counts it as a judge failure, so repeated failures escalate the PR. A PR that adds a `MERGE_POLICY.md` is always escalated for human review.
+
+To trial a policy, set `policy_mode = "observe"` under `[merge]` in `~/.gru/config.toml`: the judge then posts the verdict it would have reached, once per head commit, without merging or labeling, so PRs in that repo wait for you to merge them. The setting applies to every repo the Lab watches; there is no per-repo override yet, so you can't observe a new policy in one repo while enforcing another.
 
 ## When things go wrong
 
