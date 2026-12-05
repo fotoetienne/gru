@@ -3157,6 +3157,19 @@ async fn sweep_orphaned_auto_merge_prs(
                         repo_spec,
                         e
                     );
+                    // Unknown readiness: no verdict covers the PR, so don't
+                    // leave a GitHub merge (e.g. from before a restart) active.
+                    let state = judge_states.entry(judge_key.clone()).or_default();
+                    sweep_cancel_unready_merge(
+                        config,
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num_str,
+                        &mut repo_policy,
+                        state,
+                    )
+                    .await;
                     continue;
                 }
             };
@@ -3172,6 +3185,19 @@ async fn sweep_orphaned_auto_merge_prs(
                     readiness_head,
                     pr.head_ref_oid,
                 );
+                // The head moved and hasn't been checked or judged yet; an
+                // auto-merge left active would merge it unjudged.
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                sweep_cancel_unready_merge(
+                    config,
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &mut repo_policy,
+                    state,
+                )
+                .await;
                 continue;
             }
 
@@ -3193,25 +3219,14 @@ async fn sweep_orphaned_auto_merge_prs(
                 if !withdraws_approval {
                     continue;
                 }
-                if repo_policy.is_none() {
-                    repo_policy = Some(
-                        merge_judge::load_merge_policy(&host, &owner, &repo)
-                            .await
-                            .map_err(|e| format!("{e:#}")),
-                    );
-                }
-                let policy_applies = match &repo_policy {
-                    Some(Ok(p)) => Some(p.is_some()),
-                    _ => Some(true),
-                };
                 let state = judge_states.entry(judge_key.clone()).or_default();
-                merge_judge::reconcile_held_merge(
+                sweep_cancel_unready_merge(
+                    config,
                     &host,
                     &owner,
                     &repo,
                     &pr_num_str,
-                    config.merge.policy_mode == PolicyMode::Observe,
-                    policy_applies,
+                    &mut repo_policy,
                     state,
                 )
                 .await;
@@ -3304,6 +3319,47 @@ fn sweep_judge_key(host: &str, full_repo: &str, pr_number: u64) -> String {
     format!("{host}/{full_repo}#{pr_number}")
 }
 
+/// No verdict covers this PR's current state this sweep (not ready, readiness
+/// unknown, or the head moved). In enforce mode, cancel any GitHub merge
+/// where a policy (may) apply or the PR changes a policy file; repos without
+/// a policy keep their auto-merge. Loads the repo policy into the per-sweep
+/// cache; a failed lookup counts as "applies". Observe mode does nothing.
+async fn sweep_cancel_unready_merge(
+    config: &LabConfig,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    repo_policy: &mut Option<Result<Option<merge_judge::MergePolicy>, String>>,
+    state: &mut JudgeState,
+) {
+    let observe = config.merge.policy_mode == PolicyMode::Observe;
+    if observe {
+        return;
+    }
+    if repo_policy.is_none() {
+        *repo_policy = Some(
+            merge_judge::load_merge_policy(host, owner, repo)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        );
+    }
+    let policy_applies = match repo_policy {
+        Some(Ok(p)) => Some(p.is_some()),
+        _ => Some(true),
+    };
+    merge_judge::cancel_unapproved_merge(
+        host,
+        owner,
+        repo,
+        pr_number,
+        observe,
+        policy_applies,
+        state,
+    )
+    .await;
+}
+
 /// A policy (may) apply but the judge can't run this sweep. A GitHub queue
 /// entry or auto-merge left from before (e.g. a restart) isn't backed by a
 /// current approval, so cancel it in enforce mode. `evaluate` does the same
@@ -3364,7 +3420,8 @@ async fn sweep_policy_allows_merge(
     }
     // The policy depends only on the repo's default branch: load it once
     // per repo per sweep. A failed lookup is cached too (as an error), so
-    // every PR in the repo is skipped this sweep.
+    // every PR in the repo is skipped this sweep, except that PRs changing
+    // a policy file are still escalated below.
     if repo_policy.is_none() {
         *repo_policy = Some(
             merge_judge::load_merge_policy(host, owner, repo)
@@ -3372,22 +3429,6 @@ async fn sweep_policy_allows_merge(
                 .map_err(|e| format!("{e:#}")),
         );
     }
-    let policy = match repo_policy.as_ref().expect("loaded above") {
-        Ok(p) => p.clone(),
-        Err(e) => {
-            log::warn!(
-                "⚠️  Auto-merge sweep: could not check merge policy for PR #{} in {}/{}: {}",
-                pr_number,
-                owner,
-                repo,
-                e
-            );
-            if judge_state.policy_may_apply() {
-                sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
-            }
-            return None;
-        }
-    };
     let changed_files =
         match merge_judge::fetch_pr_changed_files(host, owner, repo, pr_number).await {
             Ok(files) => files,
@@ -3405,17 +3446,10 @@ async fn sweep_policy_allows_merge(
                 return None;
             }
         };
-    if !sweep_needs_judge(policy.as_ref(), &changed_files) {
-        return Some(merge_judge::PendingMerge {
-            head_sha: listed_head_sha.to_string(),
-            base_ref: listed_base_ref.to_string(),
-            direct: false,
-        });
-    }
-
     // A PR that changes the policy file always escalates and needs no LLM,
-    // so handle it here: a missing backend or temp dir must not leave it
-    // silently unmerged with no label.
+    // so handle it here: a missing backend or temp dir, or an unreadable
+    // policy on the default branch, must not leave it silently unmerged
+    // with no label.
     if let Some(path) = merge_judge::find_policy_file_change(&changed_files) {
         let response = merge_judge::policy_change_escalation(path);
         if config.merge.policy_mode == PolicyMode::Observe {
@@ -3456,6 +3490,33 @@ async fn sweep_policy_allows_merge(
         // leave any merge they requested alone. A failed escalation cancel
         // is retried via the pending escalation.
         return None;
+    }
+
+    // The protected-file check above doesn't depend on the default-branch
+    // policy, so it runs even when that policy can't be read (e.g. a PR
+    // fixing an oversized or symlinked policy file).
+    let policy = match repo_policy.as_ref().expect("loaded above") {
+        Ok(p) => p.clone(),
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: could not check merge policy for PR #{} in {}/{}: {}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            if judge_state.policy_may_apply() {
+                sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number).await;
+            }
+            return None;
+        }
+    };
+    if !sweep_needs_judge(policy.as_ref(), &changed_files) {
+        return Some(merge_judge::PendingMerge {
+            head_sha: listed_head_sha.to_string(),
+            base_ref: listed_base_ref.to_string(),
+            direct: false,
+        });
     }
 
     let backend = match crate::agent_registry::resolve_backend_with_config(
