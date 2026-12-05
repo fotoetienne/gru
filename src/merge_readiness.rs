@@ -123,9 +123,57 @@ pub(crate) async fn check_merge_readiness(
     repo: &str,
     pr_number: u64,
 ) -> Result<MergeReadiness> {
-    match graphql::fetch_pr_merge_data(host, owner, repo, pr_number).await {
+    Ok(
+        check_merge_readiness_with_head(host, owner, repo, pr_number)
+            .await?
+            .readiness,
+    )
+}
+
+/// Merge readiness together with the head SHA it was evaluated against.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadinessAtHead {
+    pub(crate) readiness: MergeReadiness,
+    pub(crate) head_sha: String,
+}
+
+/// Like [`check_merge_readiness`], but also returns the head SHA the
+/// readiness was evaluated against (the data may be briefly cached), so
+/// callers can confirm it matches the commit they are about to merge.
+pub(crate) async fn check_merge_readiness_with_head(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> Result<ReadinessAtHead> {
+    readiness_with_head(host, owner, repo, pr_number, true).await
+}
+
+/// Like [`check_merge_readiness_with_head`], but bypasses the `gh` response
+/// cache. Use right before merging, so CI that just failed or an approval
+/// that was just withdrawn can't pass on a stale answer.
+pub(crate) async fn check_merge_readiness_live(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> Result<ReadinessAtHead> {
+    readiness_with_head(host, owner, repo, pr_number, false).await
+}
+
+async fn readiness_with_head(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    cache: bool,
+) -> Result<ReadinessAtHead> {
+    match graphql::fetch_pr_merge_data(host, owner, repo, pr_number, cache).await {
         Ok(graphql::FetchOutcome::Available(data)) if !data.has_more_pages => {
-            return Ok(evaluate_graphql_data(&data));
+            return Ok(ReadinessAtHead {
+                readiness: evaluate_graphql_data(&data),
+                head_sha: data.head_sha.clone(),
+            });
         }
         Ok(graphql::FetchOutcome::Available(_)) => {
             log::info!(
@@ -149,7 +197,7 @@ pub(crate) async fn check_merge_readiness(
         }
     }
 
-    check_merge_readiness_rest(host, owner, repo, pr_number).await
+    check_merge_readiness_rest(host, owner, repo, pr_number, cache).await
 }
 
 /// REST-based merge readiness check. Used as a fallback when GraphQL is
@@ -159,40 +207,47 @@ async fn check_merge_readiness_rest(
     owner: &str,
     repo: &str,
     pr_number: u64,
-) -> Result<MergeReadiness> {
+    cache: bool,
+) -> Result<ReadinessAtHead> {
     let pr_str = pr_number.to_string();
 
     // Fetch PR details (for draft, mergeable, head SHA) and reviews concurrently
     let (pr, reviews) = tokio::try_join!(
-        get_pr_details(host, owner, repo, &pr_str),
-        get_reviews(host, owner, repo, &pr_str),
+        get_pr_details(host, owner, repo, &pr_str, cache),
+        get_reviews(host, owner, repo, &pr_str, cache),
     )?;
 
     // Fast bail-out: draft PRs are never ready
     if pr.draft {
-        return Ok(MergeReadiness {
-            not_draft: false,
-            ci_passing: false,
-            review_approved: false,
-            no_conflicts: false,
+        return Ok(ReadinessAtHead {
+            readiness: MergeReadiness {
+                not_draft: false,
+                ci_passing: false,
+                review_approved: false,
+                no_conflicts: false,
+            },
+            head_sha: pr.head_sha,
         });
     }
 
     // Sequential: needs head SHA from get_pr_details above
     let (check_runs, combined_status) = tokio::try_join!(
-        get_check_runs(host, owner, repo, &pr.head_sha),
-        get_combined_status(host, owner, repo, &pr.head_sha),
+        get_check_runs(host, owner, repo, &pr.head_sha, cache),
+        get_combined_status(host, owner, repo, &pr.head_sha, cache),
     )?;
 
     let ci_passing = evaluate_ci(&check_runs) && evaluate_combined_status(&combined_status);
     let review_approved = evaluate_reviews(&reviews, &pr.author_login);
     let no_conflicts = pr.mergeable == Some(true);
 
-    Ok(MergeReadiness {
-        not_draft: true,
-        ci_passing,
-        review_approved,
-        no_conflicts,
+    Ok(ReadinessAtHead {
+        readiness: MergeReadiness {
+            not_draft: true,
+            ci_passing,
+            review_approved,
+            no_conflicts,
+        },
+        head_sha: pr.head_sha,
     })
 }
 
@@ -218,7 +273,7 @@ pub(crate) async fn check_merge_readiness_with_data(
     }
 
     // Only fetch combined status (legacy Statuses API) — not fetched by poll_once.
-    let combined_status = get_combined_status(host, owner, repo, &data.pr.head_sha).await?;
+    let combined_status = get_combined_status(host, owner, repo, &data.pr.head_sha, true).await?;
 
     // Convert pre-fetched check runs to internal format for evaluate_ci
     let check_runs: Vec<CheckRun> = data
@@ -319,15 +374,29 @@ async fn gh_api_with_retry(
 
 // --- Data fetching ---
 
-async fn get_pr_details(host: &str, owner: &str, repo: &str, pr_number: &str) -> Result<PrDetails> {
+/// `gh` flags for the short response cache. Omitted for live checks, e.g.
+/// the final gate right before a merge, where a 20s-old answer could miss a
+/// CI failure or a withdrawn approval.
+pub(crate) fn cache_flags(cache: bool) -> &'static [&'static str] {
+    if cache {
+        &["--cache", "20s"]
+    } else {
+        &[]
+    }
+}
+
+async fn get_pr_details(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    cache: bool,
+) -> Result<PrDetails> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/pulls/{pr_number}");
-    let output = gh_api_with_retry(
-        host,
-        &["api", &endpoint, "--cache", "20s"],
-        DEFAULT_MAX_RETRIES,
-    )
-    .await?;
+    let mut args = vec!["api", endpoint.as_str()];
+    args.extend(cache_flags(cache));
+    let output = gh_api_with_retry(host, &args, DEFAULT_MAX_RETRIES).await?;
 
     let pr: PrApiResponse =
         serde_json::from_slice(&output.stdout).context("Failed to parse PR JSON")?;
@@ -345,24 +414,14 @@ async fn get_reviews(
     owner: &str,
     repo: &str,
     pr_number: &str,
+    cache: bool,
 ) -> Result<Vec<ReviewApiResponse>> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/pulls/{pr_number}/reviews");
     // --paginate with --jq '.[]' streams one JSON object per line across pages
-    let output = gh_api_with_retry(
-        host,
-        &[
-            "api",
-            &endpoint,
-            "--cache",
-            "20s",
-            "--paginate",
-            "--jq",
-            ".[]",
-        ],
-        DEFAULT_MAX_RETRIES,
-    )
-    .await?;
+    let mut args = vec!["api", endpoint.as_str(), "--paginate", "--jq", ".[]"];
+    args.extend(cache_flags(cache));
+    let output = gh_api_with_retry(host, &args, DEFAULT_MAX_RETRIES).await?;
 
     let stdout =
         std::str::from_utf8(&output.stdout).context("Failed to decode reviews stdout as UTF-8")?;
@@ -381,24 +440,25 @@ async fn get_reviews(
     Ok(reviews)
 }
 
-async fn get_check_runs(host: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
+async fn get_check_runs(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+    cache: bool,
+) -> Result<Vec<CheckRun>> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/commits/{sha}/check-runs");
     // --paginate with --jq streams individual check run objects, one per line
-    let output = gh_api_with_retry(
-        host,
-        &[
-            "api",
-            &endpoint,
-            "--cache",
-            "20s",
-            "--paginate",
-            "--jq",
-            ".check_runs[]",
-        ],
-        DEFAULT_MAX_RETRIES,
-    )
-    .await?;
+    let mut args = vec![
+        "api",
+        endpoint.as_str(),
+        "--paginate",
+        "--jq",
+        ".check_runs[]",
+    ];
+    args.extend(cache_flags(cache));
+    let output = gh_api_with_retry(host, &args, DEFAULT_MAX_RETRIES).await?;
 
     let stdout = std::str::from_utf8(&output.stdout)
         .context("Failed to decode check runs stdout as UTF-8")?;
@@ -423,15 +483,13 @@ async fn get_combined_status(
     owner: &str,
     repo: &str,
     sha: &str,
+    cache: bool,
 ) -> Result<CombinedStatus> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/commits/{sha}/status");
-    let output = gh_api_with_retry(
-        host,
-        &["api", &endpoint, "--cache", "20s"],
-        DEFAULT_MAX_RETRIES,
-    )
-    .await?;
+    let mut args = vec!["api", endpoint.as_str()];
+    args.extend(cache_flags(cache));
+    let output = gh_api_with_retry(host, &args, DEFAULT_MAX_RETRIES).await?;
 
     let status: CombinedStatus =
         serde_json::from_slice(&output.stdout).context("Failed to parse combined status JSON")?;
@@ -1579,5 +1637,11 @@ mod tests {
             .collect();
 
         assert_eq!(evaluate_ci(&converted), evaluate_ci(&direct_runs));
+    }
+
+    #[test]
+    fn test_cache_flags() {
+        assert_eq!(cache_flags(true), &["--cache", "20s"]);
+        assert!(cache_flags(false).is_empty());
     }
 }

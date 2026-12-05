@@ -1,7 +1,8 @@
 use crate::agent_runner::EXIT_ALREADY_RUNNING;
-use crate::config::{parse_repo_entry_with_hosts, LabConfig};
+use crate::config::{parse_repo_entry_with_hosts, LabConfig, PolicyMode};
 use crate::github::{self, list_ready_issues_via_cli};
 use crate::labels;
+use crate::merge_judge::{self, JudgeAction, JudgeResponse, JudgeState};
 use crate::minion_registry::{with_registry, MinionInfo, MinionMode, OrchestrationPhase};
 use crate::pr_monitor;
 use crate::retry_queue::RetryQueue;
@@ -279,6 +280,12 @@ pub(crate) async fn handle_lab(
     //           registry before the first sweep runs.
     //   Some  → sweep when AUTO_MERGE_SWEEP_INTERVAL has elapsed, then reset.
     let mut last_auto_merge_sweep: Option<Instant> = None;
+    // Merge-judge state for orphaned PRs in repos with a MERGE_POLICY.md,
+    // kept across sweeps so the judge is only re-invoked on PR state changes.
+    // The sweep runs as a background task (it may wait on LLM judge runs),
+    // so the state is handed to the task and returned when it finishes.
+    let mut sweep_judge_states: Option<HashMap<String, JudgeState>> = Some(HashMap::new());
+    let mut sweep_task: Option<tokio::task::JoinHandle<HashMap<String, JudgeState>>> = None;
 
     if no_resume {
         tprintln!("⏭️  Auto-resume disabled (--no-resume)");
@@ -505,14 +512,50 @@ pub(crate) async fn handle_lab(
                         last_auto_merge_sweep = Some(Instant::now());
                     }
                     Some(t) if t.elapsed() >= AUTO_MERGE_SWEEP_INTERVAL => {
-                        last_auto_merge_sweep = Some(Instant::now());
-                        sweep_orphaned_auto_merge_prs(&config).await;
+                        // Run the sweep off the scheduling loop so a slow
+                        // judge can't stall dispatch, reaping, or shutdown.
+                        // Skip this round if the previous sweep is still busy.
+                        if sweep_task.as_ref().is_some_and(|t| t.is_finished()) {
+                            let task = sweep_task.take().expect("checked above");
+                            sweep_judge_states = Some(task.await.unwrap_or_else(|e| {
+                                // Loses pending merges and escalations (incl.
+                                // failed cancels); make that visible.
+                                log::error!(
+                                    "❌ Auto-merge sweep task failed; pending merge and escalation \
+                                     state was lost: {e}"
+                                );
+                                HashMap::new()
+                            }));
+                        }
+                        match sweep_judge_states.take() {
+                            Some(mut states) => {
+                                // Restart the interval only when a sweep
+                                // actually starts; while the previous one is
+                                // still busy, re-check on the next tick.
+                                last_auto_merge_sweep = Some(Instant::now());
+                                let sweep_config = config.clone();
+                                sweep_task = Some(tokio::spawn(async move {
+                                    sweep_orphaned_auto_merge_prs(&sweep_config, &mut states)
+                                        .await;
+                                    states
+                                }));
+                            }
+                            None => log::debug!(
+                                "Auto-merge sweep: previous sweep still running, skipping"
+                            ),
+                        }
                     }
                     Some(_) => {}
                 }
 
             }
         }
+    }
+
+    // Stop an in-flight auto-merge sweep. Aborting drops any running judge
+    // subprocess, which is spawned with kill_on_drop.
+    if let Some(task) = sweep_task.take() {
+        task.abort();
     }
 
     Ok(0)
@@ -2912,8 +2955,15 @@ async fn recover_stuck_in_progress_issues(
 /// This handles PRs that were labelled outside of `gru do` (e.g., by a human or
 /// a Minion that has since exited) and whose label therefore has no consumer.
 ///
+/// When the repo has a `MERGE_POLICY.md` (or the PR changes one), the PR is
+/// routed through the merge judge so the policy is honored; otherwise the
+/// deterministic checks alone decide, as before.
+///
 /// Per-repo and per-PR errors are logged as warnings and do not abort the scan.
-async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
+async fn sweep_orphaned_auto_merge_prs(
+    config: &LabConfig,
+    judge_states: &mut HashMap<String, JudgeState>,
+) {
     for repo_spec in &config.daemon.repos {
         if shutting_down() {
             log::info!("Auto-merge sweep: shutdown requested, stopping");
@@ -2942,11 +2992,70 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
             }
         };
 
+        // Don't skip an empty listing: removing the last gru:auto-merge label
+        // in a repo must still reconcile PRs Gru queued or escalated.
+        let full_repo = github::repo_slug(&owner, &repo);
+
+        // A PR missing from this list may have lost its gru:auto-merge opt-in,
+        // closed, or just fallen past the listing's 100-PR limit. For PRs Gru
+        // has a merge pending or queued for, check live state instead of
+        // assuming: cancel only if authorization was really withdrawn, and
+        // keep the state while the merge is still legitimately pending.
+        let repo_key_prefix = format!("{host}/{full_repo}#");
+        let listed_keys: HashSet<String> = prs
+            .iter()
+            .map(|pr| sweep_judge_key(&host, &full_repo, pr.number))
+            .collect();
+        let missing: Vec<String> = judge_states
+            .iter()
+            .filter(|(key, state)| {
+                key.starts_with(&repo_key_prefix)
+                    && (state.has_pending_merge()
+                        || state.has_pending_escalation()
+                        || state.has_pending_cancel())
+                    && !listed_keys.contains(key.as_str())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &missing {
+            let Some(pr_number) = key.rsplit('#').next().map(str::to_string) else {
+                continue;
+            };
+            if let Some(state) = judge_states.get_mut(key) {
+                merge_judge::revoke_pending_merge_if_withdrawn(
+                    &host, &owner, &repo, &pr_number, state,
+                )
+                .await;
+                // An escalation whose GitHub-merge cancel (or label/comment)
+                // failed must still be retried after the opt-in is removed:
+                // the PR could otherwise still merge on GitHub's side.
+                merge_judge::retry_pending_escalation(
+                    &host, &owner, &repo, &pr_number, None, state,
+                )
+                .await;
+                // A cancel that failed (e.g. after a failed policy lookup)
+                // must be retried even after the opt-in is removed.
+                merge_judge::retry_pending_cancel(&host, &owner, &repo, &pr_number, state).await;
+            }
+        }
+
+        // Drop judge state for PRs that are no longer open auto-merge PRs.
+        judge_states.retain(|key, state| {
+            // Still-pending merges (e.g. a queued PR past the listing limit,
+            // or a cancel that failed) keep their state.
+            state.has_pending_merge()
+                || state.has_pending_escalation()
+                || state.has_pending_cancel()
+                || !key.starts_with(&repo_key_prefix)
+                || listed_keys.contains(key.as_str())
+        });
+
         if prs.is_empty() {
             continue;
         }
 
-        let full_repo = github::repo_slug(&owner, &repo);
+        // Loaded lazily by the first ready PR that needs it, then reused.
+        let mut repo_policy: Option<Result<Option<merge_judge::MergePolicy>, String>> = None;
 
         for pr in &prs {
             if shutting_down() {
@@ -2961,15 +3070,77 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                     pr.number,
                     repo_spec,
                 );
+                // Finish cancel/escalation work left from before the Minion
+                // took over (e.g. a handoff whose cancel failed).
+                let key = sweep_judge_key(&host, &full_repo, pr.number);
+                let pr_num = pr.number.to_string();
+                if let Some(state) = judge_states.get_mut(&key) {
+                    merge_judge::retry_pending_cancel(&host, &owner, &repo, &pr_num, state).await;
+                    merge_judge::retry_pending_escalation(
+                        &host, &owner, &repo, &pr_num, None, state,
+                    )
+                    .await;
+                }
                 continue;
             }
 
+            let pr_num_str = pr.number.to_string();
+            let judge_key = sweep_judge_key(&host, &full_repo, pr.number);
+
+            // Finish an escalation whose label or comment failed on an
+            // earlier sweep, before the label check below skips the PR.
+            if let Some(state) = judge_states.get_mut(&judge_key) {
+                if state.has_pending_escalation() {
+                    merge_judge::retry_pending_escalation(
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num_str,
+                        merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                        state,
+                    )
+                    .await;
+                    // `pr.labels` predates the retry, which may just have
+                    // applied gru:needs-human-review. Don't act on stale
+                    // labels: the next sweep lists them fresh.
+                    continue;
+                }
+            }
+
             // Skip if gru:needs-human-review is present.
-            if pr
+            let has_hold = pr
                 .labels
                 .iter()
-                .any(|l| l.name == labels::NEEDS_HUMAN_REVIEW)
-            {
+                .any(|l| l.name == labels::NEEDS_HUMAN_REVIEW);
+            if has_hold {
+                // A human hold must also stop a merge GitHub would still run:
+                // one Gru queued, or one left from before a Lab restart (no
+                // local state). Observe mode takes no action.
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                // Load the repo policy into the per-sweep cache (once per
+                // repo), but only when this hold still needs reconciling.
+                if !state.hold_reconciled() && repo_policy.is_none() {
+                    repo_policy = Some(
+                        merge_judge::load_merge_policy(&host, &owner, &repo)
+                            .await
+                            .map_err(|e| format!("{e:#}")),
+                    );
+                }
+                let policy_applies = match &repo_policy {
+                    Some(Ok(p)) => Some(p.is_some()),
+                    Some(Err(_)) => Some(true),
+                    None => None,
+                };
+                merge_judge::reconcile_held_merge(
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    config.merge.policy_mode == PolicyMode::Observe,
+                    policy_applies,
+                    state,
+                )
+                .await;
                 log::debug!(
                     "Auto-merge sweep: skipping PR #{} in {} — has gru:needs-human-review",
                     pr.number,
@@ -2977,9 +3148,20 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                 );
                 continue;
             }
+            // The judge labeled this PR earlier and a human has since removed
+            // the hold: reset so the judge re-evaluates with a fresh budget.
+            if let Some(state) = judge_states.get_mut(&judge_key) {
+                state.clear_hold_reconciled();
+                if state.label_was_applied() {
+                    state.mark_escalation_cleared();
+                }
+            }
 
             // Check deterministic merge readiness.
-            let readiness = match crate::merge_readiness::check_merge_readiness(
+            let crate::merge_readiness::ReadinessAtHead {
+                readiness,
+                head_sha: readiness_head,
+            } = match crate::merge_readiness::check_merge_readiness_with_head(
                 &host, &owner, &repo, pr.number,
             )
             .await
@@ -2992,9 +3174,49 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                         repo_spec,
                         e
                     );
+                    // Unknown readiness: no verdict covers the PR, so don't
+                    // leave a GitHub merge (e.g. from before a restart) active.
+                    let state = judge_states.entry(judge_key.clone()).or_default();
+                    sweep_cancel_unready_merge(
+                        config,
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num_str,
+                        &mut repo_policy,
+                        state,
+                    )
+                    .await;
                     continue;
                 }
             };
+
+            // Readiness data can be briefly cached. Only trust it for the
+            // head listed at the start of this sweep, which is the head the
+            // judge and the merge are pinned to.
+            if readiness_head != pr.head_ref_oid {
+                log::info!(
+                    "Auto-merge sweep: PR #{} in {} readiness was for {}, head is {}; re-checking next sweep",
+                    pr.number,
+                    repo_spec,
+                    readiness_head,
+                    pr.head_ref_oid,
+                );
+                // The head moved and hasn't been checked or judged yet; an
+                // auto-merge left active would merge it unjudged.
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                sweep_cancel_unready_merge(
+                    config,
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &mut repo_policy,
+                    state,
+                )
+                .await;
+                continue;
+            }
 
             if !readiness.is_ready() {
                 log::debug!(
@@ -3003,8 +3225,62 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                     repo_spec,
                     readiness,
                 );
+                // Not ready because of CI, review, or draft status: no
+                // approval covers it, so a queue entry or auto-merge left
+                // from earlier (or from before a restart) must not merge it.
+                // Conflicts / "mergeable still computing" alone don't
+                // withdraw an approval Gru holds for this exact head and
+                // base: GitHub's queue rejects conflicts itself, and a
+                // transient unknown mustn't dequeue a healthy PR. Without
+                // such an approval (e.g. after a restart), nothing covers a
+                // GitHub merge that may be active, so reconcile it.
+                let withdraws_approval =
+                    !readiness.ci_passing || !readiness.review_approved || !readiness.not_draft;
+                let approved_here = judge_states
+                    .get(&judge_key)
+                    .is_some_and(|s| s.pending_merge_covers(&pr.head_ref_oid, &pr.base_ref_name));
+                if !withdraws_approval && approved_here {
+                    continue;
+                }
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                sweep_cancel_unready_merge(
+                    config,
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &mut repo_policy,
+                    state,
+                )
+                .await;
                 continue;
             }
+
+            // A judge run can take minutes. Take this PR's state out of the
+            // map so the other PRs' pending merges can be reconciled (hold
+            // added, opt-in removed, head moved) on a bounded cadence while
+            // it runs, instead of after the whole sweep.
+            let mut this_state = judge_states.remove(&judge_key).unwrap_or_default();
+            let verdict = with_pending_merge_reconcile(
+                sweep_policy_allows_merge(
+                    config,
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &pr.head_ref_oid,
+                    &pr.base_ref_name,
+                    &mut repo_policy,
+                    merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                    &mut this_state,
+                ),
+                judge_states,
+            )
+            .await;
+            let judge_state = judge_states.entry(judge_key.clone()).or_insert(this_state);
+            let Some(pending) = verdict else {
+                continue;
+            };
 
             // Readiness may have been judged from a cancelled call; don't queue
             // a merge once shutdown has begun.
@@ -3013,53 +3289,664 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                 return;
             }
 
+            // The registry was checked before a judge run that can take
+            // minutes. A Minion that adopted or resumed the PR meanwhile owns
+            // it now and may have fixes that aren't pushed yet (which the
+            // head-SHA pin can't see): leave the merge to its monitor.
+            if is_pr_monitored_by_live_minion(&full_repo, pr.number).await {
+                log::info!(
+                    "Auto-merge sweep: PR #{} in {} was adopted by a Minion during judging; not merging",
+                    pr.number,
+                    repo_spec,
+                );
+                // Hand off cleanly: the sweeper's approval (and any queue
+                // entry it made) must not merge while the Minion may have
+                // unpushed fixes. A failed cancel stays pending and is
+                // retried by the owned-PR branch above on later sweeps.
+                merge_judge::withdraw_approval(&host, &owner, &repo, &pr_num_str, judge_state)
+                    .await;
+                continue;
+            }
+
+            // A judged merge must not take feedback the judge never saw:
+            // comments or COMMENTED reviews added while it ran change no pin
+            // and don't clear an approval. Re-judge on the next sweep.
+            if pending.direct {
+                match merge_judge::comments_unchanged_since_verdict(
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    judge_state,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::info!(
+                            "Auto-merge sweep: PR #{} in {} got new comments or reviews during judging; re-judging next sweep",
+                            pr.number,
+                            repo_spec,
+                        );
+                        // This may be a retry of a PR already in the merge
+                        // queue: dequeue it, not just forget the approval.
+                        merge_judge::withdraw_approval(
+                            &host,
+                            &owner,
+                            &repo,
+                            &pr_num_str,
+                            judge_state,
+                        )
+                        .await;
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "⚠️  Auto-merge sweep: could not re-check comments on PR #{} in {}: {:#}",
+                            pr.number,
+                            repo_spec,
+                            e
+                        );
+                        merge_judge::withdraw_approval(
+                            &host,
+                            &owner,
+                            &repo,
+                            &pr_num_str,
+                            judge_state,
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+            }
+
             tprintln!(
-                "🔀 Auto-merge sweep: queueing merge for orphaned PR #{} in {}",
+                "🔀 Auto-merge sweep: {} orphaned PR #{} in {}",
+                if pending.direct {
+                    "merging"
+                } else {
+                    "queueing merge for"
+                },
                 pr.number,
                 repo_spec,
             );
 
-            let pr_num_str = pr.number.to_string();
-            match github::gh_cli_command(&host)
-                .args([
-                    "pr",
-                    "merge",
-                    &pr_num_str,
-                    "--squash",
-                    "--auto",
-                    "-R",
-                    &full_repo,
-                ])
-                .output()
-                .await
-            {
-                Ok(output) if output.status.success() => {
+            match merge_judge::merge_pr(&host, &owner, &repo, &pr_num_str, &pending).await {
+                Ok(merge_judge::MergeOutcome::Queued) => {
+                    // Keep the approval so a later sweep re-queues the PR
+                    // (same head and base) if GitHub drops it from the queue.
                     tprintln!(
-                        "✅ Auto-merge queued for orphaned PR #{} in {}",
+                        "📥 Orphaned PR #{} in {} is in the merge queue",
                         pr.number,
                         repo_spec,
                     );
+                    judge_state.set_pending_merge(pending);
                 }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    log::warn!(
-                        "⚠️  Auto-merge sweep: merge command failed for PR #{} in {}: {}",
+                Ok(outcome) => {
+                    judge_state.clear_pending_merge();
+                    tprintln!(
+                        "✅ {} orphaned PR #{} in {}",
+                        if outcome == merge_judge::MergeOutcome::Merged {
+                            "Merged"
+                        } else {
+                            "Auto-merge queued for"
+                        },
                         pr.number,
                         repo_spec,
-                        stderr.trim(),
                     );
                 }
                 Err(e) => {
                     log::warn!(
-                        "⚠️  Auto-merge sweep: failed to run merge command for PR #{} in {}: {:#}",
+                        "⚠️  Auto-merge sweep: merge failed for PR #{} in {}: {:#}",
                         pr.number,
                         repo_spec,
                         e,
                     );
+                    if pending.direct {
+                        // Judge-approved: retry the merge on later sweeps
+                        // while the PR is unchanged, without re-judging.
+                        judge_state.set_pending_merge(pending);
+                    } else {
+                        judge_states.remove(&judge_key);
+                    }
                 }
             }
         }
     }
+}
+
+/// How often pending merges of other PRs are re-checked while the sweeper
+/// waits on a judge run.
+const SWEEP_PENDING_MERGE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Drive `fut` (a judge run) to completion, reconciling every pending merge
+/// in `states` each [`SWEEP_PENDING_MERGE_CHECK_INTERVAL`] meanwhile.
+async fn with_pending_merge_reconcile<F: std::future::Future>(
+    fut: F,
+    states: &mut HashMap<String, JudgeState>,
+) -> F::Output {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            out = &mut fut => return out,
+            _ = tokio::time::sleep(SWEEP_PENDING_MERGE_CHECK_INTERVAL) => {
+                reconcile_pending_merges(states).await;
+            }
+        }
+    }
+}
+
+/// Withdraw any pending merge whose authorization is gone (see
+/// [`merge_judge::revoke_pending_merge_if_withdrawn`]), and retry failed
+/// escalation steps and cancels.
+async fn reconcile_pending_merges(states: &mut HashMap<String, JudgeState>) {
+    for (key, state) in states.iter_mut() {
+        if !state.has_pending_merge()
+            && !state.has_pending_cancel()
+            && !state.has_pending_escalation()
+        {
+            continue;
+        }
+        let Some((host, owner, repo, pr)) = parse_sweep_judge_key(key) else {
+            continue;
+        };
+        merge_judge::revoke_pending_merge_if_withdrawn(host, owner, repo, pr, state).await;
+        merge_judge::retry_pending_escalation(host, owner, repo, pr, None, state).await;
+        merge_judge::retry_pending_cancel(host, owner, repo, pr, state).await;
+    }
+}
+
+/// Inverse of [`sweep_judge_key`]: `(host, owner, repo, pr_number)`.
+fn parse_sweep_judge_key(key: &str) -> Option<(&str, &str, &str, &str)> {
+    let (rest, pr) = key.rsplit_once('#')?;
+    let mut parts = rest.splitn(3, '/');
+    let host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if host.is_empty() || owner.is_empty() || repo.is_empty() || pr.is_empty() {
+        return None;
+    }
+    Some((host, owner, repo, pr))
+}
+
+/// Key for per-PR sweeper judge state. Includes the host because one Lab can
+/// watch the same `owner/repo` on several GitHub hosts.
+fn sweep_judge_key(host: &str, full_repo: &str, pr_number: u64) -> String {
+    format!("{host}/{full_repo}#{pr_number}")
+}
+
+/// No verdict covers this PR's current state this sweep (not ready, readiness
+/// unknown, or the head moved). In enforce mode, cancel any GitHub merge
+/// where a policy (may) apply or the PR changes a policy file; repos without
+/// a policy keep their auto-merge. Loads the repo policy into the per-sweep
+/// cache; a failed lookup counts as "applies". Observe mode does nothing.
+async fn sweep_cancel_unready_merge(
+    config: &LabConfig,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    repo_policy: &mut Option<Result<Option<merge_judge::MergePolicy>, String>>,
+    state: &mut JudgeState,
+) {
+    let observe = config.merge.policy_mode == PolicyMode::Observe;
+    if observe {
+        return;
+    }
+    if repo_policy.is_none() {
+        *repo_policy = Some(
+            merge_judge::load_merge_policy(host, owner, repo)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        );
+    }
+    let policy_applies = match repo_policy {
+        Some(Ok(p)) => Some(p.is_some()),
+        _ => Some(true),
+    };
+    merge_judge::cancel_unapproved_merge(
+        host,
+        owner,
+        repo,
+        pr_number,
+        observe,
+        policy_applies,
+        state,
+    )
+    .await;
+}
+
+/// A policy (may) apply but the judge can't run this sweep. A GitHub queue
+/// entry or auto-merge left from before (e.g. a restart) isn't backed by a
+/// current approval, so cancel it in enforce mode. `evaluate` does the same
+/// once it runs; this covers the paths that return before it. Best effort.
+async fn sweep_cancel_unjudged_merge(
+    config: &LabConfig,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    state: &mut JudgeState,
+) {
+    if config.merge.policy_mode == PolicyMode::Observe {
+        return;
+    }
+    // No verdict covers the PR now: an earlier approval must not survive
+    // (it would make `retry_pending_cancel` skip the retry).
+    if state.has_pending_merge() {
+        state.clear_pending_merge();
+        state.invalidate_verdict();
+    }
+    let result = merge_judge::cancel_github_merge(host, owner, repo, pr_number).await;
+    if let Err(e) = &result {
+        log::warn!(
+            "⚠️  Auto-merge sweep: could not cancel GitHub merge for PR #{} in {}/{}: {:#}",
+            pr_number,
+            owner,
+            repo,
+            e
+        );
+    }
+    // A failure is retried on later sweeps, even if the PR leaves the listing.
+    state.note_cancel_result(result.is_ok());
+}
+
+/// Decide whether the sweeper may queue a merge for a deterministically
+/// ready orphaned PR, honoring the repo's merge policy.
+///
+/// - No policy file and the PR doesn't change one: merge (unchanged behavior).
+/// - Otherwise: run the merge judge. Only a Merge verdict in enforce mode
+///   allows the merge; Escalate applies `gru:needs-human-review`; observe
+///   mode posts the verdict and never merges.
+///
+/// Returns the merge to perform (pinned to the checked head; direct when a
+/// policy applies), or `None` to skip the PR. Any lookup failure returns
+/// `None`: the sweeper never merges a PR whose policy it could not check.
+#[allow(clippy::too_many_arguments)]
+async fn sweep_policy_allows_merge(
+    config: &LabConfig,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    listed_head_sha: &str,
+    listed_base_ref: &str,
+    repo_policy: &mut Option<Result<Option<merge_judge::MergePolicy>, String>>,
+    minion_id: Option<&str>,
+    judge_state: &mut JudgeState,
+) -> Option<merge_judge::PendingMerge> {
+    if listed_head_sha.is_empty() {
+        log::warn!(
+            "⚠️  Auto-merge sweep: no head SHA for PR #{} in {}/{}; skipping",
+            pr_number,
+            owner,
+            repo
+        );
+        return None;
+    }
+    // The policy depends only on the repo's default branch: load it once
+    // per repo per sweep. A failed lookup is cached too (as an error), so
+    // every PR in the repo is skipped this sweep, except that PRs changing
+    // a policy file are still escalated below.
+    if repo_policy.is_none() {
+        *repo_policy = Some(
+            merge_judge::load_merge_policy(host, owner, repo)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        );
+    }
+    let changed_files = match merge_judge::fetch_pr_changed_files(host, owner, repo, pr_number)
+        .await
+    {
+        Ok(files) => files,
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: could not list changed files for PR #{} in {}/{}: {:#}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            // Without the file list a policy-file change can't be ruled
+            // out, so no merge (old or new) may stand.
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+            return None;
+        }
+    };
+    // A PR that changes the policy file always escalates and needs no LLM,
+    // so handle it here: a missing backend or temp dir, or an unreadable
+    // policy on the default branch, must not leave it silently unmerged
+    // with no label.
+    if let Some(path) = merge_judge::find_policy_file_change(&changed_files) {
+        let response = merge_judge::policy_change_escalation(path);
+        if config.merge.policy_mode == PolicyMode::Observe {
+            merge_judge::post_observe_verdict_at(
+                host,
+                owner,
+                repo,
+                pr_number,
+                listed_head_sha,
+                judge_state,
+                &response,
+                minion_id,
+            )
+            .await;
+        } else if !judge_state.protected_escalated_for(listed_head_sha, listed_base_ref) {
+            tprintln!(
+                "🚨 Auto-merge sweep: PR #{} in {}/{} changes {} — escalating for human review",
+                pr_number,
+                owner,
+                repo,
+                path,
+            );
+            judge_state.mark_protected_escalated(listed_head_sha, listed_base_ref);
+            merge_judge::escalate_pr_at(
+                host,
+                owner,
+                repo,
+                pr_number,
+                Some(listed_head_sha.to_string()),
+                Some(listed_base_ref.to_string()),
+                &response,
+                minion_id,
+                judge_state,
+            )
+            .await;
+        }
+        // Already escalated at this head: a human merges it by hand, so
+        // leave any merge they requested alone. A failed escalation cancel
+        // is retried via the pending escalation.
+        return None;
+    }
+
+    // The protected-file check above doesn't depend on the default-branch
+    // policy, so it runs even when that policy can't be read (e.g. a PR
+    // fixing an oversized or symlinked policy file).
+    let policy = match repo_policy.as_ref().expect("loaded above") {
+        Ok(p) => p.clone(),
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: could not check merge policy for PR #{} in {}/{}: {}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            if judge_state.policy_may_apply() {
+                sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state)
+                    .await;
+            }
+            return None;
+        }
+    };
+    if !sweep_needs_judge(policy.as_ref(), &changed_files) {
+        return Some(merge_judge::PendingMerge {
+            head_sha: listed_head_sha.to_string(),
+            base_ref: listed_base_ref.to_string(),
+            direct: false,
+        });
+    }
+
+    let backend = match crate::agent_registry::resolve_backend_with_config(
+        &config.agent.default,
+        Some(config),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: cannot run merge judge for PR #{} in {}/{}: {:#}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+            return None;
+        }
+    };
+    let workdir = match judge_workdir().await {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("⚠️  Auto-merge sweep: {:#}", e);
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+            return None;
+        }
+    };
+
+    let observe = config.merge.policy_mode == PolicyMode::Observe;
+    match merge_judge::evaluate(
+        backend.as_ref(),
+        host,
+        owner,
+        repo,
+        pr_number,
+        workdir.path(),
+        judge_state,
+        config.merge.confidence_threshold.clamp(1, 10),
+        // Reuse what was fetched above instead of fetching it again.
+        merge_judge::PolicyInputs {
+            changed_files: Some((listed_head_sha.to_string(), changed_files)),
+            policy: Some(policy),
+            observe,
+        },
+    )
+    .await
+    {
+        Ok(response) => match classify_sweep_verdict(response.as_ref(), observe) {
+            SweepVerdict::Merge => {
+                // The readiness checks ran against the head and base listed
+                // at the start of this sweep. Only merge if the judge
+                // evaluated that same head and base; otherwise what would be
+                // merged never passed readiness or the policy check.
+                if judge_state.last_head_sha() == Some(listed_head_sha)
+                    && judge_state.last_base_ref() == Some(listed_base_ref)
+                {
+                    Some(merge_judge::PendingMerge {
+                        head_sha: listed_head_sha.to_string(),
+                        base_ref: listed_base_ref.to_string(),
+                        // A pending auto-merge would also take later pushes.
+                        direct: response.as_ref().is_some_and(|r| r.policy_applied),
+                    })
+                } else {
+                    log::info!(
+                        "Auto-merge sweep: PR #{} in {}/{} changed head or base during the sweep; re-checking next sweep",
+                        pr_number,
+                        owner,
+                        repo
+                    );
+                    // Forget the verdict so the next sweep judges again
+                    // after re-running readiness on the new head. Only the
+                    // verdict: pending cancel/escalation work must survive.
+                    judge_state.invalidate_verdict();
+                    judge_state.clear_pending_merge();
+                    None
+                }
+            }
+            SweepVerdict::Skip => {
+                if response.is_none() {
+                    // Deliver an observe verdict whose earlier post failed.
+                    merge_judge::retry_pending_observe(
+                        host,
+                        owner,
+                        repo,
+                        pr_number,
+                        judge_state,
+                        minion_id,
+                    )
+                    .await;
+                    // A failed cancel is retried even while the judge is
+                    // skipped (e.g. its Wait timer hasn't expired).
+                    merge_judge::retry_pending_cancel(host, owner, repo, pr_number, judge_state)
+                        .await;
+                    // Retry an approved merge GitHub didn't accept yet, as
+                    // long as the head is still the one the judge approved.
+                    if let Some(pending) = judge_state.due_pending_merge() {
+                        if pending.head_sha == listed_head_sha
+                            && pending.base_ref == listed_base_ref
+                        {
+                            return Some(pending.clone());
+                        }
+                    }
+                }
+                None
+            }
+            SweepVerdict::Observe => {
+                if let Some(response) = &response {
+                    merge_judge::post_observe_verdict(
+                        host,
+                        owner,
+                        repo,
+                        pr_number,
+                        judge_state,
+                        response,
+                        minion_id,
+                    )
+                    .await;
+                }
+                None
+            }
+            SweepVerdict::Escalate => {
+                tprintln!(
+                    "🚨 Auto-merge sweep: merge judge escalated PR #{} in {}/{} for human review",
+                    pr_number,
+                    owner,
+                    repo,
+                );
+                if let Some(response) = &response {
+                    merge_judge::escalate_pr(
+                        host,
+                        owner,
+                        repo,
+                        pr_number,
+                        response,
+                        minion_id,
+                        judge_state,
+                    )
+                    .await;
+                }
+                None
+            }
+        },
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: merge judge failed for PR #{} in {}/{}: {:#}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            if judge_state.should_escalate_on_failure() && observe && judge_state.policy_may_apply()
+            {
+                // Observe mode never labels: report the failure instead.
+                let response = JudgeResponse {
+                    confidence: 0,
+                    action: JudgeAction::Escalate,
+                    reasoning: format!(
+                        "The merge judge failed {} consecutive times (last error: {e:#}). \
+                         In enforce mode this PR would be escalated for human review.",
+                        judge_state.consecutive_failures()
+                    ),
+                    policy_rule: None,
+                    policy_applied: true,
+                };
+                merge_judge::post_observe_verdict(
+                    host,
+                    owner,
+                    repo,
+                    pr_number,
+                    judge_state,
+                    &response,
+                    minion_id,
+                )
+                .await;
+                judge_state.mark_failure_escalated();
+            } else if judge_state.should_escalate_on_failure() {
+                let response = JudgeResponse {
+                    confidence: 0,
+                    action: JudgeAction::Escalate,
+                    reasoning: format!(
+                        "Merge judge failed {} consecutive times (last error: {}). \
+                         Unable to evaluate merge readiness automatically.",
+                        judge_state.consecutive_failures(),
+                        e
+                    ),
+                    policy_rule: None,
+                    policy_applied: judge_state.policy_may_apply(),
+                };
+                merge_judge::escalate_pr(
+                    host,
+                    owner,
+                    repo,
+                    pr_number,
+                    &response,
+                    minion_id,
+                    judge_state,
+                )
+                .await;
+                // Failed steps stay pending in escalate_pr and are retried
+                // (head-checked); don't escalate this failure cap again.
+                judge_state.mark_failure_escalated();
+            }
+            None
+        }
+    }
+}
+
+/// True when an orphaned PR must go through the merge judge: the repo has a
+/// merge policy, or the PR changes a policy file (which always escalates).
+fn sweep_needs_judge(policy: Option<&merge_judge::MergePolicy>, changed_files: &[String]) -> bool {
+    policy.is_some() || merge_judge::find_policy_file_change(changed_files).is_some()
+}
+
+/// What the sweeper does with a judge result.
+#[derive(Debug, PartialEq, Eq)]
+enum SweepVerdict {
+    /// Queue the merge.
+    Merge,
+    /// Leave the PR alone this sweep (wait verdict, or judge skipped).
+    Skip,
+    /// Apply `gru:needs-human-review` and post the verdict.
+    Escalate,
+    /// Observe mode: post the hypothetical verdict, take no action.
+    Observe,
+}
+
+fn classify_sweep_verdict(response: Option<&JudgeResponse>, observe: bool) -> SweepVerdict {
+    let Some(response) = response else {
+        // Judge skipped (PR unchanged since its last verdict). A previous
+        // Merge verdict either queued the merge or cleared this state, so
+        // there is nothing to do.
+        return SweepVerdict::Skip;
+    };
+    if observe && response.policy_applied {
+        return SweepVerdict::Observe;
+    }
+    match response.action {
+        JudgeAction::Merge => SweepVerdict::Merge,
+        JudgeAction::Wait(_) => SweepVerdict::Skip,
+        JudgeAction::Escalate => SweepVerdict::Escalate,
+    }
+}
+
+/// Scratch working directory for a judge run outside any Minion worktree.
+/// The judge prompt carries all PR context, so the directory only needs to
+/// exist; it is a git repo because some backends refuse to run elsewhere.
+async fn judge_workdir() -> Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix("gru-merge-judge-")
+        .tempdir()
+        .context("Failed to create merge judge working directory")?;
+    if let Err(e) = tokio::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .output()
+        .await
+    {
+        log::warn!(
+            "git init in merge judge workdir failed (backends that need a repo will fail): {e}"
+        );
+    }
+    Ok(dir)
 }
 
 /// Pure predicate: returns `true` if any non-archived entry in `minions`
@@ -3123,6 +4010,17 @@ fn classify_interrupt(shutdown_flag: &AtomicBool) -> InterruptAction {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_parse_sweep_judge_key_roundtrip() {
+        let key = sweep_judge_key("github.com", "acme/widgets", 42);
+        assert_eq!(
+            parse_sweep_judge_key(&key),
+            Some(("github.com", "acme", "widgets", "42"))
+        );
+        assert_eq!(parse_sweep_judge_key("nohash"), None);
+        assert_eq!(parse_sweep_judge_key("host/owner#1"), None);
+    }
+
     use super::*;
     use crate::minion_registry::is_process_alive;
 
@@ -3144,6 +4042,103 @@ mod tests {
         let flag = AtomicBool::new(false);
         flag.store(true, Ordering::Release);
         assert_eq!(classify_interrupt(&flag), InterruptAction::ForceExit);
+    }
+
+    // --- auto-merge sweeper merge-policy gating (#951) ---
+
+    fn judge_response(action: JudgeAction, policy_applied: bool) -> JudgeResponse {
+        JudgeResponse {
+            confidence: 9,
+            action,
+            reasoning: "r".to_string(),
+            policy_rule: None,
+            policy_applied,
+        }
+    }
+
+    #[test]
+    fn test_sweep_needs_judge_without_policy_or_policy_change() {
+        let files = vec!["src/main.rs".to_string(), "README.md".to_string()];
+        assert!(!sweep_needs_judge(None, &files));
+    }
+
+    #[test]
+    fn test_sweep_needs_judge_when_policy_exists() {
+        let policy = merge_judge::MergePolicy {
+            path: "MERGE_POLICY.md",
+            content: "Auth changes need a human.".to_string(),
+        };
+        assert!(sweep_needs_judge(
+            Some(&policy),
+            &["src/auth.rs".to_string()]
+        ));
+    }
+
+    #[test]
+    fn test_sweep_needs_judge_when_pr_changes_policy_file() {
+        let files = vec!["docs/MERGE_POLICY.md".to_string()];
+        assert!(sweep_needs_judge(None, &files));
+    }
+
+    #[test]
+    fn test_classify_sweep_verdict_enforce() {
+        let merge = judge_response(JudgeAction::Merge, true);
+        let escalate = judge_response(JudgeAction::Escalate, true);
+        let wait = judge_response(JudgeAction::Wait(Duration::from_secs(60)), true);
+        assert_eq!(
+            classify_sweep_verdict(Some(&merge), false),
+            SweepVerdict::Merge
+        );
+        assert_eq!(
+            classify_sweep_verdict(Some(&escalate), false),
+            SweepVerdict::Escalate
+        );
+        assert_eq!(
+            classify_sweep_verdict(Some(&wait), false),
+            SweepVerdict::Skip
+        );
+        assert_eq!(classify_sweep_verdict(None, false), SweepVerdict::Skip);
+    }
+
+    #[test]
+    fn test_classify_sweep_verdict_policy_change_never_merges() {
+        let response = merge_judge::policy_change_escalation("MERGE_POLICY.md");
+        assert_eq!(
+            classify_sweep_verdict(Some(&response), false),
+            SweepVerdict::Escalate
+        );
+    }
+
+    #[test]
+    fn test_classify_sweep_verdict_observe_never_acts() {
+        for action in [JudgeAction::Merge, JudgeAction::Escalate] {
+            let response = judge_response(action, true);
+            assert_eq!(
+                classify_sweep_verdict(Some(&response), true),
+                SweepVerdict::Observe
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_sweep_verdict_observe_ignored_without_policy() {
+        let response = judge_response(JudgeAction::Merge, false);
+        assert_eq!(
+            classify_sweep_verdict(Some(&response), true),
+            SweepVerdict::Merge
+        );
+    }
+
+    #[test]
+    fn test_sweep_judge_key() {
+        assert_eq!(
+            sweep_judge_key("github.com", "o/r", 12),
+            "github.com/o/r#12"
+        );
+        assert_ne!(
+            sweep_judge_key("github.com", "o/r", 12),
+            sweep_judge_key("ghe.corp.com", "o/r", 12)
+        );
     }
 
     #[tokio::test]
