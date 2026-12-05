@@ -1892,9 +1892,10 @@ fn parse_merge_cancellations(json: &str) -> Result<MergeCancellations> {
     } else {
         None
     };
-    // Cancel unless the request provably came after the hold.
+    // Cancel unless the request provably came after the hold. An equal
+    // timestamp (second resolution) doesn't prove that, so it is cancelled.
     let predates_hold = |at: Option<&serde_json::Value>| match hold_since {
-        Some(hold) => parse_github_time(at).map_or(true, |t| t < hold),
+        Some(hold) => parse_github_time(at).map_or(true, |t| t <= hold),
         None => true,
     };
     let auto_merge = pr.get("autoMergeRequest").filter(|a| !a.is_null());
@@ -4594,6 +4595,14 @@ That's my verdict."#;
         let c = parse_merge_cancellations(&held_merge_state(
             "2026-05-01T00:00:00Z",
             "2026-05-02T00:00:00Z",
+            "2026-06-01T00:00:00Z",
+        ))
+        .unwrap();
+        assert!(c.disable_auto_merge && c.dequeue);
+        // Same second as the hold: order unknown, cancelled.
+        let c = parse_merge_cancellations(&held_merge_state(
+            "2026-06-01T00:00:00Z",
+            "2026-06-01T00:00:00Z",
             "2026-06-01T00:00:00Z",
         ))
         .unwrap();
