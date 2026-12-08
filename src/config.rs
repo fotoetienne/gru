@@ -464,9 +464,8 @@ pub(crate) fn try_raw_agent_default() -> Option<String> {
 /// Like [`try_load_config`], but returns the load error instead of logging
 /// it.
 ///
-/// `Ok(None)` means no config file exists. Used by agent resolution so an
-/// unknown `--agent` name caused by a broken config file reports the real
-/// parse/validation error rather than "Unknown agent".
+/// `Ok(None)` means no config file exists. Used to read `[agent] default`;
+/// resolving a specific agent name uses [`try_load_agent_config`].
 pub(crate) fn try_load_config_strict() -> Result<Option<LabConfig>> {
     let Some(path) = current_config_path() else {
         return Ok(None);
@@ -475,6 +474,24 @@ pub(crate) fn try_load_config_strict() -> Result<Option<LabConfig>> {
         return Ok(None);
     }
     LabConfig::load_partial(&path).map(Some)
+}
+
+/// Loads config for resolving a specific agent name (explicit `--agent` or a
+/// Minion's recorded agent), returning load errors like
+/// [`try_load_config_strict`].
+///
+/// Unlike the strict loader, an `[agent] default` that names an unknown
+/// agent (e.g. a deleted profile) is not an error here: it doesn't affect
+/// resolving some other name, so it must not block resuming or attaching to
+/// existing Minions. Every other `[agent.*]` rule is still enforced.
+pub(crate) fn try_load_agent_config() -> Result<Option<LabConfig>> {
+    let Some(path) = current_config_path() else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    LabConfig::load_for_agent_resolution(&path).map(Some)
 }
 
 /// Loads config for host/repo lookups, validating only `[github_hosts.*]`.
@@ -1168,6 +1185,21 @@ impl LabConfig {
         Ok(config)
     }
 
+    /// Like [`Self::load_partial`], but doesn't require `[agent] default` to
+    /// name a known agent.
+    pub(crate) fn load_for_agent_resolution(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+
+        let config: LabConfig = toml::from_str(&contents)
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+
+        config.validate_github_hosts()?;
+        config.validate_agent_settings()?;
+
+        Ok(config)
+    }
+
     /// Parse config for host/repo lookups, ignoring the `[agent]` table.
     ///
     /// The `[agent]` table is dropped before typed deserialization, so any
@@ -1300,7 +1332,7 @@ impl LabConfig {
     fn validate_agent(&self) -> Result<()> {
         // Validate profiles first so `default` naming a broken profile reports
         // the profile's own error rather than a generic "unknown" message.
-        self.validate_agent_profiles()?;
+        self.validate_agent_settings()?;
 
         if !crate::agent_registry::AVAILABLE_AGENTS.contains(&self.agent.default.as_str())
             && !self.agent.profiles.contains_key(&self.agent.default)
@@ -1311,6 +1343,16 @@ impl LabConfig {
                 self.agent.available_agent_names().join(", ")
             );
         }
+        Ok(())
+    }
+
+    /// Validate every `[agent.*]` setting except `[agent] default`.
+    ///
+    /// Split out so agent resolution for an explicit or recorded name (see
+    /// [`try_load_agent_config`]) still works when the only problem is a
+    /// default that names a since-deleted profile.
+    fn validate_agent_settings(&self) -> Result<()> {
+        self.validate_agent_profiles()?;
 
         if self.agent.claude.ci_fix_max_turns == Some(0) {
             anyhow::bail!(

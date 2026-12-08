@@ -327,7 +327,7 @@ fn resolve_agent_with_config(
 /// process names) should use [`builtin_process_names`] so a broken config
 /// can't block them.
 pub(crate) fn resolve_agent(name: &str) -> anyhow::Result<ResolvedAgent> {
-    let config = crate::config::try_load_config_strict().map_err(|e| {
+    let config = crate::config::try_load_agent_config().map_err(|e| {
         e.context(format!(
             "Cannot resolve agent '{}': config.toml failed to load",
             name
@@ -361,7 +361,7 @@ pub(crate) fn resolve_recorded_agent(
     let Some(profile) = agent_profile else {
         return resolve_agent(agent_name);
     };
-    let config = crate::config::try_load_config_strict().map_err(|e| {
+    let config = crate::config::try_load_agent_config().map_err(|e| {
         e.context(format!(
             "Cannot resolve recorded agent profile '{}': config.toml failed to load",
             profile
@@ -935,6 +935,33 @@ model = "sonnet"
         assert_eq!(r.backend_name, "antigravity");
         assert!(r.profile_name.is_none());
         assert_eq!(r.backend.name(), "antigravity");
+    }
+
+    #[test]
+    fn test_deleted_default_profile_does_not_block_recorded_or_explicit_agents() {
+        // `[agent] default` still names `agy-high`, which was deleted.
+        let f = write_config(
+            "[agent]\ndefault = \"agy-high\"\n\n\
+             [agent.antigravity]\neffort = \"low\"\n",
+        );
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+
+        // Resume/attach of a Minion recorded with the deleted profile falls
+        // back to its backend, keeping [agent.antigravity] settings.
+        let r = resolve_recorded_agent("antigravity", Some("agy-high")).unwrap();
+        assert_eq!(r.backend_name, "antigravity");
+        assert!(r.profile_name.is_none());
+        let (_, args) = command_args(&*r.backend);
+        assert_eq!(arg_after(&args, "--effort").as_deref(), Some("low"));
+
+        // Explicit built-in names still resolve.
+        assert!(resolve_agent("claude").is_ok());
+
+        // Using the stale default reports it clearly.
+        let name = resolve_default_agent_name();
+        assert_eq!(name, "agy-high");
+        let msg = resolve_agent(&name).unwrap_err().to_string();
+        assert!(msg.contains("Unknown agent 'agy-high'"), "{msg}");
     }
 
     #[test]
