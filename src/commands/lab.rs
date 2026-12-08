@@ -3236,15 +3236,8 @@ async fn sweep_orphaned_auto_merge_prs(
                 // one Gru queued, or one left from before a Lab restart (no
                 // local state). Observe mode takes no action.
                 let state = judge_states.entry(judge_key.clone()).or_default();
-                // Load the repo policy into the per-sweep cache (once per
-                // repo), but only when this hold still needs reconciling.
-                if !state.hold_reconciled() && repo_policy.is_none() {
-                    repo_policy = Some(
-                        merge_judge::load_merge_policy(&host, &owner, &repo)
-                            .await
-                            .map_err(|e| format!("{e:#}")),
-                    );
-                }
+                // Use the per-sweep policy if already loaded; otherwise the
+                // reconcile looks it up only if GitHub has a merge to cancel.
                 let policy_applies = match &repo_policy {
                     Some(Ok(p)) => Some(p.is_some()),
                     Some(Err(_)) => Some(true),
@@ -3270,7 +3263,6 @@ async fn sweep_orphaned_auto_merge_prs(
             // The judge labeled this PR earlier and a human has since removed
             // the hold: reset so the judge re-evaluates with a fresh budget.
             if let Some(state) = judge_states.get_mut(&judge_key) {
-                state.clear_hold_reconciled();
                 if state.label_was_applied() {
                     state.mark_escalation_cleared();
                 }

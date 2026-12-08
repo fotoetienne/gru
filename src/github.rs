@@ -3445,7 +3445,8 @@ pub(crate) mod fake_gh {
     const LOG_VAR: &str = "GRU_FAKE_GH_LOG";
 
     /// Fake for PR `o/r#$FAKE_PR` at head `abc` on `main`. The PR is opted
-    /// in (`gru:auto-merge`) and has GitHub auto-merge enabled. `FAKE_FILES`
+    /// in (`gru:auto-merge`, unless `FAKE_OPT_IN=no`) and has GitHub
+    /// auto-merge enabled. `FAKE_FILES`
     /// is the changed-files output (or `fail`); `FAKE_POLICY=fail` and
     /// `FAKE_CANCEL=fail` make those calls fail. No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
@@ -3456,7 +3457,9 @@ case "$*" in
         [ "$FAKE_CANCEL" = fail ] && exit 1
         printf '{}\n' ;;
     *autoMergeRequest*)
-        printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"},"mergeQueueEntry":null,"labels":{"nodes":[{"name":"gru:auto-merge"}]},"timelineItems":{"nodes":[]}}}}}' ;;
+        labels='{"name":"gru:auto-merge"}'
+        [ "$FAKE_OPT_IN" = no ] && labels=''
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"},"mergeQueueEntry":null,"labels":{"nodes":['"$labels"']},"timelineItems":{"nodes":[]}}}}}' ;;
     *HEAD:*)
         [ "$FAKE_POLICY" = fail ] && exit 1
         printf '%s\n' '{"data":{"repository":{"p0":null,"d0":null,"p1":null,"d1":null,"p2":null,"d2":null}}}' ;;

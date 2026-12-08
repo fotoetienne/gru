@@ -160,14 +160,14 @@ pub(crate) struct JudgeState {
     retry_after: Option<DateTime<Utc>>,
     /// Whether the judge has escalated and the label was confirmed applied.
     label_applied: bool,
-    /// GitHub's merge state was already reconciled for the current hold, so
-    /// later polls don't repeat the lookups. Nothing Gru does creates a new
-    /// merge while held, and a human's later merge must be left alone.
-    hold_reconciled: bool,
     /// A cancel of GitHub's merge failed and no approval or escalation
     /// tracks it: retried (even after the PR leaves the sweep's listing)
     /// until it succeeds. See [`JudgeState::note_cancel_result`].
     pending_cancel: bool,
+    /// The pending cancel is a [`cancel_unapproved_merge`], so its retry
+    /// re-runs that function's opt-in and policy checks instead of
+    /// cancelling unconditionally.
+    pending_cancel_unapproved: bool,
     /// Whether a failure-triggered escalation has already been performed
     /// for the current fingerprint (prevents repeated label/comment spam).
     failure_escalated: bool,
@@ -255,8 +255,8 @@ impl JudgeState {
             wait_until: None,
             retry_after: None,
             label_applied: false,
-            hold_reconciled: false,
             pending_cancel: false,
+            pending_cancel_unapproved: false,
             failure_escalated: false,
             observed_head_sha: None,
             own_comments: 0,
@@ -300,6 +300,19 @@ impl JudgeState {
     /// pending until a later cancel succeeds.
     pub(crate) fn note_cancel_result(&mut self, ok: bool) {
         self.pending_cancel = !ok;
+        self.pending_cancel_unapproved = false;
+    }
+
+    /// Record a failed [`cancel_unapproved_merge`] (e.g. GitHub's merge
+    /// state couldn't be read). Its retry runs the same checks, so it never
+    /// cancels a maintainer's merge on a PR without `gru:auto-merge`, or a
+    /// merge on a policy-free PR that doesn't change a policy file. An
+    /// unconditional cancel already pending is kept.
+    pub(crate) fn note_unapproved_cancel_failed(&mut self) {
+        if !self.pending_cancel {
+            self.pending_cancel_unapproved = true;
+        }
+        self.pending_cancel = true;
     }
 
     /// True if an approved merge is pending for exactly this head and base.
@@ -312,16 +325,6 @@ impl JudgeState {
     /// True if a failed cancel of GitHub's merge still needs retrying.
     pub(crate) fn has_pending_cancel(&self) -> bool {
         self.pending_cancel
-    }
-
-    /// True once GitHub's merge state was reconciled for the current hold.
-    pub(crate) fn hold_reconciled(&self) -> bool {
-        self.hold_reconciled
-    }
-
-    /// The hold label is absent: the next hold reconciles GitHub again.
-    pub(crate) fn clear_hold_reconciled(&mut self) {
-        self.hold_reconciled = false;
     }
 
     /// Remember an approved merge that GitHub (or the final gate) didn't
@@ -341,7 +344,7 @@ impl JudgeState {
     fn record_pending_merge(&mut self, pending: PendingMerge, failed: bool) {
         // A newer approval supersedes earlier cancel work: evaluate already
         // reconciled GitHub's side before judging.
-        self.pending_cancel = false;
+        self.note_cancel_result(true);
         if self.pending_merge.as_ref() == Some(&pending) {
             self.pending_merge_attempts = self.pending_merge_attempts.saturating_add(1);
         } else {
@@ -2219,7 +2222,7 @@ pub(crate) async fn cancel_unapproved_merge(
         Ok(t) => t,
         Err(e) => {
             log::warn!("Failed to read GitHub merge state for PR #{pr_number}: {e:#}");
-            state.note_cancel_result(false);
+            state.note_unapproved_cancel_failed();
             return false;
         }
     };
@@ -2241,9 +2244,21 @@ pub(crate) async fn cancel_unapproved_merge(
         // the files (failing closed) so its hold can't be bypassed by
         // GitHub's auto-merge.
         if !applies && !pr_changes_policy_file(host, owner, repo, pr_number).await {
+            // Nothing this check would cancel: a failed earlier attempt of
+            // it is settled (an unconditional pending cancel is not).
+            if state.pending_cancel_unapproved {
+                state.note_cancel_result(true);
+            }
             return true;
         }
     }
+    // A merge on a PR without the opt-in is left alone by this check, but
+    // an unconditional cancel already pending (e.g. withdrawing Gru's own
+    // approval) still applies to it and stays pending for its own retry.
+    let keeps_unconditional = state.pending_cancel
+        && !state.pending_cancel_unapproved
+        && !todo.opted_in
+        && (todo.disable_auto_merge || todo.dequeue);
     let result = if nothing_to_cancel {
         Ok(())
     } else {
@@ -2251,7 +2266,9 @@ pub(crate) async fn cancel_unapproved_merge(
     };
     match result {
         Ok(()) => {
-            state.note_cancel_result(true);
+            if !keeps_unconditional {
+                state.note_cancel_result(true);
+            }
             if state.has_pending_merge() {
                 state.clear_pending_merge();
                 state.invalidate_verdict();
@@ -2260,17 +2277,17 @@ pub(crate) async fn cancel_unapproved_merge(
         }
         Err(e) => {
             log::warn!("Failed to cancel unapproved GitHub merge for PR #{pr_number}: {e:#}");
-            state.note_cancel_result(false);
+            state.note_unapproved_cancel_failed();
             false
         }
     }
 }
 
 /// [`cancel_unapproved_merge`] for a PR carrying `gru:needs-human-review`,
-/// done once per hold: after it succeeds, later polls skip the policy,
-/// file, and merge-state lookups until the hold is removed
-/// ([`JudgeState::clear_hold_reconciled`]). Merges a human requests after
-/// the hold are never cancelled.
+/// on every held poll. GitHub's merge state is re-read each time, so a
+/// request made before the latest hold is cancelled even if the hold was
+/// removed and re-added between polls; one made after it (a human merging
+/// by hand) is kept. A quiet held PR costs one API call per poll.
 pub(crate) async fn reconcile_held_merge(
     host: &str,
     owner: &str,
@@ -2280,12 +2297,7 @@ pub(crate) async fn reconcile_held_merge(
     policy_applies: Option<bool>,
     state: &mut JudgeState,
 ) {
-    if state.hold_reconciled {
-        return;
-    }
-    if cancel_unapproved_merge(host, owner, repo, pr_number, observe, policy_applies, state).await {
-        state.hold_reconciled = true;
-    }
+    cancel_unapproved_merge(host, owner, repo, pr_number, observe, policy_applies, state).await;
 }
 
 /// True if the PR changes a policy file, or if its files can't be listed.
@@ -2393,7 +2405,16 @@ pub(crate) async fn retry_pending_cancel(
     // An approval made after the failed cancel is current: don't cancel
     // the merge it queued.
     if !state.pending_cancel || state.has_pending_merge() {
-        state.pending_cancel = state.pending_cancel && !state.has_pending_merge();
+        if state.has_pending_merge() {
+            state.note_cancel_result(true);
+        }
+        return;
+    }
+    if state.pending_cancel_unapproved {
+        // Re-run the original checks (opt-in, policy, policy-file change):
+        // it records its own result. Only set in enforce mode.
+        let policy_applies = state.policy_applies;
+        cancel_unapproved_merge(host, owner, repo, pr_number, false, policy_applies, state).await;
         return;
     }
     match cancel_github_merge(host, owner, repo, pr_number).await {
@@ -3621,6 +3642,43 @@ That's my verdict."#;
         state.mark_escalation_cleared();
         assert!(!state.label_was_applied());
         assert!(state.should_invoke(&fp)); // Fingerprint reset, should invoke.
+    }
+
+    /// On a PR without `gru:auto-merge` (a maintainer's auto-merge), a
+    /// retried unapproved cancel re-checks and leaves it alone; a pending
+    /// unconditional cancel still cancels.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_retry_pending_cancel_honors_opt_in_for_unapproved_cancels() {
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            "merge_judge::tests::test_retry_pending_cancel_honors_opt_in_for_unapproved_cancels",
+            &[("FAKE_PR", "9"), ("FAKE_OPT_IN", "no")],
+        ) {
+            let n = crate::github::fake_gh::count(&calls, "disablePullRequestAutoMerge");
+            assert_eq!(n, 1, "{calls:#?}");
+            return;
+        }
+        let mut state = JudgeState::default();
+        state.note_unapproved_cancel_failed();
+        retry_pending_cancel("github.com", "o", "r", "9", &mut state).await;
+        assert!(!state.has_pending_cancel());
+        // Unconditional: cancelled (the one mutation the parent counts).
+        state.note_cancel_result(false);
+        retry_pending_cancel("github.com", "o", "r", "9", &mut state).await;
+        assert!(!state.has_pending_cancel());
+    }
+
+    #[test]
+    fn test_unapproved_cancel_failure_is_its_own_kind() {
+        let mut state = JudgeState::default();
+        state.note_unapproved_cancel_failed();
+        assert!(state.has_pending_cancel() && state.pending_cancel_unapproved);
+        state.note_cancel_result(true);
+        assert!(!state.has_pending_cancel() && !state.pending_cancel_unapproved);
+        // An unconditional cancel already pending isn't downgraded.
+        state.note_cancel_result(false);
+        state.note_unapproved_cancel_failed();
+        assert!(state.has_pending_cancel() && !state.pending_cancel_unapproved);
     }
 
     #[test]

@@ -923,7 +923,6 @@ async fn handle_ready_to_merge(
             return LoopAction::Continue;
         }
         Ok(false) => {
-            state.judge_state.clear_hold_reconciled();
             // Only clear escalation if we previously confirmed the
             // label was applied. This prevents premature clearing if
             // the label add previously failed.
@@ -2628,7 +2627,9 @@ pub(crate) async fn monitor_pr_lifecycle(
     // A failed startup reconcile stays pending, so it's retried on the
     // bounded periodic check even if the PR stays quiet.
     if !reconciled {
-        state.judge_state.note_cancel_result(false);
+        // Retried with the same opt-in and policy checks as the startup
+        // reconcile, never as an unconditional cancel.
+        state.judge_state.note_unapproved_cancel_failed();
     }
     let ctx = MonitorContext {
         backend,
