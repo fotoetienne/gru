@@ -128,6 +128,25 @@ const AUTO_REBASE_NO_PUSH_NOTE: &str = "\n\n## Do not push\n\
 Skip the force-push step. Gru pushes the rebased branch itself, after checking that nobody \
 else pushed to it while you were working. Do not run `git push` at all.\n";
 
+/// Picks the backend for auto-rebase conflict resolution: the Minion's own,
+/// unless its resume command continues the latest session in the worktree
+/// (Codex `resume --last`). A rebase session there would replace the
+/// implementation conversation as the resume target, so those Minions use
+/// the default backend for this auxiliary run instead (`None`).
+fn rebase_backend(backend: &dyn AgentBackend) -> Option<&dyn AgentBackend> {
+    if backend.resumes_latest_session() {
+        log::info!(
+            "Agent '{}' resumes its latest session, so auto-rebase conflict \
+             resolution uses the default agent to keep the Minion's own session \
+             as the resume target",
+            backend.name()
+        );
+        None
+    } else {
+        Some(backend)
+    }
+}
+
 /// Attempts to auto-rebase the worktree branch onto its base branch.
 ///
 /// `checkout_path` is the git worktree where all git operations and the
@@ -137,7 +156,8 @@ else pushed to it while you were working. Do not run `git push` at all.\n";
 /// events instead of landing inside the checkout.
 ///
 /// `backend` is the Minion's own agent backend, so conflict resolution runs
-/// on the same agent (and profile settings) the Minion was started with.
+/// on the same agent (and profile settings) the Minion was started with,
+/// except where [`rebase_backend`] says that would hijack its resume target.
 async fn auto_rebase_pr(
     checkout_path: &Path,
     minion_dir: &Path,
@@ -249,7 +269,7 @@ async fn auto_rebase_pr(
                 &base_branch,
                 None,
                 Some(AUTO_REBASE_NO_PUSH_NOTE),
-                Some(backend),
+                rebase_backend(backend),
             )
             .await?;
 
@@ -2283,6 +2303,14 @@ mod tests {
 
     /// Minimal AgentBackend stub for tests that never invoke the backend.
     struct DummyBackend;
+
+    #[test]
+    fn test_rebase_backend_uses_minion_backend_unless_it_resumes_latest() {
+        let own = DummyBackend;
+        assert!(rebase_backend(&own).is_some());
+        let codex = crate::codex_backend::CodexBackend::new(None, None);
+        assert!(rebase_backend(&codex).is_none());
+    }
 
     impl AgentBackend for DummyBackend {
         fn name(&self) -> &str {

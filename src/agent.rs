@@ -474,6 +474,19 @@ pub(crate) trait AgentBackend: Send + Sync {
     /// No-op by default.
     fn reset_session(&self) {}
 
+    /// Whether this backend's resume command targets the most recent session
+    /// in the worktree (e.g. Codex's `exec resume --last`) rather than the
+    /// recorded session ID.
+    ///
+    /// When `true`, any extra persisted session started in a Minion's
+    /// checkout (such as an auto-rebase conflict-resolution run) would
+    /// become the session a later `gru resume` continues, so callers must
+    /// not start auxiliary sessions with this backend there. Defaults to
+    /// `false`.
+    fn resumes_latest_session(&self) -> bool {
+        false
+    }
+
     /// Whether this backend's CLI assigns its own session ID instead of
     /// honoring the one Gru pre-generates and passes to `build_command`.
     ///

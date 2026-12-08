@@ -452,13 +452,6 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
     let discuss = opts.discuss;
     let agent_name = &opts.agent_name;
 
-    // Validate the requested agent early, before any side effects. This runs
-    // before we know whether an interrupted Minion will be auto-resumed (in
-    // which case its recorded agent wins and `agent` is unused): failing fast
-    // on a bad `--agent` is intentional, so a typo is reported immediately
-    // rather than only on the next fresh start.
-    let agent = agent_registry::resolve_agent(agent_name)?;
-
     // --discuss requires an interactive terminal
     if discuss {
         use std::io::IsTerminal;
@@ -513,11 +506,20 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
 
     // Phase 2: Determine whether to resume or start fresh
     let (wt_ctx, is_fresh) = if force_new {
+        let agent = agent_registry::resolve_agent(agent_name)?;
         (setup_worktree(&issue_ctx, &agent, &opts).await?, true)
     } else {
         match check_existing_minions(&issue_ctx.owner, &issue_ctx.repo, issue_ctx.issue_num).await?
         {
-            ExistingMinionCheck::None => (setup_worktree(&issue_ctx, &agent, &opts).await?, true),
+            // The requested agent is resolved only for fresh starts: an
+            // auto-resume uses the Minion's recorded agent, so an
+            // unresolvable request (e.g. a deleted profile still named by
+            // `[agent] default`) must not block it. Resolution still happens
+            // before `setup_worktree`, i.e. before any side effects.
+            ExistingMinionCheck::None => {
+                let agent = agent_registry::resolve_agent(agent_name)?;
+                (setup_worktree(&issue_ctx, &agent, &opts).await?, true)
+            }
             ExistingMinionCheck::Resumable(minion_id, info) => {
                 let phase = info.orchestration_phase.clone();
                 println!(
