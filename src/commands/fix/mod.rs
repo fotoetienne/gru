@@ -74,16 +74,19 @@ async fn spawn_worker(
     if opts.force_new {
         cmd.arg("--force-new");
     }
-    // Always forward the resolved agent name explicitly (callers fill in
-    // `opts.agent` before spawning) — the worker must not re-derive it from
+    // Always forward the resolved agent name explicitly; callers must fill in
+    // `opts.agent` before spawning, and a missing value is an error rather
+    // than a silently dropped flag. The worker must not re-derive it from
     // config, since `opts.agent` may already reflect an
     // explicit `--agent` override or a config-resolved default that happens to
     // equal the compile-time DEFAULT_AGENT, and the worker's own config lookup
     // isn't guaranteed to agree (e.g. it re-reads ~/.gru/config.toml, which can
     // have changed, or differ from a `gru lab --config <path>` the parent used).
-    if let Some(agent) = &opts.agent {
-        cmd.arg("--agent").arg(agent);
-    }
+    let agent = opts
+        .agent
+        .as_deref()
+        .context("spawn_worker requires a resolved agent name in opts.agent")?;
+    cmd.arg("--agent").arg(agent);
     if opts.no_watch {
         cmd.arg("--no-watch");
     }
@@ -758,6 +761,8 @@ fn resume_agent_mismatch_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_runner::AgentRunnerError;
+    use types::IssueDetails;
 
     #[test]
     fn test_should_echo_resume_mismatch() {
@@ -774,8 +779,6 @@ mod tests {
         // Explicit request that differs from the repo default.
         assert!(should_echo_resume_mismatch(true, "codex", || "agy-high".into()));
     }
-    use crate::agent_runner::AgentRunnerError;
-    use types::IssueDetails;
 
     #[test]
     fn test_resume_agent_mismatch_warning() {

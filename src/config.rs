@@ -794,8 +794,13 @@ pub(crate) fn parse_repo_entry_with_hosts(
 /// somewhere else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostMatch {
-    /// An entry naming this exact `owner/repo`.
+    /// A `daemon.repos` entry naming this exact `owner/repo`.
     Exact,
+    /// A `[repos."<spec>"]` key naming this exact `owner/repo`. Weaker than
+    /// [`HostMatch::Exact`]: those tables exist to pick an agent, so a
+    /// mis-keyed one (`"acme/svc"` instead of `"corp:acme/svc"`) must not
+    /// override the host of the checkout's own remote.
+    ExactRepoOverride,
     /// An entry naming this owner, but a different (or unspecified) repo.
     OwnerOnly,
 }
@@ -803,7 +808,8 @@ pub(crate) enum HostMatch {
 /// Looks up the host configured for `owner` (optionally narrowed to `repo`)
 /// in `daemon.repos` and `[repos.*]` keys, along with how specifically the
 /// entry matched. `daemon.repos` entries are checked first, so on a tie they
-/// win.
+/// win; an exact `[repos.*]` match is reported as
+/// [`HostMatch::ExactRepoOverride`].
 ///
 /// An exact `owner/repo` match wins over an owner-only match, so a config that
 /// lists both `acme/widgets` (github.com) and `ghe.example.com/acme/tools`
@@ -822,7 +828,14 @@ pub(crate) fn configured_host_for_repo(
 ) -> Option<(String, HostMatch)> {
     let registry = HostRegistry::from_config(config);
     let mut owner_match: Option<String> = None;
-    for entry in config.daemon.repos.iter().chain(sorted_repo_keys(config)) {
+    let daemon_count = config.daemon.repos.len();
+    for (i, entry) in config
+        .daemon
+        .repos
+        .iter()
+        .chain(sorted_repo_keys(config))
+        .enumerate()
+    {
         let Some((entry_host, entry_owner, entry_repo)) =
             parse_repo_entry_with_hosts(entry, &config.github_hosts)
         else {
@@ -835,7 +848,12 @@ pub(crate) fn configured_host_for_repo(
         }
         if let Some(repo) = repo {
             if entry_repo.eq_ignore_ascii_case(repo) {
-                return Some((entry_host.to_ascii_lowercase(), HostMatch::Exact));
+                let kind = if i < daemon_count {
+                    HostMatch::Exact
+                } else {
+                    HostMatch::ExactRepoOverride
+                };
+                return Some((entry_host.to_ascii_lowercase(), kind));
             }
         }
         if owner_match.is_none() {
@@ -1882,7 +1900,8 @@ impl LabConfig {
                 {
                     anyhow::bail!(
                         "[repos.\"{}\"]: unknown host name '{}'. Add a [github_hosts.{}] \
-                         section to config.toml",
+                         section to config.toml, or use the 'host/owner/repo' form (the host \
+                         must contain a dot and no port)",
                         spec,
                         name,
                         name
@@ -4489,7 +4508,7 @@ agent = "codex"
         );
         assert_eq!(
             configured_host_for_repo(&cfg, "Org", Some("SVC")),
-            Some(("ghe.solo.com".to_string(), HostMatch::Exact))
+            Some(("ghe.solo.com".to_string(), HostMatch::ExactRepoOverride))
         );
         assert_eq!(
             configured_host_for_repo(&cfg, "org", Some("other")),
@@ -4565,7 +4584,7 @@ agent = "pi"
         let cfg = repos_cfg("[repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n").unwrap();
         assert_eq!(
             configured_host_for_repo(&cfg, "org", Some("svc")),
-            Some(("ghe.corp.com".to_string(), HostMatch::Exact))
+            Some(("ghe.corp.com".to_string(), HostMatch::ExactRepoOverride))
         );
         assert_eq!(cfg.agent_for_repo("ghe.corp.com", "org", "svc"), Some("pi"));
     }
