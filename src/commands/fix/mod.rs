@@ -233,8 +233,11 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
             agent_name
         );
     }
+    // `handle_fix` already checked this before spawning the worker, so an
+    // error here means the config changed in between.
     let backend =
-        agent_registry::resolve_recorded_agent(&info.agent_name, info.agent_profile.as_deref())?
+        agent_registry::resolve_recorded_agent(&info.agent_name, info.agent_profile.as_deref())
+            .with_context(|| format!("Minion {}: failed to resolve its recorded agent", minion_id))?
             .backend;
 
     // Fetch fresh issue details for the worker
@@ -539,6 +542,22 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
                         println!("⚠️  {}", msg);
                     }
                 }
+                // Check the recorded agent here, before spawning the worker.
+                // If the worker hit the error instead, it would exit early, the
+                // tail would end normally and `gru do` would exit 0. Failing
+                // here returns non-zero and leaves the Minion's phase as it
+                // was, so it can still be resumed once config.toml is fixed.
+                agent_registry::resolve_recorded_agent(
+                    &info.agent_name,
+                    info.agent_profile.as_deref(),
+                )
+                .with_context(|| {
+                    format!(
+                        "Cannot resume Minion {}: failed to resolve its recorded agent '{}'",
+                        minion_id,
+                        info.agent_display_name()
+                    )
+                })?;
                 // Increment attempt_count for this auto-resume
                 let mid = minion_id.clone();
                 with_registry(move |reg| {
