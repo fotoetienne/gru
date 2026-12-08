@@ -217,10 +217,17 @@ pub(crate) fn github_remote_urls(
 }
 
 /// `origin` remote URL of the git checkout at `path`.
+///
+/// Clears inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` so an absolute
+/// `GIT_DIR` in the caller's environment can't make git answer for the
+/// caller's repository instead of `path`.
 pub(crate) async fn origin_url_in(path: &std::path::Path) -> Result<String> {
     let output = tokio::process::Command::new("git")
         .args(["remote", "get-url", "origin"])
         .current_dir(path)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
         .await
         .context("Failed to run git remote get-url origin")?;
@@ -2589,6 +2596,39 @@ mod tests {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE");
         cmd
+    }
+
+    /// Also guards against an inherited `GIT_DIR`: when this runs from the
+    /// pre-commit hook, `GIT_DIR` points at the gru repo itself.
+    #[tokio::test]
+    async fn test_origin_url_in_reads_the_given_checkout() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://ghe.corp.com/org/svc.git",
+            ],
+        ] {
+            let out = clean_git_cmd()
+                .arg("-C")
+                .arg(dir)
+                .args(&args)
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        }
+        assert_eq!(
+            origin_url_in(dir).await.unwrap(),
+            "https://ghe.corp.com/org/svc.git"
+        );
+
+        let not_repo = tempfile::tempdir().unwrap();
+        assert!(origin_url_in(not_repo.path()).await.is_err());
     }
 
     #[tokio::test]
