@@ -5340,4 +5340,258 @@ esac
         let c3 = tracker.record_reset("owner/repo", 42, window);
         assert!(c3 > usize::try_from(max_resets).unwrap());
     }
+
+    // --- sweep_policy_allows_merge routing, against a fake `gh` ---
+    //
+    // Each test re-runs itself in a child process whose PATH holds only a
+    // scripted `gh` (so concurrent tests never see it). The child runs the
+    // sweep routing; the parent checks which GitHub calls it made.
+
+    #[cfg(unix)]
+    const SWEEP_GH_LOG: &str = "GRU_SWEEP_TEST_GH_LOG";
+
+    /// Scripted `gh` for PR o/r#7 at head `abc` on `main`. `FAKE_FILES` is
+    /// the changed-files output (or `fail`); `FAKE_POLICY=fail` and
+    /// `FAKE_CANCEL=fail` make those calls fail. The PR is opted in and has
+    /// GitHub auto-merge enabled. Calls are logged, `\036`-separated.
+    #[cfg(unix)]
+    const SWEEP_FAKE_GH: &str = r#"#!/bin/sh
+printf '%s\036' "$*" >> "$GRU_SWEEP_TEST_GH_LOG"
+case "$*" in
+    *disablePullRequestAutoMerge*|*dequeuePullRequest*)
+        [ "$FAKE_CANCEL" = fail ] && exit 1
+        printf '{}\n' ;;
+    *autoMergeRequest*)
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_7","isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"},"mergeQueueEntry":null,"labels":{"nodes":[{"name":"gru:auto-merge"}]},"timelineItems":{"nodes":[]}}}}}' ;;
+    *HEAD:*)
+        [ "$FAKE_POLICY" = fail ] && exit 1
+        printf '%s\n' '{"data":{"repository":{"p0":null,"d0":null,"p1":null,"d1":null,"p2":null,"d2":null}}}' ;;
+    *pulls/7/files*)
+        [ "$FAKE_FILES" = fail ] && exit 1
+        printf '%s\n' "$FAKE_FILES" ;;
+    *"repos/o/r/pulls/7 "*)
+        printf '%s\n' '{"head":"abc","base":"main","labels":["gru:auto-merge"],"state":"open"}' ;;
+    "api user"*)
+        printf 'gru-bot\n' ;;
+    *) ;;
+esac
+"#;
+
+    /// In the parent, run `test` in a child with the fake `gh` and `env`,
+    /// and return the `gh` calls it made. In the child, return `None` so
+    /// the test body runs.
+    #[cfg(unix)]
+    fn with_fake_sweep_gh(test: &str, env: &[(&str, &str)]) -> Option<Vec<String>> {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os(SWEEP_GH_LOG).is_some() {
+            return None;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let gh = fixture.path().join("gh");
+        let log = fixture.path().join("gh.log");
+        std::fs::write(&gh, SWEEP_FAKE_GH).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.env_clear()
+            .env("PATH", fixture.path())
+            .env(SWEEP_GH_LOG, &log)
+            .args(["--exact", &format!("commands::lab::tests::{test}")]);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Guard against the filter matching nothing (a vacuous pass).
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let calls = std::fs::read_to_string(log).unwrap_or_default();
+        Some(
+            calls
+                .split('\u{1e}')
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn sweep_test_config(mode: PolicyMode) -> LabConfig {
+        let mut config = LabConfig::default();
+        config.merge.policy_mode = mode;
+        // Never resolvable: these paths must not need a judge backend.
+        config.agent.default = "no-such-agent".to_string();
+        config
+    }
+
+    #[cfg(unix)]
+    async fn run_sweep_routing(
+        mode: PolicyMode,
+        state: &mut JudgeState,
+    ) -> Option<merge_judge::PendingMerge> {
+        let mut repo_policy = None;
+        sweep_policy_allows_merge(
+            &sweep_test_config(mode),
+            "github.com",
+            "o",
+            "r",
+            "7",
+            "abc",
+            "main",
+            &mut repo_policy,
+            None,
+            state,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    fn count_calls(calls: &[String], needle: &str) -> usize {
+        calls.iter().filter(|c| c.contains(needle)).count()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_file_list_failure_cancels_github_merge() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_file_list_failure_cancels_github_merge",
+            &[("FAKE_FILES", "fail")],
+        ) {
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 1);
+            assert_eq!(count_calls(&calls, "--add-label"), 0);
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+        assert!(!state.has_pending_cancel());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_policy_lookup_failure_cancels_and_retries_failed_cancel() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_policy_lookup_failure_cancels_and_retries_failed_cancel",
+            &[
+                ("FAKE_FILES", r#"["src/main.rs",null]"#),
+                ("FAKE_POLICY", "fail"),
+                ("FAKE_CANCEL", "fail"),
+            ],
+        ) {
+            // First sweep's cancel fails, then the retry on the next sweep.
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 2);
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+        // The failed cancel is kept, so the sweeper retains the state and
+        // retries it on the next sweep (and if the PR leaves the listing).
+        assert!(state.has_pending_cancel());
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+        assert!(state.has_pending_cancel());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_protected_change_escalates_once_without_backend() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_protected_change_escalates_once_without_backend",
+            &[("FAKE_FILES", r#"[".github/MERGE_POLICY.md",null]"#)],
+        ) {
+            // Escalated on the first sweep only: cancel, label, comment.
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 1);
+            assert_eq!(count_calls(&calls, "--add-label gru:needs-human-review"), 1);
+            assert_eq!(count_calls(&calls, "pr comment 7"), 1);
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+        assert!(state.protected_escalated_for("abc", "main"));
+        assert!(state.label_was_applied());
+        assert!(!state.has_pending_escalation());
+        // A later sweep at the same head leaves the PR (and any merge a
+        // human requested on it) alone.
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_observe_mode_takes_no_merge_actions() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_observe_mode_takes_no_merge_actions",
+            &[("FAKE_FILES", r#"[".github/MERGE_POLICY.md",null]"#)],
+        ) {
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 0);
+            assert_eq!(count_calls(&calls, "dequeuePullRequest"), 0);
+            assert_eq!(count_calls(&calls, "--add-label"), 0);
+            assert_eq!(count_calls(&calls, "pulls/7/merge"), 0);
+            assert_eq!(count_calls(&calls, "pr merge"), 0);
+            // It reports the verdict, once per head.
+            assert_eq!(count_calls(&calls, "(observe mode)"), 1, "{calls:#?}");
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Observe, &mut state)
+            .await
+            .is_none());
+        assert!(run_sweep_routing(PolicyMode::Observe, &mut state)
+            .await
+            .is_none());
+        assert!(!state.label_was_applied());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_observe_mode_file_list_failure_does_not_cancel() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_observe_mode_file_list_failure_does_not_cancel",
+            &[("FAKE_FILES", "fail")],
+        ) {
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 0);
+            assert_eq!(count_calls(&calls, "autoMergeRequest"), 0);
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Observe, &mut state)
+            .await
+            .is_none());
+        assert!(!state.has_pending_cancel());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_without_policy_merges_via_auto_merge() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_without_policy_merges_via_auto_merge",
+            &[("FAKE_FILES", r#"["src/main.rs",null]"#)],
+        ) {
+            // No policy, no policy-file change: nothing cancelled or labeled.
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 0);
+            assert_eq!(count_calls(&calls, "--add-label"), 0);
+            return;
+        }
+        let mut state = JudgeState::default();
+        let pending = run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .expect("merge allowed");
+        assert_eq!(pending.head_sha, "abc");
+        assert_eq!(pending.base_ref, "main");
+        assert!(!pending.direct);
+    }
 }
