@@ -3181,6 +3181,25 @@ async fn sweep_orphaned_auto_merge_prs(
                     )
                     .await;
                 }
+                // A stopped Minion (e.g. one that queued GitHub auto-merge and
+                // completed before the repo gained a policy) has no monitor
+                // and, after a restart, no state here. Nothing would check a
+                // merge GitHub still has active, so reconcile it like an
+                // unjudged one: cancelled where a policy applies or the PR
+                // changes a policy file, left alone otherwise.
+                if !is_pr_minion_running(&full_repo, pr.number).await {
+                    let state = judge_states.entry(key).or_default();
+                    sweep_cancel_unready_merge(
+                        config,
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num,
+                        &mut repo_policy,
+                        state,
+                    )
+                    .await;
+                }
                 continue;
             }
 
@@ -3340,6 +3359,18 @@ async fn sweep_orphaned_auto_merge_prs(
                     .get(&judge_key)
                     .is_some_and(|s| s.pending_merge_covers(&pr.head_ref_oid, &pr.base_ref_name));
                 if !withdraws_approval && approved_here {
+                    // The approval stands only if nothing else withdrew it
+                    // (hold, opt-in, feedback the judge hasn't seen).
+                    if let Some(state) = judge_states.get_mut(&judge_key) {
+                        merge_judge::revoke_pending_merge_if_withdrawn(
+                            &host,
+                            &owner,
+                            &repo,
+                            &pr_num_str,
+                            state,
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 let state = judge_states.entry(judge_key.clone()).or_default();
@@ -3484,6 +3515,9 @@ async fn sweep_orphaned_auto_merge_prs(
                 }
                 Ok(outcome) => {
                     judge_state.clear_pending_merge();
+                    // A cancel that failed before this approval is obsolete:
+                    // retrying it would undo the merge just authorized.
+                    judge_state.note_cancel_result(true);
                     tprintln!(
                         "✅ {} orphaned PR #{} in {}",
                         if outcome == merge_judge::MergeOutcome::Merged {
@@ -3506,7 +3540,9 @@ async fn sweep_orphaned_auto_merge_prs(
                         // Judge-approved: retry the merge on later sweeps
                         // while the PR is unchanged, without re-judging.
                         judge_state.set_pending_merge(pending);
-                    } else {
+                    } else if !judge_state.has_pending_cancel()
+                        && !judge_state.has_pending_escalation()
+                    {
                         judge_states.remove(&judge_key);
                     }
                 }
@@ -4080,6 +4116,30 @@ async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool
                 pr_number,
                 e
             );
+            true
+        }
+    }
+}
+
+/// Returns `true` if a non-archived Minion attached to the PR has a live
+/// process. Fails safe to `true` on registry errors, so nothing is cancelled
+/// under a Minion that may be running.
+async fn is_pr_minion_running(full_repo: &str, pr_number: u64) -> bool {
+    let pr_str = pr_number.to_string();
+    let repo = full_repo.to_string();
+    match with_registry(move |registry| {
+        Ok(registry.list().iter().any(|(_id, info)| {
+            info.repo == repo
+                && info.pr.as_deref() == Some(pr_str.as_str())
+                && info.archived_at.is_none()
+                && info.is_running()
+        }))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            log::warn!("Failed to check registry for PR #{pr_number}: {e} — assuming running");
             true
         }
     }

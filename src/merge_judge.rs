@@ -2159,9 +2159,21 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
         .pending_merge
         .as_ref()
         .is_some_and(|p| p.head_sha != gate.head || p.base_ref != gate.base);
+    // Feedback last: a comment or COMMENTED review doesn't clear an
+    // approval, and a PR past the sweep's listing limit (or one whose
+    // monitor is between polls) isn't re-judged, so the merge it queued
+    // would take feedback nobody judged. Unreadable counts as changed.
     if !superseded
         && !merge_authorization_withdrawn(&gate.labels)
         && !approval_lost(host, owner, repo, pr_number).await
+        && comments_unchanged_since_verdict(host, owner, repo, pr_number, state)
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!(
+                    "Could not re-check PR #{pr_number} feedback for a pending merge: {e:#}"
+                );
+                false
+            })
     {
         return;
     }
@@ -2169,7 +2181,7 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
         Ok(()) => {
             log::info!(
                 "PR #{pr_number}: merge authorization withdrawn (hold added, opt-in removed, \
-                 or approval lost); cancelled the queued merge"
+                 approval lost, or new feedback); cancelled the queued merge"
             );
             state.clear_pending_merge();
             // The Merge verdict no longer stands. Forget its fingerprint so
