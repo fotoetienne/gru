@@ -218,9 +218,10 @@ pub(crate) fn github_remote_urls(
 
 /// `origin` remote URL of the git checkout at `path`.
 ///
-/// Clears inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` so an absolute
-/// `GIT_DIR` in the caller's environment can't make git answer for the
-/// caller's repository instead of `path`.
+/// Clears inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE`/
+/// `GIT_COMMON_DIR` so the caller's environment can't make git answer for
+/// another repository instead of `path` (`GIT_COMMON_DIR` alone would
+/// redirect where git reads `config`, and with it the remotes).
 pub(crate) async fn origin_url_in(path: &std::path::Path) -> Result<String> {
     let output = tokio::process::Command::new("git")
         .args(["remote", "get-url", "origin"])
@@ -228,6 +229,7 @@ pub(crate) async fn origin_url_in(path: &std::path::Path) -> Result<String> {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .output()
         .await
         .context("Failed to run git remote get-url origin")?;

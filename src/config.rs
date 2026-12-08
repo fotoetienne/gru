@@ -38,6 +38,11 @@ pub(crate) struct LabConfig {
 }
 
 /// Per-repository overrides (`[repos."<spec>"]`).
+///
+/// Every field is optional and an empty table is valid on purpose: the key
+/// alone still registers the repo's host (an exact-repo host hint) and takes
+/// part in duplicate-key checks, and more per-repo fields can be added later
+/// without a schema change.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RepoConfig {
@@ -2022,10 +2027,12 @@ impl LabConfig {
     /// The `[repos."<spec>"] agent` configured for `(host, owner, repo)`, if
     /// any.
     ///
-    /// Both the config keys and the inputs are normalized before comparing:
-    /// `:port` is stripped, hosts go through [`HostRegistry::canonical_host`]
-    /// (so a `web_url` hostname matches its API host), and everything is
-    /// compared case-insensitively.
+    /// Both the config keys and the inputs are normalized by
+    /// `canonical_repo_key` before comparing: `:port` is stripped, a
+    /// configured `web_url` hostname is mapped to its API host
+    /// ([`HostRegistry::api_host_for_web_alias`], then
+    /// [`HostRegistry::canonical_host`]), and everything is compared
+    /// case-insensitively.
     pub(crate) fn agent_for_repo(&self, host: &str, owner: &str, repo: &str) -> Option<&str> {
         if self.repos.is_empty() {
             return None;
@@ -4786,5 +4793,21 @@ agent = "pi"
             cfg.agent_for_repo("github.com", "Alice_Acme", "project"),
             Some("codex")
         );
+    }
+
+    #[test]
+    fn test_empty_repos_table_is_valid_host_hint() {
+        // Intentional: an empty table is allowed (future per-repo fields) and
+        // still acts as an exact-repo host hint and a duplicate-check key.
+        let cfg = repos_cfg("[repos.\"ghe.solo.com/org/svc\"]\n").unwrap();
+        assert_eq!(cfg.agent_for_repo("ghe.solo.com", "org", "svc"), None);
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("ghe.solo.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"org/svc\"]\n[repos.\"github.com/org/svc\"]\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
     }
 }

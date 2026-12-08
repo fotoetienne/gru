@@ -132,8 +132,12 @@ pub(crate) fn resolve_default_agent_name_for_repo(target: Option<(&str, &str, &s
         Ok(Some(c)) => c.default_agent_for_repo(host, owner, repo).to_string(),
         Ok(None) => DEFAULT_AGENT.to_string(),
         Err(err) => {
-            log::warn!(
-                "Failed to load config.toml ({:#}); ignoring [repos.*] agent overrides.",
+            // Printed directly rather than via `log::warn!` so `--quiet`
+            // can't hide that a per-repo override was skipped: the command
+            // is about to run a different agent than configured.
+            eprintln!(
+                "⚠️  Failed to load config.toml ({:#}); ignoring [repos.*] agent overrides \
+                 and using [agent] default.",
                 err
             );
             crate::config::try_raw_agent_default().unwrap_or_else(|| DEFAULT_AGENT.to_string())
