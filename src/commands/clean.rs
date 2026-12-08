@@ -154,6 +154,20 @@ fn minion_dir_of(wt: &worktree_scanner::Worktree) -> Option<&Path> {
     }
 }
 
+/// [`minion_dir_of`], but only if `gru clean` may delete that dir: it must be
+/// strictly inside the workspace `work_dir`. A `checkout/` worktree elsewhere
+/// (e.g. `/tmp/project/checkout`) has its parent left alone, so that parent's
+/// other contents neither block cleanup nor get claimed.
+fn deletable_minion_dir<'w>(
+    wt: &'w worktree_scanner::Worktree,
+    work_dir: &Path,
+) -> Option<&'w Path> {
+    minion_dir_of(wt).filter(|d| {
+        d.canonicalize()
+            .is_ok_and(|c| c.starts_with(work_dir) && c != work_dir)
+    })
+}
+
 /// Returns `true` if the worktree's owning minion process holds its lockfile.
 ///
 /// Checked independently of the registry, so a running minion is protected
@@ -1295,7 +1309,8 @@ async fn remove_worktrees(
         //
         // Claim the whole directory that may be deleted: for checkout/ layouts that
         // is the minion dir, so owners of sibling paths inside it are checked too.
-        let deletion_root = minion_dir_of(wt)
+        let minion_dir = deletable_minion_dir(wt, &work_dir);
+        let deletion_root = minion_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| wt.path.clone());
         let mut judged = JudgedCheckout::new(&wt.path);
@@ -1341,7 +1356,8 @@ async fn remove_worktrees(
         // all-or-nothing: if the dir would be kept (other files next to
         // checkout/ without --force, or other checkouts inside it), keep the
         // checkout, branch and registry entry too, with their scan judgement.
-        if let Some(parent_dir) = minion_dir_of(wt) {
+        // Parents outside the workspace are never deleted, so not checked.
+        if let Some(parent_dir) = minion_dir {
             let keep_reason = orphan_container_reason(parent_dir).or_else(|| {
                 (!force)
                     .then(|| untracked_content_reason(parent_dir, &wt.path))
@@ -1429,15 +1445,10 @@ async fn remove_worktrees(
             // For new-style layouts (checkout/ subdir), clean up the parent minion_dir
             // which contains metadata files (events.jsonl, .gru_pr_state.json, etc.)
             // `dir_kept` records why it had to stay, for the status line.
+            // Only dirs inside the Gru work dir are candidates, so user-created
+            // worktrees outside ~/.gru/ never lose their parent.
             let mut dir_kept: Option<String> = None;
-            if let Some(parent_dir) = minion_dir_of(wt) {
-                // Safety: only remove directories inside the Gru workspace work dir
-                // to avoid accidentally deleting user-created worktrees outside ~/.gru/
-                let safe_to_remove = parent_dir
-                    .canonicalize()
-                    .map(|p| p.starts_with(&work_dir))
-                    .unwrap_or(false);
-
+            if let Some(parent_dir) = minion_dir {
                 // Only remove the minion dir once git has actually removed the
                 // checkout; never delete a checkout behind git's back.
                 if wt.path.exists() {
@@ -1462,15 +1473,10 @@ async fn remove_worktrees(
                     dir_kept = Some(reason);
                 } else if let Some(reason) = orphan_container_reason(parent_dir) {
                     dir_kept = Some(reason);
-                } else if safe_to_remove && parent_dir.exists() {
+                } else if parent_dir.exists() {
                     if let Err(e) = tokio::fs::remove_dir_all(parent_dir).await {
                         dir_kept = Some(format!("failed to remove it: {}", e));
                     }
-                } else if parent_dir.exists() && !safe_to_remove {
-                    log::warn!(
-                        "  Skipping minion dir cleanup: {} is outside workspace",
-                        parent_dir.display()
-                    );
                 }
             }
 
@@ -1485,7 +1491,7 @@ async fn remove_worktrees(
                 Some(reason) => {
                     println!("✓{} worktree and branch removed", mode);
                     println!("  ⚠ Minion dir kept: {}", reason);
-                    if let Some(parent_dir) = minion_dir_of(wt) {
+                    if let Some(parent_dir) = minion_dir {
                         println!("    {}", shorten_path(parent_dir));
                     }
                     dirs_kept += 1;
@@ -1497,12 +1503,7 @@ async fn remove_worktrees(
             // checkouts, or deletion failed), keep the registry entries too: a
             // later run then finds the dir as an orphan instead of losing track
             // of it. Release this worktree's locks, since nothing else is removed.
-            let minion_dir_retained = minion_dir_of(wt).is_some_and(|d| {
-                d.exists()
-                    && d.canonicalize()
-                        .map(|c| c.starts_with(&work_dir))
-                        .unwrap_or(false)
-            });
+            let minion_dir_retained = minion_dir.is_some_and(Path::exists);
             if minion_dir_retained {
                 claims.release(&newly_claimed);
                 continue;
@@ -3203,6 +3204,48 @@ mod tests {
         // All-or-nothing: the checkout is kept along with the user file.
         assert!(checkout.join("main.rs").exists(), "checkout kept");
         assert!(minion_dir.join("notes.md").exists(), "user file kept");
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_ignores_parent_outside_workspace() {
+        // A `checkout/` worktree outside ~/.gru/work: its parent is never deleted,
+        // so a sibling file or checkout there must not block removing it.
+        let root = tempfile::tempdir().unwrap();
+        let (ws, minion_wt, _) = setup_minion_worktree(root.path());
+        let project = root.path().join("outside/project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("README.md"), "user file\n").unwrap();
+        init_repo_with_commit(&project.join("other"));
+        let checkout = project.join("checkout");
+        run_git(
+            &minion_wt.bare_repo_path,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let wt = worktree_scanner::Worktree {
+            path: checkout.clone(),
+            branch: "feature".to_string(),
+            ..minion_wt
+        };
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let code = remove_worktrees(&ws, &scan_of(wt), false, Vec::new(), &acquire, None)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(!checkout.exists(), "checkout removed");
+        assert!(project.join("README.md").exists(), "parent left alone");
+        assert!(
+            project.join("other/.git").exists(),
+            "sibling checkout left alone"
+        );
     }
 
     #[test]
