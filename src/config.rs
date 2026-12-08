@@ -833,8 +833,13 @@ pub(crate) fn configured_host_for_repo(
         if !entry_owner.eq_ignore_ascii_case(owner) {
             return None;
         }
-        // Report the API host even when a spec used a `web_url` hostname.
-        let host = registry.canonical_host(&host).unwrap_or(host);
+        // Report the API host even when a spec used a `web_url` hostname —
+        // including one a legacy `daemon.repos` entry registered as a host of
+        // its own — since the result becomes `GH_HOST`.
+        let host = registry
+            .api_host_for_web_alias(&host)
+            .or_else(|| registry.canonical_host(&host))
+            .unwrap_or(host);
         let exact = repo.is_some_and(|r| entry_repo.eq_ignore_ascii_case(r));
         Some((host.to_ascii_lowercase(), exact))
     };
@@ -4688,6 +4693,22 @@ agent = "pi"
         assert!(
             format!("{err:#}").contains("names the same repository"),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn test_configured_host_maps_web_alias_even_when_registered_by_daemon_repos() {
+        // A legacy web-form daemon.repos entry registers github.corp.com as a
+        // host of its own; GH_HOST must still be the API host.
+        let mut cfg = repos_cfg("[repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        cfg.daemon.repos = vec!["github.corp.com/org/other".to_string()];
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("ghe.corp.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("other")),
+            Some(("ghe.corp.com".to_string(), HostMatch::Exact))
         );
     }
 }
