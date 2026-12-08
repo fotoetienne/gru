@@ -827,37 +827,47 @@ pub(crate) fn configured_host_for_repo(
     repo: Option<&str>,
 ) -> Option<(String, HostMatch)> {
     let registry = HostRegistry::from_config(config);
-    let mut owner_match: Option<String> = None;
-    let daemon_count = config.daemon.repos.len();
-    for (i, entry) in config
-        .daemon
-        .repos
-        .iter()
-        .chain(sorted_repo_keys(config))
-        .enumerate()
-    {
-        let Some((entry_host, entry_owner, entry_repo)) =
-            parse_repo_entry_with_hosts(entry, &config.github_hosts)
-        else {
-            continue;
-        };
-        // Report the API host even when a spec used a `web_url` hostname.
-        let entry_host = registry.canonical_host(&entry_host).unwrap_or(entry_host);
+    let parse = |entry: &String| {
+        let (host, entry_owner, entry_repo) =
+            parse_repo_entry_with_hosts(entry, &config.github_hosts)?;
         if !entry_owner.eq_ignore_ascii_case(owner) {
-            continue;
+            return None;
         }
-        if let Some(repo) = repo {
-            if entry_repo.eq_ignore_ascii_case(repo) {
-                let kind = if i < daemon_count {
-                    HostMatch::Exact
-                } else {
-                    HostMatch::ExactRepoOverride
-                };
-                return Some((entry_host.to_ascii_lowercase(), kind));
-            }
+        // Report the API host even when a spec used a `web_url` hostname.
+        let host = registry.canonical_host(&host).unwrap_or(host);
+        let exact = repo.is_some_and(|r| entry_repo.eq_ignore_ascii_case(r));
+        Some((host.to_ascii_lowercase(), exact))
+    };
+
+    let mut owner_match: Option<String> = None;
+    for (host, exact) in config.daemon.repos.iter().filter_map(parse) {
+        if exact {
+            return Some((host, HostMatch::Exact));
         }
-        if owner_match.is_none() {
-            owner_match = Some(entry_host.to_ascii_lowercase());
+        owner_match.get_or_insert(host);
+    }
+
+    // `[repos.*]` keys only count when they agree: two keys naming the same
+    // owner/repo on different hosts (e.g. github.com and a GHES instance)
+    // can't say which one is meant here, so leave it to the remote.
+    let mut exact_hosts: Vec<String> = Vec::new();
+    let mut owner_hosts: Vec<String> = Vec::new();
+    for (host, exact) in sorted_repo_keys(config).filter_map(parse) {
+        let bucket = if exact {
+            &mut exact_hosts
+        } else {
+            &mut owner_hosts
+        };
+        if !bucket.contains(&host) {
+            bucket.push(host);
+        }
+    }
+    if let [host] = exact_hosts.as_slice() {
+        return Some((host.clone(), HostMatch::ExactRepoOverride));
+    }
+    if owner_match.is_none() && exact_hosts.is_empty() {
+        if let [host] = owner_hosts.as_slice() {
+            owner_match = Some(host.clone());
         }
     }
     owner_match.map(|host| (host, HostMatch::OwnerOnly))
@@ -872,9 +882,9 @@ fn sorted_repo_keys(config: &LabConfig) -> impl Iterator<Item = &String> {
 }
 
 /// Canonical `(host, owner, repo)` identity for repo matching: the host has
-/// any `:port` stripped and is mapped through
-/// [`HostRegistry::canonical_host`] (so a `web_url` hostname resolves to its
-/// API host), falling back to the lowercased host when unknown; owner and
+/// any `:port` stripped, a configured `web_url` hostname is mapped to its API
+/// host, and other hosts go through [`HostRegistry::canonical_host`], falling
+/// back to the lowercased host when unknown; owner and
 /// repo are lowercased (GitHub treats them case-insensitively).
 fn canonical_repo_key(
     registry: &HostRegistry,
@@ -883,8 +893,12 @@ fn canonical_repo_key(
     repo: &str,
 ) -> (String, String, String) {
     let host = strip_host_port(host.trim());
+    // Resolve `web_url` aliases first: a legacy `daemon.repos` entry like
+    // `github.corp.com/org/svc` registers the web hostname as a host of its
+    // own, so `canonical_host` alone would leave it unmapped.
     let host = registry
-        .canonical_host(host)
+        .api_host_for_web_alias(host)
+        .or_else(|| registry.canonical_host(host))
         .unwrap_or_else(|| host.to_ascii_lowercase());
     (host, owner.to_ascii_lowercase(), repo.to_ascii_lowercase())
 }
@@ -976,6 +990,17 @@ impl HostRegistry {
     /// Every configured `web_url` value, verbatim.
     pub(crate) fn web_urls(&self) -> impl Iterator<Item = &str> {
         self.hosts.values().flatten().map(String::as_str)
+    }
+
+    /// The API host whose configured `web_url` uses `host` as its hostname,
+    /// when that differs from `host` itself. Unlike [`Self::canonical_host`],
+    /// this applies even when `host` is also registered as a host of its own.
+    pub(crate) fn api_host_for_web_alias(&self, host: &str) -> Option<String> {
+        self.hosts.iter().find_map(|(api_host, web_url)| {
+            let web_host = web_url_to_host(web_url.as_deref()?)?;
+            (web_host.eq_ignore_ascii_case(host) && !api_host.eq_ignore_ascii_case(host))
+                .then(|| api_host.clone())
+        })
     }
 
     /// Maps any recognized hostname back to its canonical API host.
@@ -4612,5 +4637,57 @@ agent = "pi"
         assert!(LabConfig::load_partial(temp_file.path()).is_err());
         let cfg = LabConfig::load_for_agent_resolution(temp_file.path()).unwrap();
         assert!(cfg.agent.profiles.contains_key("agy-high"));
+    }
+
+    #[test]
+    fn test_conflicting_repos_hosts_are_ambiguous() {
+        let cfg = repos_cfg(
+            "[repos.\"org/svc\"]\nagent = \"pi\"\n[repos.\"ghe.corp.com/org/svc\"]\nagent = \"codex\"\n",
+        )
+        .unwrap();
+        assert_eq!(configured_host_for_repo(&cfg, "org", Some("svc")), None);
+        assert_eq!(configured_host_for_repo(&cfg, "org", Some("other")), None);
+        // The agent lookup still picks by the actual host.
+        assert_eq!(cfg.agent_for_repo("github.com", "org", "svc"), Some("pi"));
+        assert_eq!(
+            cfg.agent_for_repo("ghe.corp.com", "org", "svc"),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn test_daemon_web_alias_entry_matches_named_repos_key() {
+        let mut cfg = repos_cfg("[repos.\"corp:org/svc\"]\nagent = \"pi\"\n").unwrap();
+        cfg.daemon.repos = vec!["github.corp.com/org/svc".to_string()];
+        // Lab dispatch passes the raw daemon.repos host.
+        assert_eq!(
+            cfg.agent_for_repo("github.corp.com", "org", "svc"),
+            Some("pi")
+        );
+        assert!(cfg.repo_override_host_mismatches().is_empty());
+        // Legacy registry behavior is unchanged.
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("github.corp.com").as_deref(),
+            Some("github.corp.com")
+        );
+    }
+
+    #[test]
+    fn test_web_alias_duplicates_rejected_with_legacy_daemon_entry() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "{REPOS_BASE}\n[daemon]\nrepos = [\"github.corp.com/org/svc\"]\n\n\
+             [repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"corp:org/svc\"]\nagent = \"codex\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        let err = LabConfig::load(temp_file.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("names the same repository"),
+            "{err:#}"
+        );
     }
 }

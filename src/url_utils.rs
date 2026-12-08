@@ -198,7 +198,7 @@ fn build_pr_view_args(pr_num: &str, repo: Option<&str>) -> Vec<String> {
         "view".to_string(),
         pr_num.to_string(),
         "--json".to_string(),
-        "headRefName,headRepository,headRepositoryOwner".to_string(),
+        "headRefName,headRepository,headRepositoryOwner,url".to_string(),
     ];
     if let Some(repo) = repo {
         args.push("--repo".to_string());
@@ -207,19 +207,43 @@ fn build_pr_view_args(pr_num: &str, repo: Option<&str>) -> Vec<String> {
     args
 }
 
+/// PR metadata resolved by [`parse_pr_info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrInfo {
+    /// Head repository owner (where the branch lives; differs from
+    /// `base_owner` for fork PRs).
+    pub(crate) owner: String,
+    /// Head repository name.
+    pub(crate) repo: String,
+    pub(crate) pr_num: String,
+    /// Head branch name.
+    pub(crate) branch: String,
+    /// Canonical API host.
+    pub(crate) host: String,
+    /// Owner of the repository the PR was opened against.
+    pub(crate) base_owner: String,
+    /// Name of the repository the PR was opened against.
+    pub(crate) base_repo: String,
+}
+
+/// The `(owner, repo)` a PR belongs to, from its `url` field
+/// (`https://<host>/<owner>/<repo>/pull/<n>`).
+fn base_repo_from_pr_url(url: &str, host_registry: &HostRegistry) -> Option<(String, String)> {
+    let parsed = parse_github_url(url, host_registry)?;
+    (parsed.resource_type == GitHubResourceType::Pull).then_some((parsed.owner, parsed.repo))
+}
+
 /// Extracts owner, repo, PR number, and branch name from a PR argument.
 ///
 /// Supports both plain PR numbers and GitHub URLs.
 /// `host_registry` defines all recognized hosts. The returned `host` is always
 /// the canonical API host, even when a URL used a configured web UI host.
 /// For plain numbers, fetches metadata from GitHub to get branch info.
-/// Returns `(owner, repo, pr_number, branch, host)`.
-pub(crate) async fn parse_pr_info(
-    pr: &str,
-    host_registry: &HostRegistry,
-) -> Result<(String, String, String, String, String)> {
+/// `owner`/`repo` in the result are the head repository; `base_owner`/
+/// `base_repo` are the repository the PR targets.
+pub(crate) async fn parse_pr_info(pr: &str, host_registry: &HostRegistry) -> Result<PrInfo> {
     // Extract PR number, gh command, and optional repo qualifier
-    let (pr_num, detected_host, repo_flag) = if pr.parse::<u32>().is_ok() {
+    let (pr_num, detected_host, repo_flag, fallback_base) = if pr.parse::<u32>().is_ok() {
         // Plain number: detect repo from current directory to pick gh vs ghe
         git::detect_git_repo()
             .await
@@ -227,10 +251,10 @@ pub(crate) async fn parse_pr_info(
         let remote_url = git::get_github_remote(host_registry)
             .await
             .context("Failed to get GitHub remote")?;
-        let (host, _det_owner, _det_repo) = git::parse_github_remote(&remote_url, host_registry)
+        let (host, det_owner, det_repo) = git::parse_github_remote(&remote_url, host_registry)
             .context("Failed to parse GitHub remote URL")?;
         github::record_gh_endpoint_from_remote(&remote_url, host_registry);
-        (pr.to_string(), host, None)
+        (pr.to_string(), host, None, Some((det_owner, det_repo)))
     } else if let Some(parsed) = parse_github_url(pr, host_registry) {
         if parsed.resource_type != GitHubResourceType::Pull {
             // Parsed successfully but wrong resource type (e.g., issue URL given for review command)
@@ -241,7 +265,12 @@ pub(crate) async fn parse_pr_info(
         }
         github::record_gh_endpoint_from_web_url(pr, host_registry);
         let repo_full = github::repo_slug(&parsed.owner, &parsed.repo);
-        (parsed.number.to_string(), parsed.host, Some(repo_full))
+        (
+            parsed.number.to_string(),
+            parsed.host,
+            Some(repo_full),
+            Some((parsed.owner, parsed.repo)),
+        )
     } else if let Some(msg) = unrecognized_host_error(pr, host_registry) {
         anyhow::bail!("{}", msg);
     } else {
@@ -282,7 +311,23 @@ pub(crate) async fn parse_pr_info(
         .context("Missing owner in PR metadata")?
         .to_string();
 
-    Ok((owner, repo, pr_num, branch, detected_host))
+    // The PR's own URL names the repo it targets; fall back to the repo we
+    // asked about (URL argument or checkout remote), then the head repo.
+    let (base_owner, base_repo) = json["url"]
+        .as_str()
+        .and_then(|url| base_repo_from_pr_url(url, host_registry))
+        .or(fallback_base)
+        .unwrap_or_else(|| (owner.clone(), repo.clone()));
+
+    Ok(PrInfo {
+        owner,
+        repo,
+        pr_num,
+        branch,
+        host: detected_host,
+        base_owner,
+        base_repo,
+    })
 }
 
 #[cfg(test)]
@@ -709,7 +754,7 @@ mod tests {
                 "view",
                 "42",
                 "--json",
-                "headRefName,headRepository,headRepositoryOwner"
+                "headRefName,headRepository,headRepositoryOwner,url"
             ]
         );
         assert!(!args.contains(&"--repo".to_string()));
@@ -723,6 +768,24 @@ mod tests {
         // --repo should come after the base args
         let repo_idx = args.iter().position(|a| a == "--repo").unwrap();
         assert_eq!(args[repo_idx + 1], "fotoetienne/gru");
+    }
+
+    #[test]
+    fn test_base_repo_from_pr_url() {
+        let hosts = hosts_with_ghe();
+        assert_eq!(
+            base_repo_from_pr_url("https://github.com/org/project/pull/7", &hosts),
+            Some(("org".to_string(), "project".to_string()))
+        );
+        assert_eq!(
+            base_repo_from_pr_url("https://ghe.netflix.net/corp/svc/pull/3", &hosts),
+            Some(("corp".to_string(), "svc".to_string()))
+        );
+        assert_eq!(
+            base_repo_from_pr_url("https://github.com/org/project/issues/7", &hosts),
+            None
+        );
+        assert_eq!(base_repo_from_pr_url("not a url", &hosts), None);
     }
 
     // --- parse_pr_info validation tests (only format validation; gh calls need network) ---
