@@ -375,9 +375,7 @@ async fn pgrep_pids(pattern: &str) -> Vec<u32> {
 /// `process_names()` plus the basename of any `[agent.antigravity] binary`
 /// and of any `binary` on an `antigravity`-backed `[agent.profiles.*]` entry.
 fn antigravity_match_names() -> Vec<String> {
-    let process_names: Vec<String> = crate::agent_registry::resolve_backend("antigravity")
-        .map(|b| b.process_names().iter().map(|s| s.to_string()).collect())
-        .unwrap_or_default();
+    let process_names = crate::agent_registry::builtin_process_names("antigravity");
     let mut configured = vec![crate::agent_registry::configured_antigravity_binary()];
     configured.extend(
         crate::agent_registry::configured_profile_binaries(Some("antigravity"))

@@ -491,6 +491,12 @@ pub(crate) fn try_load_host_config() -> Option<LabConfig> {
     match LabConfig::load_hosts_only(&path) {
         Ok(cfg) => Some(cfg),
         Err(err) => {
+            // Host lookups run many times per command; warn once.
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
             log::warn!(
                 "Failed to load config file {}: {:#}. Falling back to defaults; \
                  configured [github_hosts.*] entries will be ignored until this is fixed.",
@@ -543,6 +549,12 @@ fn load_or_warn(path: &Path) -> Option<LabConfig> {
     match LabConfig::load_partial(path) {
         Ok(cfg) => Some(cfg),
         Err(err) => {
+            // Several lookups per command go through here; warn once.
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
             log::warn!(
                 "Failed to load config file {}: {:#}. Falling back to defaults; \
                  configured [agent.*] and [github_hosts.*] settings may be ignored \

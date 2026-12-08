@@ -226,7 +226,7 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
     // an auto-resume the recorded profile/backend must win so a Minion never
     // switches agents mid-flight (see `resolve_recorded_agent`).
     if agent_name != info.agent_display_name() {
-        log::info!(
+        log::debug!(
             "Worker for {} using recorded agent '{}' (requested '{}')",
             minion_id,
             info.agent_display_name(),
@@ -452,7 +452,11 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
     let discuss = opts.discuss;
     let agent_name = &opts.agent_name;
 
-    // Validate agent name early (fail fast on unknown agents)
+    // Validate the requested agent early, before any side effects. This runs
+    // before we know whether an interrupted Minion will be auto-resumed (in
+    // which case its recorded agent wins and `agent` is unused): failing fast
+    // on a bad `--agent` is intentional, so a typo is reported immediately
+    // rather than only on the next fresh start.
     let agent = agent_registry::resolve_agent(agent_name)?;
 
     // --discuss requires an interactive terminal

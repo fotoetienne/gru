@@ -98,21 +98,16 @@ pub(crate) fn all_process_names() -> Vec<String> {
 ///
 /// When the config file exists but fails to load, returns the raw
 /// `[agent] default` string if one can be read, rather than silently
-/// switching to `DEFAULT_AGENT`. If that names a profile, the subsequent
-/// [`resolve_agent`] call reports the real config error instead of running
-/// the Minion on a different agent.
+/// switching to `DEFAULT_AGENT`; the subsequent [`resolve_agent`] call then
+/// reports the real config error.
 pub(crate) fn resolve_default_agent_name() -> String {
     match crate::config::try_load_config_strict() {
         Ok(Some(c)) => c.agent.default,
         Ok(None) => DEFAULT_AGENT.to_string(),
-        Err(e) => {
-            let raw = crate::config::try_raw_agent_default();
-            log::warn!(
-                "Failed to load config.toml ({:#}); using [agent] default '{}'.",
-                e,
-                raw.as_deref().unwrap_or(DEFAULT_AGENT)
-            );
-            raw.unwrap_or_else(|| DEFAULT_AGENT.to_string())
+        // `resolve_agent` reports the load error for whatever name this
+        // returns, so don't log it a second time here.
+        Err(_) => {
+            crate::config::try_raw_agent_default().unwrap_or_else(|| DEFAULT_AGENT.to_string())
         }
     }
 }
@@ -322,16 +317,16 @@ fn resolve_agent_with_config(
 /// Resolves an agent name (built-in backend or `[agent.profiles.<name>]`)
 /// to a concrete backend plus its canonical backend/profile names.
 ///
-/// Built-in names keep the long-standing lenient behavior: a broken config
-/// file is logged and defaults are used. For any other name, a config file
-/// that exists but fails to parse or validate is reported as the error —
-/// otherwise a typo in a profile would surface as a misleading
-/// "Unknown agent '<profile>'".
+/// A config file that exists but fails to parse or validate is reported as
+/// the error, for built-in names as well as profiles. Falling back to
+/// defaults would let a typo in an unused profile silently drop
+/// `[agent.<backend>] binary`/`model` for every run, and for profile names
+/// it would surface as a misleading "Unknown agent '<profile>'".
+///
+/// Callers that only need a backend's static properties (e.g. `gru stop`'s
+/// process names) should use [`builtin_process_names`] so a broken config
+/// can't block them.
 pub(crate) fn resolve_agent(name: &str) -> anyhow::Result<ResolvedAgent> {
-    if AVAILABLE_AGENTS.contains(&name) {
-        let config = crate::config::try_load_config();
-        return resolve_agent_with_config(name, config.as_ref());
-    }
     let config = crate::config::try_load_config_strict().map_err(|e| {
         e.context(format!(
             "Cannot resolve agent '{}': config.toml failed to load",
@@ -354,10 +349,11 @@ pub(crate) fn resolve_backend(agent_name: &str) -> anyhow::Result<Box<dyn AgentB
 /// `agent_profile`), for resume, attach, and `gru do` auto-resume.
 ///
 /// The recorded identity always wins over `--agent` or the current config
-/// default. If the recorded profile was deleted from `config.toml`, was
-/// repointed at a different backend, or the config no longer loads, logs a
-/// warning and falls back to the recorded `agent_name` so an existing
-/// Minion is never stranded.
+/// default. If the recorded profile was deleted from `config.toml` or was
+/// repointed at a different backend, logs a warning and falls back to the
+/// recorded `agent_name` so an existing Minion is never stranded. A config
+/// file that fails to load is reported as an error (as in
+/// [`resolve_agent`]) rather than resuming with silently dropped settings.
 pub(crate) fn resolve_recorded_agent(
     agent_name: &str,
     agent_profile: Option<&str>,
@@ -365,22 +361,23 @@ pub(crate) fn resolve_recorded_agent(
     let Some(profile) = agent_profile else {
         return resolve_agent(agent_name);
     };
-    match crate::config::try_load_config_strict() {
-        Ok(config) => resolve_recorded_with_config(agent_name, profile, config.as_ref()),
-        Err(e) => {
-            log::warn!(
-                "Could not load config to resolve recorded agent profile '{}' ({:#}); \
-                 falling back to backend '{}' with built-in defaults (the \
-                 [agent.{}] binary/model settings are also ignored until \
-                 config.toml is fixed).",
-                profile,
-                e,
-                agent_name,
-                agent_name
-            );
-            resolve_agent_with_config(agent_name, None)
-        }
-    }
+    let config = crate::config::try_load_config_strict().map_err(|e| {
+        e.context(format!(
+            "Cannot resolve recorded agent profile '{}': config.toml failed to load",
+            profile
+        ))
+    })?;
+    resolve_recorded_with_config(agent_name, profile, config.as_ref())
+}
+
+/// Static process names of a built-in backend, without loading config.
+///
+/// Returns an empty list for unknown names. Used where a broken config must
+/// not prevent finding agent processes (e.g. `gru stop`).
+pub(crate) fn builtin_process_names(agent_name: &str) -> Vec<String> {
+    construct_backend(agent_name, AgentOverrides::default())
+        .map(|b| b.process_names().iter().map(|s| s.to_string()).collect())
+        .unwrap_or_default()
 }
 
 /// Pure core of [`resolve_recorded_agent`] once a config has been loaded.
@@ -878,8 +875,22 @@ model = "sonnet"
         let msg = format!("{:#}", resolve_agent("agy-high").unwrap_err());
         assert!(!msg.contains("Unknown agent"), "{msg}");
         assert!(msg.contains("agent.profiles.broken.effort"), "{msg}");
-        // Built-in names still resolve (with defaults) despite the bad config.
-        assert!(resolve_agent("claude").is_ok());
+    }
+
+    #[test]
+    fn test_resolve_builtin_surfaces_config_error_instead_of_dropping_settings() {
+        // A typo in an unused profile must not silently make `claude` run
+        // without its configured [agent.claude] binary.
+        let f = write_config(
+            "[agent.claude]\nbinary = \"/opt/claude\"\n\n\
+             [agent.profiles.unused]\nbackend = \"claude\"\neffort = \"high\"\n",
+        );
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        let msg = format!("{:#}", resolve_agent("claude").unwrap_err());
+        assert!(msg.contains("Cannot resolve agent 'claude'"), "{msg}");
+        assert!(msg.contains("agent.profiles.unused.effort"), "{msg}");
+        // Static process-name lookups still work.
+        assert!(builtin_process_names("antigravity").contains(&"agy".to_string()));
     }
 
     #[test]
@@ -927,12 +938,15 @@ model = "sonnet"
     }
 
     #[test]
-    fn test_resolve_recorded_agent_with_broken_config_falls_back() {
+    fn test_resolve_recorded_agent_with_broken_config_reports_error() {
         let f = write_config("[agent.profiles.agy-high]\nbackend = \"nope\"\n");
         let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
-        let r = resolve_recorded_agent("antigravity", Some("agy-high")).unwrap();
-        assert_eq!(r.backend_name, "antigravity");
-        assert!(r.profile_name.is_none());
+        let msg = format!(
+            "{:#}",
+            resolve_recorded_agent("antigravity", Some("agy-high")).unwrap_err()
+        );
+        assert!(msg.contains("agent.profiles.agy-high.backend"), "{msg}");
+        assert!(resolve_recorded_agent("antigravity", None).is_err());
     }
 
     #[test]
