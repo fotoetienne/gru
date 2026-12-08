@@ -44,12 +44,12 @@ pub(crate) struct ResolvedHost {
 ///    consulted at this step — an unrelated checkout must not decide the host
 ///    for a `--repo` the user named explicitly.
 ///
-///    Just below this ranks **a `[repos."<spec>"]` key naming this exact
-///    `owner/repo`**. Those tables exist to pick an agent, so a mis-keyed
-///    GHES entry (`"acme/svc"` instead of `"corp:acme/svc"`) must not override
-///    the checkout's own remote; when a same-owner remote disagrees, the
-///    remote wins and a warning is logged. Without such a remote (e.g.
-///    `gru chat --repo` outside a checkout) the key's host is used.
+///    A **`[repos."<spec>"]` key naming this exact `owner/repo`** is checked
+///    before this step, and only a remote for that same repo outranks it.
+///    Those tables exist to pick an agent, so a mis-keyed GHES entry
+///    (`"acme/svc"` instead of `"corp:acme/svc"`) must not override the
+///    repo's own remote; when they disagree, the remote wins and a warning is
+///    logged. A sibling repo's remote (`acme/other`) doesn't override the key.
 /// 3. **A `daemon.repos` entry naming only this owner.** Weaker than the
 ///    repo's own remote: an entry for `acme/widgets` says nothing definite
 ///    about where `acme/tools` lives, and a multi-repo owner can legitimately
@@ -86,9 +86,11 @@ pub(crate) fn resolve_gh_host(
             });
         }
 
-        // 2. A remote for this same owner.
-        if let Some(resolved) = owner_remote_host(host_registry, owner, remotes) {
-            if let Some((host, HostMatch::ExactRepoOverride)) = &configured {
+        // 1b. A `[repos.*]` key naming this exact repo. Only a remote
+        //     for this same repo may override it (a mis-keyed GHES entry);
+        //     a sibling repo's remote says nothing about where this one lives.
+        if let Some((host, HostMatch::ExactRepoOverride)) = &configured {
+            if let Some(resolved) = owner_remote_host(host_registry, owner, repo, remotes) {
                 let remote_host = config::strip_host_port(&resolved.host);
                 if !remote_host.eq_ignore_ascii_case(host) {
                     log::warn!(
@@ -101,17 +103,19 @@ pub(crate) fn resolve_gh_host(
                         remote_host
                     );
                 }
+                return Some(resolved);
             }
-            return Some(resolved);
-        }
-
-        // 2b. A `[repos.*]` key naming this exact repo, when no remote for
-        //     this owner exists (e.g. `gru chat --repo` outside a checkout).
-        if let Some((host, HostMatch::ExactRepoOverride)) = &configured {
+            let host = configured_host_with_port(host_registry, owner, host, remotes)
+                .unwrap_or_else(|| host.clone());
             return Some(ResolvedHost {
-                host: host.clone(),
+                host,
                 source: HostSource::Config,
             });
+        }
+
+        // 2. A remote for this same owner.
+        if let Some(resolved) = owner_remote_host(host_registry, owner, None, remotes) {
+            return Some(resolved);
         }
 
         // 3. An entry naming only this owner.
@@ -195,13 +199,19 @@ fn configured_host_with_port(
 fn owner_remote_host(
     host_registry: &HostRegistry,
     owner: &str,
+    repo: Option<&str>,
     remotes: &[String],
 ) -> Option<ResolvedHost> {
     for url in remotes {
-        let Ok((_host, remote_owner, _repo)) = git::parse_github_remote(url, host_registry) else {
+        let Ok((_host, remote_owner, remote_repo)) = git::parse_github_remote(url, host_registry)
+        else {
             continue;
         };
         if !remote_owner.eq_ignore_ascii_case(owner) {
+            continue;
+        }
+        // With `repo` given, only a remote for that exact repo counts.
+        if repo.is_some_and(|r| !remote_repo.eq_ignore_ascii_case(r)) {
             continue;
         }
         if let Some(host) = git::remote_gh_host(url, host_registry) {
@@ -335,6 +345,29 @@ mod tests {
 
         assert_eq!(resolved.host, "ghe.example.com");
         assert_eq!(resolved.source, HostSource::Remote);
+    }
+
+    #[test]
+    fn sibling_repo_remote_does_not_override_repos_entry() {
+        let mut config = ghe_config();
+        config
+            .repos
+            .insert("ghe:acme/service".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        // `gru chat --repo acme/service` from a checkout of github.com/acme/other.
+        let resolved = resolve_gh_host(
+            &config,
+            &registry,
+            Some("acme"),
+            Some("service"),
+            &["https://github.com/acme/other.git".to_string()],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(resolved.host, "ghe.example.com");
+        assert_eq!(resolved.source, HostSource::Config);
     }
 
     #[test]
