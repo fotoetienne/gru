@@ -704,6 +704,7 @@ fn build_minion_registry_info(
         archived_at: None,
         pending_review_sha: None,
         session_established,
+        run_dir: Some(ws.run_dir.clone()).filter(|d| *d != ws.workspace_path),
     }
 }
 

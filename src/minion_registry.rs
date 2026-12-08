@@ -691,6 +691,14 @@ pub(crate) struct MinionInfo {
     /// [`AgentBackend::assigns_session_id`]: crate::agent::AgentBackend::assigns_session_id
     #[serde(default)]
     pub(crate) session_established: Option<bool>,
+    /// Directory the agent actually runs in, when it differs from `worktree`.
+    ///
+    /// A default `gru prompt` registers an ad-hoc workspace as `worktree` but
+    /// runs the agent in the caller's current directory (possibly another
+    /// minion's checkout). `gru clean` treats this path as owned too, so it
+    /// never deletes files a running prompt is working in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) run_dir: Option<PathBuf>,
 }
 
 /// Initial `session_established` value for a newly registered minion.
@@ -1375,6 +1383,7 @@ pub(crate) mod test_support {
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            run_dir: None,
         }
     }
 }

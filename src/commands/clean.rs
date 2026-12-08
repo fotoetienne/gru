@@ -902,6 +902,11 @@ struct RegistryOwner {
     id: String,
     /// Canonical checkout path and stored worktree path (raw if canonicalize fails).
     paths: Vec<PathBuf>,
+    /// Canonical directory the agent runs in, when it differs from the stored
+    /// worktree (a default `gru prompt` run from another checkout). Only counts
+    /// when it lies inside the path being deleted: a prompt run from `~` does
+    /// not own every worktree.
+    run_dir: Option<PathBuf>,
     /// Whether the entry's PID/mode says the process is alive.
     pid_alive: bool,
 }
@@ -918,6 +923,7 @@ fn registry_owners(
             RegistryOwner {
                 id,
                 paths,
+                run_dir: info.run_dir.clone().map(canon),
                 pid_alive: registry_pid_alive(&info),
             }
         })
@@ -1060,7 +1066,8 @@ impl<'a> Claims<'a> {
             let overlaps = owner
                 .paths
                 .iter()
-                .any(|p| p.starts_with(&path) || path.starts_with(p));
+                .any(|p| p.starts_with(&path) || path.starts_with(p))
+                || owner.run_dir.as_ref().is_some_and(|r| r.starts_with(&path));
             if overlaps && !ids.contains(&owner.id) {
                 ids.push(owner.id.clone());
             }
@@ -2523,6 +2530,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M0pr".to_string(),
             paths: vec![checkout.canonicalize().unwrap().join("src")],
+            run_dir: None,
             pid_alive: false,
         }];
         let state = tempfile::tempdir().unwrap();
@@ -2546,6 +2554,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M0pr".to_string(),
             paths: vec![checkout.canonicalize().unwrap()],
+            run_dir: None,
             pid_alive: true,
         }];
         let state = tempfile::tempdir().unwrap();
@@ -2557,6 +2566,60 @@ mod tests {
         assert!(checkout.join("main.rs").exists());
     }
 
+    #[tokio::test]
+    async fn test_remove_worktrees_skips_prompt_running_in_checkout() {
+        // A default `gru prompt` registers an ad-hoc workspace but runs in the
+        // caller's directory: here, this checkout. Even with --force, and even
+        // though it was alive at scan time, it blocks removal via `run_dir`.
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, _minion_dir) = setup_minion_worktree(root.path());
+        let checkout = wt.path.clone();
+        let ad_hoc = root.path().join("work/ad-hoc/M0pr");
+        std::fs::create_dir_all(&ad_hoc).unwrap();
+        let mut info = crate::minion_registry::test_support::minion_info();
+        info.worktree = ad_hoc.clone();
+        info.run_dir = Some(checkout.clone());
+        let pid = std::process::id();
+        info.pid = Some(pid);
+        info.pid_start_time = crate::minion_registry::get_process_start_time(pid);
+        let owners = registry_owners(vec![("M0pr".to_string(), info)]);
+        assert!(owners[0].pid_alive, "precondition: prompt looks alive");
+
+        let mut scan = scan_of(wt);
+        scan.alive_ids.insert("M0pr".to_string());
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let code = remove_worktrees(&ws, &scan, true, owners, &acquire, None)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(checkout.join("main.rs").exists(), "prompt's files kept");
+    }
+
+    #[test]
+    fn test_run_dir_above_path_does_not_own_it() {
+        // A prompt run from a parent dir (e.g. `~`) doesn't own every path below.
+        let state = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let target = home.join("work/x");
+        std::fs::create_dir_all(&target).unwrap();
+        let acquire = locker(state.path());
+        let owners = vec![RegistryOwner {
+            id: "M0pr".to_string(),
+            paths: vec![home.join("ad-hoc/M0pr")],
+            run_dir: Some(home.clone()),
+            pid_alive: true,
+        }];
+        let mut claims = Claims::new(owners, HashSet::new(), &acquire);
+        assert_eq!(claims.claim(&target, None).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            claims.claim(&home, None).unwrap_err().id(),
+            Some("M0pr"),
+            "deleting the run dir itself is blocked"
+        );
+    }
+
     #[test]
     fn test_claims_hold_lock_until_dropped() {
         let state = tempfile::tempdir().unwrap();
@@ -2565,6 +2628,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M002".to_string(),
             paths: vec![dir.path().canonicalize().unwrap()],
+            run_dir: None,
             pid_alive: false,
         }];
         let mut claims = Claims::new(owners, HashSet::new(), &acquire);
@@ -2588,6 +2652,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M001".to_string(),
             paths: vec![dir.path().canonicalize().unwrap()],
+            run_dir: None,
             pid_alive: true,
         }];
         let scan_alive: HashSet<String> = ["M001".to_string()].into_iter().collect();
@@ -2753,6 +2818,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M0pr".to_string(),
             paths: vec![checkout_path.join("src")],
+            run_dir: None,
             pid_alive: true,
         }];
         let scan_alive: HashSet<String> = ["M0pr".to_string()].into_iter().collect();
@@ -2858,6 +2924,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M0pr".to_string(),
             paths: vec![notes.canonicalize().unwrap()],
+            run_dir: None,
             pid_alive: true,
         }];
         let state = tempfile::tempdir().unwrap();
@@ -2883,6 +2950,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M0pr".to_string(),
             paths: vec![canonical.clone(), canonical],
+            run_dir: None,
             pid_alive: true,
         }];
         let mut scan = scan_of(wt);
@@ -2940,6 +3008,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M0pr".to_string(),
             paths: vec![dir.clone()],
+            run_dir: None,
             pid_alive: true,
         }];
         let scan_alive: HashSet<String> = ["M0pr".to_string()].into_iter().collect();
@@ -3007,6 +3076,7 @@ mod tests {
         let late = RegistryOwner {
             id: "M0pr".to_string(),
             paths: vec![path.join("src")],
+            run_dir: None,
             pid_alive: true,
         };
         let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire)
@@ -3041,6 +3111,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M0pr".to_string(),
             paths: vec![repo_dir.clone()],
+            run_dir: None,
             pid_alive: true,
         }];
         let acquire = locker(state.path());
@@ -3381,6 +3452,7 @@ mod tests {
         let owners = vec![RegistryOwner {
             id: "M001".to_string(),
             paths: vec![child.canonicalize().unwrap()],
+            run_dir: None,
             pid_alive: true,
         }];
         let state = tempfile::tempdir().unwrap();
