@@ -1521,14 +1521,11 @@ async fn remove_worktrees(
                 continue;
             }
 
-            // Queue minion ID for batch registry removal.
-            // Directory names follow the branch convention: "issue-<number>-<minion_id>"
-            // (e.g., "issue-387-M0pf"), but registry keys are just the minion ID ("M0pf").
-            if let Some(dir_name) = minion_dir_name(&wt.path) {
-                if let Some(dir_str) = dir_name.to_str() {
-                    let minion_id = extract_minion_id_from_dir(dir_str);
-                    registry_ids_to_remove.push(minion_id.to_string());
-                }
+            // Queue the directory-derived minion ID (the one claimed above) for
+            // batch registry removal; registry keys are just the ID ("M0pf").
+            // Non-minion dirs have none and are matched by path below.
+            if let Some(id) = &own_id {
+                registry_ids_to_remove.push(id.clone());
             }
             // Also record paths for fallback matching
             registry_paths_to_remove.extend(paths_for_fallback);
@@ -2523,6 +2520,60 @@ mod tests {
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists());
         assert!(minion_dir.join("events.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_reclaims_shared_owner_after_skip() {
+        // A stopped owner (M0sh) overlaps two cleanable worktrees. The first is
+        // dirty and skipped, which releases M0sh's lock; the second must
+        // re-acquire it and still be removed, and the lock is released at the end.
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt1, _) = setup_minion_worktree(root.path());
+        std::fs::write(wt1.path.join("main.rs"), "changed\n").unwrap();
+        let checkout2 = ws.work().join("owner/repo/minion/issue-2-M002/checkout");
+        std::fs::create_dir_all(checkout2.parent().unwrap()).unwrap();
+        run_git(
+            &wt1.bare_repo_path,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "minion/issue-2-M002",
+                checkout2.to_str().unwrap(),
+            ],
+        );
+        let wt2 = worktree_scanner::Worktree {
+            path: checkout2.clone(),
+            branch: "minion/issue-2-M002".to_string(),
+            ..wt1.clone()
+        };
+        let checkout1 = wt1.path.clone();
+        let owners = vec![RegistryOwner {
+            id: "M0sh".to_string(),
+            paths: vec![
+                checkout1.canonicalize().unwrap(),
+                checkout2.canonicalize().unwrap(),
+            ],
+            run_dir: None,
+            pid_alive: false,
+        }];
+        let mut scan = scan_of(wt1);
+        scan.cleanable
+            .push((wt2, worktree_scanner::WorktreeStatus::RemoteDeleted));
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let code = remove_worktrees(&ws, &scan, false, owners, &acquire, None)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(checkout1.join("main.rs").exists(), "dirty worktree kept");
+        assert!(!checkout2.exists(), "second worktree removed");
+        assert!(
+            crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M0sh").is_ok(),
+            "lock released after cleanup"
+        );
     }
 
     #[tokio::test]
