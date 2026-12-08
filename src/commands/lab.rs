@@ -3674,6 +3674,7 @@ esac
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            run_dir: None,
         }
     }
 
@@ -3910,6 +3911,7 @@ esac
                 archived_at: None,
                 pending_review_sha: None,
                 session_established: None,
+                run_dir: None,
             },
         }
     }

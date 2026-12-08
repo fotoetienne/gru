@@ -30,7 +30,8 @@ impl std::fmt::Display for SessionClaimError {
             SessionClaimError::LockContention { minion_id } => {
                 write!(
                     f,
-                    "Minion {} already has a live owner (advisory lock held). \
+                    "Minion {} already has a live owner (advisory lock held \
+                     by a running minion or by `gru clean` removing it). \
                      Stop it first with: gru stop {}",
                     minion_id, minion_id
                 )

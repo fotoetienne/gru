@@ -641,7 +641,7 @@ async fn setup_prompt_workspace(
         })
     } else {
         let wt_path = workspace
-            .work_dir("ad-hoc", minion_id)
+            .work_dir(AD_HOC_REPO_DIR, minion_id)
             .context("Failed to compute workspace path")?;
         tokio::fs::create_dir_all(&wt_path)
             .await
@@ -654,6 +654,11 @@ async fn setup_prompt_workspace(
         })
     }
 }
+
+/// Repo-level dir under `~/.gru/work/` holding ad-hoc prompt workspaces
+/// (`work/ad-hoc/<minion_id>`). Unlike `work/<owner>/<repo>/`, it is one
+/// component deep.
+pub(crate) const AD_HOC_REPO_DIR: &str = "ad-hoc";
 
 /// Session identifiers and run-time options for agent execution.
 struct AgentRunConfig<'a> {
@@ -704,6 +709,7 @@ fn build_minion_registry_info(
         archived_at: None,
         pending_review_sha: None,
         session_established,
+        run_dir: Some(ws.run_dir.clone()).filter(|d| *d != ws.workspace_path),
     }
 }
 

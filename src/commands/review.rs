@@ -183,6 +183,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
         archived_at: None,
         pending_review_sha: None,
         session_established: initial_session_established(&*backend),
+        run_dir: None,
     };
 
     // Register the Minion (spawn_blocking to avoid holding lock during review)

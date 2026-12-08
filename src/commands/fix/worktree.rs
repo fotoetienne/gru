@@ -121,6 +121,7 @@ pub(super) async fn setup_worktree(
         archived_at: None,
         pending_review_sha: None,
         session_established,
+        run_dir: None,
     };
 
     let minion_id_clone = minion_id.clone();
