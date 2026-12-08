@@ -18,9 +18,11 @@ const CLAUDE_MD_READ_LIMIT: usize = 8192;
 /// When run outside a repo, spawns a general Gru onboarding assistant.
 pub(crate) async fn handle_chat(
     repo_flag: Option<String>,
-    agent_name: &str,
+    agent: Option<String>,
     verbose: bool,
 ) -> Result<i32> {
+    crate::agent_registry::validate_explicit_agent(agent.as_deref())?;
+
     let _tmux_guard = TmuxGuard::new("gru:chat");
 
     let (work_dir, system_prompt, target) = match detect_project_context(repo_flag).await {
@@ -54,10 +56,19 @@ pub(crate) async fn handle_chat(
         }
     }
 
-    let backend = crate::agent_registry::resolve_backend(agent_name)?;
+    // Precedence: --agent > [repos."<spec>"] agent > [agent] default. The
+    // `[repos.*]` lookup needs both the repo and its host.
+    let agent_name = crate::agent_registry::agent_name_for_target(
+        agent.as_deref(),
+        github_host
+            .as_deref()
+            .zip(target.as_ref())
+            .map(|(host, (owner, repo))| (host, owner.as_str(), repo.as_str())),
+    );
+    let backend = crate::agent_registry::resolve_backend(&agent_name)?;
     let mut cmd = backend
         .build_interactive_command(&work_dir, &system_prompt, None, github_host.as_deref())
-        .ok_or_else(|| crate::agent_registry::interactive_unsupported_error("chat", agent_name))?;
+        .ok_or_else(|| crate::agent_registry::interactive_unsupported_error("chat", &agent_name))?;
 
     let mut child = cmd.spawn().with_context(|| {
         crate::agent::spawn_error_context(backend.as_ref(), &cmd, "for gru chat")

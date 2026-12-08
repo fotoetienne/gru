@@ -29,6 +29,17 @@ When a poll finds nothing to do, the interval doubles each cycle up to `poll_int
 
 The same section holds the retry and recovery limits described under [When things go wrong](#when-things-go-wrong). [`config.example.toml`](config.example.toml) documents every field.
 
+New Minions use `[agent] default`, or a per-repo agent from `[repos."<spec>"]`:
+
+```toml
+[repos."owner/backend"]
+agent = "codex"     # a built-in backend or an [agent.profiles.<name>] profile
+```
+
+At startup the Lab lists each repo with its agent (`• owner/backend (agent: codex)`). It warns when a `[repos.*]` key has the same owner/repo as a `daemon.repos` entry but a different host, which usually means a GHES repo was written as `"corp/svc"` instead of `"corp:corp/svc"`. A `[repos.*]` entry doesn't add a repo to polling. See [Per repository](AGENTS.md#per-repository).
+
+The Lab reads `config.toml` once at startup. Restart it after editing the file.
+
 ### Flags
 
 Flags override the config file for one run:

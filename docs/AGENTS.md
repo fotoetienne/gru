@@ -312,7 +312,7 @@ gru tpm --agent pi
 
 ### As default
 
-`gru lab` has no `--agent` flag. Each Minion it spawns for a newly claimed issue uses the default backend. Minions it resumes or wakes up keep the backend they started with, so changing the default doesn't affect them. Set the default in `~/.gru/config.toml`:
+`gru lab` has no `--agent` flag. Each Minion it spawns for a newly claimed issue uses the repo's agent (see [Per repository](#per-repository)), else the default backend. Minions it resumes or wakes up keep the backend they started with, so changing the default doesn't affect them. Set the default in `~/.gru/config.toml`:
 
 ```toml
 [agent]
@@ -320,6 +320,30 @@ default = "codex"
 ```
 
 The `--agent` flag always overrides the config default.
+
+### Per repository
+
+To use a different agent in one repository, add a `[repos."<spec>"]` table. The value can be a built-in backend or a profile (see [Named profiles](#named-profiles)):
+
+```toml
+[daemon]
+repos = ["fotoetienne/gru", "fotoetienne/barehand"]
+
+[agent]
+default = "claude"
+
+[repos."fotoetienne/barehand"]
+agent = "agy-high"
+```
+
+For new Minions and one-off commands the order is: `--agent` flag, then `[repos."<spec>"] agent`, then `[agent] default`, then `claude`. Resumed Minions keep their recorded agent.
+
+- Keys use the same formats as `daemon.repos`: `"owner/repo"` (github.com), `"name:owner/repo"` (a `[github_hosts.<name>]` host), or `"host/owner/repo"`. Matching ignores case and any `:port`, and a `web_url` hostname matches its API host. Two keys that name the same repository are a config error.
+- A `[repos.*]` entry doesn't add the repo to `gru lab` polling, so you can set an agent for a repo you only use with `gru do`. It does register its host, so a GHES repo listed only here still resolves its host.
+- The repo is found from the command's target: the issue for `gru do`, the PR for `gru adopt` and `gru review`, `--issue`/`--pr` or the current checkout's GitHub remote for `gru prompt`, and `--repo` or the current checkout for `gru chat`, `gru pm`, and `gru tpm`. When the repo or its host can't be determined, `[agent] default` applies.
+- `gru review <minion-id>` uses the reviewed PR's repo, not the agent that wrote it, so one agent can review another's work.
+- `gru lab` prints each repo's agent at startup (`• fotoetienne/barehand (agent: agy-high)`) and warns when a `[repos.*]` key matches a `daemon.repos` entry's owner/repo on a different host (for example `[repos."corp/svc"]` next to `"corp:corp/svc"`). The Lab reads `config.toml` once, so restart it after editing.
+- An explicit `--agent` is checked before any GitHub calls. If a `[repos.*]` entry is invalid (unknown host name, malformed key, unknown agent), commands log a warning and fall back to `[agent] default`; `gru lab` refuses to start.
 
 ### Named profiles
 
@@ -342,7 +366,7 @@ backend = "claude"
 model = "sonnet"
 ```
 
-A profile name works anywhere a backend name does: `[agent] default = "agy-high"`, or `--agent claude-sonnet` on `gru do`, `gru adopt`, `gru review`, `gru prompt`, `gru chat`, `gru pm`, and `gru tpm`. The built-in names (`antigravity`, `claude`, `codex`, `pi`) always stay valid.
+A profile name works anywhere a backend name does: `[agent] default = "agy-high"`, `[repos."<spec>"] agent = "agy-high"`, or `--agent claude-sonnet` on `gru do`, `gru adopt`, `gru review`, `gru prompt`, `gru chat`, `gru pm`, and `gru tpm`. The built-in names (`antigravity`, `claude`, `codex`, `pi`) always stay valid.
 
 Rules:
 

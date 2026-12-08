@@ -27,15 +27,25 @@ use uuid::Uuid;
 
 /// Handles the review command by setting up workspace and spawning autonomous Claude agent with stream parsing
 /// Returns the exit code from the claude process
-pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> Result<i32> {
-    // Validate agent name early, before any side effects (registry, worktree)
-    let agent = agent_registry::resolve_agent(agent_name)?;
+///
+/// `agent` is the explicit `--agent` value. When `None`, the agent comes from
+/// the PR's repo (`[repos."<spec>"] agent`, then `[agent] default`) — for
+/// `gru review <minion-id>` too, so a Minion can be reviewed by a different
+/// agent than the one that wrote it.
+pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>) -> Result<i32> {
+    // Validate an explicit agent early, before any GitHub calls or side
+    // effects (registry, worktree)
+    agent_registry::validate_explicit_agent(agent.as_deref())?;
 
     // Resolve PR information from various input formats
     let (owner, repo, pr_num, branch, host) = match pr_arg {
         None => resolve_pr_from_current_worktree().await?,
         Some(arg) => resolve_pr_from_arg(&arg).await?,
     };
+
+    let agent_name =
+        agent_registry::agent_name_for_target(agent.as_deref(), Some((&host, &owner, &repo)));
+    let agent = agent_registry::resolve_agent(&agent_name)?;
 
     // Rename tmux window for the review
     let _tmux_guard = TmuxGuard::new(&format!("gru:review:#{}", pr_num));

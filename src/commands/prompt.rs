@@ -418,7 +418,9 @@ pub(crate) struct PromptOptions {
     pub(crate) params: Vec<String>,
     pub(crate) timeout: Option<String>,
     pub(crate) quiet: bool,
-    pub(crate) agent_name: String,
+    /// Explicit `--agent` value; `None` resolves from config for the target
+    /// repo (from `--issue` / `--pr`, else the CWD's GitHub remote).
+    pub(crate) agent: Option<String>,
 }
 
 /// Contextual information gathered from --issue and --pr flags
@@ -888,6 +890,23 @@ async fn render_and_save_prompt(
     Ok(rendered)
 }
 
+/// The `(host, owner, repo)` a prompt targets for `[repos.*]` agent lookup:
+/// the `--issue` repo, else the `--pr` repo, else the CWD's GitHub remote.
+/// `None` outside a recognized GitHub repo.
+async fn prompt_target_repo(fetched: &FetchedContext) -> Option<(String, String, String)> {
+    if let (Some(host), Some(owner), Some(repo)) = (&fetched.host, &fetched.owner, &fetched.repo) {
+        return Some((host.clone(), owner.clone(), repo.clone()));
+    }
+    if let (Some(host), Some(owner), Some(repo)) =
+        (&fetched.pr_host, &fetched.pr_owner, &fetched.pr_repo)
+    {
+        return Some((host.clone(), owner.clone(), repo.clone()));
+    }
+    let host_registry = crate::config::load_host_registry();
+    let remote_url = crate::git::get_github_remote(&host_registry).await.ok()?;
+    crate::git::parse_github_remote(&remote_url, &host_registry).ok()
+}
+
 /// Handles the prompt command by launching an agent with an ad-hoc prompt.
 /// Returns the exit code from the agent process.
 ///
@@ -901,7 +920,7 @@ async fn render_and_save_prompt(
 pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i32> {
     // Phase 1: Validate input and agent backend
     validate_prompt_input(prompt, &opts.worktree)?;
-    agent_registry::resolve_backend(&opts.agent_name)?;
+    agent_registry::validate_explicit_agent(opts.agent.as_deref())?;
 
     // Phase 2: Resolve prompt text
     let custom_params = parse_params(&opts.params)?;
@@ -915,6 +934,20 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
 
     // Phase 3: Build context from --issue / --pr
     let mut fetched = build_prompt_context(&opts.issue, &opts.pr, custom_params).await?;
+
+    // Precedence: --agent > [repos."<spec>"] agent > [agent] default.
+    let agent_name = match &opts.agent {
+        Some(name) => name.clone(),
+        None => {
+            let target = prompt_target_repo(&fetched).await;
+            agent_registry::resolve_default_agent_name_for_repo(
+                target
+                    .as_ref()
+                    .map(|(h, o, r)| (h.as_str(), o.as_str(), r.as_str())),
+            )
+        }
+    };
+    agent_registry::resolve_backend(&agent_name)?;
 
     // Phase 4: Set up workspace
     let minion_id = minion::generate_minion_id().context("Failed to generate Minion ID")?;
@@ -930,7 +963,7 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
     let run_cfg = AgentRunConfig {
         minion_id: &minion_id,
         session_id: &session_id,
-        agent_name: &opts.agent_name,
+        agent_name: &agent_name,
         rendered_prompt: &rendered_prompt,
         timeout_opt: opts.timeout.as_deref(),
         quiet: opts.quiet,
