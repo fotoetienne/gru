@@ -48,7 +48,8 @@ pub struct AdoptOptions {
     pub review_timeout: Option<String>,
     pub monitor_timeout: Option<String>,
     pub quiet: bool,
-    pub agent_name: String,
+    /// Explicit `--agent` value; `None` resolves from config for the PR's repo.
+    pub agent: Option<String>,
     pub auto_merge: bool,
     pub detach: bool,
     /// Allow adopting a PR authored by someone other than the current `gh` user.
@@ -355,8 +356,9 @@ fn orientation_resume_prompt(pr: &str) -> String {
 /// Validates the PR, creates a worktree on its head branch, registers the
 /// Minion at the PR monitoring stage, and spawns a background worker.
 pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32> {
-    // Fail fast on unknown agents and bad durations, before any side effects.
-    let agent = agent_registry::resolve_agent(&opts.agent_name)?;
+    // Fail fast on an unknown explicit agent and bad durations, before any
+    // GitHub calls or side effects.
+    agent_registry::validate_explicit_agent(opts.agent.as_deref())?;
     for (flag, value) in [
         ("--timeout", &opts.timeout),
         ("--review-timeout", &opts.review_timeout),
@@ -375,6 +377,11 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
     let host_registry = crate::config::load_host_registry();
     let (host, owner, repo, pr) = resolve_pr_target(pr_arg, &host_registry).await?;
     let repo_name = github::repo_slug(&owner, &repo);
+
+    // Precedence: --agent > [repos."<spec>"] agent > [agent] default.
+    let agent_name =
+        agent_registry::agent_name_for_target(opts.agent.as_deref(), Some((&host, &owner, &repo)));
+    let agent = agent_registry::resolve_agent(&agent_name)?;
 
     println!("🔍 Checking PR {}#{}...", repo_name, pr);
     let meta = fetch_pr_meta(&host, &owner, &repo, pr).await?;
@@ -585,7 +592,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         monitor_timeout: opts.monitor_timeout,
         quiet: opts.quiet,
         force_new: false,
-        agent_name: opts.agent_name,
+        agent: Some(agent_name),
         no_watch: false,
         auto_merge: false, // label already applied above
         detach: opts.detach,

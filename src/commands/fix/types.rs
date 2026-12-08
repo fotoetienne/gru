@@ -9,7 +9,11 @@ pub struct FixOptions {
     pub monitor_timeout: Option<String>,
     pub quiet: bool,
     pub force_new: bool,
-    pub agent_name: String,
+    /// Explicit `--agent` value. `None` means resolve from config for the
+    /// target repo (`[repos."<spec>"] agent`, then `[agent] default`) once
+    /// the issue is identified; `handle_fix` then fills it in so the worker
+    /// receives the resolved name.
+    pub agent: Option<String>,
     pub no_watch: bool,
     pub auto_merge: bool,
     /// Detach immediately after spawning background worker (don't follow logs).

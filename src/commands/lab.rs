@@ -241,8 +241,18 @@ pub(crate) async fn handle_lab(
     }
     tprintln!();
 
-    for repo in &config.daemon.repos {
-        tprintln!("  • {}", repo);
+    for line in monitored_repo_lines(&config) {
+        tprintln!("{}", line);
+    }
+    for (spec, entry) in config.repo_override_host_mismatches() {
+        log::warn!(
+            "⚠️  [repos.\"{}\"] names the same owner/repo as daemon.repos entry '{}' but on a \
+             different host, so it won't apply to that repo. Use the same host form as the \
+             daemon.repos entry (e.g. [repos.\"{}\"]).",
+            spec,
+            entry,
+            entry
+        );
     }
 
     // Print version notification if already available — never waits.
@@ -1915,7 +1925,7 @@ async fn spawn_for_candidate_issues(
                 &ctx,
                 candidate.number,
                 label,
-                &config.agent.default,
+                config.default_agent_for_repo(&ctx.host, &ctx.owner, &ctx.repo),
                 children,
             )
             .await?
@@ -2177,7 +2187,7 @@ async fn dispatch_due_retries(
             &full_repo,
             &entry.host,
             entry.issue_number,
-            &config.agent.default,
+            config.default_agent_for_repo(&entry.host, &entry.owner, &entry.repo),
         )
         .await
         {
@@ -2512,6 +2522,23 @@ async fn spawn_background_cmd(
     }
 
     Ok(child)
+}
+
+/// Startup lines listing each monitored repo with the agent new Minions in it
+/// will use (`[repos."<spec>"] agent`, else `[agent] default`).
+fn monitored_repo_lines(config: &LabConfig) -> Vec<String> {
+    config
+        .daemon
+        .repos
+        .iter()
+        .map(|spec| {
+            let agent = match parse_repo_entry_with_hosts(spec, &config.github_hosts) {
+                Some((host, owner, repo)) => config.default_agent_for_repo(&host, &owner, &repo),
+                None => config.agent.default.as_str(),
+            };
+            format!("  • {} (agent: {})", spec, agent)
+        })
+        .collect()
 }
 
 /// Builds the `gru do <issue_ref> --agent <agent_name>` command lab spawns for
@@ -3346,6 +3373,50 @@ esac
         assert!(inner
             .get_envs()
             .any(|(k, v)| k == "GRU_CONFIG_PATH" && v.is_none()));
+    }
+
+    fn per_repo_lab_config() -> LabConfig {
+        let mut config = test_lab_config(vec!["fotoetienne/gru", "fotoetienne/barehand"]);
+        config.agent.profiles.insert(
+            "agy-high".to_string(),
+            toml::from_str("backend = \"antigravity\"").unwrap(),
+        );
+        config.repos.insert(
+            "fotoetienne/barehand".to_string(),
+            crate::config::RepoConfig {
+                agent: Some("agy-high".to_string()),
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn test_monitored_repo_lines_show_resolved_agent() {
+        let config = per_repo_lab_config();
+        assert_eq!(
+            monitored_repo_lines(&config),
+            vec![
+                "  • fotoetienne/gru (agent: claude)".to_string(),
+                "  • fotoetienne/barehand (agent: agy-high)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_lab_dispatch_forwards_per_repo_agent() {
+        // Mirrors what spawn_for_candidate_issues / dispatch_due_retries pass
+        // to spawn_minion for a repo with a [repos.*] override.
+        let config = per_repo_lab_config();
+        let agent = config.default_agent_for_repo("github.com", "FotoEtienne", "barehand");
+        let cmd = build_do_command(Path::new("/usr/local/bin/gru"), "42", agent, None);
+        let args: Vec<&std::ffi::OsStr> = cmd.as_std().get_args().collect();
+        let pos = args.iter().position(|a| *a == "--agent").unwrap();
+        assert_eq!(args[pos + 1], "agy-high");
+
+        assert_eq!(
+            config.default_agent_for_repo("github.com", "fotoetienne", "gru"),
+            "claude"
+        );
     }
 
     #[test]

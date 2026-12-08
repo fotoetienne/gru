@@ -11,13 +11,21 @@ const PM_SKILL: &str = include_str!("../../.claude/skills/product-manager/SKILL.
 const TPM_SKILL: &str = include_str!("../../.claude/skills/project-manager/SKILL.md");
 
 /// Handles the `gru pm` command — interactive PM session.
-pub async fn handle_pm(prompt: Option<String>, agent_name: &str, verbose: bool) -> Result<i32> {
-    launch_skill_session("pm", PM_SKILL, prompt, agent_name, verbose).await
+pub async fn handle_pm(
+    prompt: Option<String>,
+    agent: Option<String>,
+    verbose: bool,
+) -> Result<i32> {
+    launch_skill_session("pm", PM_SKILL, prompt, agent, verbose).await
 }
 
 /// Handles the `gru tpm` command — interactive TPM session.
-pub async fn handle_tpm(prompt: Option<String>, agent_name: &str, verbose: bool) -> Result<i32> {
-    launch_skill_session("tpm", TPM_SKILL, prompt, agent_name, verbose).await
+pub async fn handle_tpm(
+    prompt: Option<String>,
+    agent: Option<String>,
+    verbose: bool,
+) -> Result<i32> {
+    launch_skill_session("tpm", TPM_SKILL, prompt, agent, verbose).await
 }
 
 /// Launches an interactive agent session with the given skill as the system prompt.
@@ -28,9 +36,10 @@ async fn launch_skill_session(
     role_name: &str,
     skill_content: &str,
     prompt: Option<String>,
-    agent_name: &str,
+    agent: Option<String>,
     verbose: bool,
 ) -> Result<i32> {
+    crate::agent_registry::validate_explicit_agent(agent.as_deref())?;
     let _tmux_guard = TmuxGuard::new(&format!("gru:{role_name}"));
 
     let repo_root = git::detect_git_repo().await.map_err(|_| {
@@ -57,7 +66,18 @@ async fn launch_skill_session(
         }
     }
 
-    let backend = crate::agent_registry::resolve_backend(agent_name)?;
+    // Precedence: --agent > [repos."<spec>"] agent > [agent] default. The
+    // `[repos.*]` lookup needs both the repo and its host.
+    let agent_name = crate::agent_registry::agent_name_for_target(
+        agent.as_deref(),
+        match (&github_host, &owner, &repo_name) {
+            (Some(host), Some(owner), Some(repo)) => {
+                Some((host.as_str(), owner.as_str(), repo.as_str()))
+            }
+            _ => None,
+        },
+    );
+    let backend = crate::agent_registry::resolve_backend(&agent_name)?;
     let mut cmd = backend
         .build_interactive_command(
             &repo_root,
@@ -66,7 +86,7 @@ async fn launch_skill_session(
             github_host.as_deref(),
         )
         .ok_or_else(|| {
-            crate::agent_registry::interactive_unsupported_error(role_name, agent_name)
+            crate::agent_registry::interactive_unsupported_error(role_name, &agent_name)
         })?;
 
     let mut child = cmd.spawn().with_context(|| {
