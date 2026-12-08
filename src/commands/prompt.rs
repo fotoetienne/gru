@@ -905,14 +905,23 @@ fn fetched_target_repo(fetched: &FetchedContext) -> Option<(String, String, Stri
 }
 
 /// The `(host, owner, repo)` a prompt targets for `[repos.*]` agent lookup:
-/// the `--issue` repo, else the `--pr` repo, else the CWD's GitHub remote.
-/// `None` outside a recognized GitHub repo.
-async fn prompt_target_repo(fetched: &FetchedContext) -> Option<(String, String, String)> {
+/// the `--issue` repo, else the `--pr` repo, else the `--worktree` checkout's
+/// `origin`, else the CWD's GitHub remote. `None` outside a recognized
+/// GitHub repo.
+async fn prompt_target_repo(
+    fetched: &FetchedContext,
+    worktree: Option<&str>,
+) -> Option<(String, String, String)> {
     if let Some(target) = fetched_target_repo(fetched) {
         return Some(target);
     }
     let host_registry = crate::config::load_host_registry();
-    let remote_url = crate::git::get_github_remote(&host_registry).await.ok()?;
+    let remote_url = match worktree {
+        Some(path) => crate::git::origin_url_in(std::path::Path::new(path))
+            .await
+            .ok()?,
+        None => crate::git::get_github_remote(&host_registry).await.ok()?,
+    };
     crate::git::parse_github_remote(&remote_url, &host_registry).ok()
 }
 
@@ -948,7 +957,7 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
     let agent_name = match &opts.agent {
         Some(name) => name.clone(),
         None => {
-            let target = prompt_target_repo(&fetched).await;
+            let target = prompt_target_repo(&fetched, opts.worktree.as_deref()).await;
             agent_registry::resolve_default_agent_name_for_repo(
                 target
                     .as_ref()

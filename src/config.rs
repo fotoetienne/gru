@@ -808,8 +808,9 @@ pub(crate) enum HostMatch {
 /// Looks up the host configured for `owner` (optionally narrowed to `repo`)
 /// in `daemon.repos` and `[repos.*]` keys, along with how specifically the
 /// entry matched. `daemon.repos` entries are checked first, so on a tie they
-/// win; an exact `[repos.*]` match is reported as
-/// [`HostMatch::ExactRepoOverride`].
+/// win. `[repos.*]` keys only count on an exact `owner/repo` match, reported
+/// as [`HostMatch::ExactRepoOverride`]; they never produce
+/// [`HostMatch::OwnerOnly`].
 ///
 /// An exact `owner/repo` match wins over an owner-only match, so a config that
 /// lists both `acme/widgets` (github.com) and `ghe.example.com/acme/tools`
@@ -852,28 +853,19 @@ pub(crate) fn configured_host_for_repo(
         owner_match.get_or_insert(host);
     }
 
-    // `[repos.*]` keys only count when they agree: two keys naming the same
-    // owner/repo on different hosts (e.g. github.com and a GHES instance)
-    // can't say which one is meant here, so leave it to the remote.
+    // `[repos.*]` keys only give exact-repo host hints (they exist to pick an
+    // agent, not to describe where an owner's other repos live), and only
+    // when they agree: two keys naming the same owner/repo on different hosts
+    // (e.g. github.com and a GHES instance) can't say which one is meant
+    // here, so leave it to the remote.
     let mut exact_hosts: Vec<String> = Vec::new();
-    let mut owner_hosts: Vec<String> = Vec::new();
     for (host, exact) in sorted_repo_keys(config).filter_map(parse) {
-        let bucket = if exact {
-            &mut exact_hosts
-        } else {
-            &mut owner_hosts
-        };
-        if !bucket.contains(&host) {
-            bucket.push(host);
+        if exact && !exact_hosts.contains(&host) {
+            exact_hosts.push(host);
         }
     }
     if let [host] = exact_hosts.as_slice() {
         return Some((host.clone(), HostMatch::ExactRepoOverride));
-    }
-    if owner_match.is_none() && exact_hosts.is_empty() {
-        if let [host] = owner_hosts.as_slice() {
-            owner_match = Some(host.clone());
-        }
     }
     owner_match.map(|host| (host, HostMatch::OwnerOnly))
 }
@@ -1930,8 +1922,9 @@ impl LabConfig {
                 {
                     anyhow::bail!(
                         "[repos.\"{}\"]: unknown host name '{}'. Add a [github_hosts.{}] \
-                         section to config.toml, or use the 'host/owner/repo' form (the host \
-                         must contain a dot and no port)",
+                         section to config.toml, or use the 'host/owner/repo' form (a \
+                         'name:' prefix must be a [github_hosts] name; a hostname, with or \
+                         without a port, goes before the first '/')",
                         spec,
                         name,
                         name
@@ -4540,10 +4533,9 @@ agent = "codex"
             configured_host_for_repo(&cfg, "Org", Some("SVC")),
             Some(("ghe.solo.com".to_string(), HostMatch::ExactRepoOverride))
         );
-        assert_eq!(
-            configured_host_for_repo(&cfg, "org", Some("other")),
-            Some(("ghe.solo.com".to_string(), HostMatch::OwnerOnly))
-        );
+        // [repos.*] keys are not owner-level host hints for sibling repos.
+        assert_eq!(configured_host_for_repo(&cfg, "org", Some("other")), None);
+        assert_eq!(configured_host_for_repo(&cfg, "org", None), None);
     }
 
     #[test]

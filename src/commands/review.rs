@@ -404,7 +404,7 @@ async fn resolve_pr_from_minion_id(minion_id: &str) -> Result<PrInfo> {
     // Resolve the PR against the Minion's own repo (its checkout's origin),
     // not whatever repo the caller happens to be in.
     let host_registry = crate::config::load_host_registry();
-    let remote_url = minion_origin_url(&minion.checkout_path())
+    let remote_url = git::origin_url_in(&minion.checkout_path())
         .await
         .with_context(|| format!("Failed to read the git remote of Minion {}", minion_id))?;
     let (host, owner, repo) = git::parse_github_remote(&remote_url, &host_registry)
@@ -417,23 +417,6 @@ async fn resolve_pr_from_minion_id(minion_id: &str) -> Result<PrInfo> {
         &pr_state.pr_number,
     )?;
     parse_pr_info(&pr_url, &host_registry).await
-}
-
-/// `origin` remote URL of a checkout.
-async fn minion_origin_url(checkout: &Path) -> Result<String> {
-    let output = tokio::process::Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(checkout)
-        .output()
-        .await
-        .context("Failed to run git remote get-url origin")?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "git remote get-url origin failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// PR web URL for a Minion's repo, so `parse_pr_info` targets that repo
@@ -671,6 +654,26 @@ mod tests {
         assert_eq!(
             minion_pr_url("ghe.corp.com:8443", "org", "svc", "12").unwrap(),
             "https://ghe.corp.com:8443/org/svc/pull/12"
+        );
+        // A ported GHES endpoint round-trips to the canonical host and repo.
+        let mut config = crate::config::LabConfig::default();
+        config.github_hosts.insert(
+            "corp".to_string(),
+            crate::config::GhHostConfig {
+                host: "ghe.corp.com".to_string(),
+                web_url: None,
+            },
+        );
+        let ghe = crate::config::HostRegistry::from_config(&config);
+        let parsed = crate::url_utils::parse_github_url(
+            &minion_pr_url("ghe.corp.com:8443", "org", "svc", "12").unwrap(),
+            &ghe,
+        )
+        .unwrap();
+        assert_eq!(parsed.host, "ghe.corp.com");
+        assert_eq!(
+            (parsed.owner.as_str(), parsed.repo.as_str(), parsed.number),
+            ("org", "svc", 12)
         );
         // The URL form makes parse_pr_info pass `--repo org/svc` to gh.
         let hosts = crate::config::HostRegistry::from_config(&crate::config::LabConfig::default());

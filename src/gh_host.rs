@@ -371,6 +371,29 @@ mod tests {
     }
 
     #[test]
+    fn repos_entry_is_not_an_owner_hint_for_sibling_repos() {
+        let mut config = ghe_config();
+        config
+            .repos
+            .insert("acme/svc".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        // `gru chat --repo acme/tools` outside a checkout keeps GH_HOST.
+        let resolved = resolve_gh_host(
+            &config,
+            &registry,
+            Some("acme"),
+            Some("tools"),
+            &[],
+            Some("ghe.example.com"),
+        )
+        .unwrap();
+
+        assert_eq!(resolved.host, "ghe.example.com");
+        assert_eq!(resolved.source, HostSource::Inherited);
+    }
+
+    #[test]
     fn repos_entry_supplies_host_without_owner_remote() {
         let mut config = ghe_config();
         config

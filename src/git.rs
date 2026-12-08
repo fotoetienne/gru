@@ -216,6 +216,24 @@ pub(crate) fn github_remote_urls(
     origin
 }
 
+/// `origin` remote URL of the git checkout at `path`.
+pub(crate) async fn origin_url_in(path: &std::path::Path) -> Result<String> {
+    let output = tokio::process::Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(path)
+        .output()
+        .await
+        .context("Failed to run git remote get-url origin")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git remote get-url origin failed in {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// Gets the GitHub remote URL from the current git repository
 /// Tries "origin" first, then falls back to the first GitHub remote found
 pub(crate) async fn get_github_remote(host_registry: &HostRegistry) -> Result<String> {
