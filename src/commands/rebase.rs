@@ -115,8 +115,15 @@ pub(crate) async fn handle_rebase(
             // the CLI path we derive it from the worktree path so the rebase
             // session's events land next to the main agent's events.
             let events_dir = derive_events_dir(&worktree_path);
-            let exit_code =
-                run_agent_rebase(&worktree_path, &events_dir, &base_branch, timeout, None).await?;
+            let exit_code = run_agent_rebase(
+                &worktree_path,
+                &events_dir,
+                &base_branch,
+                timeout,
+                None,
+                None,
+            )
+            .await?;
 
             if exit_code == 0 {
                 // Agent succeeded: enforce branch recovery (any failure is a real error).
@@ -832,8 +839,18 @@ pub(crate) async fn run_agent_rebase(
     base_branch: &str,
     timeout: Option<&str>,
     extra_instructions: Option<&str>,
+    backend: Option<&dyn crate::agent::AgentBackend>,
 ) -> Result<i32> {
-    let backend = agent_registry::resolve_backend(agent_registry::DEFAULT_AGENT)?;
+    // PR monitoring passes the Minion's own backend; manual `gru rebase` has
+    // no Minion agent context and uses the default Claude backend.
+    let default_backend;
+    let backend: &dyn crate::agent::AgentBackend = match backend {
+        Some(b) => b,
+        None => {
+            default_backend = agent_registry::resolve_backend(agent_registry::DEFAULT_AGENT)?;
+            &*default_backend
+        }
+    };
     let session_id = Uuid::new_v4();
     let github_host = super::resume::resolve_host_from_worktree(checkout_path, "").await;
 
@@ -846,7 +863,7 @@ pub(crate) async fn run_agent_rebase(
     let effective_timeout = Some(timeout.unwrap_or(DEFAULT_CONFLICT_TIMEOUT));
     let result = run_agent_with_stream_monitoring(
         cmd,
-        &*backend,
+        backend,
         events_dir,
         effective_timeout,
         None::<fn(&AgentEvent)>, // no output callback

@@ -34,13 +34,13 @@ pub(crate) fn repo_slug(owner: &str, repo: &str) -> String {
 /// # Arguments
 /// * `owner` - Repository owner (user or organization)
 /// * `config` - Optional pre-loaded config. When `None`, falls back to
-///   [`crate::config::try_load_config`].
+///   [`crate::config::try_load_host_config`].
 ///
 /// Returns the appropriate GitHub hostname
 pub(crate) fn infer_github_host(owner: &str, config: Option<&crate::config::LabConfig>) -> String {
     // Check daemon.repos config for an explicit host for this owner
     let loaded = if config.is_none() {
-        crate::config::try_load_config()
+        crate::config::try_load_host_config()
     } else {
         None
     };

@@ -356,7 +356,7 @@ fn orientation_resume_prompt(pr: &str) -> String {
 /// Minion at the PR monitoring stage, and spawns a background worker.
 pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32> {
     // Fail fast on unknown agents and bad durations, before any side effects.
-    let backend = agent_registry::resolve_backend(&opts.agent_name)?;
+    let agent = agent_registry::resolve_agent(&opts.agent_name)?;
     for (flag, value) in [
         ("--timeout", &opts.timeout),
         ("--review-timeout", &opts.review_timeout),
@@ -510,7 +510,8 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         last_activity: now,
         orchestration_phase: OrchestrationPhase::Setup,
         token_usage: None,
-        agent_name: opts.agent_name.clone(),
+        agent_name: agent.backend_name.clone(),
+        agent_profile: agent.profile_name.clone(),
         timeout_deadline,
         attempt_count: 1,
         no_watch: false,
@@ -518,7 +519,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         wake_reason: None,
         archived_at: None,
         pending_review_sha: None,
-        session_established: initial_session_established(&*backend),
+        session_established: initial_session_established(&*agent.backend),
         run_dir: None,
     };
     let mid = minion_id.clone();
@@ -980,6 +981,7 @@ mod tests {
             orchestration_phase: phase,
             token_usage: None,
             agent_name: "claude".to_string(),
+            agent_profile: None,
             timeout_deadline: None,
             attempt_count: 1,
             no_watch: false,

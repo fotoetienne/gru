@@ -635,9 +635,15 @@ pub(crate) struct MinionInfo {
     /// Accumulated token usage for this minion's session
     #[serde(default)]
     pub(crate) token_usage: Option<TokenUsage>,
-    /// Name of the agent backend used by this minion (e.g., "claude", "codex")
+    /// Canonical name of the agent backend used by this minion (one of
+    /// `AVAILABLE_AGENTS`, e.g. "claude", "codex") — never a profile name.
     #[serde(default = "default_agent_name")]
     pub(crate) agent_name: String,
+    /// Named `[agent.profiles.<name>]` preset this minion was started with,
+    /// if any. Resume/attach re-resolve this profile (falling back to
+    /// `agent_name` if it was deleted or repointed to another backend).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_profile: Option<String>,
     /// Absolute deadline after which the minion should be timed out
     #[serde(default)]
     pub(crate) timeout_deadline: Option<DateTime<Utc>>,
@@ -784,6 +790,12 @@ where
 }
 
 impl MinionInfo {
+    /// The agent name to show users: the profile name when one was used,
+    /// otherwise the canonical backend name.
+    pub(crate) fn agent_display_name(&self) -> &str {
+        self.agent_profile.as_deref().unwrap_or(&self.agent_name)
+    }
+
     /// Returns the checkout path where the git worktree lives.
     ///
     /// New-style minions store the git worktree in `worktree/checkout/`.
@@ -1375,6 +1387,7 @@ pub(crate) mod test_support {
             orchestration_phase: OrchestrationPhase::Setup,
             token_usage: None,
             agent_name: "claude".to_string(),
+            agent_profile: None,
             timeout_deadline: None,
             attempt_count: 0,
             no_watch: false,
@@ -1722,6 +1735,61 @@ mod tests {
         let registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
         let info = registry.get("M001").unwrap();
         assert_eq!(info.issue, None, "issue: null should deserialize as None");
+    }
+
+    #[test]
+    fn test_agent_profile_persists_and_defaults_to_none() {
+        let temp_dir = tempdir().unwrap();
+        {
+            let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+            let info = MinionInfo {
+                agent_name: "antigravity".to_string(),
+                agent_profile: Some("agy-high".to_string()),
+                ..test_minion_info()
+            };
+            registry.register("M001".to_string(), info).unwrap();
+            registry
+                .register("M002".to_string(), test_minion_info())
+                .unwrap();
+        }
+
+        let raw = fs::read_to_string(temp_dir.path().join("minions.json")).unwrap();
+        assert!(raw.contains("\"agent_profile\": \"agy-high\""), "{raw}");
+
+        let registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let with_profile = registry.get("M001").unwrap();
+        assert_eq!(with_profile.agent_name, "antigravity");
+        assert_eq!(with_profile.agent_profile.as_deref(), Some("agy-high"));
+        assert_eq!(with_profile.agent_display_name(), "agy-high");
+
+        let plain = registry.get("M002").unwrap();
+        assert_eq!(plain.agent_profile, None);
+        assert_eq!(plain.agent_display_name(), "claude");
+    }
+
+    #[test]
+    fn test_legacy_entry_without_agent_profile_deserializes() {
+        let temp_dir = tempdir().unwrap();
+        let json = r#"{
+            "minions": {
+                "M001": {
+                    "repo": "fotoetienne/gru",
+                    "command": "do",
+                    "prompt": "/do 1",
+                    "started_at": "2024-01-01T00:00:00Z",
+                    "branch": "minion/issue-1-M001",
+                    "worktree": "/tmp/test",
+                    "status": "active",
+                    "pr": null,
+                    "agent_name": "codex"
+                }
+            }
+        }"#;
+        fs::write(temp_dir.path().join("minions.json"), json).unwrap();
+        let registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let info = registry.get("M001").unwrap();
+        assert_eq!(info.agent_profile, None);
+        assert_eq!(info.agent_display_name(), "codex");
     }
 
     #[test]

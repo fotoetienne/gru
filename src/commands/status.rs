@@ -21,7 +21,10 @@ struct EnhancedMinionInfo {
     session_id: String,
     pid: Option<u32>,
     worktree_path: String,
+    /// `AGENT` column: profile name when one was used, else backend name.
     agent_name: String,
+    /// Verbose `AGENT` column: `profile (backend)` when a profile was used.
+    agent_detail: String,
     is_stale: bool,
     is_archived: bool,
 }
@@ -43,8 +46,21 @@ struct BasicMinionData {
     session_id: String,
     token_usage: Option<TokenUsage>,
     agent_name: String,
+    agent_detail: String,
     is_stale: bool,
     archived_at: Option<DateTime<Utc>>,
+}
+
+/// Returns the `(compact, verbose)` `AGENT` column values for a Minion:
+/// `gru status` shows the profile name when one was used (else the backend),
+/// and `--verbose` shows both as `profile (backend)`.
+fn agent_columns(info: &crate::minion_registry::MinionInfo) -> (String, String) {
+    let compact = info.agent_display_name().to_string();
+    let verbose = match &info.agent_profile {
+        Some(profile) => format!("{} ({})", profile, info.agent_name),
+        None => info.agent_name.clone(),
+    };
+    (compact, verbose)
 }
 
 /// Calculates uptime from a timestamp
@@ -282,7 +298,7 @@ fn print_verbose_table(minions: &[EnhancedMinionInfo]) {
     let w_issue = col_width("ISSUE", issue_displays.iter().map(|s| s.chars().count()), 5);
     let w_agent = col_width(
         "AGENT",
-        minions.iter().map(|m| m.agent_name.chars().count()),
+        minions.iter().map(|m| m.agent_detail.chars().count()),
         5,
     );
     let w_mode = col_width(
@@ -309,7 +325,7 @@ fn print_verbose_table(minions: &[EnhancedMinionInfo]) {
             "{:<w_id$} {:<w_issue$} {:<w_agent$} {:<w_mode$} {:<w_session$} {:<w_pid$} {}",
             truncate(&minion.minion_id, w_id),
             truncate(&issue_displays[i], w_issue),
-            truncate(&minion.agent_name, w_agent),
+            truncate(&minion.agent_detail, w_agent),
             truncate(&minion.mode_display, w_mode),
             truncate(&minion.session_id, w_session),
             truncate(&pid_displays[i], w_pid),
@@ -397,6 +413,7 @@ pub(crate) async fn handle_status(
             .into_iter()
             .map(|(minion_id, info)| {
                 let is_stale = !info.worktree.exists();
+                let (agent_name, agent_detail) = agent_columns(&info);
                 BasicMinionData {
                     minion_id,
                     repo: info.repo,
@@ -411,7 +428,8 @@ pub(crate) async fn handle_status(
                     mode: info.mode,
                     session_id: info.session_id,
                     token_usage: info.token_usage,
-                    agent_name: info.agent_name,
+                    agent_name,
+                    agent_detail,
                     is_stale,
                     archived_at: info.archived_at,
                 }
@@ -452,6 +470,7 @@ pub(crate) async fn handle_status(
                         pid: None,
                         worktree_path: basic.worktree.display().to_string(),
                         agent_name: basic.agent_name,
+                        agent_detail: basic.agent_detail,
                         is_stale: true,
                         is_archived,
                     }
@@ -487,6 +506,7 @@ pub(crate) async fn handle_status(
                         pid: basic.pid,
                         worktree_path,
                         agent_name: basic.agent_name,
+                        agent_detail: basic.agent_detail,
                         is_stale: false,
                         is_archived,
                     }
@@ -605,6 +625,25 @@ mod tests {
         // This test verifies that handle_status succeeds without filtering
         let result = handle_status(None, false, false).await;
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_agent_columns_shows_profile_and_backend() {
+        let info = crate::minion_registry::MinionInfo {
+            agent_name: "antigravity".to_string(),
+            agent_profile: Some("agy-high".to_string()),
+            ..crate::minion_registry::test_support::minion_info()
+        };
+        assert_eq!(
+            agent_columns(&info),
+            ("agy-high".to_string(), "agy-high (antigravity)".to_string())
+        );
+
+        let plain = crate::minion_registry::test_support::minion_info();
+        assert_eq!(
+            agent_columns(&plain),
+            ("claude".to_string(), "claude".to_string())
+        );
     }
 
     // --- calculate_uptime tests ---

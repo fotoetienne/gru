@@ -7,6 +7,7 @@ use crate::agent::AgentBackend;
 use crate::antigravity_backend::AntigravityBackend;
 use crate::claude_backend::ClaudeBackend;
 use crate::codex_backend::CodexBackend;
+use crate::config::AgentProfileConfig;
 use crate::pi_backend::PiBackend;
 
 /// Known agent backend names.
@@ -180,39 +181,246 @@ pub(crate) fn interactive_unsupported_error(command: &str, agent_name: &str) -> 
     )
 }
 
-/// Resolves an agent name to a concrete `AgentBackend` implementation.
+/// An agent name resolved to a concrete backend.
 ///
-/// Returns an error with available agents listed if the name is unknown.
-pub(crate) fn resolve_backend(agent_name: &str) -> anyhow::Result<Box<dyn AgentBackend>> {
-    if !AVAILABLE_AGENTS.contains(&agent_name) {
-        let available = AVAILABLE_AGENTS.join(", ");
-        anyhow::bail!("Unknown agent '{}'. Available: {}", agent_name, available);
+/// `backend_name` is always the canonical built-in name (one of
+/// `AVAILABLE_AGENTS`); `profile_name` is set when the user selected a named
+/// `[agent.profiles.<name>]` preset. Callers that persist a `MinionInfo`
+/// record `backend_name` in `agent_name` and `profile_name` in
+/// `agent_profile`.
+pub(crate) struct ResolvedAgent {
+    pub(crate) backend: Box<dyn AgentBackend>,
+    pub(crate) backend_name: String,
+    pub(crate) profile_name: Option<String>,
+}
+
+impl std::fmt::Debug for ResolvedAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedAgent")
+            .field("backend", &self.backend.name())
+            .field("backend_name", &self.backend_name)
+            .field("profile_name", &self.profile_name)
+            .finish()
+    }
+}
+
+/// Builds the base `[agent.<backend>]` overrides from config (all `None`
+/// when no config is loaded).
+fn base_overrides(config: Option<&crate::config::LabConfig>) -> AgentOverrides {
+    let Some(c) = config else {
+        return AgentOverrides::default();
+    };
+    let a = &c.agent;
+    AgentOverrides {
+        claude_ci_fix_max_turns: a.claude.ci_fix_max_turns,
+        claude_binary: a.claude.binary.clone(),
+        claude_model: a.claude.model.clone(),
+        pi_binary: a.pi.binary.clone(),
+        pi_model: a.pi.model.clone(),
+        pi_thinking: a.pi.thinking.clone(),
+        codex_binary: a.codex.binary.clone(),
+        codex_model: a.codex.model.clone(),
+        antigravity_binary: a.antigravity.binary.clone(),
+        antigravity_model: a.antigravity.model.clone(),
+        antigravity_effort: a.antigravity.effort.clone(),
+    }
+}
+
+/// Layers a profile on top of the base overrides for its backend using
+/// `profile.field.or(base.field)` — a profile can override a base field but
+/// not unset it.
+fn apply_profile(mut o: AgentOverrides, profile: &AgentProfileConfig) -> AgentOverrides {
+    fn layer(base: &mut Option<String>, value: &Option<String>) {
+        if value.is_some() {
+            base.clone_from(value);
+        }
+    }
+    match profile.backend.as_str() {
+        "claude" => {
+            layer(&mut o.claude_binary, &profile.binary);
+            layer(&mut o.claude_model, &profile.model);
+            o.claude_ci_fix_max_turns = profile.ci_fix_max_turns.or(o.claude_ci_fix_max_turns);
+        }
+        "codex" => {
+            layer(&mut o.codex_binary, &profile.binary);
+            layer(&mut o.codex_model, &profile.model);
+        }
+        "pi" => {
+            layer(&mut o.pi_binary, &profile.binary);
+            layer(&mut o.pi_model, &profile.model);
+            layer(&mut o.pi_thinking, &profile.thinking);
+        }
+        "antigravity" => {
+            layer(&mut o.antigravity_binary, &profile.binary);
+            layer(&mut o.antigravity_model, &profile.model);
+            layer(&mut o.antigravity_effort, &profile.effort);
+        }
+        _ => {}
+    }
+    o
+}
+
+/// Resolves `name` against an already-loaded config: built-in backend names
+/// first, then `[agent.profiles.<name>]`. Pure so it's testable without
+/// touching the filesystem.
+fn resolve_agent_with_config(
+    name: &str,
+    config: Option<&crate::config::LabConfig>,
+) -> anyhow::Result<ResolvedAgent> {
+    if AVAILABLE_AGENTS.contains(&name) {
+        let backend = construct_backend(name, base_overrides(config))
+            .expect("name validated against AVAILABLE_AGENTS above");
+        return Ok(ResolvedAgent {
+            backend,
+            backend_name: name.to_string(),
+            profile_name: None,
+        });
     }
 
-    // Load config once and reuse it for every field below — don't call
-    // try_load_config() a second time here.
-    let config = crate::config::try_load_config();
-    let overrides = AgentOverrides {
-        claude_ci_fix_max_turns: config
-            .as_ref()
-            .and_then(|c| c.agent.claude.ci_fix_max_turns),
-        claude_binary: config.as_ref().and_then(|c| c.agent.claude.binary.clone()),
-        claude_model: config.as_ref().and_then(|c| c.agent.claude.model.clone()),
-        pi_binary: config.as_ref().and_then(|c| c.agent.pi.binary.clone()),
-        pi_model: config.as_ref().and_then(|c| c.agent.pi.model.clone()),
-        pi_thinking: config.as_ref().and_then(|c| c.agent.pi.thinking.clone()),
-        codex_binary: config.as_ref().and_then(|c| c.agent.codex.binary.clone()),
-        codex_model: config.as_ref().and_then(|c| c.agent.codex.model.clone()),
-        antigravity_binary: config
-            .as_ref()
-            .and_then(|c| c.agent.antigravity.binary.clone()),
-        antigravity_model: config
-            .as_ref()
-            .and_then(|c| c.agent.antigravity.model.clone()),
-        antigravity_effort: config.and_then(|c| c.agent.antigravity.effort),
+    if let Some(profile) = config.and_then(|c| c.agent.profiles.get(name)) {
+        let overrides = apply_profile(base_overrides(config), profile);
+        let backend = construct_backend(&profile.backend, overrides).ok_or_else(|| {
+            // Unreachable after validate_agent, but don't panic on a config
+            // that bypassed validation.
+            anyhow::anyhow!(
+                "Agent profile '{}' uses unknown backend '{}'. Available: {}",
+                name,
+                profile.backend,
+                AVAILABLE_AGENTS.join(", ")
+            )
+        })?;
+        return Ok(ResolvedAgent {
+            backend,
+            backend_name: profile.backend.clone(),
+            profile_name: Some(name.to_string()),
+        });
+    }
+
+    let available = match config {
+        Some(c) => c.agent.available_agent_names().join(", "),
+        None => AVAILABLE_AGENTS.join(", "),
     };
-    Ok(construct_backend(agent_name, overrides)
-        .expect("agent_name validated against AVAILABLE_AGENTS above"))
+    anyhow::bail!("Unknown agent '{}'. Available: {}", name, available);
+}
+
+/// Resolves an agent name (built-in backend or `[agent.profiles.<name>]`)
+/// to a concrete backend plus its canonical backend/profile names.
+///
+/// Built-in names keep the long-standing lenient behavior: a broken config
+/// file is logged and defaults are used. For any other name, a config file
+/// that exists but fails to parse or validate is reported as the error —
+/// otherwise a typo in a profile would surface as a misleading
+/// "Unknown agent '<profile>'".
+pub(crate) fn resolve_agent(name: &str) -> anyhow::Result<ResolvedAgent> {
+    if AVAILABLE_AGENTS.contains(&name) {
+        let config = crate::config::try_load_config();
+        return resolve_agent_with_config(name, config.as_ref());
+    }
+    let config = crate::config::try_load_config_strict().map_err(|e| {
+        e.context(format!(
+            "Cannot resolve agent '{}': config.toml failed to load",
+            name
+        ))
+    })?;
+    resolve_agent_with_config(name, config.as_ref())
+}
+
+/// Resolves an agent name to a concrete `AgentBackend` implementation.
+///
+/// Thin wrapper over [`resolve_agent`] for callers that don't persist the
+/// agent identity. Returns an error with available agents listed if the name
+/// is unknown.
+pub(crate) fn resolve_backend(agent_name: &str) -> anyhow::Result<Box<dyn AgentBackend>> {
+    resolve_agent(agent_name).map(|r| r.backend)
+}
+
+/// Resolves the agent a Minion was recorded with (`MinionInfo.agent_name` /
+/// `agent_profile`), for resume, attach, and `gru do` auto-resume.
+///
+/// The recorded identity always wins over `--agent` or the current config
+/// default. If the recorded profile was deleted from `config.toml`, was
+/// repointed at a different backend, or the config no longer loads, logs a
+/// warning and falls back to the recorded `agent_name` so an existing
+/// Minion is never stranded.
+pub(crate) fn resolve_recorded_agent(
+    agent_name: &str,
+    agent_profile: Option<&str>,
+) -> anyhow::Result<ResolvedAgent> {
+    let Some(profile) = agent_profile else {
+        return resolve_agent(agent_name);
+    };
+    match crate::config::try_load_config_strict() {
+        Ok(config) => resolve_recorded_with_config(agent_name, profile, config.as_ref()),
+        Err(e) => {
+            log::warn!(
+                "Could not load config to resolve recorded agent profile '{}' ({:#}); \
+                 falling back to backend '{}' defaults.",
+                profile,
+                e,
+                agent_name
+            );
+            resolve_agent_with_config(agent_name, None)
+        }
+    }
+}
+
+/// Pure core of [`resolve_recorded_agent`] once a config has been loaded.
+fn resolve_recorded_with_config(
+    agent_name: &str,
+    profile: &str,
+    config: Option<&crate::config::LabConfig>,
+) -> anyhow::Result<ResolvedAgent> {
+    match config.and_then(|c| c.agent.profiles.get(profile)) {
+        Some(p) if p.backend == agent_name => resolve_agent_with_config(profile, config),
+        Some(p) => {
+            log::warn!(
+                "Agent profile '{}' now uses backend '{}', but this Minion was started \
+                 with backend '{}'; resuming with '{}' base settings instead.",
+                profile,
+                p.backend,
+                agent_name,
+                agent_name
+            );
+            resolve_agent_with_config(agent_name, config)
+        }
+        None => {
+            log::warn!(
+                "Agent profile '{}' is no longer defined in config.toml; resuming with \
+                 backend '{}' base settings instead.",
+                profile,
+                agent_name
+            );
+            resolve_agent_with_config(agent_name, config)
+        }
+    }
+}
+
+/// Binary overrides configured on `[agent.profiles.*]` entries, optionally
+/// filtered to one backend. Used by `gru stop`'s process matching and
+/// `gru init`'s prerequisite check so profile-only binaries are covered.
+///
+/// Returns `(profile_name, backend, binary)` triples in profile-name order.
+pub(crate) fn configured_profile_binaries(backend: Option<&str>) -> Vec<(String, String, String)> {
+    crate::config::try_load_config()
+        .map(|c| profile_binaries_from(&c, backend))
+        .unwrap_or_default()
+}
+
+fn profile_binaries_from(
+    config: &crate::config::LabConfig,
+    backend: Option<&str>,
+) -> Vec<(String, String, String)> {
+    config
+        .agent
+        .profiles
+        .iter()
+        .filter(|(_, p)| backend.map_or(true, |b| p.backend == b))
+        .filter_map(|(name, p)| {
+            p.binary
+                .clone()
+                .map(|bin| (name.clone(), p.backend.clone(), bin))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -494,5 +702,246 @@ mod tests {
         let _guard = crate::config::set_test_config_path(temp_file.path().to_path_buf());
 
         assert_eq!(configured_antigravity_binary(), "/opt/tools/agy-wrapper");
+    }
+
+    // ── Agent profiles ────────────────────────────────────────────────
+
+    fn write_config(toml_str: &str) -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(toml_str.as_bytes()).unwrap();
+        f.flush().unwrap();
+        f
+    }
+
+    fn parse_config(toml_str: &str) -> crate::config::LabConfig {
+        toml::from_str(toml_str).unwrap()
+    }
+
+    fn command_args(backend: &dyn AgentBackend) -> (String, Vec<String>) {
+        let cmd = backend.build_command(
+            std::path::Path::new("/tmp/worktree"),
+            &uuid::Uuid::nil(),
+            "prompt",
+            "github.com",
+        );
+        let inner = cmd.as_std();
+        (
+            inner.get_program().to_string_lossy().into_owned(),
+            inner
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        )
+    }
+
+    fn arg_after(args: &[String], flag: &str) -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .map(|i| args[i + 1].clone())
+    }
+
+    const PROFILE_CONFIG: &str = r#"
+[agent.antigravity]
+binary = "/opt/homebrew/bin/agy"
+model = "gemini-base"
+effort = "low"
+
+[agent.claude]
+binary = "/opt/claude"
+model = "opus"
+
+[agent.profiles.agy-high]
+backend = "antigravity"
+effort = "high"
+
+[agent.profiles.claude-sonnet]
+backend = "claude"
+model = "sonnet"
+"#;
+
+    #[test]
+    fn test_resolve_builtin_has_no_profile() {
+        let r = resolve_agent_with_config("claude", None).unwrap();
+        assert_eq!(r.backend_name, "claude");
+        assert!(r.profile_name.is_none());
+    }
+
+    #[test]
+    fn test_resolve_profile_inherits_and_overrides_base() {
+        let cfg = parse_config(PROFILE_CONFIG);
+        let r = resolve_agent_with_config("agy-high", Some(&cfg)).unwrap();
+        assert_eq!(r.backend_name, "antigravity");
+        assert_eq!(r.profile_name.as_deref(), Some("agy-high"));
+        let (program, args) = command_args(&*r.backend);
+        // binary and model inherited from [agent.antigravity]...
+        assert_eq!(program, "/opt/homebrew/bin/agy");
+        assert_eq!(arg_after(&args, "--model").as_deref(), Some("gemini-base"));
+        // ...effort overridden by the profile.
+        assert_eq!(arg_after(&args, "--effort").as_deref(), Some("high"));
+
+        let r = resolve_agent_with_config("claude-sonnet", Some(&cfg)).unwrap();
+        assert_eq!(r.backend_name, "claude");
+        let (program, args) = command_args(&*r.backend);
+        assert_eq!(program, "/opt/claude");
+        assert_eq!(arg_after(&args, "--model").as_deref(), Some("sonnet"));
+    }
+
+    #[test]
+    fn test_resolve_builtin_ignores_profiles() {
+        let cfg = parse_config(PROFILE_CONFIG);
+        let r = resolve_agent_with_config("antigravity", Some(&cfg)).unwrap();
+        let (_, args) = command_args(&*r.backend);
+        assert_eq!(arg_after(&args, "--effort").as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn test_apply_profile_ci_fix_max_turns() {
+        let cfg = parse_config(
+            "[agent.claude]\nci_fix_max_turns = 10\n\n\
+             [agent.profiles.a]\nbackend = \"claude\"\nci_fix_max_turns = 3\n\n\
+             [agent.profiles.b]\nbackend = \"claude\"\n",
+        );
+        let a = apply_profile(base_overrides(Some(&cfg)), &cfg.agent.profiles["a"]);
+        assert_eq!(a.claude_ci_fix_max_turns, Some(3));
+        let b = apply_profile(base_overrides(Some(&cfg)), &cfg.agent.profiles["b"]);
+        assert_eq!(b.claude_ci_fix_max_turns, Some(10));
+    }
+
+    #[test]
+    fn test_apply_profile_pi_fields() {
+        let cfg = parse_config(
+            "[agent.pi]\nbinary = \"/opt/pi\"\nmodel = \"a/b\"\n\n\
+             [agent.profiles.p]\nbackend = \"pi\"\nthinking = \"max\"\n",
+        );
+        let o = apply_profile(base_overrides(Some(&cfg)), &cfg.agent.profiles["p"]);
+        assert_eq!(o.pi_binary.as_deref(), Some("/opt/pi"));
+        assert_eq!(o.pi_model.as_deref(), Some("a/b"));
+        assert_eq!(o.pi_thinking.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn test_resolve_unknown_lists_profiles() {
+        let cfg = parse_config(PROFILE_CONFIG);
+        let msg = resolve_agent_with_config("nope", Some(&cfg))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("Unknown agent 'nope'"), "{msg}");
+        assert!(msg.contains("agy-high"), "{msg}");
+        assert!(msg.contains("claude-sonnet"), "{msg}");
+    }
+
+    #[test]
+    fn test_resolve_agent_reads_profile_from_config_file() {
+        let f = write_config(PROFILE_CONFIG);
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        let r = resolve_agent("agy-high").unwrap();
+        assert_eq!(r.backend_name, "antigravity");
+        assert_eq!(r.profile_name.as_deref(), Some("agy-high"));
+        assert_eq!(
+            resolve_backend("claude-sonnet").unwrap().name(),
+            "claude-code"
+        );
+    }
+
+    #[test]
+    fn test_resolve_profile_surfaces_config_error() {
+        // A broken profile elsewhere in the file must surface the real error,
+        // not "Unknown agent 'agy-high'".
+        let f = write_config(
+            "[agent.profiles.agy-high]\nbackend = \"antigravity\"\n\n\
+             [agent.profiles.broken]\nbackend = \"claude\"\neffort = \"high\"\n",
+        );
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        let msg = format!("{:#}", resolve_agent("agy-high").unwrap_err());
+        assert!(!msg.contains("Unknown agent"), "{msg}");
+        assert!(msg.contains("agent.profiles.broken.effort"), "{msg}");
+        // Built-in names still resolve (with defaults) despite the bad config.
+        assert!(resolve_agent("claude").is_ok());
+    }
+
+    #[test]
+    fn test_resolve_default_agent_name_can_be_profile() {
+        let f = write_config(&format!(
+            "[agent]\ndefault = \"agy-high\"\n{PROFILE_CONFIG}"
+        ));
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        let name = resolve_default_agent_name();
+        assert_eq!(name, "agy-high");
+        assert_eq!(resolve_agent(&name).unwrap().backend_name, "antigravity");
+    }
+
+    #[test]
+    fn test_recorded_profile_resolves_when_present() {
+        let cfg = parse_config(PROFILE_CONFIG);
+        let r = resolve_recorded_with_config("antigravity", "agy-high", Some(&cfg)).unwrap();
+        assert_eq!(r.profile_name.as_deref(), Some("agy-high"));
+        let (_, args) = command_args(&*r.backend);
+        assert_eq!(arg_after(&args, "--effort").as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn test_recorded_profile_missing_falls_back_to_backend() {
+        let cfg = parse_config("[agent.antigravity]\neffort = \"low\"\n");
+        let r = resolve_recorded_with_config("antigravity", "agy-high", Some(&cfg)).unwrap();
+        assert_eq!(r.backend_name, "antigravity");
+        assert!(r.profile_name.is_none());
+        let (_, args) = command_args(&*r.backend);
+        assert_eq!(arg_after(&args, "--effort").as_deref(), Some("low"));
+
+        // No config file at all behaves the same.
+        let r = resolve_recorded_with_config("antigravity", "agy-high", None).unwrap();
+        assert_eq!(r.backend_name, "antigravity");
+    }
+
+    #[test]
+    fn test_recorded_profile_repointed_falls_back_to_recorded_backend() {
+        // agy-high now points at claude, but the Minion ran on antigravity.
+        let cfg = parse_config("[agent.profiles.agy-high]\nbackend = \"claude\"\n");
+        let r = resolve_recorded_with_config("antigravity", "agy-high", Some(&cfg)).unwrap();
+        assert_eq!(r.backend_name, "antigravity");
+        assert!(r.profile_name.is_none());
+        assert_eq!(r.backend.name(), "antigravity");
+    }
+
+    #[test]
+    fn test_resolve_recorded_agent_with_broken_config_falls_back() {
+        let f = write_config("[agent.profiles.agy-high]\nbackend = \"nope\"\n");
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        let r = resolve_recorded_agent("antigravity", Some("agy-high")).unwrap();
+        assert_eq!(r.backend_name, "antigravity");
+        assert!(r.profile_name.is_none());
+    }
+
+    #[test]
+    fn test_resolve_recorded_agent_without_profile_uses_backend() {
+        let f = write_config(PROFILE_CONFIG);
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        let r = resolve_recorded_agent("claude", None).unwrap();
+        assert_eq!(r.backend_name, "claude");
+        assert!(r.profile_name.is_none());
+    }
+
+    #[test]
+    fn test_profile_binaries_from_filters_by_backend() {
+        let cfg = parse_config(
+            "[agent.profiles.a]\nbackend = \"antigravity\"\nbinary = \"/opt/agy-a\"\n\n\
+             [agent.profiles.b]\nbackend = \"claude\"\nbinary = \"/opt/cc-b\"\n\n\
+             [agent.profiles.c]\nbackend = \"antigravity\"\n",
+        );
+        let all: Vec<String> = profile_binaries_from(&cfg, None)
+            .into_iter()
+            .map(|(_, _, b)| b)
+            .collect();
+        assert_eq!(all, vec!["/opt/agy-a", "/opt/cc-b"]);
+        let agy = profile_binaries_from(&cfg, Some("antigravity"));
+        assert_eq!(
+            agy,
+            vec![(
+                "a".to_string(),
+                "antigravity".to_string(),
+                "/opt/agy-a".to_string()
+            )]
+        );
     }
 }

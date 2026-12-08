@@ -17,8 +17,8 @@ use uuid::Uuid;
 /// Handles the attach command to interactively attach to a Minion's agent session.
 /// Returns 0 on success, 1 on error.
 ///
-/// Reads the `agent_name` from the minion registry and resolves the correct
-/// backend via `agent_registry::resolve_backend`. The backend's
+/// Reads the `agent_name` / `agent_profile` from the minion registry and
+/// resolves the correct backend via `agent_registry::resolve_recorded_agent`. The backend's
 /// `build_interactive_resume_command` method builds the CLI invocation.
 /// Backends that don't support interactive mode (e.g. Codex) return `None`,
 /// producing a clear error suggesting `gru resume` for autonomous mode.
@@ -158,27 +158,37 @@ pub(crate) async fn handle_attach(
     };
 
     // Extract session_id, agent_name, and repo; default to "claude" when not in registry
-    let (session_id, session_established, agent_name, repo_str) = match registry_data {
+    let (session_id, session_established, agent_name, agent_profile, repo_str) = match registry_data
+    {
         Some(info) => (
             Some(info.session_id),
             info.session_established,
             info.agent_name,
+            info.agent_profile,
             Some(info.repo),
         ),
-        None => (None, None, agent_registry::DEFAULT_AGENT.to_string(), None),
+        None => (
+            None,
+            None,
+            agent_registry::DEFAULT_AGENT.to_string(),
+            None,
+            None,
+        ),
     };
 
-    // Resolve the agent backend from the stored agent name
-    let backend = match agent_registry::resolve_backend(&agent_name) {
-        Ok(b) => b,
-        Err(e) => {
-            revert_if_claimed().await;
-            return Err(e).context(format!(
-                "Failed to resolve agent backend '{}' for attach",
-                agent_name
-            ));
-        }
-    };
+    // Resolve the agent backend from the stored backend/profile (recorded
+    // identity wins over current config defaults).
+    let backend =
+        match agent_registry::resolve_recorded_agent(&agent_name, agent_profile.as_deref()) {
+            Ok(r) => r.backend,
+            Err(e) => {
+                revert_if_claimed().await;
+                return Err(e).context(format!(
+                    "Failed to resolve agent backend '{}' for attach",
+                    agent_name
+                ));
+            }
+        };
 
     // Re-checked on the claimed entry: the pre-claim read above is best-effort.
     if !is_session_established(&*backend, session_established) {
@@ -241,6 +251,8 @@ pub(crate) async fn handle_attach(
         None => {
             // No session_id — legacy fallback only makes sense for Claude.
             // For any other backend we cannot safely guess at the session.
+            // This path predates agent profiles and intentionally uses only
+            // the base [agent.claude] binary/model, ignoring any profile.
             if agent_name != agent_registry::DEFAULT_AGENT {
                 anyhow::bail!(
                     "Cannot attach to Minion with agent '{}': no session ID in registry",

@@ -91,7 +91,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, pi). Overrides config.toml default. Only claude and pi support interactive sessions."
+            help = "Agent backend (claude, pi) or [agent.profiles.<name>] profile to use. Overrides config.toml default. Only claude and pi (and profiles using them) support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -105,7 +105,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, pi). Overrides config.toml default. Only claude and pi support interactive sessions."
+            help = "Agent backend (claude, pi) or [agent.profiles.<name>] profile to use. Overrides config.toml default. Only claude and pi (and profiles using them) support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -119,7 +119,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, pi). Overrides config.toml default. Only claude and pi support interactive sessions."
+            help = "Agent backend (claude, pi) or [agent.profiles.<name>] profile to use. Overrides config.toml default. Only claude and pi (and profiles using them) support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -158,7 +158,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml agent.default (falls back to claude if unset)."
+            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides config.toml agent.default (falls back to claude if unset). Ignored when resuming an existing Minion, which keeps its recorded agent."
         )]
         agent: Option<String>,
 
@@ -233,7 +233,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml agent.default (falls back to claude if unset)."
+            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides config.toml agent.default (falls back to claude if unset). Ignored when resuming an existing Minion, which keeps its recorded agent."
         )]
         agent: Option<String>,
 
@@ -313,7 +313,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml default."
+            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides config.toml default."
         )]
         agent: Option<String>,
     },
@@ -470,7 +470,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml default."
+            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides config.toml default."
         )]
         agent: Option<String>,
     },
