@@ -94,6 +94,21 @@
 # Sliding window in hours within which repeated resets are counted.
 # window_hours = 2
 
+# Log files in ~/.gru/state/logs/. The Lab copies its terminal output to
+# lab.log there; each Minion worker writes its own log in the same directory.
+#
+# [daemon.logs]
+# Rotate lab.log when it reaches this size, in megabytes.
+# lab_log_max_size_mb = 10
+#
+# Number of lab log files to keep, counting lab.log itself
+# (lab.log, lab.log.1, ... lab.log.4).
+# lab_log_max_files = 5
+#
+# On Lab startup, delete Minion worker logs not modified in this many days.
+# Logs of running Minions are never deleted. Set to 0 to keep all logs.
+# minion_log_retention_days = 30
+
 # ─────────────────────────────────────────────────────────────────────
 # Agent backend
 # ─────────────────────────────────────────────────────────────────────
@@ -192,6 +207,9 @@
 # max_slots = 4
 # max_resume_attempts = 5
 # archive_ttl_hours = 48
+#
+# [daemon.logs]
+# minion_log_retention_days = 14
 #
 # [agent]
 # default = "claude"

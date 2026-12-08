@@ -15,6 +15,7 @@ mod gh_host;
 mod git;
 mod github;
 mod graphql;
+mod lab_log;
 mod labels;
 mod log_viewer;
 mod mcp;
@@ -538,9 +539,15 @@ async fn main() {
 
     // Initialize logger based on quiet flag
     let log_filter = if cli.quiet { "error" } else { "warn" };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_filter))
-        .format_timestamp(None)
-        .init();
+    // TeeLogger prints exactly what env_logger would, and also copies records
+    // into ~/.gru/state/logs/lab.log once `gru lab` turns that file on (#986).
+    let terminal_logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_filter))
+            .format_timestamp(None)
+            .build();
+    lab_log::TeeLogger::new(terminal_logger)
+        .install()
+        .expect("logger already initialized");
 
     // A worker spawned by `gru do` / `gru lab` starts with its parent's
     // learned GitHub endpoints (issue #938).

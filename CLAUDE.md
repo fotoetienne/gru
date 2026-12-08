@@ -134,6 +134,7 @@ git commit --no-verify
 - `src/prompt_renderer.rs` - `{{ variable }}` template rendering for prompts
 - `src/text_buffer.rs` - Streaming text buffer with flush intervals
 - `src/progress_comments.rs` - GitHub PR progress comment formatting
+- `src/lab_log.rs` - Rotating `lab.log` file, tee logger, and old worker-log pruning for `gru lab`
 - `src/labels.rs` - GitHub label constants and helpers (`gru:todo`, `gru:in-progress`, etc.)
 - `src/file_lock.rs` - Atomic file locking utilities
 - `src/log_viewer.rs` - Log viewing and streaming
@@ -328,6 +329,9 @@ When making changes, keep docs in sync:
 │   ├── next_id.txt     # Minion ID counter
 │   ├── minions.json    # Persistent Minion registry
 │   ├── minions.json.lock  # Registry file lock
+│   ├── logs/           # Lab and worker logs
+│   │   ├── lab.log     # `gru lab` output (rotated: lab.log.1, lab.log.2, ...)
+│   │   └── <owner>-<repo>-issue-<n>.log, resume-<id>.log  # Per-worker logs, pruned after 30 days
 │   └── minions/        # Per-Minion advisory lockfiles (issue #865)
 │       └── <minion_id>.lock  # Held for lifetime of owning worker/resume/attach process
 └── archive/            # Completed work (future)

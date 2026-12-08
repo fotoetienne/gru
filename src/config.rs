@@ -234,6 +234,51 @@ pub(crate) struct DaemonConfig {
     /// to gru:blocked when an issue loops too many times.
     #[serde(default)]
     pub(crate) auto_recovery: AutoRecoveryConfig,
+
+    /// Lab log file rotation and worker log retention.
+    #[serde(default)]
+    pub(crate) logs: LabLogsConfig,
+}
+
+/// Configuration for `~/.gru/state/logs/` (issue #986).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LabLogsConfig {
+    /// Rotate `lab.log` when it reaches this size in megabytes. Default: 10.
+    #[serde(default = "default_lab_log_max_size_mb")]
+    pub(crate) lab_log_max_size_mb: u64,
+
+    /// Number of lab log files to keep, counting `lab.log` itself
+    /// (`lab.log`, `lab.log.1`, ...). Default: 5.
+    #[serde(default = "default_lab_log_max_files")]
+    pub(crate) lab_log_max_files: usize,
+
+    /// On lab startup, delete per-Minion worker logs not modified in this many
+    /// days. Logs of running Minions are never deleted. 0 disables pruning.
+    /// Default: 30.
+    #[serde(default = "default_minion_log_retention_days")]
+    pub(crate) minion_log_retention_days: u64,
+}
+
+impl Default for LabLogsConfig {
+    fn default() -> Self {
+        Self {
+            lab_log_max_size_mb: default_lab_log_max_size_mb(),
+            lab_log_max_files: default_lab_log_max_files(),
+            minion_log_retention_days: default_minion_log_retention_days(),
+        }
+    }
+}
+
+fn default_lab_log_max_size_mb() -> u64 {
+    10
+}
+
+fn default_lab_log_max_files() -> usize {
+    5
+}
+
+fn default_minion_log_retention_days() -> u64 {
+    30
 }
 
 /// Configuration for auto-recovery escalation.
@@ -268,6 +313,7 @@ impl Default for DaemonConfig {
             archive_ttl_hours: default_archive_ttl_hours(),
             recovery_threshold_mins: default_recovery_threshold_mins(),
             auto_recovery: AutoRecoveryConfig::default(),
+            logs: LabLogsConfig::default(),
         }
     }
 }
@@ -783,6 +829,17 @@ impl LabConfig {
 # # Sliding window in hours within which resets are counted (default: 2).
 # window_hours = 2
 
+# [daemon.logs]
+# # Rotate ~/.gru/state/logs/lab.log at this size in MB (default: 10)
+# lab_log_max_size_mb = 10
+#
+# # Lab log files to keep, counting lab.log itself (default: 5)
+# lab_log_max_files = 5
+#
+# # Delete Minion worker logs older than this many days on lab startup;
+# # running Minions' logs are kept. 0 = never delete (default: 30)
+# minion_log_retention_days = 30
+
 # [agent]
 # # Which agent backend to use (default: "claude")
 # default = "claude"
@@ -981,6 +1038,14 @@ impl LabConfig {
 
         if self.daemon.max_slots == 0 {
             anyhow::bail!("max_slots must be at least 1");
+        }
+
+        if self.daemon.logs.lab_log_max_size_mb == 0 {
+            anyhow::bail!("daemon.logs.lab_log_max_size_mb must be at least 1");
+        }
+
+        if self.daemon.logs.lab_log_max_files == 0 {
+            anyhow::bail!("daemon.logs.lab_log_max_files must be at least 1");
         }
 
         if self.daemon.poll_interval_secs == 0 {
@@ -1542,6 +1607,36 @@ archive_ttl_hours = 48
         config.daemon.repos = vec!["owner/repo".to_string()];
         config.daemon.max_slots = 0;
 
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_daemon_logs_defaults_and_overrides() {
+        let config: LabConfig = toml::from_str("[daemon]\nrepos = [\"o/r\"]\n").unwrap();
+        assert_eq!(config.daemon.logs.lab_log_max_size_mb, 10);
+        assert_eq!(config.daemon.logs.lab_log_max_files, 5);
+        assert_eq!(config.daemon.logs.minion_log_retention_days, 30);
+
+        let config: LabConfig = toml::from_str(
+            "[daemon]\nrepos = [\"o/r\"]\n[daemon.logs]\nlab_log_max_size_mb = 2\n\
+             lab_log_max_files = 3\nminion_log_retention_days = 0\n",
+        )
+        .unwrap();
+        assert_eq!(config.daemon.logs.lab_log_max_size_mb, 2);
+        assert_eq!(config.daemon.logs.lab_log_max_files, 3);
+        assert_eq!(config.daemon.logs.minion_log_retention_days, 0);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_zero_lab_log_limits() {
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["owner/repo".to_string()];
+        config.daemon.logs.lab_log_max_size_mb = 0;
+        assert!(config.validate().is_err());
+
+        config.daemon.logs.lab_log_max_size_mb = 10;
+        config.daemon.logs.lab_log_max_files = 0;
         assert!(config.validate().is_err());
     }
 

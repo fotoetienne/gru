@@ -223,4 +223,6 @@ gru logs M001       # event stream
 gru attach M001     # take over a Minion's session interactively
 ```
 
+The Lab also writes its own output, with full timestamps, to `~/.gru/state/logs/lab.log`. The file rotates at 10 MB and keeps 5 files (`lab.log`, `lab.log.1`, ...). Each Minion worker logs to its own file in the same directory (`<owner>-<repo>-issue-<n>.log` or `resume-<id>.log`); on startup the Lab deletes worker logs older than 30 days, except those of running Minions. Change these limits under `[daemon.logs]` in `config.toml`.
+
 `gru mcp install` registers Gru as an MCP server in Claude Code, so the session you file issues from can also check on the Minions working them.
