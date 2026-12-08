@@ -215,6 +215,13 @@ fn owner_remote_host(
             continue;
         }
         if let Some(host) = git::remote_gh_host(url, host_registry) {
+            // A legacy web-form `daemon.repos` entry registers the `web_url`
+            // hostname as a host of its own, so `remote_gh_host` can hand it
+            // back unmapped. `GH_HOST` must be the API host; any port on a
+            // web-UI URL belongs to the web UI, so it's dropped.
+            let host = host_registry
+                .api_host_for_web_alias(config::strip_host_port(&host))
+                .unwrap_or(host);
             return Some(ResolvedHost {
                 host,
                 source: HostSource::Remote,
@@ -368,6 +375,84 @@ mod tests {
 
         assert_eq!(resolved.host, "ghe.example.com");
         assert_eq!(resolved.source, HostSource::Config);
+    }
+
+    fn web_alias_config() -> LabConfig {
+        let mut config = LabConfig::default();
+        config.github_hosts.insert(
+            "corp".to_string(),
+            GhHostConfig {
+                host: "ghe.corp.com".to_string(),
+                web_url: Some("https://github.corp.com".to_string()),
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn web_alias_repos_key_resolves_to_api_host() {
+        let mut config = web_alias_config();
+        config
+            .repos
+            .insert("github.corp.com/org/svc".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        // Outside a checkout: the key's web hostname maps to the API host.
+        let outside =
+            resolve_gh_host(&config, &registry, Some("org"), Some("svc"), &[], None).unwrap();
+        assert_eq!(outside.host, "ghe.corp.com");
+
+        // Inside a checkout cloned via the web hostname: still the API host.
+        let inside = resolve_gh_host(
+            &config,
+            &registry,
+            Some("org"),
+            Some("svc"),
+            &["https://github.corp.com/org/svc.git".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(inside.host, "ghe.corp.com");
+    }
+
+    #[test]
+    fn web_alias_with_legacy_daemon_entry_resolves_to_api_host() {
+        let mut config = web_alias_config();
+        // Legacy web-form entry registers github.corp.com as a host of its own.
+        config.daemon.repos = vec!["github.corp.com/org/other".to_string()];
+        config
+            .repos
+            .insert("corp:org/svc".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        // Inside a checkout cloned via the web hostname, the remote step
+        // must also report the API host.
+        let inside = resolve_gh_host(
+            &config,
+            &registry,
+            Some("org"),
+            Some("svc"),
+            &["https://github.corp.com/org/svc.git".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(inside.host, "ghe.corp.com");
+        let sibling = resolve_gh_host(
+            &config,
+            &registry,
+            Some("org"),
+            Some("third"),
+            &["https://github.corp.com/org/third.git".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(sibling.host, "ghe.corp.com");
+
+        for (repo, expected) in [("svc", "ghe.corp.com"), ("other", "ghe.corp.com")] {
+            let resolved =
+                resolve_gh_host(&config, &registry, Some("org"), Some(repo), &[], None).unwrap();
+            assert_eq!(resolved.host, expected, "org/{repo}");
+        }
     }
 
     #[test]
