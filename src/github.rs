@@ -3433,3 +3433,84 @@ mod tests {
         assert_eq!(result[0].number, 7);
     }
 }
+
+/// A scripted `gh` for tests of code that shells out to it.
+///
+/// A test calls [`fake_gh::run_in_child`] first. In the parent it re-runs
+/// that one test in a child process whose PATH holds only the fake (so
+/// concurrent tests never see it) and returns the `gh` calls the child made;
+/// in the child it returns `None` and the test body runs.
+#[cfg(all(test, unix))]
+pub(crate) mod fake_gh {
+    const LOG_VAR: &str = "GRU_FAKE_GH_LOG";
+
+    /// Fake for PR `o/r#$FAKE_PR` at head `abc` on `main`. The PR is opted
+    /// in (`gru:auto-merge`) and has GitHub auto-merge enabled. `FAKE_FILES`
+    /// is the changed-files output (or `fail`); `FAKE_POLICY=fail` and
+    /// `FAKE_CANCEL=fail` make those calls fail. No repo has a merge policy.
+    /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
+    const SCRIPT: &str = r#"#!/bin/sh
+printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
+case "$*" in
+    *disablePullRequestAutoMerge*|*dequeuePullRequest*)
+        [ "$FAKE_CANCEL" = fail ] && exit 1
+        printf '{}\n' ;;
+    *autoMergeRequest*)
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"},"mergeQueueEntry":null,"labels":{"nodes":[{"name":"gru:auto-merge"}]},"timelineItems":{"nodes":[]}}}}}' ;;
+    *HEAD:*)
+        [ "$FAKE_POLICY" = fail ] && exit 1
+        printf '%s\n' '{"data":{"repository":{"p0":null,"d0":null,"p1":null,"d1":null,"p2":null,"d2":null}}}' ;;
+    *pulls/"$FAKE_PR"/files*)
+        [ "$FAKE_FILES" = fail ] && exit 1
+        printf '%s\n' "$FAKE_FILES" ;;
+    *repos/o/r/pulls/"$FAKE_PR"" "*)
+        printf '%s\n' '{"head":"abc","base":"main","labels":["gru:auto-merge"],"state":"open"}' ;;
+    "api user"*)
+        printf 'gru-bot\n' ;;
+    *) ;;
+esac
+"#;
+
+    /// See the module docs. `test` is the test's full path within the
+    /// crate (e.g. `commands::lab::tests::test_x`).
+    pub(crate) fn run_in_child(test: &str, env: &[(&str, &str)]) -> Option<Vec<String>> {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os(LOG_VAR).is_some() {
+            return None;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let gh = fixture.path().join("gh");
+        let log = fixture.path().join("gh.log");
+        std::fs::write(&gh, SCRIPT).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.env_clear()
+            .env("PATH", fixture.path())
+            .env(LOG_VAR, &log)
+            .args(["--exact", test]);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Guard against the filter matching nothing (a vacuous pass).
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        let calls = std::fs::read_to_string(log).unwrap_or_default();
+        Some(
+            calls
+                .split('\u{1e}')
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn count(calls: &[String], needle: &str) -> usize {
+        calls.iter().filter(|c| c.contains(needle)).count()
+    }
+}

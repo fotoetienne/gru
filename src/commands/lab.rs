@@ -3914,6 +3914,22 @@ async fn sweep_policy_allows_merge(
                     // skipped (e.g. its Wait timer hasn't expired).
                     merge_judge::retry_pending_cancel(host, owner, repo, pr_number, judge_state)
                         .await;
+                    // The judge only runs here when a policy applies. With
+                    // no approval pending (e.g. a Wait verdict), a GitHub
+                    // merge someone enabled since isn't backed by a Merge
+                    // verdict: cancel it (observe mode: no action).
+                    if !judge_state.has_pending_merge() {
+                        merge_judge::cancel_unapproved_merge(
+                            host,
+                            owner,
+                            repo,
+                            pr_number,
+                            observe,
+                            Some(true),
+                            judge_state,
+                        )
+                        .await;
+                    }
                     // Retry an approved merge GitHub didn't accept yet, as
                     // long as the head is still the one the judge approved.
                     if let Some(pending) = judge_state.due_pending_merge() {
@@ -5348,78 +5364,10 @@ esac
     // sweep routing; the parent checks which GitHub calls it made.
 
     #[cfg(unix)]
-    const SWEEP_GH_LOG: &str = "GRU_SWEEP_TEST_GH_LOG";
-
-    /// Scripted `gh` for PR o/r#7 at head `abc` on `main`. `FAKE_FILES` is
-    /// the changed-files output (or `fail`); `FAKE_POLICY=fail` and
-    /// `FAKE_CANCEL=fail` make those calls fail. The PR is opted in and has
-    /// GitHub auto-merge enabled. Calls are logged, `\036`-separated.
-    #[cfg(unix)]
-    const SWEEP_FAKE_GH: &str = r#"#!/bin/sh
-printf '%s\036' "$*" >> "$GRU_SWEEP_TEST_GH_LOG"
-case "$*" in
-    *disablePullRequestAutoMerge*|*dequeuePullRequest*)
-        [ "$FAKE_CANCEL" = fail ] && exit 1
-        printf '{}\n' ;;
-    *autoMergeRequest*)
-        printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_7","isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"},"mergeQueueEntry":null,"labels":{"nodes":[{"name":"gru:auto-merge"}]},"timelineItems":{"nodes":[]}}}}}' ;;
-    *HEAD:*)
-        [ "$FAKE_POLICY" = fail ] && exit 1
-        printf '%s\n' '{"data":{"repository":{"p0":null,"d0":null,"p1":null,"d1":null,"p2":null,"d2":null}}}' ;;
-    *pulls/7/files*)
-        [ "$FAKE_FILES" = fail ] && exit 1
-        printf '%s\n' "$FAKE_FILES" ;;
-    *"repos/o/r/pulls/7 "*)
-        printf '%s\n' '{"head":"abc","base":"main","labels":["gru:auto-merge"],"state":"open"}' ;;
-    "api user"*)
-        printf 'gru-bot\n' ;;
-    *) ;;
-esac
-"#;
-
-    /// In the parent, run `test` in a child with the fake `gh` and `env`,
-    /// and return the `gh` calls it made. In the child, return `None` so
-    /// the test body runs.
-    #[cfg(unix)]
     fn with_fake_sweep_gh(test: &str, env: &[(&str, &str)]) -> Option<Vec<String>> {
-        use std::os::unix::fs::PermissionsExt;
-        if std::env::var_os(SWEEP_GH_LOG).is_some() {
-            return None;
-        }
-        let fixture = tempfile::tempdir().unwrap();
-        let gh = fixture.path().join("gh");
-        let log = fixture.path().join("gh.log");
-        std::fs::write(&gh, SWEEP_FAKE_GH).unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.env_clear()
-            .env("PATH", fixture.path())
-            .env(SWEEP_GH_LOG, &log)
-            .args(["--exact", &format!("commands::lab::tests::{test}")]);
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-        let output = cmd.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // Guard against the filter matching nothing (a vacuous pass).
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let calls = std::fs::read_to_string(log).unwrap_or_default();
-        Some(
-            calls
-                .split('\u{1e}')
-                .filter(|c| !c.is_empty())
-                .map(str::to_string)
-                .collect(),
-        )
+        let mut env = env.to_vec();
+        env.push(("FAKE_PR", "7"));
+        crate::github::fake_gh::run_in_child(&format!("commands::lab::tests::{test}"), &env)
     }
 
     #[cfg(unix)]
@@ -5454,7 +5402,7 @@ esac
 
     #[cfg(unix)]
     fn count_calls(calls: &[String], needle: &str) -> usize {
-        calls.iter().filter(|c| c.contains(needle)).count()
+        crate::github::fake_gh::count(calls, needle)
     }
 
     #[cfg(unix)]

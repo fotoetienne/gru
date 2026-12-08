@@ -473,6 +473,20 @@ pub(crate) fn try_load_config() -> Option<LabConfig> {
     load_or_warn(&path)
 }
 
+/// `[merge]` settings from the current config file, read independently of
+/// every other section (see [`LabConfig::load_merge_config`]), so a mistake
+/// elsewhere (e.g. an `[agent] default` naming a deleted profile) can't
+/// discard a configured `policy_mode`. `Ok(None)` means no config file.
+pub(crate) fn try_load_merge_config() -> Result<Option<MergeConfig>> {
+    let Some(path) = current_config_path() else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    LabConfig::load_merge_config(&path).map(Some)
+}
+
 /// Raw `[agent] default` from the current config file, read without
 /// validation (see [`LabConfig::raw_agent_default`]).
 pub(crate) fn try_raw_agent_default() -> Option<String> {
@@ -1261,6 +1275,23 @@ impl LabConfig {
         config.validate_agent_settings()?;
 
         Ok(config)
+    }
+
+    /// Parse only the `[merge]` table (defaults when it's absent). Errors if
+    /// the file isn't valid TOML or `[merge]` itself is invalid.
+    pub(crate) fn load_merge_config(path: &Path) -> Result<MergeConfig> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+        Self::parse_merge_config(&contents)
+            .with_context(|| format!("Failed to read [merge] in {}", path.display()))
+    }
+
+    fn parse_merge_config(contents: &str) -> Result<MergeConfig> {
+        let mut table: toml::Table = toml::from_str(contents).context("Invalid TOML")?;
+        match table.remove("merge") {
+            None => Ok(MergeConfig::default()),
+            Some(merge) => merge.try_into().context("Invalid [merge] settings"),
+        }
     }
 
     /// Parse config for host/repo lookups, ignoring the `[agent]` table.
@@ -3743,6 +3774,23 @@ repos = ["owner/repo"]
     }
 
     // ── Agent profiles ([agent.profiles.<name>]) ──────────────────────
+
+    #[test]
+    fn test_parse_merge_config_ignores_other_sections() {
+        // An [agent] default naming a missing profile fails full loading but
+        // must not discard the merge settings.
+        let toml_str =
+            "[agent]\ndefault = \"deleted-profile\"\n\n[merge]\npolicy_mode = \"observe\"\n";
+        assert!(load_partial_str(toml_str).is_err());
+        let merge = LabConfig::parse_merge_config(toml_str).unwrap();
+        assert_eq!(merge.policy_mode, PolicyMode::Observe);
+        // Absent [merge]: defaults.
+        let merge = LabConfig::parse_merge_config("[daemon]\n").unwrap();
+        assert_eq!(merge.policy_mode, PolicyMode::Enforce);
+        // An invalid [merge] or file is an error, not a silent default.
+        assert!(LabConfig::parse_merge_config("[merge]\npolicy_mode = \"maybe\"\n").is_err());
+        assert!(LabConfig::parse_merge_config("not toml [").is_err());
+    }
 
     fn load_partial_str(toml_str: &str) -> Result<LabConfig> {
         let mut temp_file = NamedTempFile::new().unwrap();

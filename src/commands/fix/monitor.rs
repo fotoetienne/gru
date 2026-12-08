@@ -739,7 +739,7 @@ const POST_CHECK_INTERVAL_SECS: u64 = 20;
 /// Sleep duration (seconds) when suppressing a stale MergeConflict during
 /// cooldown. Matches the pr_monitor poll interval so suppressed cycles don't
 /// spin hot and hammer the GitHub API.
-const REBASE_COOLDOWN_SLEEP_SECS: u64 = 30;
+const REBASE_COOLDOWN_SLEEP_SECS: u32 = 30;
 
 /// Sleep duration (seconds) after handling a ReadyToMerge that didn't end
 /// the loop. Matches the pr_monitor poll interval.
@@ -750,8 +750,18 @@ const READY_TO_MERGE_SLEEP_SECS: u64 = 30;
 const PENDING_MERGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Attempts to cancel GitHub's merge before handling a not-ready event
-/// (backoff 10s, 20s between them).
+/// (backoff 10s, 20s between them, then 30s before deferring the event).
 const CANCEL_BEFORE_DISPATCH_ATTEMPTS: u32 = 3;
+
+/// Time unit for the pre-dispatch cancel waits and the post-rebase cooldown
+/// sleep; a millisecond in tests, which run against a real (fake) `gh`
+/// process and so can't pause tokio's clock (a paused clock would fire the
+/// `gh` timeout while the process runs).
+const MONITOR_SLEEP_UNIT: Duration = if cfg!(test) {
+    Duration::from_millis(1)
+} else {
+    Duration::from_secs(1)
+};
 
 /// 10 consecutive monitor_pr invocation failures before giving up.
 const MAX_CONSECUTIVE_ERRORS: u32 = 10;
@@ -1039,6 +1049,26 @@ async fn handle_ready_to_merge(
                 if try_judged_merge(state, ctx, pending).await {
                     return LoopAction::Break;
                 }
+            }
+            // No approval stands (e.g. the last verdict was Wait), but a
+            // human may have enabled GitHub auto-merge or queued the PR
+            // since. Where a policy applies, that merge isn't backed by a
+            // Merge verdict: cancel it. An approved pending merge is kept,
+            // and observe mode takes no action (both inside the call).
+            if !state.judge_state.has_pending_merge()
+                && state.judge_state.policy_applies() != Some(false)
+            {
+                let policy_applies = state.judge_state.policy_applies();
+                merge_judge::cancel_unapproved_merge(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    state.policy_mode == PolicyMode::Observe,
+                    policy_applies,
+                    &mut state.judge_state,
+                )
+                .await;
             }
             // Deliver an observe verdict whose earlier post failed.
             merge_judge::retry_pending_observe(
@@ -2114,7 +2144,7 @@ async fn handle_pr_event(
         for attempt in 0..CANCEL_BEFORE_DISPATCH_ATTEMPTS {
             if attempt > 0 {
                 if let Some(action) =
-                    sleep_with_timeout(Duration::from_secs(5 << attempt), state, ctx).await
+                    sleep_with_timeout(MONITOR_SLEEP_UNIT * (5 << attempt), state, ctx).await
                 {
                     return action;
                 }
@@ -2148,7 +2178,7 @@ async fn handle_pr_event(
                  commit is pushed",
                 ctx.pr_number
             );
-            if let Some(action) = sleep_with_timeout(Duration::from_secs(30), state, ctx).await {
+            if let Some(action) = sleep_with_timeout(MONITOR_SLEEP_UNIT * 30, state, ctx).await {
                 return action;
             }
             return LoopAction::Continue;
@@ -2193,7 +2223,7 @@ async fn handle_pr_event(
                 // the GitHub API. monitor_pr returns MergeConflict immediately
                 // (no internal sleep), so without this the outer loop would
                 // burn through all cooldown cycles in seconds.
-                tokio::time::sleep(Duration::from_secs(REBASE_COOLDOWN_SLEEP_SECS)).await;
+                tokio::time::sleep(MONITOR_SLEEP_UNIT * REBASE_COOLDOWN_SLEEP_SECS).await;
                 LoopAction::Continue
             } else {
                 handle_merge_conflict(state, ctx, check_time).await
@@ -2336,15 +2366,26 @@ pub(crate) async fn monitor_pr_lifecycle(
         );
         true
     });
-    // Load merge judge settings from config (falls back to defaults).
-    // try_load_config honors GRU_CONFIG_PATH, so a worker spawned by
-    // `gru lab --config <path>` uses the same policy_mode as the Lab.
-    let merge_config = crate::config::try_load_config().map(|c| c.merge);
-    let confidence_threshold = merge_config
-        .as_ref()
-        .map(|m| m.confidence_threshold.clamp(1, 10))
-        .unwrap_or(merge_judge::DEFAULT_CONFIDENCE_THRESHOLD);
-    let policy_mode = merge_config.map(|m| m.policy_mode).unwrap_or_default();
+    // Load merge judge settings from config (defaults with no config file).
+    // This honors GRU_CONFIG_PATH, so a worker spawned by
+    // `gru lab --config <path>` uses the same policy_mode as the Lab. Only
+    // `[merge]` is read, so an error elsewhere (e.g. a deleted agent
+    // profile) keeps it. If `[merge]` itself can't be read, fall back to
+    // observe: an unreadable setting must not turn on enforced merges.
+    let merge_config = match crate::config::try_load_merge_config() {
+        Ok(m) => m.unwrap_or_default(),
+        Err(e) => {
+            log::warn!(
+                "⚠️  Could not read merge settings ({e:#}); using policy_mode = \"observe\""
+            );
+            crate::config::MergeConfig {
+                policy_mode: PolicyMode::Observe,
+                ..Default::default()
+            }
+        }
+    };
+    let confidence_threshold = merge_config.confidence_threshold.clamp(1, 10);
+    let policy_mode = merge_config.policy_mode;
 
     // After a restart Gru has no record of approvals, so a GitHub auto-merge
     // or queue entry still active on a policy-governed PR isn't backed by a
@@ -3164,6 +3205,74 @@ mod tests {
             Some(check_time),
             "baseline must be advanced to check_time during cooldown"
         );
+    }
+
+    /// Run a stale MergeConflict (during post-rebase cooldown) through
+    /// `handle_pr_event` in enforce mode. Returns whether the event was
+    /// dispatched: its handler advances the baseline and the cooldown.
+    #[cfg(unix)]
+    async fn dispatch_cooldown_conflict_enforced() -> bool {
+        let backend = DummyBackend;
+        let (issue_ctx, wt_ctx) = make_test_fixtures();
+        let ctx = MonitorContext {
+            backend: &backend,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "123",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let stale_baseline = Utc::now() - chrono::Duration::seconds(60);
+        let check_time = Utc::now();
+        let mut state = MonitorLoopState::new(stale_baseline, 0, PolicyMode::Enforce);
+        state.rebase_cooldown_cycles = 2;
+        let action = handle_pr_event(
+            Ok((MonitorResult::MergeConflict, check_time)),
+            &mut state,
+            &ctx,
+        )
+        .await;
+        assert!(matches!(action, LoopAction::Continue));
+        let dispatched = state.review_baseline == Some(check_time);
+        assert_eq!(state.rebase_cooldown_cycles == 1, dispatched);
+        if !dispatched {
+            assert_eq!(state.review_baseline, Some(stale_baseline));
+        }
+        dispatched
+    }
+
+    /// If GitHub's merge can't be cancelled, the event is deferred: its
+    /// handler (which may run the agent and push) doesn't run, and the
+    /// baseline isn't advanced, so the next poll reports it again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_handle_pr_event_defers_event_when_merge_cancel_fails() {
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            "commands::fix::monitor::tests::test_handle_pr_event_defers_event_when_merge_cancel_fails",
+            &[("FAKE_PR", "123"), ("FAKE_POLICY", "fail"), ("FAKE_CANCEL", "fail")],
+        ) {
+            let n = crate::github::fake_gh::count(&calls, "disablePullRequestAutoMerge");
+            assert_eq!(n, CANCEL_BEFORE_DISPATCH_ATTEMPTS as usize, "{calls:#?}");
+            // Nothing pushed or edited on the PR.
+            assert_eq!(crate::github::fake_gh::count(&calls, "pr edit"), 0);
+            return;
+        }
+        assert!(!dispatch_cooldown_conflict_enforced().await);
+    }
+
+    /// Once GitHub's merge is cancelled, the event is handled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_handle_pr_event_dispatches_after_merge_cancel() {
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            "commands::fix::monitor::tests::test_handle_pr_event_dispatches_after_merge_cancel",
+            &[("FAKE_PR", "123"), ("FAKE_POLICY", "fail")],
+        ) {
+            let n = crate::github::fake_gh::count(&calls, "disablePullRequestAutoMerge");
+            assert_eq!(n, 1, "{calls:#?}");
+            return;
+        }
+        assert!(dispatch_cooldown_conflict_enforced().await);
     }
 
     #[test]

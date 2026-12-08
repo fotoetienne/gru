@@ -22,9 +22,6 @@ use crate::agent::AgentBackend;
 use crate::github;
 use crate::labels;
 
-/// Default confidence threshold (1-10). Only merge when confidence >= this.
-pub(crate) const DEFAULT_CONFIDENCE_THRESHOLD: u8 = 8;
-
 /// Maximum consecutive wait responses before the judge must decide merge or escalate.
 const MAX_CONSECUTIVE_WAITS: u32 = 3;
 
@@ -2317,8 +2314,13 @@ pub(crate) async fn guard_policy_push(
     worktree: &std::path::Path,
     branch: &str,
 ) -> bool {
-    let observe = crate::config::try_load_config()
-        .is_some_and(|c| c.merge.policy_mode == crate::config::PolicyMode::Observe);
+    // Only `[merge]` is read, so an unrelated config error can't flip the
+    // mode. An unreadable `[merge]` counts as enforce here: the guard only
+    // ever cancels, which errs toward not merging.
+    let observe = matches!(
+        crate::config::try_load_merge_config(),
+        Ok(Some(m)) if m.policy_mode == crate::config::PolicyMode::Observe
+    );
     if observe {
         return true;
     }
