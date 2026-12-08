@@ -120,7 +120,7 @@ pub(crate) fn resolve_default_agent_name() -> String {
 /// pattern. Reads `[agent.claude] binary` from config, falling back to
 /// `"claude"` (resolved via `$PATH`) when unset or no config is present.
 pub(crate) fn configured_claude_binary() -> String {
-    crate::config::try_load_config()
+    crate::config::try_load_agent_config_lenient()
         .and_then(|c| c.agent.claude.binary)
         .unwrap_or_else(|| "claude".to_string())
 }
@@ -133,7 +133,7 @@ pub(crate) fn configured_claude_binary() -> String {
 /// Reads `[agent.claude] model` from config; `None` when unset or no config
 /// is present, letting the Claude Code CLI use its own default.
 pub(crate) fn configured_claude_model() -> Option<String> {
-    crate::config::try_load_config().and_then(|c| c.agent.claude.model)
+    crate::config::try_load_agent_config_lenient().and_then(|c| c.agent.claude.model)
 }
 
 /// Resolves the Pi CLI binary path/name to invoke.
@@ -145,7 +145,7 @@ pub(crate) fn configured_claude_model() -> Option<String> {
 /// `[agent.pi] binary` from config, falling back to `"pi"` (resolved via
 /// `$PATH`) when unset or no config is present.
 pub(crate) fn configured_pi_binary() -> String {
-    crate::config::try_load_config()
+    crate::config::try_load_agent_config_lenient()
         .and_then(|c| c.agent.pi.binary)
         .unwrap_or_else(|| "pi".to_string())
 }
@@ -159,7 +159,7 @@ pub(crate) fn configured_pi_binary() -> String {
 /// binary` from config, falling back to `"codex"` (resolved via `$PATH`)
 /// when unset or no config is present.
 pub(crate) fn configured_codex_binary() -> String {
-    crate::config::try_load_config()
+    crate::config::try_load_agent_config_lenient()
         .and_then(|c| c.agent.codex.binary)
         .unwrap_or_else(|| "codex".to_string())
 }
@@ -172,7 +172,7 @@ pub(crate) fn configured_codex_binary() -> String {
 /// binary` from config, falling back to `"agy"` (resolved via `$PATH`) when
 /// unset or no config is present.
 pub(crate) fn configured_antigravity_binary() -> String {
-    crate::config::try_load_config()
+    crate::config::try_load_agent_config_lenient()
         .and_then(|c| c.agent.antigravity.binary)
         .unwrap_or_else(|| "agy".to_string())
 }
@@ -416,11 +416,11 @@ fn resolve_recorded_with_config(
 /// `gru init`'s prerequisite check so profile-only binaries are covered.
 ///
 /// Like the `configured_*_binary` helpers, returns nothing when the config
-/// fails to load (the failure is logged by `try_load_config`).
+/// fails to load (the failure is logged by `try_load_agent_config_lenient`).
 ///
 /// Returns `(profile_name, backend, binary)` triples in profile-name order.
 pub(crate) fn configured_profile_binaries(backend: Option<&str>) -> Vec<(String, String, String)> {
-    crate::config::try_load_config()
+    crate::config::try_load_agent_config_lenient()
         .map(|c| profile_binaries_from(&c, backend))
         .unwrap_or_default()
 }
@@ -962,6 +962,22 @@ model = "sonnet"
         assert_eq!(name, "agy-high");
         let msg = resolve_agent(&name).unwrap_err().to_string();
         assert!(msg.contains("Unknown agent 'agy-high'"), "{msg}");
+    }
+
+    #[test]
+    fn test_configured_binaries_survive_stale_default_profile() {
+        let f = write_config(
+            "[agent]\ndefault = \"gone\"\n\n\
+             [agent.antigravity]\nbinary = \"/opt/agy\"\n\n\
+             [agent.profiles.cc]\nbackend = \"claude\"\nbinary = \"/opt/cc\"\n",
+        );
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        assert_eq!(configured_antigravity_binary(), "/opt/agy");
+        let bins: Vec<String> = configured_profile_binaries(None)
+            .into_iter()
+            .map(|(_, _, b)| b)
+            .collect();
+        assert_eq!(bins, vec!["/opt/cc"]);
     }
 
     #[test]

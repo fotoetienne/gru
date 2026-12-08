@@ -494,6 +494,31 @@ pub(crate) fn try_load_agent_config() -> Result<Option<LabConfig>> {
     LabConfig::load_for_agent_resolution(&path).map(Some)
 }
 
+/// Lenient form of [`try_load_agent_config`]: logs a load error (once per
+/// process) and returns `None`.
+///
+/// Used by helpers that read per-backend settings directly (configured
+/// binaries for `gru stop` / `gru init`, the legacy `gru attach` fallback) so
+/// a stale `[agent] default` doesn't make them ignore `[agent.<backend>]`
+/// and profile binaries.
+pub(crate) fn try_load_agent_config_lenient() -> Option<LabConfig> {
+    match try_load_agent_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!(
+                    "Failed to load config file: {:#}. Falling back to default \
+                     [agent.*] settings until this is fixed.",
+                    err
+                );
+            }
+            None
+        }
+    }
+}
+
 /// Loads config for host/repo lookups, validating only `[github_hosts.*]`.
 ///
 /// Skips `[agent.*]` validation so an invalid agent profile never causes
