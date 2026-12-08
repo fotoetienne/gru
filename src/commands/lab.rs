@@ -3800,10 +3800,10 @@ async fn sweep_policy_allows_merge(
                 repo,
                 e
             );
-            if judge_state.policy_may_apply() {
-                sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state)
-                    .await;
-            }
+            // Unconditionally: an earlier "no policy" result may be stale
+            // (a policy added since), and this lookup can't confirm it.
+            // Observe mode is a no-op inside.
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
             return None;
         }
     };
@@ -4038,6 +4038,10 @@ async fn sweep_policy_allows_merge(
 
 /// True when an orphaned PR must go through the merge judge: the repo has a
 /// merge policy, or the PR changes a policy file (which always escalates).
+///
+/// Defensive: `sweep_policy_allows_merge` escalates policy-file changes
+/// before calling this, so there the second half never matches. It's kept
+/// so the predicate stays correct for any caller that doesn't.
 fn sweep_needs_judge(policy: Option<&merge_judge::MergePolicy>, changed_files: &[String]) -> bool {
     policy.is_some() || merge_judge::find_policy_file_change(changed_files).is_some()
 }
@@ -4080,15 +4084,22 @@ async fn judge_workdir() -> Result<tempfile::TempDir> {
         .prefix("gru-merge-judge-")
         .tempdir()
         .context("Failed to create merge judge working directory")?;
-    if let Err(e) = tokio::process::Command::new("git")
+    match tokio::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(dir.path())
         .output()
         .await
     {
-        log::warn!(
+        Ok(out) if out.status.success() => {}
+        Ok(out) => log::warn!(
+            "git init in merge judge workdir exited with {} (backends that need a repo will \
+             fail): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => log::warn!(
             "git init in merge judge workdir failed (backends that need a repo will fail): {e}"
-        );
+        ),
     }
     Ok(dir)
 }

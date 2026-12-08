@@ -481,7 +481,13 @@ pub(crate) fn try_load_merge_config() -> Result<Option<MergeConfig>> {
     let Some(path) = current_config_path() else {
         return Ok(None);
     };
-    if !path.exists() {
+    // try_exists, not exists: a file whose metadata can't be read (e.g. a
+    // parent directory without search permission) is an error, not "no
+    // config", so the caller's observe fallback applies.
+    if !path
+        .try_exists()
+        .with_context(|| format!("Failed to check config file {}", path.display()))?
+    {
         return Ok(None);
     }
     LabConfig::load_merge_config(&path).map(Some)
@@ -3774,6 +3780,38 @@ repos = ["owner/repo"]
     }
 
     // ── Agent profiles ([agent.profiles.<name>]) ──────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn test_try_load_merge_config_unreadable_metadata_is_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("locked");
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join("config.toml");
+        std::fs::write(&path, "[merge]\npolicy_mode = \"observe\"\n").unwrap();
+        let _guard = set_test_config_path(path.clone());
+        assert_eq!(
+            try_load_merge_config().unwrap().unwrap().policy_mode,
+            PolicyMode::Observe
+        );
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = try_load_merge_config();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root can read through a 000 directory, so the check only means
+        // something for a normal user.
+        if !running_as_root() {
+            assert!(result.is_err(), "{result:?}");
+        }
+        // A genuinely missing file is still "no config".
+        let _guard = set_test_config_path(dir.path().join("missing.toml"));
+        assert!(try_load_merge_config().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        std::env::var("USER").is_ok_and(|u| u == "root")
+    }
 
     #[test]
     fn test_parse_merge_config_ignores_other_sections() {
