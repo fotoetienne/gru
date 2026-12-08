@@ -494,6 +494,17 @@ pub(crate) fn try_load_agent_config() -> Result<Option<LabConfig>> {
     LabConfig::load_for_agent_resolution(&path).map(Some)
 }
 
+/// Returns `true` if a config-load warning was already logged by this
+/// process, marking it shown otherwise.
+///
+/// One flag is shared by every lenient loader: a single command runs many
+/// config lookups, and one broken file should produce one warning, not one
+/// per loader.
+fn config_warning_already_shown() -> bool {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Lenient form of [`try_load_agent_config`]: logs a load error (once per
 /// process) and returns `None`.
 ///
@@ -505,9 +516,7 @@ pub(crate) fn try_load_agent_config_lenient() -> Option<LabConfig> {
     match try_load_agent_config() {
         Ok(cfg) => cfg,
         Err(err) => {
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if !config_warning_already_shown() {
                 log::warn!(
                     "Failed to load config file: {:#}. Falling back to default \
                      [agent.*] settings until this is fixed.",
@@ -533,10 +542,7 @@ pub(crate) fn try_load_host_config() -> Option<LabConfig> {
     match LabConfig::load_hosts_only(&path) {
         Ok(cfg) => Some(cfg),
         Err(err) => {
-            // Host lookups run many times per command; warn once.
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if config_warning_already_shown() {
                 return None;
             }
             log::warn!(
@@ -591,10 +597,7 @@ fn load_or_warn(path: &Path) -> Option<LabConfig> {
     match LabConfig::load_partial(path) {
         Ok(cfg) => Some(cfg),
         Err(err) => {
-            // Several lookups per command go through here; warn once.
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if config_warning_already_shown() {
                 return None;
             }
             log::warn!(
@@ -1212,14 +1215,25 @@ impl LabConfig {
 
     /// Like [`Self::load_partial`], but doesn't require `[agent] default` to
     /// name a known agent.
+    ///
+    /// Only the `[agent]` table is deserialized and validated; every other
+    /// section is left at its default. A mistake in `[daemon]`, `[merge]`, or
+    /// `[github_hosts.*]` doesn't change agent settings, so it must not block
+    /// `gru do --agent claude` and friends (the file must still be valid TOML).
     pub(crate) fn load_for_agent_resolution(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
 
-        let config: LabConfig = toml::from_str(&contents)
+        let mut table: toml::Table = toml::from_str(&contents)
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        let mut agent_only = toml::Table::new();
+        if let Some(agent) = table.remove("agent") {
+            agent_only.insert("agent".to_string(), agent);
+        }
+        let config: LabConfig = toml::Value::Table(agent_only)
+            .try_into()
+            .with_context(|| format!("Failed to parse [agent] in {}", path.display()))?;
 
-        config.validate_github_hosts()?;
         config.validate_agent_settings()?;
 
         Ok(config)
@@ -3988,6 +4002,42 @@ backend = "nope"
             LabConfig::raw_agent_default(temp_file.path()).as_deref(),
             Some("agy-high")
         );
+    }
+
+    #[test]
+    fn test_agent_resolution_ignores_errors_outside_agent_table() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(
+                br#"
+[merge]
+confidence_threshold = "high"
+
+[github_hosts.bad]
+host = ""
+
+[agent.claude]
+binary = "/opt/claude"
+"#,
+            )
+            .unwrap();
+        temp_file.flush().unwrap();
+        let cfg = LabConfig::load_for_agent_resolution(temp_file.path()).unwrap();
+        assert_eq!(cfg.agent.claude.binary.as_deref(), Some("/opt/claude"));
+
+        // Errors inside [agent] are still reported.
+        let mut bad_agent = NamedTempFile::new().unwrap();
+        bad_agent
+            .write_all(
+                b"[merge]\nconfidence_threshold = \"high\"\n\n[agent.claude]\nbinary = \"\"\n",
+            )
+            .unwrap();
+        bad_agent.flush().unwrap();
+        let msg = format!(
+            "{:#}",
+            LabConfig::load_for_agent_resolution(bad_agent.path()).unwrap_err()
+        );
+        assert!(msg.contains("agent.claude.binary"), "{msg}");
     }
 
     #[test]

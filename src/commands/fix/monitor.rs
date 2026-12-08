@@ -132,12 +132,14 @@ else pushed to it while you were working. Do not run `git push` at all.\n";
 /// unless its resume command continues the latest session in the worktree
 /// (Codex `resume --last`). A rebase session there would replace the
 /// implementation conversation as the resume target, so those Minions use
-/// the default backend for this auxiliary run instead (`None`).
+/// Claude (`run_agent_rebase`'s fallback, `DEFAULT_AGENT`) for this
+/// auxiliary run instead (`None`) — the same agent auto-rebase always used
+/// before profiles existed.
 fn rebase_backend(backend: &dyn AgentBackend) -> Option<&dyn AgentBackend> {
     if backend.resumes_latest_session() {
         log::info!(
             "Agent '{}' resumes its latest session, so auto-rebase conflict \
-             resolution uses the default agent to keep the Minion's own session \
+             resolution uses Claude instead, keeping the Minion's own session \
              as the resume target",
             backend.name()
         );
