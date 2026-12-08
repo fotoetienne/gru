@@ -871,7 +871,8 @@ pub(crate) fn configured_host_for_repo(
 }
 
 /// Why a parsed `[repos.*]` key can't name a real GitHub repository, if it
-/// can't: owners allow letters, digits and `-`; repos allow letters, digits,
+/// can't: owners allow letters, digits, `-` and `_` (Enterprise Managed
+/// User logins); repos allow letters, digits,
 /// `-`, `_` and `.` (but not `.`/`..` or a `.git` suffix); hosts allow
 /// letters, digits, `-` and `.`.
 fn repo_key_problem(host: &str, owner: &str, repo: &str) -> Option<String> {
@@ -881,9 +882,13 @@ fn repo_key_problem(host: &str, owner: &str, repo: &str) -> Option<String> {
     if !host_ok {
         return Some(format!("host '{host}' is not a valid hostname"));
     }
-    if !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+    // `_` appears in Enterprise Managed User logins (e.g. `alice_acme`).
+    if !owner
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
         return Some(format!(
-            "owner '{owner}' may only contain letters, digits and '-'"
+            "owner '{owner}' may only contain letters, digits, '-' and '_'"
         ));
     }
     if !repo
@@ -4766,11 +4771,20 @@ agent = "pi"
             ));
             assert!(msg.contains(needle), "{spec}: {msg}");
         }
-        // Valid names with dots, underscores and dashes are fine.
-        let cfg = repos_cfg("[repos.\"my-org/my_repo.rs\"]\nagent = \"pi\"\n").unwrap();
+        // Valid names with dots, underscores and dashes are fine, including
+        // Enterprise Managed User owners like `alice_acme`.
+        let cfg = repos_cfg(
+            "[repos.\"my-org/my_repo.rs\"]\nagent = \"pi\"\n\
+             [repos.\"alice_acme/project\"]\nagent = \"codex\"\n",
+        )
+        .unwrap();
         assert_eq!(
             cfg.agent_for_repo("github.com", "my-org", "my_repo.rs"),
             Some("pi")
+        );
+        assert_eq!(
+            cfg.agent_for_repo("github.com", "Alice_Acme", "project"),
+            Some("codex")
         );
     }
 }
