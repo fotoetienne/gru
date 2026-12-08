@@ -870,6 +870,40 @@ pub(crate) fn configured_host_for_repo(
     owner_match.map(|host| (host, HostMatch::OwnerOnly))
 }
 
+/// Why a parsed `[repos.*]` key can't name a real GitHub repository, if it
+/// can't: owners allow letters, digits and `-`; repos allow letters, digits,
+/// `-`, `_` and `.` (but not `.`/`..` or a `.git` suffix); hosts allow
+/// letters, digits, `-` and `.`.
+fn repo_key_problem(host: &str, owner: &str, repo: &str) -> Option<String> {
+    let host_ok = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if !host_ok {
+        return Some(format!("host '{host}' is not a valid hostname"));
+    }
+    if !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Some(format!(
+            "owner '{owner}' may only contain letters, digits and '-'"
+        ));
+    }
+    if !repo
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || repo == "."
+        || repo == ".."
+    {
+        return Some(format!(
+            "repo '{repo}' may only contain letters, digits, '-', '_' and '.'"
+        ));
+    }
+    if repo.to_ascii_lowercase().ends_with(".git") {
+        return Some(format!(
+            "repo '{repo}' ends in '.git'; use the repository name without it"
+        ));
+    }
+    None
+}
+
 /// `[repos.*]` keys in sorted order, so lookups that scan them are
 /// deterministic regardless of `HashMap` iteration order.
 fn sorted_repo_keys(config: &LabConfig) -> impl Iterator<Item = &String> {
@@ -1939,6 +1973,18 @@ impl LabConfig {
                     spec
                 );
             };
+            // `parse_repo_entry_with_hosts` is lenient (it's shared with remote
+            // parsing), so keys like "git@github.com:o/r", "o/r.git" or
+            // " o/r" would parse but never match a real repo, silently leaving
+            // the override unused. Reject them here.
+            if let Some(problem) = repo_key_problem(&host, &owner, &repo) {
+                anyhow::bail!(
+                    "[repos.\"{}\"]: {}. Expected 'owner/repo', 'host/owner/repo', or \
+                     'name:owner/repo'",
+                    spec,
+                    problem
+                );
+            }
             let key = canonical_repo_key(&registry, &host, &owner, &repo);
             if let Some(other) = seen.get(&key) {
                 anyhow::bail!(
@@ -4701,6 +4747,30 @@ agent = "pi"
         assert_eq!(
             configured_host_for_repo(&cfg, "org", Some("other")),
             Some(("ghe.corp.com".to_string(), HostMatch::Exact))
+        );
+    }
+
+    #[test]
+    fn test_repos_rejects_keys_that_parse_but_cannot_match() {
+        for (spec, needle) in [
+            ("git@github.com:o/r", "owner 'git@github.com:o'"),
+            ("o/r.git", "ends in '.git'"),
+            (" o/r", "owner ' o'"),
+            ("o/r ", "repo 'r '"),
+            ("o/r#1", "repo 'r#1'"),
+            ("ghe_corp.com/o/r", "host 'ghe_corp.com'"),
+            ("o/..", "repo '..'"),
+        ] {
+            let msg = profile_err(&format!(
+                "{REPOS_BASE}\n[repos.\"{spec}\"]\nagent = \"pi\"\n"
+            ));
+            assert!(msg.contains(needle), "{spec}: {msg}");
+        }
+        // Valid names with dots, underscores and dashes are fine.
+        let cfg = repos_cfg("[repos.\"my-org/my_repo.rs\"]\nagent = \"pi\"\n").unwrap();
+        assert_eq!(
+            cfg.agent_for_repo("github.com", "my-org", "my_repo.rs"),
+            Some("pi")
         );
     }
 }
