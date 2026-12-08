@@ -476,15 +476,15 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
 
     // Precedence for new Minions: --agent > [repos."<spec>"] agent >
     // [agent] default. Resumed Minions keep their recorded agent (below).
-    let repo_default_agent = agent_registry::resolve_default_agent_name_for_repo(Some((
-        &issue_ctx.host,
-        &issue_ctx.owner,
-        &issue_ctx.repo,
-    )));
-    let agent_name = opts
-        .agent
-        .clone()
-        .unwrap_or_else(|| repo_default_agent.clone());
+    // Config is only consulted when `--agent` wasn't given.
+    let repo_target = (
+        issue_ctx.host.as_str(),
+        issue_ctx.owner.as_str(),
+        issue_ctx.repo.as_str(),
+    );
+    let explicit_agent = opts.agent.is_some();
+    let agent_name =
+        agent_registry::agent_name_for_target(opts.agent.as_deref(), Some(repo_target));
     // The worker receives the resolved name via `--agent`.
     opts.agent = Some(agent_name.clone());
     let agent_name = &agent_name;
@@ -558,7 +558,9 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                     // just the config default (e.g. `gru lab` forwarding its
                     // default), so routine resumes of non-default Minions
                     // aren't noisy.
-                    if *agent_name != repo_default_agent {
+                    if should_echo_resume_mismatch(explicit_agent, agent_name, || {
+                        agent_registry::resolve_default_agent_name_for_repo(Some(repo_target))
+                    }) {
                         println!("⚠️  {}", msg);
                     }
                 }
@@ -720,6 +722,19 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     Ok(i32::from(failed))
 }
 
+/// Whether to echo a resume agent mismatch to the terminal: only when the
+/// requested agent was passed explicitly and differs from the repo's
+/// configured default (`gru lab` always forwards the repo default via
+/// `--agent`, so routine Lab resumes of non-default Minions stay quiet).
+/// `repo_default` is only called for explicit requests.
+fn should_echo_resume_mismatch(
+    explicit: bool,
+    requested: &str,
+    repo_default: impl FnOnce() -> String,
+) -> bool {
+    explicit && requested != repo_default()
+}
+
 /// Returns a warning when `gru do` auto-resumes a Minion recorded with a
 /// different agent than the one requested (via `--agent` or the config
 /// default). The recorded agent is used regardless; `--force-new` starts a
@@ -743,6 +758,22 @@ fn resume_agent_mismatch_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_echo_resume_mismatch() {
+        // Implicit (config-resolved) requests never echo and never re-read config.
+        assert!(!should_echo_resume_mismatch(
+            false,
+            "codex",
+            || unreachable!()
+        ));
+        // Explicit request equal to the repo default (e.g. forwarded by gru lab).
+        assert!(!should_echo_resume_mismatch(true, "agy-high", || {
+            "agy-high".into()
+        }));
+        // Explicit request that differs from the repo default.
+        assert!(should_echo_resume_mismatch(true, "codex", || "agy-high".into()));
+    }
     use crate::agent_runner::AgentRunnerError;
     use types::IssueDetails;
 

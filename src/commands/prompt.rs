@@ -424,6 +424,7 @@ pub(crate) struct PromptOptions {
 }
 
 /// Contextual information gathered from --issue and --pr flags
+#[cfg_attr(test, derive(Default))]
 struct FetchedContext {
     context: PromptContext,
     issue_number: Option<u64>,
@@ -890,10 +891,8 @@ async fn render_and_save_prompt(
     Ok(rendered)
 }
 
-/// The `(host, owner, repo)` a prompt targets for `[repos.*]` agent lookup:
-/// the `--issue` repo, else the `--pr` repo, else the CWD's GitHub remote.
-/// `None` outside a recognized GitHub repo.
-async fn prompt_target_repo(fetched: &FetchedContext) -> Option<(String, String, String)> {
+/// The `--issue` repo, else the `--pr` repo, from already-fetched context.
+fn fetched_target_repo(fetched: &FetchedContext) -> Option<(String, String, String)> {
     if let (Some(host), Some(owner), Some(repo)) = (&fetched.host, &fetched.owner, &fetched.repo) {
         return Some((host.clone(), owner.clone(), repo.clone()));
     }
@@ -901,6 +900,16 @@ async fn prompt_target_repo(fetched: &FetchedContext) -> Option<(String, String,
         (&fetched.pr_host, &fetched.pr_owner, &fetched.pr_repo)
     {
         return Some((host.clone(), owner.clone(), repo.clone()));
+    }
+    None
+}
+
+/// The `(host, owner, repo)` a prompt targets for `[repos.*]` agent lookup:
+/// the `--issue` repo, else the `--pr` repo, else the CWD's GitHub remote.
+/// `None` outside a recognized GitHub repo.
+async fn prompt_target_repo(fetched: &FetchedContext) -> Option<(String, String, String)> {
+    if let Some(target) = fetched_target_repo(fetched) {
+        return Some(target);
     }
     let host_registry = crate::config::load_host_registry();
     let remote_url = crate::git::get_github_remote(&host_registry).await.ok()?;
@@ -974,6 +983,28 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fetched_target_repo_prefers_issue_then_pr() {
+        let mut fetched = FetchedContext::default();
+        assert_eq!(fetched_target_repo(&fetched), None);
+
+        fetched.pr_host = Some("ghe.corp.com".into());
+        fetched.pr_owner = Some("org".into());
+        fetched.pr_repo = Some("svc".into());
+        assert_eq!(
+            fetched_target_repo(&fetched),
+            Some(("ghe.corp.com".into(), "org".into(), "svc".into()))
+        );
+
+        fetched.host = Some("github.com".into());
+        fetched.owner = Some("acme".into());
+        fetched.repo = Some("widgets".into());
+        assert_eq!(
+            fetched_target_repo(&fetched),
+            Some(("github.com".into(), "acme".into(), "widgets".into()))
+        );
+    }
 
     #[tokio::test]
     async fn test_handle_prompt_rejects_flag_like_input() {

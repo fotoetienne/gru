@@ -820,6 +820,7 @@ pub(crate) fn configured_host_for_repo(
     owner: &str,
     repo: Option<&str>,
 ) -> Option<(String, HostMatch)> {
+    let registry = HostRegistry::from_config(config);
     let mut owner_match: Option<String> = None;
     for entry in config.daemon.repos.iter().chain(sorted_repo_keys(config)) {
         let Some((entry_host, entry_owner, entry_repo)) =
@@ -827,6 +828,8 @@ pub(crate) fn configured_host_for_repo(
         else {
             continue;
         };
+        // Report the API host even when a spec used a `web_url` hostname.
+        let entry_host = registry.canonical_host(&entry_host).unwrap_or(entry_host);
         if !entry_owner.eq_ignore_ascii_case(owner) {
             continue;
         }
@@ -906,11 +909,21 @@ impl HostRegistry {
         // Add hosts from legacy daemon.repos entries (host/owner/repo format)
         // and from `[repos.*]` keys, so a GHES repo configured only for agent
         // selection still resolves its host on `gru do` / `gru review`.
-        // A spec written with a configured `web_url` hostname names that
-        // entry's API host, so it isn't registered as a host of its own
+        // A `[repos.*]` key written with a configured `web_url` hostname names
+        // that entry's API host, so it isn't registered as a host of its own
         // (which would make `canonical_host` return it unchanged).
+        // Only `[repos.*]` keys get this treatment; `daemon.repos` entries
+        // keep their long-standing behavior of registering as-is.
         let mut registry = Self { hosts };
-        for repo in config.daemon.repos.iter().chain(config.repos.keys()) {
+        for repo in &config.daemon.repos {
+            if let Some((host, _, _)) = parse_repo_entry_with_hosts(repo, &config.github_hosts) {
+                registry
+                    .hosts
+                    .entry(host.to_ascii_lowercase())
+                    .or_insert(None);
+            }
+        }
+        for repo in config.repos.keys() {
             if let Some((host, _, _)) = parse_repo_entry_with_hosts(repo, &config.github_hosts) {
                 if registry.canonical_host(&host).is_none() {
                     registry.hosts.insert(host.to_ascii_lowercase(), None);
@@ -4530,5 +4543,55 @@ agent = "pi"
         let mut cfg = repos_cfg("[repos.\"org/svc\"]\nagent = \"pi\"\n").unwrap();
         cfg.daemon.repos = vec!["org/svc".to_string(), "corp:org/svc".to_string()];
         assert!(cfg.repo_override_host_mismatches().is_empty());
+    }
+
+    #[test]
+    fn test_repos_rejects_empty_agent() {
+        let msg = profile_err(&format!("{REPOS_BASE}\n[repos.\"a/b\"]\nagent = \"\"\n"));
+        assert!(msg.contains("unknown agent ''"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_rejects_ported_duplicate() {
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"ghe.corp.com:8443/org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"ghe.corp.com/org/svc\"]\nagent = \"codex\"\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_web_url_key_resolves_to_api_host() {
+        let cfg = repos_cfg("[repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("ghe.corp.com".to_string(), HostMatch::Exact))
+        );
+        assert_eq!(cfg.agent_for_repo("ghe.corp.com", "org", "svc"), Some("pi"));
+    }
+
+    #[test]
+    fn test_daemon_repos_web_url_host_still_registered_as_is() {
+        let mut cfg = repos_cfg("").unwrap();
+        cfg.daemon.repos = vec!["github.corp.com/org/svc".to_string()];
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("github.corp.com").as_deref(),
+            Some("github.corp.com")
+        );
+    }
+
+    #[test]
+    fn test_agent_resolution_loader_ignores_broken_repos() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "{REPOS_BASE}\n[repos.\"nope:o/r\"]\nagent = \"zzz\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        assert!(LabConfig::load_partial(temp_file.path()).is_err());
+        let cfg = LabConfig::load_for_agent_resolution(temp_file.path()).unwrap();
+        assert!(cfg.agent.profiles.contains_key("agy-high"));
     }
 }
