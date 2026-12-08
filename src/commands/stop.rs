@@ -173,14 +173,22 @@ pub(crate) async fn terminate_via_registry_pid(minion_id: &str, force: bool) -> 
 /// "/opt/tools/cc"` contributes `cc`; likewise `[agent.pi] binary`,
 /// `[agent.codex] binary`, and `[agent.antigravity] binary`). Without these,
 /// `gru stop`/`gru attach` would silently fail to find or terminate the agent
-/// process when a non-default binary is configured.
+/// process when a non-default binary is configured. `binary` overrides on
+/// `[agent.profiles.*]` entries are included for the same reason.
 fn agent_process_match_names() -> Vec<String> {
-    build_process_match_names(&[
-        &crate::agent_registry::configured_claude_binary(),
-        &crate::agent_registry::configured_pi_binary(),
-        &crate::agent_registry::configured_codex_binary(),
-        &crate::agent_registry::configured_antigravity_binary(),
-    ])
+    let mut binaries = vec![
+        crate::agent_registry::configured_claude_binary(),
+        crate::agent_registry::configured_pi_binary(),
+        crate::agent_registry::configured_codex_binary(),
+        crate::agent_registry::configured_antigravity_binary(),
+    ];
+    binaries.extend(
+        crate::agent_registry::configured_profile_binaries(None)
+            .into_iter()
+            .map(|(_, _, binary)| binary),
+    );
+    let refs: Vec<&str> = binaries.iter().map(String::as_str).collect();
+    build_process_match_names(&refs)
 }
 
 /// Pure helper behind `agent_process_match_names`, parameterized on the
@@ -364,16 +372,28 @@ async fn pgrep_pids(pattern: &str) -> Vec<u32> {
 }
 
 /// Process names that identify an Antigravity CLI run: the backend's
-/// `process_names()` plus the basename of any `[agent.antigravity] binary`.
+/// `process_names()` plus the basename of any `[agent.antigravity] binary`
+/// and of any `binary` on an `antigravity`-backed `[agent.profiles.*]` entry.
 fn antigravity_match_names() -> Vec<String> {
-    let mut names: Vec<String> = crate::agent_registry::resolve_backend("antigravity")
-        .map(|b| b.process_names().iter().map(|s| s.to_string()).collect())
-        .unwrap_or_default();
-    let configured = crate::agent_registry::configured_antigravity_binary();
-    if let Some(base) = Path::new(&configured).file_name().and_then(|n| n.to_str()) {
-        let base = base.trim();
-        if !base.is_empty() && !names.iter().any(|n| n == base) {
-            names.push(base.to_string());
+    let process_names = crate::agent_registry::builtin_process_names("antigravity");
+    let mut configured = vec![crate::agent_registry::configured_antigravity_binary()];
+    configured.extend(
+        crate::agent_registry::configured_profile_binaries(Some("antigravity"))
+            .into_iter()
+            .map(|(_, _, binary)| binary),
+    );
+    build_antigravity_match_names(process_names, &configured)
+}
+
+/// Pure helper behind `antigravity_match_names`: appends the trimmed,
+/// non-empty basename of each configured binary, skipping duplicates.
+fn build_antigravity_match_names(mut names: Vec<String>, configured: &[String]) -> Vec<String> {
+    for binary in configured {
+        if let Some(base) = Path::new(binary).file_name().and_then(|n| n.to_str()) {
+            let base = base.trim();
+            if !base.is_empty() && !names.iter().any(|n| n == base) {
+                names.push(base.to_string());
+            }
         }
     }
     names
@@ -784,6 +804,47 @@ mod tests {
         let names = antigravity_match_names();
         assert!(names.contains(&"agy".to_string()));
         assert!(names.contains(&"antigravity".to_string()));
+    }
+
+    fn profile_binary_config() -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(
+            b"[agent.profiles.agy-high]\nbackend = \"antigravity\"\nbinary = \"/opt/tools/agy-hi\"\n\n\
+              [agent.profiles.cc]\nbackend = \"claude\"\nbinary = \"/opt/tools/cc-sonnet\"\n",
+        )
+        .unwrap();
+        f.flush().unwrap();
+        f
+    }
+
+    #[test]
+    fn test_agent_process_match_names_includes_profile_binaries() {
+        let f = profile_binary_config();
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        let names = agent_process_match_names();
+        assert!(names.contains(&"agy-hi".to_string()), "{names:?}");
+        assert!(names.contains(&"cc-sonnet".to_string()), "{names:?}");
+        assert!(names.contains(&"claude".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn test_antigravity_match_names_includes_only_antigravity_profile_binaries() {
+        let f = profile_binary_config();
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        let names = antigravity_match_names();
+        assert!(names.contains(&"agy".to_string()), "{names:?}");
+        assert!(names.contains(&"agy-hi".to_string()), "{names:?}");
+        assert!(!names.contains(&"cc-sonnet".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn test_build_antigravity_match_names_skips_blank_and_duplicates() {
+        let names = build_antigravity_match_names(
+            vec!["agy".to_string()],
+            &["agy".to_string(), "  ".to_string(), "/x/agy2".to_string()],
+        );
+        assert_eq!(names, vec!["agy", "agy2"]);
     }
 
     #[test]

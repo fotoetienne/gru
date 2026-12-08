@@ -116,7 +116,7 @@
 
 # [agent]
 # Which backend to use by default. Options: "claude", "codex", "pi",
-# "antigravity"
+# "antigravity", or the name of an [agent.profiles.<name>] profile below.
 # Can be overridden per-run with `gru do 42 --agent codex`.
 # For codex setup details, see docs/AGENTS.md.
 # default = "claude"
@@ -176,6 +176,32 @@
 # Reasoning effort to pass via `--effort`. One of: low, medium, high,
 # xhigh, max. When unset (the default), agy uses its own default.
 # effort = "high"
+
+# Named agent profiles. Each [agent.profiles.<name>] picks a built-in
+# `backend` and overrides some of that backend's [agent.<backend>] fields.
+# Use the profile name anywhere a backend name is accepted:
+# `[agent] default = "agy-high"` or `gru do 42 --agent claude-sonnet`.
+#
+# - `backend` is required: "antigravity", "claude", "codex", or "pi".
+# - Optional fields: binary, model (any backend); effort (antigravity
+#   only); thinking (pi only); ci_fix_max_turns (claude only). Setting a
+#   field the backend doesn't use is a config error.
+# - Unset fields inherit from [agent.<backend>]. A profile can override a
+#   base field but cannot unset it.
+# - Names must be non-empty, contain no whitespace, not start with "-",
+#   and not be a built-in backend name. (If a future Gru release adds a
+#   built-in backend with the same name as your profile, rename the profile.)
+# - Minions remember the profile they started with; `gru resume`,
+#   `gru attach`, and `gru do` auto-resume keep using it.
+#
+# [agent.profiles.agy-high]
+# backend = "antigravity"
+# model = "gemini-4-neon-high"
+# effort = "high"
+#
+# [agent.profiles.claude-sonnet]
+# backend = "claude"
+# model = "sonnet"
 
 # ─────────────────────────────────────────────────────────────────────
 # Merge readiness

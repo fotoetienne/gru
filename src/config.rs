@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -74,6 +74,62 @@ pub(crate) struct AgentConfig {
     /// Antigravity-specific configuration ([agent.antigravity] in TOML)
     #[serde(default)]
     pub(crate) antigravity: AntigravityAgentConfig,
+
+    /// Named agent profiles (`[agent.profiles.<name>]` in TOML).
+    ///
+    /// Each profile selects a built-in `backend` and overrides a subset of
+    /// that backend's `[agent.<backend>]` fields. Profile names can be used
+    /// anywhere a built-in agent name is accepted (`[agent] default`,
+    /// `--agent`). A `BTreeMap` keeps iteration (and therefore error
+    /// messages and `gru stop` patterns) deterministic.
+    #[serde(default)]
+    pub(crate) profiles: BTreeMap<String, AgentProfileConfig>,
+}
+
+impl AgentConfig {
+    /// Every name accepted by `--agent` / `[agent] default`: the built-in
+    /// backends followed by configured profile names (sorted).
+    pub(crate) fn available_agent_names(&self) -> Vec<String> {
+        crate::agent_registry::AVAILABLE_AGENTS
+            .iter()
+            .map(|s| s.to_string())
+            .chain(self.profiles.keys().cloned())
+            .collect()
+    }
+}
+
+/// A named agent preset (`[agent.profiles.<name>]`).
+///
+/// Unset fields inherit from the base `[agent.<backend>]` table via
+/// `profile.field.or(base.field)`, so a profile can override a base field
+/// but cannot unset one. Backend-specific fields (`effort`, `thinking`,
+/// `ci_fix_max_turns`) are rejected on profiles whose `backend` doesn't use
+/// them — see [`LabConfig::validate_agent`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentProfileConfig {
+    /// Built-in backend this profile runs on (one of `AVAILABLE_AGENTS`).
+    pub(crate) backend: String,
+
+    /// Override the backend's CLI binary path.
+    #[serde(default)]
+    pub(crate) binary: Option<String>,
+
+    /// Model to pass to the backend CLI.
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+
+    /// Reasoning effort (`antigravity` only; one of `ANTIGRAVITY_EFFORT_LEVELS`).
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
+
+    /// Thinking level (`pi` only; one of `PI_THINKING_LEVELS`).
+    #[serde(default)]
+    pub(crate) thinking: Option<String>,
+
+    /// Maximum agent turns for CI fix invocations (`claude` only; `>= 1`).
+    #[serde(default)]
+    pub(crate) ci_fix_max_turns: Option<u32>,
 }
 
 impl Default for AgentConfig {
@@ -84,6 +140,7 @@ impl Default for AgentConfig {
             pi: PiAgentConfig::default(),
             codex: CodexAgentConfig::default(),
             antigravity: AntigravityAgentConfig::default(),
+            profiles: BTreeMap::new(),
         }
     }
 }
@@ -135,6 +192,15 @@ pub(crate) struct PiAgentConfig {
     /// Thinking effort to pass via `--thinking`. One of `PI_THINKING_LEVELS`.
     #[serde(default)]
     pub(crate) thinking: Option<String>,
+}
+
+/// Returns the `:<thinking>` suffix of a Pi model string when it names one of
+/// `PI_THINKING_LEVELS` (e.g. `"anthropic/claude-sonnet-5:high"` → `"high"`).
+fn pi_model_thinking_suffix(model: &str) -> Option<&str> {
+    model
+        .rsplit_once(':')
+        .map(|(_, suffix)| suffix)
+        .filter(|suffix| PI_THINKING_LEVELS.contains(suffix))
 }
 
 /// Codex-specific agent configuration.
@@ -369,9 +435,13 @@ impl Drop for TestConfigGuard {
 /// - The config file doesn't exist — returns `None` silently (normal for
 ///   users who never ran `gru init`).
 /// - The config file exists but fails to parse or validate — logs a
-///   `warn!` with the error and returns `None`. Callers that fall back to
-///   defaults (like [`load_host_registry`]) won't exit, but the user sees
-///   why their configured `[github_hosts.*]` entries were ignored.
+///   `warn!` with the error and returns `None`. Callers fall back to
+///   defaults rather than exiting, but the user sees why their configured
+///   `[agent.*]` settings were ignored.
+///
+/// Host lookups go through [`load_host_registry`] / [`try_load_host_config`]
+/// instead, which skip `[agent.*]` validation so a bad agent profile can't
+/// silently drop `[github_hosts.*]` entries.
 ///
 /// In test builds, checks for a thread-local path override set via
 /// [`set_test_config_path`] before falling back to the default path.
@@ -381,16 +451,123 @@ impl Drop for TestConfigGuard {
 /// process spawned by `gru lab --config <path>` resolves agent settings
 /// from the same config file lab used, instead of `~/.gru/config.toml`.
 pub(crate) fn try_load_config() -> Option<LabConfig> {
+    let path = current_config_path()?;
+    load_or_warn(&path)
+}
+
+/// Raw `[agent] default` from the current config file, read without
+/// validation (see [`LabConfig::raw_agent_default`]).
+pub(crate) fn try_raw_agent_default() -> Option<String> {
+    LabConfig::raw_agent_default(&current_config_path()?)
+}
+
+/// Like [`try_load_config`], but returns the load error instead of logging
+/// it.
+///
+/// `Ok(None)` means no config file exists. Used to read `[agent] default`;
+/// resolving a specific agent name uses [`try_load_agent_config`].
+pub(crate) fn try_load_config_strict() -> Result<Option<LabConfig>> {
+    let Some(path) = current_config_path() else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    LabConfig::load_partial(&path).map(Some)
+}
+
+/// Loads config for resolving a specific agent name (explicit `--agent` or a
+/// Minion's recorded agent), returning load errors like
+/// [`try_load_config_strict`].
+///
+/// Unlike the strict loader, an `[agent] default` that names an unknown
+/// agent (e.g. a deleted profile) is not an error here: it doesn't affect
+/// resolving some other name, so it must not block resuming or attaching to
+/// existing Minions. Every other `[agent.*]` rule is still enforced.
+pub(crate) fn try_load_agent_config() -> Result<Option<LabConfig>> {
+    let Some(path) = current_config_path() else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    LabConfig::load_for_agent_resolution(&path).map(Some)
+}
+
+/// Returns `true` if a config-load warning was already logged by this
+/// process, marking it shown otherwise.
+///
+/// One flag is shared by every lenient loader: a single command runs many
+/// config lookups, and one broken file should produce one warning, not one
+/// per loader.
+fn config_warning_already_shown() -> bool {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Lenient form of [`try_load_agent_config`]: logs a load error (once per
+/// process) and returns `None`.
+///
+/// Used by helpers that read per-backend settings directly (configured
+/// binaries for `gru stop` / `gru init`, the legacy `gru attach` fallback) so
+/// a stale `[agent] default` doesn't make them ignore `[agent.<backend>]`
+/// and profile binaries.
+pub(crate) fn try_load_agent_config_lenient() -> Option<LabConfig> {
+    match try_load_agent_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            if !config_warning_already_shown() {
+                log::warn!(
+                    "Failed to load config file: {:#}. Falling back to default \
+                     [agent.*] settings until this is fixed.",
+                    err
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Loads config for host/repo lookups, validating only `[github_hosts.*]`.
+///
+/// Skips `[agent.*]` validation so an invalid agent profile never causes
+/// GHES users' `[github_hosts.*]` entries (or `daemon.repos` host hints) to
+/// be dropped. Returns `None` (with a `warn!`) when the file is missing,
+/// unparseable, or has invalid host entries.
+pub(crate) fn try_load_host_config() -> Option<LabConfig> {
+    let path = current_config_path()?;
+    if !path.exists() {
+        return None;
+    }
+    match LabConfig::load_hosts_only(&path) {
+        Ok(cfg) => Some(cfg),
+        Err(err) => {
+            if config_warning_already_shown() {
+                return None;
+            }
+            log::warn!(
+                "Failed to load config file {}: {:#}. Falling back to defaults; \
+                 configured [github_hosts.*] entries will be ignored until this is fixed.",
+                path.display(),
+                err
+            );
+            None
+        }
+    }
+}
+
+/// The config path every loader should read: the test override (test
+/// builds only), then `GRU_CONFIG_PATH`, then `~/.gru/config.toml`.
+fn current_config_path() -> Option<PathBuf> {
     #[cfg(test)]
     {
         let override_path = TEST_CONFIG_PATH_OVERRIDE.with(|cell| cell.borrow().clone());
-        if let Some(path) = override_path {
-            return load_or_warn(&path);
+        if override_path.is_some() {
+            return override_path;
         }
     }
     let env_override = std::env::var_os(crate::labels::GRU_CONFIG_PATH_ENV);
-    let path = resolve_config_path(env_override)?;
-    load_or_warn(&path)
+    resolve_config_path(env_override)
 }
 
 /// Picks the config path `try_load_config` should read: `env_override` (the
@@ -420,9 +597,13 @@ fn load_or_warn(path: &Path) -> Option<LabConfig> {
     match LabConfig::load_partial(path) {
         Ok(cfg) => Some(cfg),
         Err(err) => {
+            if config_warning_already_shown() {
+                return None;
+            }
             log::warn!(
                 "Failed to load config file {}: {:#}. Falling back to defaults; \
-                 configured [github_hosts.*] entries will be ignored until this is fixed.",
+                 configured [agent.*] and [github_hosts.*] settings may be ignored \
+                 until this is fixed.",
                 path.display(),
                 err
             );
@@ -435,11 +616,12 @@ fn load_or_warn(path: &Path) -> Option<LabConfig> {
 ///
 /// Returns a registry with just `github.com` if the config can't be loaded.
 /// This is a convenience for callers that need host info but don't require
-/// full daemon config validation.
+/// full daemon config validation. Uses [`try_load_host_config`], so an
+/// invalid `[agent.*]` section doesn't drop `[github_hosts.*]` entries.
 ///
 /// Respects the test config path override set via [`set_test_config_path`].
 pub(crate) fn load_host_registry() -> HostRegistry {
-    match try_load_config() {
+    match try_load_host_config() {
         Some(cfg) => HostRegistry::from_config(&cfg),
         None => HostRegistry::from_config(&LabConfig::default()),
     }
@@ -841,7 +1023,7 @@ impl LabConfig {
 # minion_log_retention_days = 30
 
 # [agent]
-# # Which agent backend to use (default: "claude")
+# # Which agent backend or profile to use (default: "claude")
 # default = "claude"
 
 # [agent.claude]
@@ -877,6 +1059,15 @@ impl LabConfig {
 # model = "gemini-4-neon-high"
 #
 # # Reasoning effort to pass via --effort: low, medium, high, xhigh, max
+# effort = "high"
+
+# # Named agent profiles: pick a `backend` and override some of its
+# # [agent.<backend>] fields; unset fields inherit. Use the profile name in
+# # [agent] default or `--agent`. effort is antigravity-only, thinking is
+# # pi-only, ci_fix_max_turns is claude-only.
+# [agent.profiles.agy-high]
+# backend = "antigravity"
+# model = "gemini-4-neon-high"
 # effort = "high"
 
 # [merge]
@@ -1022,6 +1213,69 @@ impl LabConfig {
         Ok(config)
     }
 
+    /// Like [`Self::load_partial`], but doesn't require `[agent] default` to
+    /// name a known agent.
+    ///
+    /// Only the `[agent]` table is deserialized and validated; every other
+    /// section is left at its default. A mistake in `[daemon]`, `[merge]`, or
+    /// `[github_hosts.*]` doesn't change agent settings, so it must not block
+    /// `gru do --agent claude` and friends (the file must still be valid TOML).
+    pub(crate) fn load_for_agent_resolution(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+
+        let mut table: toml::Table = toml::from_str(&contents)
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        let mut agent_only = toml::Table::new();
+        if let Some(agent) = table.remove("agent") {
+            agent_only.insert("agent".to_string(), agent);
+        }
+        let config: LabConfig = toml::Value::Table(agent_only)
+            .try_into()
+            .with_context(|| format!("Failed to parse [agent] in {}", path.display()))?;
+
+        config.validate_agent_settings()?;
+
+        Ok(config)
+    }
+
+    /// Parse config for host/repo lookups, ignoring the `[agent]` table.
+    ///
+    /// The `[agent]` table is dropped before typed deserialization, so any
+    /// agent mistake — a semantic one (`backend = "nope"`) or a parse-level
+    /// one (missing `backend`, unknown profile field, wrong value type) —
+    /// can't drop GHES `[github_hosts.*]` entries. The returned config
+    /// therefore always has default agent settings; use [`Self::load_partial`]
+    /// when agent settings matter.
+    pub(crate) fn load_hosts_only(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+
+        let mut table: toml::Table = toml::from_str(&contents)
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        table.remove("agent");
+        let config: LabConfig = toml::Value::Table(table)
+            .try_into()
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+
+        config.validate_github_hosts()?;
+
+        Ok(config)
+    }
+
+    /// Reads the raw `[agent] default` string from `path` without typed
+    /// deserialization or validation. Lets callers recover the user's
+    /// intended default agent when the rest of the config is invalid.
+    pub(crate) fn raw_agent_default(path: &Path) -> Option<String> {
+        let contents = fs::read_to_string(path).ok()?;
+        let table: toml::Table = toml::from_str(&contents).ok()?;
+        table
+            .get("agent")?
+            .get("default")?
+            .as_str()
+            .map(str::to_string)
+    }
+
     /// Get default config file path (~/.gru/config.toml)
     pub(crate) fn default_path() -> Result<PathBuf> {
         let home = dirs::home_dir().context("Failed to determine home directory")?;
@@ -1115,13 +1369,29 @@ impl LabConfig {
     /// Runs in both `load()` and `load_partial()` because agent settings are
     /// used by all commands, not just the daemon.
     fn validate_agent(&self) -> Result<()> {
-        if !crate::agent_registry::AVAILABLE_AGENTS.contains(&self.agent.default.as_str()) {
+        // Validate profiles first so `default` naming a broken profile reports
+        // the profile's own error rather than a generic "unknown" message.
+        self.validate_agent_settings()?;
+
+        if !crate::agent_registry::AVAILABLE_AGENTS.contains(&self.agent.default.as_str())
+            && !self.agent.profiles.contains_key(&self.agent.default)
+        {
             anyhow::bail!(
                 "Unknown agent.default '{}'. Available: {}",
                 self.agent.default,
-                crate::agent_registry::AVAILABLE_AGENTS.join(", ")
+                self.agent.available_agent_names().join(", ")
             );
         }
+        Ok(())
+    }
+
+    /// Validate every `[agent.*]` setting except `[agent] default`.
+    ///
+    /// Split out so agent resolution for an explicit or recorded name (see
+    /// [`try_load_agent_config`]) still works when the only problem is a
+    /// default that names a since-deleted profile.
+    fn validate_agent_settings(&self) -> Result<()> {
+        self.validate_agent_profiles()?;
 
         if self.agent.claude.ci_fix_max_turns == Some(0) {
             anyhow::bail!(
@@ -1203,8 +1473,8 @@ impl LabConfig {
         // `--thinking Y` to Pi with no defined precedence between them —
         // reject the ambiguity instead of leaving it to Pi to guess.
         if let (Some(model), Some(thinking)) = (&self.agent.pi.model, &self.agent.pi.thinking) {
-            if let Some((_, model_suffix)) = model.rsplit_once(':') {
-                if PI_THINKING_LEVELS.contains(&model_suffix) && model_suffix != thinking {
+            if let Some(model_suffix) = pi_model_thinking_suffix(model) {
+                if model_suffix != thinking {
                     anyhow::bail!(
                         "agent.pi.model's \":<thinking>\" suffix ('{}') conflicts with \
                          agent.pi.thinking ('{}'). Set only one, or make them match.",
@@ -1242,6 +1512,158 @@ impl LabConfig {
                     ANTIGRAVITY_EFFORT_LEVELS.join(", "),
                     effort
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate every `[agent.profiles.<name>]` entry.
+    ///
+    /// Profile names share a namespace with built-in backends, so a name that
+    /// collides with `AVAILABLE_AGENTS` is rejected (adding a future built-in
+    /// with the same name as a user's profile would require renaming it).
+    fn validate_agent_profiles(&self) -> Result<()> {
+        use crate::agent_registry::AVAILABLE_AGENTS;
+
+        for (name, profile) in &self.agent.profiles {
+            if name.is_empty() {
+                anyhow::bail!("agent.profiles: profile names must not be empty.");
+            }
+            if name.chars().any(char::is_whitespace) {
+                anyhow::bail!(
+                    "agent.profiles.\"{}\": profile names must not contain whitespace.",
+                    name
+                );
+            }
+            if name.starts_with('-') {
+                anyhow::bail!(
+                    "agent.profiles.{}: profile names must not start with '-' \
+                     (it would be parsed as a flag by --agent).",
+                    name
+                );
+            }
+            if AVAILABLE_AGENTS.contains(&name.as_str()) {
+                anyhow::bail!(
+                    "agent.profiles.{name}: profile name collides with the built-in \
+                     agent '{name}'. Configure the built-in via [agent.{name}] or \
+                     rename the profile."
+                );
+            }
+
+            let backend = profile.backend.as_str();
+            if !AVAILABLE_AGENTS.contains(&backend) {
+                anyhow::bail!(
+                    "agent.profiles.{}.backend '{}' is not a known backend. Available: {}",
+                    name,
+                    profile.backend,
+                    AVAILABLE_AGENTS.join(", ")
+                );
+            }
+
+            if let Some(binary) = &profile.binary {
+                if binary.trim().is_empty() {
+                    anyhow::bail!(
+                        "agent.profiles.{}.binary must not be empty. Remove the field to \
+                         inherit [agent.{}] binary.",
+                        name,
+                        backend
+                    );
+                }
+            }
+            if let Some(model) = &profile.model {
+                if model.trim().is_empty() {
+                    anyhow::bail!(
+                        "agent.profiles.{}.model must not be empty. Remove the field to \
+                         inherit [agent.{}] model.",
+                        name,
+                        backend
+                    );
+                }
+            }
+
+            if let Some(effort) = &profile.effort {
+                if backend != "antigravity" {
+                    anyhow::bail!(
+                        "agent.profiles.{}.effort is only supported for backend \
+                         \"antigravity\" (this profile uses \"{}\").",
+                        name,
+                        backend
+                    );
+                }
+                if !ANTIGRAVITY_EFFORT_LEVELS.contains(&effort.as_str()) {
+                    anyhow::bail!(
+                        "agent.profiles.{}.effort must be one of: {}. Got '{}'.",
+                        name,
+                        ANTIGRAVITY_EFFORT_LEVELS.join(", "),
+                        effort
+                    );
+                }
+            }
+
+            if let Some(thinking) = &profile.thinking {
+                if backend != "pi" {
+                    anyhow::bail!(
+                        "agent.profiles.{}.thinking is only supported for backend \
+                         \"pi\" (this profile uses \"{}\").",
+                        name,
+                        backend
+                    );
+                }
+                if !PI_THINKING_LEVELS.contains(&thinking.as_str()) {
+                    anyhow::bail!(
+                        "agent.profiles.{}.thinking must be one of: {}. Got '{}'.",
+                        name,
+                        PI_THINKING_LEVELS.join(", "),
+                        thinking
+                    );
+                }
+            }
+
+            if let Some(turns) = profile.ci_fix_max_turns {
+                if backend != "claude" {
+                    anyhow::bail!(
+                        "agent.profiles.{}.ci_fix_max_turns is only supported for backend \
+                         \"claude\" (this profile uses \"{}\").",
+                        name,
+                        backend
+                    );
+                }
+                if turns == 0 {
+                    anyhow::bail!(
+                        "agent.profiles.{}.ci_fix_max_turns must be a positive integer \
+                         (got 0). Remove the field to inherit [agent.claude] \
+                         ci_fix_max_turns.",
+                        name
+                    );
+                }
+            }
+
+            // Pi: check the merged (model, thinking) pair after inheritance, so
+            // an inherited `model = "...:high"` can't silently conflict with a
+            // profile's `thinking = "low"` (or vice versa).
+            if backend == "pi" {
+                let model = profile.model.as_ref().or(self.agent.pi.model.as_ref());
+                let thinking = profile
+                    .thinking
+                    .as_ref()
+                    .or(self.agent.pi.thinking.as_ref());
+                if let (Some(model), Some(thinking)) = (model, thinking) {
+                    if let Some(suffix) = pi_model_thinking_suffix(model) {
+                        if suffix != thinking {
+                            anyhow::bail!(
+                                "agent.profiles.{}: effective Pi model '{}' has a \
+                                 \":<thinking>\" suffix ('{}') that conflicts with the \
+                                 effective thinking level ('{}'). Values not set on the \
+                                 profile are inherited from [agent.pi]; set only one, or \
+                                 make them match.",
+                                name,
+                                model,
+                                suffix,
+                                thinking
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -3291,5 +3713,337 @@ repos = ["owner/repo"]
         );
         let reloaded: LabConfig = toml::from_str(&contents).unwrap();
         assert_eq!(reloaded.daemon.repos, vec!["owner/repo"]);
+    }
+
+    // ── Agent profiles ([agent.profiles.<name>]) ──────────────────────
+
+    fn load_partial_str(toml_str: &str) -> Result<LabConfig> {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(toml_str.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+        LabConfig::load_partial(temp_file.path())
+    }
+
+    fn profile_err(toml_str: &str) -> String {
+        format!(
+            "{:#}",
+            load_partial_str(toml_str).expect_err("config should be rejected")
+        )
+    }
+
+    #[test]
+    fn test_agent_profiles_parse_all_fields() {
+        let cfg = load_partial_str(
+            r#"
+[agent]
+default = "agy-high"
+
+[agent.profiles.agy-high]
+backend = "antigravity"
+binary = "/opt/agy"
+model = "gemini-4-neon-high"
+effort = "high"
+
+[agent.profiles.pi-low]
+backend = "pi"
+thinking = "low"
+
+[agent.profiles.claude-sonnet]
+backend = "claude"
+model = "sonnet"
+ci_fix_max_turns = 40
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.default, "agy-high");
+        let agy = &cfg.agent.profiles["agy-high"];
+        assert_eq!(agy.backend, "antigravity");
+        assert_eq!(agy.binary.as_deref(), Some("/opt/agy"));
+        assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(agy.effort.as_deref(), Some("high"));
+        assert_eq!(
+            cfg.agent.profiles["pi-low"].thinking.as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            cfg.agent.profiles["claude-sonnet"].ci_fix_max_turns,
+            Some(40)
+        );
+        assert_eq!(
+            cfg.agent.available_agent_names(),
+            vec![
+                "antigravity",
+                "claude",
+                "codex",
+                "pi",
+                "agy-high",
+                "claude-sonnet",
+                "pi-low"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_agent_profiles_absent_is_empty() {
+        let cfg = load_partial_str("[agent]\ndefault = \"claude\"\n").unwrap();
+        assert!(cfg.agent.profiles.is_empty());
+    }
+
+    #[test]
+    fn test_agent_profile_missing_backend_rejected() {
+        let msg = profile_err("[agent.profiles.p]\nmodel = \"x\"\n");
+        assert!(msg.contains("backend"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_unknown_field_rejected() {
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"claude\"\nmodle = \"x\"\n");
+        assert!(msg.contains("modle"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_unknown_backend_rejected() {
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"gpt\"\n");
+        assert!(msg.contains("agent.profiles.p.backend 'gpt'"), "{msg}");
+        assert!(msg.contains("antigravity, claude, codex, pi"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_name_rules() {
+        let empty = profile_err("[agent.profiles.\"\"]\nbackend = \"claude\"\n");
+        assert!(empty.contains("must not be empty"), "{empty}");
+
+        let ws = profile_err("[agent.profiles.\"my profile\"]\nbackend = \"claude\"\n");
+        assert!(ws.contains("whitespace"), "{ws}");
+
+        let dash = profile_err("[agent.profiles.-fast]\nbackend = \"claude\"\n");
+        assert!(dash.contains("must not start with '-'"), "{dash}");
+
+        for builtin in crate::agent_registry::AVAILABLE_AGENTS {
+            let msg = profile_err(&format!(
+                "[agent.profiles.{builtin}]\nbackend = \"claude\"\n"
+            ));
+            assert!(msg.contains("collides with the built-in"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn test_agent_profile_blank_binary_and_model_rejected() {
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"codex\"\nbinary = \"  \"\n");
+        assert!(msg.contains("agent.profiles.p.binary"), "{msg}");
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"codex\"\nmodel = \"\"\n");
+        assert!(msg.contains("agent.profiles.p.model"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_effort_only_for_antigravity() {
+        for backend in ["claude", "codex", "pi"] {
+            let msg = profile_err(&format!(
+                "[agent.profiles.p]\nbackend = \"{backend}\"\neffort = \"high\"\n"
+            ));
+            assert!(msg.contains("effort is only supported"), "{msg}");
+        }
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"antigravity\"\neffort = \"huge\"\n");
+        assert!(msg.contains("effort must be one of"), "{msg}");
+        for level in ANTIGRAVITY_EFFORT_LEVELS {
+            load_partial_str(&format!(
+                "[agent.profiles.p]\nbackend = \"antigravity\"\neffort = \"{level}\"\n"
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_agent_profile_thinking_only_for_pi() {
+        for backend in ["antigravity", "claude", "codex"] {
+            let msg = profile_err(&format!(
+                "[agent.profiles.p]\nbackend = \"{backend}\"\nthinking = \"high\"\n"
+            ));
+            assert!(msg.contains("thinking is only supported"), "{msg}");
+        }
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"pi\"\nthinking = \"lots\"\n");
+        assert!(msg.contains("thinking must be one of"), "{msg}");
+        for level in PI_THINKING_LEVELS {
+            load_partial_str(&format!(
+                "[agent.profiles.p]\nbackend = \"pi\"\nthinking = \"{level}\"\n"
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_agent_profile_ci_fix_max_turns_only_for_claude() {
+        for backend in ["antigravity", "codex", "pi"] {
+            let msg = profile_err(&format!(
+                "[agent.profiles.p]\nbackend = \"{backend}\"\nci_fix_max_turns = 5\n"
+            ));
+            assert!(msg.contains("ci_fix_max_turns is only supported"), "{msg}");
+        }
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"claude\"\nci_fix_max_turns = 0\n");
+        assert!(msg.contains("positive integer"), "{msg}");
+        load_partial_str("[agent.profiles.p]\nbackend = \"claude\"\nci_fix_max_turns = 1\n")
+            .unwrap();
+    }
+
+    #[test]
+    fn test_agent_profile_pi_inherited_model_suffix_conflicts_with_profile_thinking() {
+        let msg = profile_err(
+            "[agent.pi]\nmodel = \"anthropic/claude-sonnet-5:high\"\n\n\
+             [agent.profiles.p]\nbackend = \"pi\"\nthinking = \"low\"\n",
+        );
+        assert!(msg.contains("agent.profiles.p"), "{msg}");
+        assert!(msg.contains("conflicts"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_pi_model_suffix_conflicts_with_inherited_thinking() {
+        let msg = profile_err(
+            "[agent.pi]\nthinking = \"low\"\n\n\
+             [agent.profiles.p]\nbackend = \"pi\"\nmodel = \"anthropic/claude-sonnet-5:high\"\n",
+        );
+        assert!(msg.contains("conflicts"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_pi_override_resolves_base_conflict() {
+        // The profile's own model (no suffix) replaces the base model, so the
+        // effective pair has no conflict.
+        load_partial_str(
+            "[agent.pi]\nmodel = \"anthropic/claude-sonnet-5:high\"\n\n\
+             [agent.profiles.p]\nbackend = \"pi\"\nmodel = \"openai/gpt-6\"\nthinking = \"low\"\n",
+        )
+        .unwrap();
+        load_partial_str(
+            "[agent.pi]\nmodel = \"anthropic/claude-sonnet-5:low\"\n\n\
+             [agent.profiles.p]\nbackend = \"pi\"\nthinking = \"low\"\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_agent_default_accepts_profile_name() {
+        load_partial_str(
+            "[agent]\ndefault = \"fast\"\n\n[agent.profiles.fast]\nbackend = \"codex\"\n",
+        )
+        .unwrap();
+        let msg = profile_err(
+            "[agent]\ndefault = \"slow\"\n\n[agent.profiles.fast]\nbackend = \"codex\"\n",
+        );
+        assert!(msg.contains("Unknown agent.default 'slow'"), "{msg}");
+        assert!(msg.contains("fast"), "{msg}");
+    }
+
+    #[test]
+    fn test_invalid_profile_does_not_drop_github_hosts() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(
+                br#"
+[github_hosts.corp]
+host = "ghe.corp.com"
+
+[agent.profiles.bad]
+backend = "nope"
+"#,
+            )
+            .unwrap();
+        temp_file.flush().unwrap();
+
+        let _guard = super::set_test_config_path(temp_file.path().to_path_buf());
+        // Agent-level loading rejects the file...
+        assert!(super::try_load_config().is_none());
+        let strict = super::try_load_config_strict().expect_err("strict load should fail");
+        assert!(
+            format!("{strict:#}").contains("agent.profiles.bad"),
+            "{strict:#}"
+        );
+        // ...but host lookups still see the GHES host.
+        let mut hosts = super::load_host_registry().all_url_hosts();
+        hosts.sort();
+        assert!(hosts.contains(&"ghe.corp.com".to_string()), "{hosts:?}");
+        assert!(super::try_load_host_config().is_some());
+    }
+
+    #[test]
+    fn test_parse_level_profile_errors_do_not_drop_github_hosts() {
+        for bad_profile in [
+            "[agent.profiles.p]\nmodel = \"x\"\n", // missing backend
+            "[agent.profiles.p]\nbackend = \"claude\"\nmodle = \"x\"\n", // unknown field
+            "[agent.profiles.p]\nbackend = \"claude\"\nci_fix_max_turns = \"5\"\n", // wrong type
+        ] {
+            let mut temp_file = NamedTempFile::new().unwrap();
+            let contents = format!(
+                "[github_hosts.corp]\nhost = \"ghe.corp.com\"\n\n\
+                 [daemon]\nrepos = [\"corp:org/repo\"]\n\n{bad_profile}"
+            );
+            temp_file.write_all(contents.as_bytes()).unwrap();
+            temp_file.flush().unwrap();
+
+            let _guard = super::set_test_config_path(temp_file.path().to_path_buf());
+            assert!(super::try_load_config().is_none(), "{bad_profile}");
+            let hosts = super::load_host_registry().all_url_hosts();
+            assert!(
+                hosts.contains(&"ghe.corp.com".to_string()),
+                "{bad_profile}: {hosts:?}"
+            );
+            let host_cfg = super::try_load_host_config().expect("host config loads");
+            assert_eq!(host_cfg.daemon.repos, vec!["corp:org/repo"]);
+        }
+    }
+
+    #[test]
+    fn test_raw_agent_default_reads_unvalidated_value() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(b"[agent]\ndefault = \"agy-high\"\n\n[agent.profiles.agy-high]\nbogus = 1\n")
+            .unwrap();
+        temp_file.flush().unwrap();
+        assert_eq!(
+            LabConfig::raw_agent_default(temp_file.path()).as_deref(),
+            Some("agy-high")
+        );
+    }
+
+    #[test]
+    fn test_agent_resolution_ignores_errors_outside_agent_table() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(
+                br#"
+[merge]
+confidence_threshold = "high"
+
+[github_hosts.bad]
+host = ""
+
+[agent.claude]
+binary = "/opt/claude"
+"#,
+            )
+            .unwrap();
+        temp_file.flush().unwrap();
+        let cfg = LabConfig::load_for_agent_resolution(temp_file.path()).unwrap();
+        assert_eq!(cfg.agent.claude.binary.as_deref(), Some("/opt/claude"));
+
+        // Errors inside [agent] are still reported.
+        let mut bad_agent = NamedTempFile::new().unwrap();
+        bad_agent
+            .write_all(
+                b"[merge]\nconfidence_threshold = \"high\"\n\n[agent.claude]\nbinary = \"\"\n",
+            )
+            .unwrap();
+        bad_agent.flush().unwrap();
+        let msg = format!(
+            "{:#}",
+            LabConfig::load_for_agent_resolution(bad_agent.path()).unwrap_err()
+        );
+        assert!(msg.contains("agent.claude.binary"), "{msg}");
+    }
+
+    #[test]
+    fn test_try_load_config_strict_missing_file_is_ok_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = super::set_test_config_path(dir.path().join("never-created.toml"));
+        assert!(super::try_load_config_strict().unwrap().is_none());
     }
 }

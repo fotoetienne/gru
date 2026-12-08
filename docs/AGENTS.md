@@ -321,6 +321,43 @@ default = "codex"
 
 The `--agent` flag always overrides the config default.
 
+### Named profiles
+
+To keep several presets for the same backend (for example Antigravity at `high` vs `low` effort, or Claude with Opus vs Sonnet), define named profiles under `[agent.profiles.<name>]`:
+
+```toml
+[agent]
+default = "claude"
+
+[agent.antigravity]
+binary = "/opt/homebrew/bin/agy"
+
+[agent.profiles.agy-high]
+backend = "antigravity"
+model = "gemini-4-neon-high"
+effort = "high"
+
+[agent.profiles.claude-sonnet]
+backend = "claude"
+model = "sonnet"
+```
+
+A profile name works anywhere a backend name does: `[agent] default = "agy-high"`, or `--agent claude-sonnet` on `gru do`, `gru adopt`, `gru review`, `gru prompt`, `gru chat`, `gru pm`, and `gru tpm`. The built-in names (`antigravity`, `claude`, `codex`, `pi`) always stay valid.
+
+Rules:
+
+- `backend` is required and must be a built-in backend.
+- Optional fields are `binary` and `model` (any backend), `effort` (`antigravity` only), `thinking` (`pi` only), and `ci_fix_max_turns` (`claude` only, `>= 1`). A field the backend doesn't use is a config error.
+- Unset fields inherit from `[agent.<backend>]` (`profile.field.or(base.field)`), so shared settings like `binary` live in one place. A profile can override a base field but can't unset it.
+- For Pi profiles, the effective `model` and `thinking` (after inheritance) are checked together, so an inherited `model = "...:high"` can't conflict with a profile's `thinking`.
+- Names must be non-empty, contain no whitespace, not start with `-`, and not match a built-in backend name. If a future Gru release adds a built-in backend whose name matches one of your profiles, you'll need to rename the profile.
+
+Minions record both their backend and their profile. `gru resume`, `gru attach`, and `gru do` auto-resuming an interrupted Minion always use the recorded profile, even if you pass a different `--agent` or change the default (`gru do` prints a warning and suggests `--force-new`). If the recorded profile has since been deleted or now points at a different backend, Gru logs a warning and resumes with the recorded backend's base `[agent.<backend>]` settings. If the `[agent]` section of `config.toml` fails to parse or validate (for example, a typo in any profile), commands that run an agent stop with that error instead of quietly running with default settings; `gru stop` still works. Mistakes in other sections (`[daemon]`, `[merge]`, `[github_hosts.*]`) don't block agent commands, but the file must still be valid TOML. `gru status` shows the profile name in the `AGENT` column (`--verbose` shows `profile (backend)`), and the MCP `gru_status` tool keeps `agent` as the backend name and adds a `profile` field.
+
+When a watched PR needs a rebase with conflicts, Gru resolves them with the Minion's own backend. Codex Minions are the exception and use Claude for that run, because Codex resumes the newest session in the checkout and a rebase session would replace the Minion's own.
+
+The legacy `gru attach` fallback for Minions with no recorded session ID still uses the base `[agent.claude]` binary and model and ignores profiles.
+
 ## Feature Comparison
 
 | Feature | Claude Code | Codex | Pi | Antigravity |

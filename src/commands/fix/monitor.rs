@@ -122,6 +122,33 @@ enum AutoRebaseResult {
     ConflictUnresolved,
 }
 
+/// Appended to the conflict-resolution prompt during auto-rebase: Gru does
+/// the push itself so it can refuse when someone else pushed meanwhile.
+const AUTO_REBASE_NO_PUSH_NOTE: &str = "\n\n## Do not push\n\
+Skip the force-push step. Gru pushes the rebased branch itself, after checking that nobody \
+else pushed to it while you were working. Do not run `git push` at all.\n";
+
+/// Picks the backend for auto-rebase conflict resolution: the Minion's own,
+/// unless its resume command continues the latest session in the worktree
+/// (Codex `resume --last`). A rebase session there would replace the
+/// implementation conversation as the resume target, so those Minions use
+/// Claude (`run_agent_rebase`'s fallback, `DEFAULT_AGENT`) for this
+/// auxiliary run instead (`None`) — the same agent auto-rebase always used
+/// before profiles existed.
+fn rebase_backend(backend: &dyn AgentBackend) -> Option<&dyn AgentBackend> {
+    if backend.resumes_latest_session() {
+        log::info!(
+            "Agent '{}' resumes its latest session, so auto-rebase conflict \
+             resolution uses Claude instead, keeping the Minion's own session \
+             as the resume target",
+            backend.name()
+        );
+        None
+    } else {
+        Some(backend)
+    }
+}
+
 /// Attempts to auto-rebase the worktree branch onto its base branch.
 ///
 /// `checkout_path` is the git worktree where all git operations and the
@@ -129,13 +156,15 @@ enum AutoRebaseResult {
 /// directory where `events.jsonl` is written — passing it explicitly keeps
 /// the rebase agent's stream events co-located with the main agent's
 /// events instead of landing inside the checkout.
-/// Appended to the conflict-resolution prompt during auto-rebase: Gru does
-/// the push itself so it can refuse when someone else pushed meanwhile.
-const AUTO_REBASE_NO_PUSH_NOTE: &str = "\n\n## Do not push\n\
-Skip the force-push step. Gru pushes the rebased branch itself, after checking that nobody \
-else pushed to it while you were working. Do not run `git push` at all.\n";
-
-async fn auto_rebase_pr(checkout_path: &Path, minion_dir: &Path) -> Result<AutoRebaseResult> {
+///
+/// `backend` is the Minion's own agent backend, so conflict resolution runs
+/// on the same agent (and profile settings) the Minion was started with,
+/// except where [`rebase_backend`] says that would hijack its resume target.
+async fn auto_rebase_pr(
+    checkout_path: &Path,
+    minion_dir: &Path,
+    backend: &dyn AgentBackend,
+) -> Result<AutoRebaseResult> {
     use super::super::rebase::{
         abort_rebase, attempt_rebase, check_clean_worktree, detect_base_branch, ensure_on_branch,
         get_current_branch, is_rebase_in_progress, run_agent_rebase, RebaseOutcome,
@@ -242,6 +271,7 @@ async fn auto_rebase_pr(checkout_path: &Path, minion_dir: &Path) -> Result<AutoR
                 &base_branch,
                 None,
                 Some(AUTO_REBASE_NO_PUSH_NOTE),
+                rebase_backend(backend),
             )
             .await?;
 
@@ -546,7 +576,11 @@ async fn trigger_pr_review(
         .parse::<u64>()
         .with_context(|| format!("Invalid PR number format: '{}'", pr_number))?;
 
-    let mut child = TokioCommand::new("gru")
+    // Re-invoke this same binary rather than whatever `gru` is on $PATH, so
+    // the review runs with the version (and features, e.g. agent profiles)
+    // the monitoring process itself is running.
+    let gru_exe = std::env::current_exe().context("Failed to determine gru executable path")?;
+    let mut child = TokioCommand::new(&gru_exe)
         .arg("review")
         .arg(pr_number)
         .current_dir(worktree_path)
@@ -556,7 +590,8 @@ async fn trigger_pr_review(
         .spawn()
         .with_context(|| {
             format!(
-                "Failed to spawn gru review command for PR #{}. Is gru in your PATH?",
+                "Failed to spawn gru review command ({}) for PR #{}",
+                gru_exe.display(),
                 pr_number
             )
         })?;
@@ -1627,7 +1662,13 @@ async fn handle_merge_conflict(
         ctx.pr_number, state.rebase_attempts, MAX_REBASE_ATTEMPTS
     );
 
-    match auto_rebase_pr(&ctx.wt_ctx.checkout_path, &ctx.wt_ctx.minion_dir).await {
+    match auto_rebase_pr(
+        &ctx.wt_ctx.checkout_path,
+        &ctx.wt_ctx.minion_dir,
+        ctx.backend,
+    )
+    .await
+    {
         Ok(AutoRebaseResult::RebasedAndPushed) => {
             // Reset counter on success — GitHub may still report
             // mergeable: false for a few poll cycles after force-push
@@ -2264,6 +2305,14 @@ mod tests {
 
     /// Minimal AgentBackend stub for tests that never invoke the backend.
     struct DummyBackend;
+
+    #[test]
+    fn test_rebase_backend_uses_minion_backend_unless_it_resumes_latest() {
+        let own = DummyBackend;
+        assert!(rebase_backend(&own).is_some());
+        let codex = crate::codex_backend::CodexBackend::new(None, None);
+        assert!(rebase_backend(&codex).is_none());
+    }
 
     impl AgentBackend for DummyBackend {
         fn name(&self) -> &str {

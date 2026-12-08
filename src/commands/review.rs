@@ -29,7 +29,7 @@ use uuid::Uuid;
 /// Returns the exit code from the claude process
 pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> Result<i32> {
     // Validate agent name early, before any side effects (registry, worktree)
-    let backend = agent_registry::resolve_backend(agent_name)?;
+    let agent = agent_registry::resolve_agent(agent_name)?;
 
     // Resolve PR information from various input formats
     let (owner, repo, pr_num, branch, host) = match pr_arg {
@@ -174,7 +174,8 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
         last_activity: now,
         orchestration_phase: OrchestrationPhase::RunningAgent,
         token_usage: None,
-        agent_name: agent_name.to_string(),
+        agent_name: agent.backend_name.clone(),
+        agent_profile: agent.profile_name.clone(),
         timeout_deadline: None,
         attempt_count: 0,
         no_watch: false,
@@ -182,7 +183,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
         wake_reason: None,
         archived_at: None,
         pending_review_sha: None,
-        session_established: initial_session_established(&*backend),
+        session_established: initial_session_established(&*agent.backend),
         run_dir: None,
     };
 
@@ -226,6 +227,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
     let progress = std::sync::Arc::new(ProgressDisplay::new(config));
 
     // Build the command with flags for autonomous stream-json output
+    let backend = agent.backend;
     let cmd = backend.build_command(&checkout_path, &session_id, &review_prompt, &host);
 
     // Record child PID on spawn; mode is already set to Autonomous at registration.

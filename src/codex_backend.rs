@@ -114,6 +114,12 @@ impl AgentBackend for CodexBackend {
         None
     }
 
+    fn resumes_latest_session(&self) -> bool {
+        // `build_resume_command` uses `codex exec resume --last`, which picks
+        // the newest recorded session rather than the Minion's own.
+        true
+    }
+
     fn install_url(&self) -> Option<&'static str> {
         Some("https://github.com/openai/codex")
     }
@@ -699,6 +705,11 @@ mod tests {
         assert!(b
             .build_resume_command(&path, &id, "p", "github.com")
             .is_some());
+    }
+
+    #[test]
+    fn test_resumes_latest_session() {
+        assert!(backend().resumes_latest_session());
     }
 
     #[test]

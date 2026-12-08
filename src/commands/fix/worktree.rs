@@ -1,5 +1,5 @@
 use super::types::{FixOptions, IssueContext, WorktreeContext};
-use crate::agent::AgentBackend;
+use crate::agent_registry;
 use crate::agent_runner::parse_timeout;
 use crate::git;
 use crate::minion;
@@ -24,8 +24,7 @@ pub(super) fn format_branch_name(issue_num: Option<u64>, minion_id: &str) -> Str
 /// registers the minion in the registry.
 pub(super) async fn setup_worktree(
     ctx: &IssueContext,
-    backend: &dyn AgentBackend,
-    agent_name: &str,
+    agent: &agent_registry::ResolvedAgent,
     opts: &FixOptions,
 ) -> Result<WorktreeContext> {
     let minion_id = minion::generate_minion_id().context("Failed to generate Minion ID")?;
@@ -76,7 +75,7 @@ pub(super) async fn setup_worktree(
     println!("📂 Workspace created at: {}", checkout_path.display());
 
     let session_id = Uuid::new_v4();
-    let session_established = initial_session_established(backend);
+    let session_established = initial_session_established(&*agent.backend);
 
     // Register the Minion in the registry (worktree field stores the minion_dir)
     let now = Utc::now();
@@ -112,7 +111,8 @@ pub(super) async fn setup_worktree(
         last_activity: now,
         orchestration_phase: OrchestrationPhase::Setup,
         token_usage: None,
-        agent_name: agent_name.to_string(),
+        agent_name: agent.backend_name.clone(),
+        agent_profile: agent.profile_name.clone(),
         timeout_deadline,
         attempt_count: 1,
         no_watch: opts.no_watch,

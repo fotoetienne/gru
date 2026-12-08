@@ -257,6 +257,7 @@ mod tests {
             orchestration_phase: phase,
             token_usage: None,
             agent_name: "claude".to_string(),
+            agent_profile: None,
             timeout_deadline: None,
             attempt_count: 1,
             no_watch: false,

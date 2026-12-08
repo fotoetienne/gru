@@ -40,7 +40,11 @@ struct MinionSummary {
     mode: String,
     phase: String,
     pr: Option<String>,
+    /// Canonical backend name (e.g. "claude", "antigravity"). Never a
+    /// profile name, so clients branching on backend keep working.
     agent: String,
+    /// `[agent.profiles.<name>]` preset the Minion was started with, if any.
+    profile: Option<String>,
     is_running: bool,
     started_at: String,
 }
@@ -57,6 +61,7 @@ impl MinionSummary {
             phase: format!("{:?}", info.orchestration_phase),
             pr: info.pr.clone(),
             agent: info.agent_name.clone(),
+            profile: info.agent_profile.clone(),
             is_running: info.is_running(),
             started_at: info.started_at.to_rfc3339(),
         }
@@ -314,12 +319,32 @@ mod tests {
             phase: "RunningAgent".to_string(),
             pr: Some("123".to_string()),
             agent: "claude".to_string(),
+            profile: None,
             is_running: true,
             started_at: "2024-01-01T00:00:00Z".to_string(),
         };
         let json = serde_json::to_string(&summary).unwrap();
         assert!(json.contains("M001"));
         assert!(json.contains("owner/repo"));
+    }
+
+    #[test]
+    fn test_minion_summary_keeps_backend_in_agent_and_adds_profile() {
+        let info = MinionInfo {
+            agent_name: "antigravity".to_string(),
+            agent_profile: Some("agy-high".to_string()),
+            ..crate::minion_registry::test_support::minion_info()
+        };
+        let summary = MinionSummary::from_registry("M001".to_string(), &info);
+        let json: serde_json::Value = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["agent"], "antigravity");
+        assert_eq!(json["profile"], "agy-high");
+
+        let plain = crate::minion_registry::test_support::minion_info();
+        let json =
+            serde_json::to_value(MinionSummary::from_registry("M002".into(), &plain)).unwrap();
+        assert_eq!(json["agent"], "claude");
+        assert!(json["profile"].is_null());
     }
 
     #[test]

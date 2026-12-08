@@ -196,7 +196,7 @@ pub(crate) async fn resolve_interactive_gh_host(
     owner: Option<&str>,
     repo: Option<&str>,
 ) -> Option<String> {
-    let config = config::try_load_config().unwrap_or_default();
+    let config = config::try_load_host_config().unwrap_or_default();
     let host_registry = HostRegistry::from_config(&config);
 
     let all_remotes = git::list_remotes().await.unwrap_or_default();

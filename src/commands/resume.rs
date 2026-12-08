@@ -156,6 +156,7 @@ async fn check_resumption_preconditions(
     let issue_num = info.issue;
     let branch_name = info.branch;
     let agent_name = info.agent_name;
+    let agent_profile = info.agent_profile;
     let command = info.command;
     let stored_prompt = info.prompt;
     let has_pr = info.pr.is_some();
@@ -242,15 +243,17 @@ async fn check_resumption_preconditions(
         wake_reason
     };
 
-    // Resolve the agent backend from registry (use stored agent name)
-    let backend = match agent_registry::resolve_backend(&agent_name) {
-        Ok(b) => b,
-        Err(e) => {
-            // Revert registry to Stopped since we claimed Autonomous but can't proceed
-            revert_to_stopped(&minion.minion_id).await;
-            return Err(e.context("Failed to resolve agent backend for resume"));
-        }
-    };
+    // Resolve the agent backend from the registry's recorded backend/profile
+    // (never `--agent` or the current config default).
+    let backend =
+        match agent_registry::resolve_recorded_agent(&agent_name, agent_profile.as_deref()) {
+            Ok(r) => r.backend,
+            Err(e) => {
+                // Revert registry to Stopped since we claimed Autonomous but can't proceed
+                revert_to_stopped(&minion.minion_id).await;
+                return Err(e.context("Failed to resolve agent backend for resume"));
+            }
+        };
 
     // Review minions only keep a truncated prompt preview, so a review whose
     // session never got established can't be retried from scratch here.

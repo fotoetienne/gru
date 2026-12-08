@@ -675,8 +675,9 @@ fn build_minion_registry_info(
     cfg: &AgentRunConfig<'_>,
     fetched: &FetchedContext,
     ws: &WorkspaceSetup,
-    session_established: Option<bool>,
+    agent: &agent_registry::ResolvedAgent,
 ) -> RegistryMinionInfo {
+    let session_established = initial_session_established(&*agent.backend);
     let repo_display = if let (Some(ref owner), Some(ref repo)) = (&fetched.owner, &fetched.repo) {
         github::repo_slug(owner, repo)
     } else {
@@ -700,7 +701,8 @@ fn build_minion_registry_info(
         last_activity: now,
         orchestration_phase: OrchestrationPhase::RunningAgent,
         token_usage: None,
-        agent_name: cfg.agent_name.to_string(),
+        agent_name: agent.backend_name.clone(),
+        agent_profile: agent.profile_name.clone(),
         timeout_deadline: None,
         attempt_count: 0,
         no_watch: false,
@@ -783,10 +785,9 @@ async fn register_and_run_agent(
     fetched: &FetchedContext,
     ws: &WorkspaceSetup,
 ) -> Result<i32> {
-    let backend = agent_registry::resolve_backend(cfg.agent_name)?;
-
-    let registry_info =
-        build_minion_registry_info(cfg, fetched, ws, initial_session_established(&*backend));
+    let agent = agent_registry::resolve_agent(cfg.agent_name)?;
+    let registry_info = build_minion_registry_info(cfg, fetched, ws, &agent);
+    let backend = agent.backend;
     let minion_id_owned = cfg.minion_id.to_string();
     with_registry(move |registry| registry.register(minion_id_owned, registry_info)).await?;
 
