@@ -193,8 +193,11 @@ pub(crate) struct JudgeState {
     /// a branch rule still pending). Retried while the PR state is
     /// unchanged; any new evaluation clears it.
     pending_merge: Option<PendingMerge>,
-    /// Failed attempts at the current pending merge, for retry backoff.
+    /// Attempts at the current pending merge, for retry backoff.
     pending_merge_attempts: u32,
+    /// Consecutive attempts at the current pending merge that GitHub
+    /// refused (a merge waiting in the queue isn't a failure).
+    pending_merge_failures: u32,
     /// Earliest time to retry the pending merge.
     pending_merge_retry_after: Option<DateTime<Utc>>,
     /// Escalation whose label or comment failed to land; retried on later
@@ -264,6 +267,7 @@ impl JudgeState {
             pending_observe: None,
             pending_merge: None,
             pending_merge_attempts: 0,
+            pending_merge_failures: 0,
             pending_merge_retry_after: None,
             pending_escalation: None,
             protected_escalated_head: None,
@@ -327,6 +331,17 @@ impl JudgeState {
     /// accept yet, and back off before the next attempt: 1, 2, 4, 8, then
     /// 15 minutes. A blocked merge isn't retried on every 30s poll.
     pub(crate) fn set_pending_merge(&mut self, pending: PendingMerge) {
+        self.record_pending_merge(pending, true);
+    }
+
+    /// Like [`Self::set_pending_merge`], for a merge GitHub accepted into
+    /// its merge queue: rechecked with the same backoff (GitHub may drop
+    /// it), but a slow queue isn't reported as a failing merge.
+    pub(crate) fn set_queued_merge(&mut self, pending: PendingMerge) {
+        self.record_pending_merge(pending, false);
+    }
+
+    fn record_pending_merge(&mut self, pending: PendingMerge, failed: bool) {
         // A newer approval supersedes earlier cancel work: evaluate already
         // reconciled GitHub's side before judging.
         self.pending_cancel = false;
@@ -334,15 +349,21 @@ impl JudgeState {
             self.pending_merge_attempts = self.pending_merge_attempts.saturating_add(1);
         } else {
             self.pending_merge_attempts = 1;
+            self.pending_merge_failures = 0;
         }
-        if self.pending_merge_attempts == PENDING_MERGE_ERROR_AFTER {
+        self.pending_merge_failures = if failed {
+            self.pending_merge_failures.saturating_add(1)
+        } else {
+            0
+        };
+        if self.pending_merge_failures == PENDING_MERGE_ERROR_AFTER {
             // E.g. the repo disallows squash merges: make it visible instead
             // of retrying quietly forever.
             log::error!(
                 "❌ Approved merge of {} has failed {} times; still retrying every 15 minutes. \
                  Check the repo's allowed merge methods and branch protection.",
                 pending.head_sha,
-                self.pending_merge_attempts
+                self.pending_merge_failures
             );
         }
         let mins = pending_merge_backoff_minutes(self.pending_merge_attempts);
@@ -386,6 +407,7 @@ impl JudgeState {
     pub(crate) fn clear_pending_merge(&mut self) {
         self.pending_merge = None;
         self.pending_merge_attempts = 0;
+        self.pending_merge_failures = 0;
         self.pending_merge_retry_after = None;
     }
 
@@ -1944,6 +1966,9 @@ struct MergeCancellations {
     pr_id: String,
     disable_auto_merge: bool,
     dequeue: bool,
+    /// The PR carries `gru:auto-merge`. Without it, any active request is a
+    /// maintainer's own, which [`cancel_unapproved_merge`] leaves alone.
+    opted_in: bool,
 }
 
 /// Decide what to cancel. While the PR carries `gru:needs-human-review`,
@@ -1963,14 +1988,16 @@ fn parse_merge_cancellations(json: &str) -> Result<MergeCancellations> {
         .and_then(|v| v.as_str())
         .context("PR merge state has no id")?
         .to_string();
-    let held = pr
-        .pointer("/labels/nodes")
-        .and_then(|n| n.as_array())
-        .is_some_and(|nodes| {
-            nodes
-                .iter()
-                .any(|l| l.get("name").and_then(|n| n.as_str()) == Some(NEEDS_HUMAN_REVIEW_LABEL))
-        });
+    let has_label = |name: &str| {
+        pr.pointer("/labels/nodes")
+            .and_then(|n| n.as_array())
+            .is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|l| l.get("name").and_then(|n| n.as_str()) == Some(name))
+            })
+    };
+    let held = has_label(NEEDS_HUMAN_REVIEW_LABEL);
     let hold_since = if held {
         pr.pointer("/timelineItems/nodes")
             .and_then(|n| n.as_array())
@@ -1999,6 +2026,7 @@ fn parse_merge_cancellations(json: &str) -> Result<MergeCancellations> {
         pr_id,
         disable_auto_merge: auto_merge.is_some_and(|a| predates_hold(a.get("enabledAt"))),
         dequeue: in_queue && predates_hold(pr.pointer("/mergeQueueEntry/enqueuedAt")),
+        opted_in: has_label(labels::AUTO_MERGE),
     })
 }
 
@@ -2019,6 +2047,17 @@ pub(crate) async fn cancel_github_merge(
     repo: &str,
     pr_number: &str,
 ) -> Result<()> {
+    let todo = read_merge_cancellations(host, owner, repo, pr_number).await?;
+    apply_merge_cancellations(host, pr_number, &todo).await
+}
+
+/// Read what [`cancel_github_merge`] would cancel on a PR.
+async fn read_merge_cancellations(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<MergeCancellations> {
     let query = format!("query={MERGE_STATE_QUERY}");
     let owner_arg = format!("owner={owner}");
     let repo_arg = format!("repo={repo}");
@@ -2031,7 +2070,14 @@ pub(crate) async fn cancel_github_merge(
     )
     .await
     .context("Failed to read PR auto-merge / merge-queue state")?;
-    let todo = parse_merge_cancellations(&out)?;
+    parse_merge_cancellations(&out)
+}
+
+async fn apply_merge_cancellations(
+    host: &str,
+    pr_number: &str,
+    todo: &MergeCancellations,
+) -> Result<()> {
     let id_arg = format!("id={}", todo.pr_id);
     if todo.disable_auto_merge {
         let m = "query=mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
@@ -2142,9 +2188,12 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
 /// a restart, when local approval state is gone), and for PRs that change
 /// the policy file, cancel any merge-queue
 /// entry or auto-merge, even ones Gru has no local record of. Observe mode
-/// takes no action. `policy_applies` is the caller's knowledge; `None`
-/// looks the policy up (a failed lookup counts as "applies", erring toward
-/// holding the merge).
+/// takes no action, and so does a PR without `gru:auto-merge`: a merge a
+/// maintainer requested on a PR that never opted in is theirs to keep.
+/// `policy_applies` is the caller's knowledge; `None` looks the policy up
+/// (a failed lookup counts as "applies", erring toward holding the merge)
+/// and records a successful lookup in `state`. The lookups run only when
+/// GitHub has a merge to cancel, so a quiet PR costs one API call.
 pub(crate) async fn cancel_unapproved_merge(
     host: &str,
     owner: &str,
@@ -2157,21 +2206,41 @@ pub(crate) async fn cancel_unapproved_merge(
     if observe {
         return true;
     }
-    let applies = match policy_applies {
-        Some(a) => a,
-        None => load_merge_policy(host, owner, repo)
-            .await
-            .map(|p| p.is_some())
-            .unwrap_or(true),
+    let todo = match read_merge_cancellations(host, owner, repo, pr_number).await {
+        Ok(t) => t,
+        Err(e) => {
+            log::warn!("Failed to read GitHub merge state for PR #{pr_number}: {e:#}");
+            state.note_cancel_result(false);
+            return false;
+        }
     };
-    // With no policy on the default branch, the PR may still add or change
-    // one: that is a protected change a human must merge, and after a
-    // restart Gru has no local record of its escalation. Check the files
-    // (failing closed) so its hold can't be bypassed by GitHub's auto-merge.
-    if !applies && !pr_changes_policy_file(host, owner, repo, pr_number).await {
-        return true;
+    let nothing_to_cancel = !todo.opted_in || !(todo.disable_auto_merge || todo.dequeue);
+    if !nothing_to_cancel {
+        let applies = match policy_applies {
+            Some(a) => a,
+            None => match load_merge_policy(host, owner, repo).await {
+                Ok(p) => {
+                    state.policy_applies = Some(p.is_some());
+                    p.is_some()
+                }
+                Err(_) => true,
+            },
+        };
+        // With no policy on the default branch, the PR may still add or
+        // change one: that is a protected change a human must merge, and
+        // after a restart Gru has no local record of its escalation. Check
+        // the files (failing closed) so its hold can't be bypassed by
+        // GitHub's auto-merge.
+        if !applies && !pr_changes_policy_file(host, owner, repo, pr_number).await {
+            return true;
+        }
     }
-    match cancel_github_merge(host, owner, repo, pr_number).await {
+    let result = if nothing_to_cancel {
+        Ok(())
+    } else {
+        apply_merge_cancellations(host, pr_number, &todo).await
+    };
+    match result {
         Ok(()) => {
             state.note_cancel_result(true);
             if state.has_pending_merge() {
@@ -4820,6 +4889,11 @@ That's my verdict."#;
         // Same merge failing again grows the backoff.
         state.set_pending_merge(pending.clone());
         assert_eq!(state.pending_merge_attempts, 2);
+        assert_eq!(state.pending_merge_failures, 2);
+        // Waiting in the merge queue backs off too but isn't a failure.
+        state.set_queued_merge(pending.clone());
+        assert_eq!(state.pending_merge_attempts, 3);
+        assert_eq!(state.pending_merge_failures, 0);
         // Once the backoff expires it's due.
         state.pending_merge_retry_after = Some(Utc::now() - chrono::Duration::seconds(1));
         assert_eq!(state.due_pending_merge(), Some(&pending));
@@ -4895,8 +4969,11 @@ That's my verdict."#;
                 pr_id: "PR_1".to_string(),
                 disable_auto_merge: true,
                 dequeue: true,
+                opted_in: false,
             }
         );
+        let json = r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":null,"labels":{"nodes":[{"name":"gru:auto-merge"}]}}}}}"#;
+        assert!(parse_merge_cancellations(json).unwrap().opted_in);
         let json = r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":null}}}}"#;
         let c = parse_merge_cancellations(json).unwrap();
         assert!(!c.disable_auto_merge && !c.dequeue);

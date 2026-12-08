@@ -741,6 +741,10 @@ const POST_CHECK_INTERVAL_SECS: u64 = 20;
 /// spin hot and hammer the GitHub API.
 const REBASE_COOLDOWN_SLEEP_SECS: u64 = 30;
 
+/// Sleep duration (seconds) after handling a ReadyToMerge that didn't end
+/// the loop. Matches the pr_monitor poll interval.
+const READY_TO_MERGE_SLEEP_SECS: u64 = 30;
+
 /// How often to check authorization for a pending or queued merge when the
 /// PR is otherwise quiet.
 const PENDING_MERGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -1197,7 +1201,7 @@ async fn try_judged_merge(
                 "📥 PR #{} is in the merge queue; monitoring until it merges",
                 ctx.pr_number
             );
-            state.judge_state.set_pending_merge(pending);
+            state.judge_state.set_queued_merge(pending);
             false
         }
         Ok(outcome) => {
@@ -2154,7 +2158,17 @@ async fn handle_pr_event(
     match event {
         Ok((MonitorResult::Merged, _)) => handle_merged(state, ctx),
         Ok((MonitorResult::Closed, _)) => handle_closed(state, ctx),
-        Ok((MonitorResult::ReadyToMerge, _)) => handle_ready_to_merge(state, ctx).await,
+        Ok((MonitorResult::ReadyToMerge, _)) => match handle_ready_to_merge(state, ctx).await {
+            // monitor_pr reports ReadyToMerge right away on every call while
+            // the PR stays ready (held, observe mode, queued, judge wait or
+            // backoff), so wait a poll interval before checking again.
+            LoopAction::Continue => {
+                sleep_with_timeout(Duration::from_secs(READY_TO_MERGE_SLEEP_SECS), state, ctx)
+                    .await
+                    .unwrap_or(LoopAction::Continue)
+            }
+            LoopAction::Break => LoopAction::Break,
+        },
         Ok((MonitorResult::NewReviews(feedback), check_time)) => {
             handle_new_reviews(state, ctx, feedback, check_time).await
         }

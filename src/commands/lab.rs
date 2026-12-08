@@ -3164,11 +3164,18 @@ async fn sweep_orphaned_auto_merge_prs(
                     repo_spec,
                 );
                 // Finish cancel/escalation work left from before the Minion
-                // took over (e.g. a handoff whose cancel failed).
+                // took over (e.g. a handoff whose cancel failed). A merge the
+                // sweep queued is withdrawn: the Minion judges the PR itself
+                // and the sweep's approval must not merge it meanwhile.
                 let key = sweep_judge_key(&host, &full_repo, pr.number);
                 let pr_num = pr.number.to_string();
                 if let Some(state) = judge_states.get_mut(&key) {
-                    merge_judge::retry_pending_cancel(&host, &owner, &repo, &pr_num, state).await;
+                    if state.has_pending_merge() {
+                        merge_judge::withdraw_approval(&host, &owner, &repo, &pr_num, state).await;
+                    } else {
+                        merge_judge::retry_pending_cancel(&host, &owner, &repo, &pr_num, state)
+                            .await;
+                    }
                     merge_judge::retry_pending_escalation(
                         &host, &owner, &repo, &pr_num, None, state,
                     )
@@ -3473,7 +3480,7 @@ async fn sweep_orphaned_auto_merge_prs(
                         pr.number,
                         repo_spec,
                     );
-                    judge_state.set_pending_merge(pending);
+                    judge_state.set_queued_merge(pending);
                 }
                 Ok(outcome) => {
                     judge_state.clear_pending_merge();
