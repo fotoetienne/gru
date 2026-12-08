@@ -69,6 +69,11 @@ fn lock_logs_dir(dir: &Path, exclusive: bool) -> io::Result<File> {
 /// example `resume-<id>.log` from an earlier run) is either removed before
 /// the open, so the open creates a fresh file, or is seen as fresh and kept.
 /// Pruning can never unlink a log a worker is about to write to.
+///
+/// The mtime refresh is Unix-only (see [`set_mtime`]). On other platforms a
+/// reopened log keeps its old mtime, so the recheck doesn't protect it; there
+/// the OS refusing to delete an open file is the safeguard, and pruning logs
+/// a "failed to remove" warning instead.
 pub(crate) fn open_worker_log(dir: &Path, name: &str) -> io::Result<File> {
     let _lock = lock_logs_dir(dir, false)?;
     let file = OpenOptions::new()
@@ -101,6 +106,7 @@ fn set_mtime(file: &File, time: SystemTime) -> io::Result<()> {
     }
 }
 
+// No-op: see the platform note on `open_worker_log`.
 #[cfg(not(unix))]
 fn set_mtime(_file: &File, _time: SystemTime) -> io::Result<()> {
     Ok(())
