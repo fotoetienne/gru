@@ -17,6 +17,9 @@ pub(crate) const FAILED: &str = "gru:failed";
 /// Needs human intervention.
 pub(crate) const BLOCKED: &str = "gru:blocked";
 
+/// Issue labels that prevent the Lab from automatically retrying a failed run.
+pub(crate) const NO_RETRY: &[&str] = &[DONE, FAILED, BLOCKED];
+
 // ============================================================================
 // PR labels
 // ============================================================================
