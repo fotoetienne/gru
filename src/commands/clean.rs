@@ -1240,6 +1240,7 @@ async fn remove_worktrees(
     owners: Vec<RegistryOwner>,
     acquire: AcquireFn<'_>,
     refresh: Option<RefreshFn<'_>>,
+    registry_dir: Option<&Path>,
 ) -> Result<i32> {
     let mut claims = Claims::new(owners, scan.alive_ids.clone(), acquire);
     if let Some(refresh) = refresh {
@@ -1577,7 +1578,12 @@ async fn remove_worktrees(
     registry_ids_to_remove.retain(|id| claims.holds(id));
     let held_ids: HashSet<String> = claims.held.keys().cloned().collect();
     if !registry_ids_to_remove.is_empty() || !registry_paths_to_remove.is_empty() {
-        if let Err(e) = with_registry(move |registry| {
+        // `registry_dir` is `None` in production (the real state dir); tests pass
+        // a temp dir so they never touch the user's registry.
+        let registry_dir = registry_dir.map(Path::to_path_buf);
+        let update = tokio::task::spawn_blocking(move || -> Result<()> {
+            let registry =
+                &mut crate::minion_registry::MinionRegistry::load(registry_dir.as_deref())?;
             registry.remove_batch(&registry_ids_to_remove)?;
 
             // Fallback: find registry entries whose worktree path matches a removed worktree.
@@ -1601,7 +1607,9 @@ async fn remove_worktrees(
             Ok(())
         })
         .await
-        {
+        .context("Registry task panicked")
+        .and_then(|r| r);
+        if let Err(e) = update {
             log::warn!("Warning: Failed to update registry after cleanup: {:#}", e);
         }
     }
@@ -1994,6 +2002,7 @@ pub(crate) async fn handle_clean(dry_run: bool, force: bool, base_branch: &str) 
         owners,
         &acquire_minion_lock,
         Some(Box::new(reload_registry_owners)),
+        None,
     )
     .await
 }
@@ -2495,9 +2504,17 @@ mod tests {
 
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
-        let code = remove_worktrees(&ws, &scan_of(wt), false, Vec::new(), &acquire, None)
-            .await
-            .unwrap();
+        let code = remove_worktrees(
+            &ws,
+            &scan_of(wt),
+            false,
+            Vec::new(),
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0, "a dirty skip is not a failure");
         assert!(checkout.join("new.rs").exists(), "dirty work must survive");
         assert!(minion_dir.join("events.jsonl").exists(), "minion dir kept");
@@ -2514,9 +2531,17 @@ mod tests {
             crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M001").unwrap();
         let acquire = locker(state.path());
         // Clean worktree and --force: still protected because the lock is held.
-        let code = remove_worktrees(&ws, &scan_of(wt), true, Vec::new(), &acquire, None)
-            .await
-            .unwrap();
+        let code = remove_worktrees(
+            &ws,
+            &scan_of(wt),
+            true,
+            Vec::new(),
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists());
         assert!(minion_dir.join("events.jsonl").exists());
@@ -2563,13 +2588,34 @@ mod tests {
             .push((wt2, worktree_scanner::WorktreeStatus::RemoteDeleted));
 
         let state = tempfile::tempdir().unwrap();
+        {
+            // The registry update goes to this temp state dir, never the user's.
+            let mut registry =
+                crate::minion_registry::MinionRegistry::load(Some(state.path())).unwrap();
+            let mut info = crate::minion_registry::test_support::minion_info();
+            info.worktree = checkout2.parent().unwrap().to_path_buf();
+            registry.register("M002".to_string(), info).unwrap();
+        }
         let acquire = locker(state.path());
-        let code = remove_worktrees(&ws, &scan, false, owners, &acquire, None)
-            .await
-            .unwrap();
+        let code = remove_worktrees(
+            &ws,
+            &scan,
+            false,
+            owners,
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
         assert!(checkout1.join("main.rs").exists(), "dirty worktree kept");
         assert!(!checkout2.exists(), "second worktree removed");
+        let registry = crate::minion_registry::MinionRegistry::load(Some(state.path())).unwrap();
+        assert!(
+            registry.get("M002").is_none(),
+            "temp registry entry removed"
+        );
         assert!(
             crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M0sh").is_ok(),
             "lock released after cleanup"
@@ -2593,9 +2639,17 @@ mod tests {
         let _running =
             crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M0pr").unwrap();
         let acquire = locker(state.path());
-        let code = remove_worktrees(&ws, &scan_of(wt), true, owners, &acquire, None)
-            .await
-            .unwrap();
+        let code = remove_worktrees(
+            &ws,
+            &scan_of(wt),
+            true,
+            owners,
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists());
         assert!(minion_dir.join("events.jsonl").exists());
@@ -2615,9 +2669,17 @@ mod tests {
         }];
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
-        let code = remove_worktrees(&ws, &scan_of(wt), true, owners, &acquire, None)
-            .await
-            .unwrap();
+        let code = remove_worktrees(
+            &ws,
+            &scan_of(wt),
+            true,
+            owners,
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists());
     }
@@ -2645,7 +2707,7 @@ mod tests {
         scan.alive_ids.insert("M0pr".to_string());
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
-        let code = remove_worktrees(&ws, &scan, true, owners, &acquire, None)
+        let code = remove_worktrees(&ws, &scan, true, owners, &acquire, None, Some(state.path()))
             .await
             .unwrap();
         assert_eq!(code, 0);
@@ -2986,9 +3048,17 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
         let checkout = wt.path.clone();
-        let code = remove_worktrees(&ws, &scan_of(wt), true, owners, &acquire, None)
-            .await
-            .unwrap();
+        let code = remove_worktrees(
+            &ws,
+            &scan_of(wt),
+            true,
+            owners,
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists());
         assert!(notes.exists());
@@ -3324,9 +3394,17 @@ mod tests {
 
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
-        let code = remove_worktrees(&ws, &scan_of(wt), false, Vec::new(), &acquire, None)
-            .await
-            .unwrap();
+        let code = remove_worktrees(
+            &ws,
+            &scan_of(wt),
+            false,
+            Vec::new(),
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
         // All-or-nothing: the checkout is kept along with the user file.
         assert!(checkout.join("main.rs").exists(), "checkout kept");
@@ -3363,9 +3441,17 @@ mod tests {
 
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
-        let code = remove_worktrees(&ws, &scan_of(wt), false, Vec::new(), &acquire, None)
-            .await
-            .unwrap();
+        let code = remove_worktrees(
+            &ws,
+            &scan_of(wt),
+            false,
+            Vec::new(),
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
         assert!(!checkout.exists(), "checkout removed");
         assert!(project.join("README.md").exists(), "parent left alone");
@@ -3643,9 +3729,17 @@ mod tests {
         let _m001 =
             crate::minion_lock::MinionLock::try_acquire_in_dir(state.path(), "M001").unwrap();
         let acquire = locker(state.path());
-        let code = remove_worktrees(&ws, &scan_of(wt), true, Vec::new(), &acquire, None)
-            .await
-            .unwrap();
+        let code = remove_worktrees(
+            &ws,
+            &scan_of(wt),
+            true,
+            Vec::new(),
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists(), "checkout kept");
         assert!(notes.join("session.log").exists(), "M001's files kept");
