@@ -84,8 +84,8 @@ fn minion_dir_name(path: &Path) -> Option<&std::ffi::OsStr> {
 
 /// Minion ID for a discovered worktree, derived from its directory name.
 ///
-/// Returns `None` unless the name parses as a minion ID (`M` followed by
-/// alphanumerics, e.g. `issue-42-M0pf` or `M0pf`). Non-standard dirs (e.g. a
+/// Returns `None` unless the name parses as a minion ID (see
+/// [`parse_minion_id`], e.g. `issue-42-M0pf` or `M0pf`). Non-standard dirs (e.g. a
 /// prompt's PR-branch dir) have no directory-derived owner; their owners come
 /// from the registry, and no lockfile is created for a non-minion name.
 fn worktree_minion_id(wt: &worktree_scanner::Worktree) -> Option<String> {
@@ -98,24 +98,34 @@ fn minion_id_from_path(path: &Path) -> Option<String> {
 }
 
 /// Minion ID from a directory name like `issue-42-M0pf` or `M0pf`, if it has
-/// that shape.
+/// that shape: `M` followed by 3 to 6 base36 digits, all lowercase (current
+/// IDs) or all uppercase (legacy IDs). Generated IDs are zero-padded to three
+/// digits, and six cover over two billion minions. This rejects most names
+/// that merely start with `M` (`Microsoft`, `MyRepo`, `Mo`);
+/// [`enclosing_minion_ids`] additionally never looks at owner/repo dirs.
 fn parse_minion_id(name: &str) -> Option<String> {
     let id = extract_minion_id_from_dir(name);
-    let looks_like_id =
-        id.len() > 1 && id.starts_with('M') && id.chars().all(|c| c.is_ascii_alphanumeric());
+    let digits = id.strip_prefix('M')?;
+    let all = |f: fn(&char) -> bool| digits.chars().all(|c| c.is_ascii_digit() || f(&c));
+    let looks_like_id = (3..=6).contains(&digits.len())
+        && (all(char::is_ascii_lowercase) || all(char::is_ascii_uppercase));
     looks_like_id.then(|| id.to_string())
 }
 
 /// Minion IDs parsed from `path` and each of its ancestors below `work_dir`
 /// (e.g. `M001` for `.../minion/issue-1-M001/notes`). A minion that holds its
 /// lock but has no registry entry is only discoverable this way.
+///
+/// The first two components below `work_dir` are the repo's owner and name
+/// (`work/<owner>/<repo>/...`), never minion dirs, so they are skipped: an
+/// owner like `Mabc` must not get a lockfile.
 fn enclosing_minion_ids(path: &Path, work_dir: &Path) -> Vec<String> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let mut ids = Vec::new();
-    for dir in canonical
-        .ancestors()
-        .take_while(|a| *a != work_dir && a.starts_with(work_dir))
-    {
+    for dir in canonical.ancestors().take_while(|a| {
+        a.strip_prefix(work_dir)
+            .is_ok_and(|rel| rel.components().count() > 2)
+    }) {
         let parsed = dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -1023,10 +1033,15 @@ impl<'a> Claims<'a> {
     }
 
     /// Every minion that may own `path`: registry entries whose paths contain it
-    /// or are inside it, plus `extra_id` (e.g. derived from the directory name).
-    fn owner_ids(&self, path: &Path, extra_id: Option<&str>) -> Vec<String> {
+    /// or are inside it, plus `extra_ids` (e.g. derived from directory names).
+    fn owner_ids(&self, path: &Path, extra_ids: &[&str]) -> Vec<String> {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let mut ids: Vec<String> = extra_id.map(str::to_string).into_iter().collect();
+        let mut ids: Vec<String> = Vec::new();
+        for id in extra_ids {
+            if !ids.iter().any(|i| i == id) {
+                ids.push(id.to_string());
+            }
+        }
         for owner in &self.owners {
             let overlaps = owner
                 .paths
@@ -1050,6 +1065,12 @@ impl<'a> Claims<'a> {
         self.claim_judged(path, None, extra_id)
     }
 
+    /// [`Claims::claim`] with several extra IDs, taken all-or-nothing after a
+    /// single registry refresh.
+    fn claim_many(&mut self, path: &Path, extra_ids: &[&str]) -> Result<Vec<String>, ClaimError> {
+        self.claim_ids(path, None, extra_ids)
+    }
+
     /// [`Claims::claim_judged`] with a one-off [`JudgedCheckout`] (tests).
     #[cfg(test)]
     fn claim_judged_path(
@@ -1069,14 +1090,25 @@ impl<'a> Claims<'a> {
     fn claim_judged(
         &mut self,
         root: &Path,
-        mut judged: Option<&mut JudgedCheckout>,
+        judged: Option<&mut JudgedCheckout>,
         extra_id: Option<&str>,
+    ) -> Result<Vec<String>, ClaimError> {
+        let extra: Vec<&str> = extra_id.into_iter().collect();
+        self.claim_ids(root, judged, &extra)
+    }
+
+    /// Shared body of the claim methods.
+    fn claim_ids(
+        &mut self,
+        root: &Path,
+        mut judged: Option<&mut JudgedCheckout>,
+        extra_ids: &[&str],
     ) -> Result<Vec<String>, ClaimError> {
         if let Some(refresh) = &self.refresh {
             // Fail closed: without a fresh registry we can't see new owners.
             self.owners = refresh().ok_or(ClaimError::Registry)?;
         }
-        let ids = self.owner_ids(root, extra_id);
+        let ids = self.owner_ids(root, extra_ids);
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let blocked = |id: &str| {
             let enclosing = self
@@ -1222,6 +1254,11 @@ async fn remove_worktrees(
     let mut failed = 0;
     let mut skipped = 0;
     let mut skipped_active = 0;
+    // Skipped for a reason other than uncommitted changes (the minion dir holds
+    // other files or checkouts).
+    let mut skipped_kept = 0;
+    // Worktree and branch removed, but the minion dir had to be kept.
+    let mut dirs_kept = 0;
     // Collect minion IDs to remove from registry in a single batch
     let mut registry_ids_to_remove: Vec<String> = Vec::new();
     // Collect worktree paths for fallback registry matching.
@@ -1314,7 +1351,7 @@ async fn remove_worktrees(
                 println!("skipped");
                 println!("  ⚠ {}; not removing", reason);
                 claims.release(&newly_claimed);
-                skipped += 1;
+                skipped_kept += 1;
                 continue;
             }
         }
@@ -1370,13 +1407,6 @@ async fn remove_worktrees(
         })?;
 
         if status.status.success() {
-            if force_needed && !force {
-                println!("✓ (auto-forced for ephemeral files)");
-            } else if force {
-                println!("✓ (forced)");
-            } else {
-                println!("✓");
-            }
             removed += 1;
 
             // Also remove the branch from the bare repository
@@ -1398,69 +1428,69 @@ async fn remove_worktrees(
 
             // For new-style layouts (checkout/ subdir), clean up the parent minion_dir
             // which contains metadata files (events.jsonl, .gru_pr_state.json, etc.)
-            {
-                if let Some(parent_dir) = minion_dir_of(wt) {
-                    // Safety: only remove directories inside the Gru workspace work dir
-                    // to avoid accidentally deleting user-created worktrees outside ~/.gru/
-                    let safe_to_remove = parent_dir
-                        .canonicalize()
-                        .map(|p| p.starts_with(&work_dir))
-                        .unwrap_or(false);
+            // `dir_kept` records why it had to stay, for the status line.
+            let mut dir_kept: Option<String> = None;
+            if let Some(parent_dir) = minion_dir_of(wt) {
+                // Safety: only remove directories inside the Gru workspace work dir
+                // to avoid accidentally deleting user-created worktrees outside ~/.gru/
+                let safe_to_remove = parent_dir
+                    .canonicalize()
+                    .map(|p| p.starts_with(&work_dir))
+                    .unwrap_or(false);
 
-                    // Only remove the minion dir once git has actually removed the
-                    // checkout; never delete a checkout behind git's back.
-                    if wt.path.exists() {
-                        log::warn!(
-                            "  Skipping minion dir cleanup: checkout {} still exists",
-                            wt.path.display()
-                        );
-                    } else if let Err(e) = claims
-                        .claim_judged(
-                            parent_dir,
-                            Some(&mut judged),
-                            worktree_minion_id(wt).as_deref(),
-                        )
-                        .map(|more| newly_claimed.extend(more))
-                    {
-                        // An owner appeared during removal; keep its metadata.
-                        log::warn!(
-                            "  Skipping minion dir cleanup for {}: {}",
-                            parent_dir.display(),
-                            e
-                        );
-                    } else if let Some(reason) = (!force)
-                        .then(|| untracked_content_reason(parent_dir, &wt.path))
-                        .flatten()
-                    {
-                        // Besides Gru metadata the minion dir holds other files
-                        // (e.g. notes left next to checkout/). Keep it without
-                        // --force; its registry entry stays so a later run sees it.
-                        log::warn!(
-                            "  Skipping minion dir cleanup for {}: {}",
-                            parent_dir.display(),
-                            reason
-                        );
-                    } else if let Some(reason) = orphan_container_reason(parent_dir) {
-                        log::warn!(
-                            "  Skipping minion dir cleanup for {}: {}",
-                            parent_dir.display(),
-                            reason
-                        );
-                    } else if safe_to_remove && parent_dir.exists() {
-                        if let Err(e) = tokio::fs::remove_dir_all(parent_dir).await {
-                            log::warn!(
-                                "  Warning: Failed to remove minion directory {}: {}",
-                                parent_dir.display(),
-                                e
-                            );
-                        }
-                    } else if parent_dir.exists() && !safe_to_remove {
-                        log::warn!(
-                            "  Skipping minion dir cleanup: {} is outside workspace",
-                            parent_dir.display()
-                        );
+                // Only remove the minion dir once git has actually removed the
+                // checkout; never delete a checkout behind git's back.
+                if wt.path.exists() {
+                    dir_kept = Some(format!("checkout {} still exists", wt.path.display()));
+                } else if let Err(e) = claims
+                    .claim_judged(
+                        parent_dir,
+                        Some(&mut judged),
+                        worktree_minion_id(wt).as_deref(),
+                    )
+                    .map(|more| newly_claimed.extend(more))
+                {
+                    // An owner appeared during removal; keep its metadata.
+                    dir_kept = Some(e.to_string());
+                } else if let Some(reason) = (!force)
+                    .then(|| untracked_content_reason(parent_dir, &wt.path))
+                    .flatten()
+                {
+                    // Besides Gru metadata the minion dir holds other files
+                    // (e.g. notes left next to checkout/). Keep it without
+                    // --force; its registry entry stays so a later run sees it.
+                    dir_kept = Some(reason);
+                } else if let Some(reason) = orphan_container_reason(parent_dir) {
+                    dir_kept = Some(reason);
+                } else if safe_to_remove && parent_dir.exists() {
+                    if let Err(e) = tokio::fs::remove_dir_all(parent_dir).await {
+                        dir_kept = Some(format!("failed to remove it: {}", e));
                     }
+                } else if parent_dir.exists() && !safe_to_remove {
+                    log::warn!(
+                        "  Skipping minion dir cleanup: {} is outside workspace",
+                        parent_dir.display()
+                    );
                 }
+            }
+
+            let mode = if force {
+                " (forced)"
+            } else if force_needed {
+                " (auto-forced for ephemeral files)"
+            } else {
+                ""
+            };
+            match &dir_kept {
+                Some(reason) => {
+                    println!("✓{} worktree and branch removed", mode);
+                    println!("  ⚠ Minion dir kept: {}", reason);
+                    if let Some(parent_dir) = minion_dir_of(wt) {
+                        println!("    {}", shorten_path(parent_dir));
+                    }
+                    dirs_kept += 1;
+                }
+                None => println!("✓{}", mode),
             }
 
             // If the minion dir was kept (an owner appeared, it holds other
@@ -1573,11 +1603,21 @@ async fn remove_worktrees(
     if skipped > 0 {
         print!(", {} skipped (dirty)", skipped);
     }
+    if skipped_kept > 0 {
+        print!(", {} skipped (kept)", skipped_kept);
+    }
     if skipped_active > 0 {
         print!(", {} skipped (running)", skipped_active);
     }
     if failed > 0 {
         print!(", {} failed", failed);
+    }
+    if dirs_kept > 0 {
+        print!(
+            " ({} minion dir{} kept)",
+            dirs_kept,
+            if dirs_kept == 1 { "" } else { "s" }
+        );
     }
     println!();
 
@@ -1821,23 +1861,10 @@ async fn clean_orphans(
             // process may hold its lock without a matching registry entry.
             // That includes minions named by any enclosing directory (a prompt
             // run in `<minion_dir>/notes` sits inside that minion's dir).
-            let mut ids = claims.claim(path, Some(minion_id));
-            for dir_id in enclosing_minion_ids(path, work_dir) {
-                if dir_id == *minion_id {
-                    continue;
-                }
-                ids = ids.and_then(|mut held| match claims.claim(path, Some(&dir_id)) {
-                    Ok(more) => {
-                        held.extend(more);
-                        Ok(held)
-                    }
-                    Err(e) => {
-                        claims.release(&held);
-                        Err(e)
-                    }
-                });
-            }
-            ids
+            let enclosing = enclosing_minion_ids(path, work_dir);
+            let mut ids: Vec<&str> = vec![minion_id.as_str()];
+            ids.extend(enclosing.iter().map(String::as_str));
+            claims.claim_many(path, &ids)
         } else {
             // Registry-only: nothing is deleted, so only this entry's own lock
             // matters. Running minions inside a kept container don't block
@@ -3338,6 +3365,30 @@ mod tests {
         let other = work_dir.join("owner/repo/scratch");
         std::fs::create_dir_all(&other).unwrap();
         assert!(enclosing_minion_ids(&other, &work_dir).is_empty());
+        // Owner/repo dirs starting with `M` are not minion IDs.
+        let nested = work_dir.join("Mabc/Mdef/minion/issue-2-M002/x");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(enclosing_minion_ids(&nested, &work_dir), vec!["M002"]);
+    }
+
+    #[test]
+    fn test_parse_minion_id_shape() {
+        assert_eq!(parse_minion_id("issue-42-M0pf").as_deref(), Some("M0pf"));
+        assert_eq!(parse_minion_id("M001").as_deref(), Some("M001"));
+        assert_eq!(parse_minion_id("issue-42-M00A").as_deref(), Some("M00A"));
+        assert_eq!(parse_minion_id("M1234").as_deref(), Some("M1234"));
+        for name in [
+            "Microsoft",
+            "MyRepo",
+            "Mo",
+            "M",
+            "M0aB",
+            "M00-",
+            "main",
+            "Mabcdefg",
+        ] {
+            assert_eq!(parse_minion_id(name), None, "{name}");
+        }
     }
 
     #[tokio::test]
