@@ -374,6 +374,8 @@ pub(crate) async fn handle_attach(
 /// the minion or its backend is unknown — later steps report those).
 fn unestablished_session_message(reg: &MinionRegistry, minion_id: &str) -> Option<String> {
     let info = reg.get(minion_id)?;
+    // Session-ID handling is a backend property, so the profile (which only
+    // changes binary/model/effort settings) doesn't matter here.
     let backend = agent_registry::resolve_backend(&info.agent_name).ok()?;
     if is_session_established(&*backend, info.session_established) {
         return None;

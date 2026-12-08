@@ -95,10 +95,26 @@ pub(crate) fn all_process_names() -> Vec<String> {
 ///
 /// Prefers `config.agent.default` (from `~/.gru/config.toml`); falls back to
 /// `DEFAULT_AGENT` when no config is present.
+///
+/// When the config file exists but fails to load, returns the raw
+/// `[agent] default` string if one can be read, rather than silently
+/// switching to `DEFAULT_AGENT`. If that names a profile, the subsequent
+/// [`resolve_agent`] call reports the real config error instead of running
+/// the Minion on a different agent.
 pub(crate) fn resolve_default_agent_name() -> String {
-    crate::config::try_load_config()
-        .map(|c| c.agent.default)
-        .unwrap_or_else(|| DEFAULT_AGENT.to_string())
+    match crate::config::try_load_config_strict() {
+        Ok(Some(c)) => c.agent.default,
+        Ok(None) => DEFAULT_AGENT.to_string(),
+        Err(e) => {
+            let raw = crate::config::try_raw_agent_default();
+            log::warn!(
+                "Failed to load config.toml ({:#}); using [agent] default '{}'.",
+                e,
+                raw.as_deref().unwrap_or(DEFAULT_AGENT)
+            );
+            raw.unwrap_or_else(|| DEFAULT_AGENT.to_string())
+        }
+    }
 }
 
 /// Resolves the Claude Code CLI binary path/name to invoke.
@@ -354,9 +370,12 @@ pub(crate) fn resolve_recorded_agent(
         Err(e) => {
             log::warn!(
                 "Could not load config to resolve recorded agent profile '{}' ({:#}); \
-                 falling back to backend '{}' defaults.",
+                 falling back to backend '{}' with built-in defaults (the \
+                 [agent.{}] binary/model settings are also ignored until \
+                 config.toml is fixed).",
                 profile,
                 e,
+                agent_name,
                 agent_name
             );
             resolve_agent_with_config(agent_name, None)
@@ -398,6 +417,9 @@ fn resolve_recorded_with_config(
 /// Binary overrides configured on `[agent.profiles.*]` entries, optionally
 /// filtered to one backend. Used by `gru stop`'s process matching and
 /// `gru init`'s prerequisite check so profile-only binaries are covered.
+///
+/// Like the `configured_*_binary` helpers, returns nothing when the config
+/// fails to load (the failure is logged by `try_load_config`).
 ///
 /// Returns `(profile_name, backend, binary)` triples in profile-name order.
 pub(crate) fn configured_profile_binaries(backend: Option<&str>) -> Vec<(String, String, String)> {
@@ -920,6 +942,30 @@ model = "sonnet"
         let r = resolve_recorded_agent("claude", None).unwrap();
         assert_eq!(r.backend_name, "claude");
         assert!(r.profile_name.is_none());
+    }
+
+    #[test]
+    fn test_resolve_profile_with_unvalidated_backend_errors() {
+        // A config that bypassed validation must error, not panic.
+        let cfg = parse_config("[agent.profiles.p]\nbackend = \"gpt\"\n");
+        let msg = resolve_agent_with_config("p", Some(&cfg))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("unknown backend 'gpt'"), "{msg}");
+    }
+
+    #[test]
+    fn test_resolve_default_agent_name_keeps_profile_default_when_config_invalid() {
+        let f = write_config(
+            "[agent]\ndefault = \"agy-high\"\n\n\
+             [agent.profiles.agy-high]\nbackend = \"antigravity\"\neffort = \"bogus\"\n",
+        );
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        let name = resolve_default_agent_name();
+        assert_eq!(name, "agy-high");
+        // ...so resolution surfaces the actual config error.
+        let msg = format!("{:#}", resolve_agent(&name).unwrap_err());
+        assert!(msg.contains("agent.profiles.agy-high.effort"), "{msg}");
     }
 
     #[test]

@@ -525,7 +525,13 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
                 // user knows `--agent` / the config default was not applied.
                 if let Some(msg) = resume_agent_mismatch_warning(&minion_id, &info, agent_name) {
                     log::warn!("{}", msg);
-                    println!("⚠️  {}", msg);
+                    // Only echo to the terminal when the requested agent isn't
+                    // just the config default (e.g. `gru lab` forwarding its
+                    // default), so routine resumes of non-default Minions
+                    // aren't noisy.
+                    if *agent_name != agent_registry::resolve_default_agent_name() {
+                        println!("⚠️  {}", msg);
+                    }
                 }
                 // Increment attempt_count for this auto-resume
                 let mid = minion_id.clone();

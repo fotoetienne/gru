@@ -455,6 +455,12 @@ pub(crate) fn try_load_config() -> Option<LabConfig> {
     load_or_warn(&path)
 }
 
+/// Raw `[agent] default` from the current config file, read without
+/// validation (see [`LabConfig::raw_agent_default`]).
+pub(crate) fn try_raw_agent_default() -> Option<String> {
+    LabConfig::raw_agent_default(&current_config_path()?)
+}
+
 /// Like [`try_load_config`], but returns the load error instead of logging
 /// it.
 ///
@@ -1138,16 +1144,6 @@ impl LabConfig {
     /// Still validates `[github_hosts.*]` since those entries drive URL
     /// parsing used by every command.
     pub(crate) fn load_partial(path: &Path) -> Result<Self> {
-        let config = Self::load_hosts_only(path)?;
-        config.validate_agent()?;
-        Ok(config)
-    }
-
-    /// Parse config and validate only `[github_hosts.*]`.
-    ///
-    /// Used by host lookups ([`load_host_registry`]) so an invalid
-    /// `[agent.*]` section can't drop GHES host entries.
-    pub(crate) fn load_hosts_only(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
 
@@ -1155,8 +1151,46 @@ impl LabConfig {
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
 
         config.validate_github_hosts()?;
+        config.validate_agent()?;
 
         Ok(config)
+    }
+
+    /// Parse config for host/repo lookups, ignoring the `[agent]` table.
+    ///
+    /// The `[agent]` table is dropped before typed deserialization, so any
+    /// agent mistake — a semantic one (`backend = "nope"`) or a parse-level
+    /// one (missing `backend`, unknown profile field, wrong value type) —
+    /// can't drop GHES `[github_hosts.*]` entries. The returned config
+    /// therefore always has default agent settings; use [`Self::load_partial`]
+    /// when agent settings matter.
+    pub(crate) fn load_hosts_only(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+
+        let mut table: toml::Table = toml::from_str(&contents)
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        table.remove("agent");
+        let config: LabConfig = toml::Value::Table(table)
+            .try_into()
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+
+        config.validate_github_hosts()?;
+
+        Ok(config)
+    }
+
+    /// Reads the raw `[agent] default` string from `path` without typed
+    /// deserialization or validation. Lets callers recover the user's
+    /// intended default agent when the rest of the config is invalid.
+    pub(crate) fn raw_agent_default(path: &Path) -> Option<String> {
+        let contents = fs::read_to_string(path).ok()?;
+        let table: toml::Table = toml::from_str(&contents).ok()?;
+        table
+            .get("agent")?
+            .get("default")?
+            .as_str()
+            .map(str::to_string)
     }
 
     /// Get default config file path (~/.gru/config.toml)
@@ -3835,6 +3869,46 @@ backend = "nope"
         hosts.sort();
         assert!(hosts.contains(&"ghe.corp.com".to_string()), "{hosts:?}");
         assert!(super::try_load_host_config().is_some());
+    }
+
+    #[test]
+    fn test_parse_level_profile_errors_do_not_drop_github_hosts() {
+        for bad_profile in [
+            "[agent.profiles.p]\nmodel = \"x\"\n", // missing backend
+            "[agent.profiles.p]\nbackend = \"claude\"\nmodle = \"x\"\n", // unknown field
+            "[agent.profiles.p]\nbackend = \"claude\"\nci_fix_max_turns = \"5\"\n", // wrong type
+        ] {
+            let mut temp_file = NamedTempFile::new().unwrap();
+            let contents = format!(
+                "[github_hosts.corp]\nhost = \"ghe.corp.com\"\n\n\
+                 [daemon]\nrepos = [\"corp:org/repo\"]\n\n{bad_profile}"
+            );
+            temp_file.write_all(contents.as_bytes()).unwrap();
+            temp_file.flush().unwrap();
+
+            let _guard = super::set_test_config_path(temp_file.path().to_path_buf());
+            assert!(super::try_load_config().is_none(), "{bad_profile}");
+            let hosts = super::load_host_registry().all_url_hosts();
+            assert!(
+                hosts.contains(&"ghe.corp.com".to_string()),
+                "{bad_profile}: {hosts:?}"
+            );
+            let host_cfg = super::try_load_host_config().expect("host config loads");
+            assert_eq!(host_cfg.daemon.repos, vec!["corp:org/repo"]);
+        }
+    }
+
+    #[test]
+    fn test_raw_agent_default_reads_unvalidated_value() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(b"[agent]\ndefault = \"agy-high\"\n\n[agent.profiles.agy-high]\nbogus = 1\n")
+            .unwrap();
+        temp_file.flush().unwrap();
+        assert_eq!(
+            LabConfig::raw_agent_default(temp_file.path()).as_deref(),
+            Some("agy-high")
+        );
     }
 
     #[test]
