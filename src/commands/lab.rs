@@ -2715,6 +2715,50 @@ async fn poll_and_spawn(
 /// for #618 and are not yet enqueued or dispatched. When #618 lands, this function
 /// should branch on `entry.kind` and call `spawn_resume` for continuations.
 /// Returns the number of retries dispatched.
+/// Backend key of the Minion that `gru do` would auto-resume for this issue
+/// (the most recently active non-terminal one with a worktree, as in
+/// `check_existing_minions`), or `None` if it would start fresh.
+async fn resumable_minion_agent(repo_full: &str, issue: u64) -> Option<String> {
+    let repo = repo_full.to_string();
+    with_registry(move |registry| Ok(resume_target_agent(registry.find_by_issue(&repo, issue))))
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!("⚠️  Failed to read registry for retry dispatch: {:#}", e);
+            None
+        })
+}
+
+fn resume_target_agent(mut minions: Vec<(String, MinionInfo)>) -> Option<String> {
+    minions.sort_by_key(|(_, info)| std::cmp::Reverse(info.last_activity));
+    minions
+        .into_iter()
+        .find(|(_, info)| !info.orchestration_phase.is_terminal() && info.worktree.exists())
+        .map(|(_, info)| info.agent_name)
+}
+
+/// When a due retry must keep waiting for an agent quota, if at all.
+///
+/// An auto-resume (`resume_agent`) and a quota wait (`quota_agent`) run on
+/// fixed backends, so the retry waits for the later of their pauses. Only a
+/// fresh start can switch to the quota fallback; it waits only when `choice`
+/// found no usable agent.
+fn retry_hold_until(
+    resume_agent: Option<&str>,
+    quota_agent: Option<&str>,
+    choice: &LabAgentChoice<'_>,
+    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    if resume_agent.is_none() && quota_agent.is_none() {
+        return match choice {
+            LabAgentChoice::Paused { until, .. } => Some(*until),
+            LabAgentChoice::Use(_) => None,
+        };
+    }
+    resume_agent
+        .and_then(&pause_end)
+        .max(quota_agent.and_then(&pause_end))
+}
+
 async fn dispatch_due_retries(
     config: &LabConfig,
     retry_queue: &mut RetryQueue,
@@ -2736,17 +2780,22 @@ async fn dispatch_due_retries(
             continue;
         }
 
-        // Hold the retry while the agent it needs is paused on quota. A
-        // quota wait waits on the backend that hit the quota (the Minion
-        // resumes on its own agent); a failure retry waits only if neither
-        // the repo's agent nor the quota fallback is usable.
+        let full_repo = format!("{}/{}", entry.owner, entry.repo);
+
+        // Hold the retry while the agent it needs is paused on quota. If
+        // `gru do` will auto-resume an existing Minion, that Minion keeps its
+        // own agent whatever Lab passes, so wait on its backend (and on the
+        // one that hit the quota). A fresh start waits only if neither the
+        // repo's agent nor the quota fallback is usable.
+        let resume_agent = resumable_minion_agent(&full_repo, entry.issue_number).await;
         let primary = config.default_agent_for_repo(&entry.host, &entry.owner, &entry.repo);
         let choice = choose_lab_agent(config, primary, quota_pause_end);
-        let held_until = match (&entry.quota_agent, &choice) {
-            (Some(key), _) => quota_pause_end(key),
-            (None, LabAgentChoice::Paused { until, .. }) => Some(*until),
-            (None, LabAgentChoice::Use(_)) => None,
-        };
+        let held_until = retry_hold_until(
+            resume_agent.as_deref(),
+            entry.quota_agent.as_deref(),
+            &choice,
+            quota_pause_end,
+        );
         if let Some(until) = held_until {
             log::info!(
                 "⏸️  Holding retry for {}/{}#{} until {} (agent quota)",
@@ -2764,8 +2813,6 @@ async fn dispatch_due_retries(
             LabAgentChoice::Use(agent) => agent,
             LabAgentChoice::Paused { .. } => primary,
         };
-
-        let full_repo = format!("{}/{}", entry.owner, entry.repo);
 
         // Prune dead entries before the liveness check so a recycled PID
         // doesn't cause the issue to be skipped before the spawn-time prune runs.
@@ -2807,12 +2854,12 @@ async fn dispatch_due_retries(
             continue;
         }
 
-        // Claim a quota-wait issue again: the quota exit restored the ready
-        // label, and the `gru do` that auto-resumes the paused Minion doesn't
-        // claim it itself. Other retries start a fresh Minion whose `gru do`
-        // claims the issue, so claiming here would only make it warn about a
-        // race. The spawn-failure path below restores the label.
-        if entry.kind == RetryKind::QuotaWait {
+        // Claim the issue again when `gru do` will auto-resume a Minion: the
+        // failed run restored the ready label, and an auto-resume doesn't
+        // claim. A fresh start claims the issue itself, so claiming here
+        // would only make it warn about a race. The spawn-failure path below
+        // restores the label.
+        if resume_agent.is_some() || entry.kind == RetryKind::QuotaWait {
             if let Err(e) = github::claim_issue_via_cli(
                 &entry.host,
                 &entry.owner,
@@ -5928,6 +5975,75 @@ esac
             should_wake_minion(true, 2, true),
             "Wake-up must trigger when PR has both reviews and conflict"
         );
+    }
+
+    #[test]
+    fn test_retry_hold_until_waits_on_auto_resumed_minions_backend() {
+        let until = Utc::now() + chrono::Duration::hours(1);
+        let later = until + chrono::Duration::hours(1);
+        let pauses = |k: &str| match k {
+            "antigravity" => Some(until),
+            "codex" => Some(later),
+            _ => None,
+        };
+        let fallback = LabAgentChoice::Use("claude");
+        // Fresh start with a usable fallback: no hold.
+        assert_eq!(retry_hold_until(None, None, &fallback, pauses), None);
+        // Fresh start with nothing usable: wait for the choice's pause.
+        let paused = LabAgentChoice::Paused {
+            agent_key: "antigravity".to_string(),
+            until,
+        };
+        assert_eq!(retry_hold_until(None, None, &paused, pauses), Some(until));
+        // The Minion that will be auto-resumed is on a paused backend: wait,
+        // even though Lab would pass the fallback.
+        assert_eq!(
+            retry_hold_until(Some("antigravity"), None, &fallback, pauses),
+            Some(until)
+        );
+        // Auto-resume on a usable backend: no hold, even if the choice is paused.
+        assert_eq!(
+            retry_hold_until(Some("claude"), None, &paused, pauses),
+            None
+        );
+        // Both set: the later pause wins.
+        assert_eq!(
+            retry_hold_until(Some("antigravity"), Some("codex"), &fallback, pauses),
+            Some(later)
+        );
+    }
+
+    #[test]
+    fn test_resume_target_agent_picks_most_recent_live_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut old = make_resumable("M001", "o/r", Some(1)).info;
+        old.worktree = tmp.path().to_path_buf();
+        old.agent_name = "codex".to_string();
+        old.last_activity = Utc::now() - chrono::Duration::hours(2);
+        let mut recent = old.clone();
+        recent.agent_name = "antigravity".to_string();
+        recent.last_activity = Utc::now();
+        let mut failed = recent.clone();
+        failed.agent_name = "pi".to_string();
+        failed.orchestration_phase = OrchestrationPhase::Failed;
+        failed.last_activity = Utc::now() + chrono::Duration::minutes(1);
+        let mut gone = recent.clone();
+        gone.agent_name = "claude".to_string();
+        gone.worktree = tmp.path().join("missing");
+        gone.last_activity = Utc::now() + chrono::Duration::minutes(2);
+
+        let minions = vec![
+            ("M001".to_string(), old),
+            ("M002".to_string(), recent),
+            ("M003".to_string(), failed),
+            ("M004".to_string(), gone),
+        ];
+        assert_eq!(
+            resume_target_agent(minions.clone()).as_deref(),
+            Some("antigravity")
+        );
+        let terminal_only: Vec<_> = minions.into_iter().skip(2).collect();
+        assert_eq!(resume_target_agent(terminal_only), None);
     }
 
     // --- sort_and_dedup_resumable tests ---
