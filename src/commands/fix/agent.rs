@@ -668,11 +668,30 @@ async fn invoke_agent_for_reviews_with(
             });
 
     if !result.status.success() {
+        if result.quota.is_some() {
+            return Err(ResponseQuotaPaused { captured }.into());
+        }
         let exit_code = result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED);
         anyhow::bail!("Review response process exited with code {}", exit_code);
     }
     Ok(captured)
 }
+
+/// A review or comment response stopped because the agent's usage quota ran
+/// out. The feedback is still unhandled and should be retried after the reset.
+#[derive(Debug)]
+pub(super) struct ResponseQuotaPaused {
+    /// Session ID the backend reported before stopping, if any.
+    pub(super) captured: Option<Uuid>,
+}
+
+impl std::fmt::Display for ResponseQuotaPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "agent usage quota exhausted while responding")
+    }
+}
+
+impl std::error::Error for ResponseQuotaPaused {}
 
 #[cfg(test)]
 mod tests {
@@ -1131,5 +1150,32 @@ mod tests {
 
         assert_eq!(captured, None);
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_invoke_agent_for_reviews_reports_quota_exhaustion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().join("gru")).unwrap();
+        let backend = ScriptBackend::new("echo 'usage limit reached' >&2; exit 1", false);
+        let wt = wt_ctx(tmp.path().to_path_buf(), None);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        let err = invoke_agent_for_reviews_with(
+            &backend,
+            &wt,
+            &wt.session_id,
+            wt.session_established,
+            "address reviews",
+            None,
+            "github.com",
+            recording_persister(&calls),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            err.downcast_ref::<ResponseQuotaPaused>().is_some(),
+            "{err:#}"
+        );
     }
 }

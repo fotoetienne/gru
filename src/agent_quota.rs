@@ -71,7 +71,7 @@ const QUOTA_PHRASES: &[&str] = &[
 /// Lowercase phrases that mark a warning about an approaching limit rather
 /// than an exhausted one ("Approaching usage limit · resets 3pm"). Lines
 /// containing any of these never count as a quota error.
-const NOT_YET_PHRASES: &[&str] = &["approaching", "nearing", "% of your", "almost"];
+const NOT_YET_PHRASES: &[&str] = &["approaching", "nearing", "almost"];
 
 /// Phrases that introduce a relative reset time ("Resets in 4h18m13s").
 const RELATIVE_MARKERS: &[&str] = &[
@@ -130,12 +130,29 @@ pub(crate) fn detect_quota_text_at(text: &str, now: DateTime<Local>) -> Option<Q
     let lower = text.to_lowercase();
     if !QUOTA_PHRASES.iter().any(|p| lower.contains(p))
         || NOT_YET_PHRASES.iter().any(|p| lower.contains(p))
+        || reports_partial_usage(&lower)
     {
         return None;
     }
     Some(QuotaExhausted {
         reset_at: parse_reset_time(text, now),
         message: text.trim().to_string(),
+    })
+}
+
+/// Whether `lower` reports usage below 100% ("You've used 90% of your weekly
+/// limit"), which is a warning. "100% of your" still counts as exhausted.
+fn reports_partial_usage(lower: &str) -> bool {
+    lower.match_indices("% of your").any(|(i, _)| {
+        let digits: String = lower[..i]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        digits.parse::<f64>().is_ok_and(|pct| pct < 100.0)
     })
 }
 
@@ -374,6 +391,11 @@ impl QuotaTracker {
             Some(existing) if existing.reset_at.is_some() && hit.reset_at.is_none() => {}
             _ => self.hit = Some(hit),
         }
+    }
+
+    /// Forgets any detection so far (the agent kept working after it).
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
     }
 
     /// The best detection seen so far.
@@ -707,9 +729,21 @@ mod tests {
             "Approaching usage limit · resets 3pm",
             "You've used 90% of your weekly limit reached soon",
             "Nearing your usage limit",
+            "You've used 99.5% of your usage limit",
         ] {
             assert!(detect_quota_text_at(msg, now).is_none(), "{msg}");
         }
+    }
+
+    #[test]
+    fn full_usage_percentage_counts_as_exhausted() {
+        let now = at(10, 0);
+        let hit = detect_quota_text_at(
+            "You've used 100% of your weekly usage limit. Resets in 2h.",
+            now,
+        )
+        .expect("100% is exhausted");
+        assert!(hit.reset_at.is_some());
     }
 
     #[test]

@@ -383,6 +383,21 @@ struct TtlArchiveCandidate {
     repo: String,
     issue: Option<u64>,
     last_activity: DateTime<Utc>,
+    quota_paused_until: Option<DateTime<Utc>>,
+}
+
+/// Whether a stopped Minion has been idle past the archive TTL.
+///
+/// A quota-paused Minion is waiting, not abandoned: its TTL clock starts at
+/// the pause's end, so multi-day pauses don't archive it before it resumes.
+fn ttl_expired(
+    last_activity: DateTime<Utc>,
+    quota_paused_until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    ttl: chrono::Duration,
+) -> bool {
+    let idle_since = quota_paused_until.map_or(last_activity, |until| until.max(last_activity));
+    now.signed_duration_since(idle_since) >= ttl
 }
 
 /// Auto-archive stopped Minions once there is no remaining actionable signal on GitHub.
@@ -423,6 +438,7 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
                 repo: info.repo.clone(),
                 issue: info.issue,
                 last_activity: info.last_activity,
+                quota_paused_until: info.quota_paused_until,
             })
             .collect();
         Ok(candidates)
@@ -435,7 +451,8 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
 
     // Phase 2: Determine which candidates should be archived (async, no lock)
     let now = Utc::now();
-    let mut to_archive = Vec::new();
+    // (id, selected by TTL rather than the issue-closed fast path)
+    let mut to_archive: Vec<(String, bool)> = Vec::new();
     for candidate in &candidates {
         // For candidates with an issue, check if the issue is closed
         if let Some(issue_num) = candidate.issue {
@@ -446,7 +463,7 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
                 match is_issue_closed_via_cli(owner, repo_name, &host, issue_num).await {
                     Ok(true) => {
                         // Issue is closed — archive immediately (definitive signal)
-                        to_archive.push(candidate.id.clone());
+                        to_archive.push((candidate.id.clone(), false));
                         continue;
                     }
                     Ok(false) => {
@@ -472,9 +489,13 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
         }
 
         // TTL check: archive if stopped longer than the configured TTL
-        let age = now.signed_duration_since(candidate.last_activity);
-        if age >= ttl {
-            to_archive.push(candidate.id.clone());
+        if ttl_expired(
+            candidate.last_activity,
+            candidate.quota_paused_until,
+            now,
+            ttl,
+        ) {
+            to_archive.push((candidate.id.clone(), true));
         }
     }
 
@@ -483,12 +504,25 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
     }
 
     // Phase 3: Stamp archived_at on qualifying entries (sync, lock held briefly).
-    // Re-filter: a minion may have gained a PR between Phase 1 and now.
+    // Re-filter: a minion may have gained a PR, or resumed or been paused
+    // for quota (moving its TTL clock), between Phase 1 and now.
     let archive_now = Utc::now();
     let count = with_registry(move |registry| {
         let still_eligible: Vec<String> = to_archive
             .into_iter()
-            .filter(|id| registry.get(id).is_some_and(|info| info.pr.is_none()))
+            .filter(|(id, by_ttl)| {
+                registry.get(id).is_some_and(|info| {
+                    info.pr.is_none()
+                        && (!by_ttl
+                            || ttl_expired(
+                                info.last_activity,
+                                info.quota_paused_until,
+                                archive_now,
+                                ttl,
+                            ))
+                })
+            })
+            .map(|(id, _)| id)
             .collect();
         registry.archive_batch(&still_eligible, archive_now)
     })
@@ -2393,6 +2427,35 @@ mod tests {
         let info = registry.get("M001").unwrap();
         // pending_review_sha should default to None for old entries
         assert_eq!(info.pending_review_sha, None);
+    }
+
+    #[test]
+    fn test_ttl_expired_waits_for_quota_pause_to_end() {
+        let ttl = chrono::Duration::hours(24);
+        let now = Utc::now();
+        let stale = now - chrono::Duration::hours(30);
+        assert!(ttl_expired(stale, None, now, ttl));
+        // Paused for a weekly limit that resets in two days.
+        assert!(!ttl_expired(
+            stale,
+            Some(now + chrono::Duration::days(2)),
+            now,
+            ttl
+        ));
+        // Just after the reset, the Minion still gets a full TTL to resume.
+        assert!(!ttl_expired(
+            stale,
+            Some(now - chrono::Duration::hours(1)),
+            now,
+            ttl
+        ));
+        // A pause that ended long ago no longer protects it.
+        assert!(ttl_expired(
+            stale - chrono::Duration::days(3),
+            Some(now - chrono::Duration::hours(25)),
+            now,
+            ttl
+        ));
     }
 
     #[test]

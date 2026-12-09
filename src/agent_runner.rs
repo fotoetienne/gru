@@ -442,6 +442,20 @@ where
             last_event_time = Instant::now();
             inactivity_warning_shown = false;
 
+            // Parse the line through the backend
+            let events = backend.parse_events(trimmed);
+
+            // Tool activity after a quota message means the CLI recovered
+            // (extra usage, an internal retry) and kept working, so an
+            // earlier message no longer explains how the run ends.
+            if events.iter().any(is_work_progress) {
+                stdout_quota.clear();
+                stderr_quota
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
+
             // Watch for quota messages. JSON lines are only inspected
             // through the backend's error hook so tool output can't match.
             if serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
@@ -449,9 +463,6 @@ where
             } else if let Some(text) = backend.quota_error_text(trimmed) {
                 stdout_quota.observe(&text);
             }
-
-            // Parse the line through the backend
-            let events = backend.parse_events(trimmed);
 
             for event in events {
                 // Log the event to events.jsonl
@@ -543,10 +554,12 @@ where
     // Now check if there was a stream error
     stream_result?;
 
-    // A quota message only counts if the run actually failed: a successful
+    // A quota message only counts if the run failed on its own: a successful
     // run that printed one (e.g. a warning about an approaching limit)
-    // finished its work.
-    let quota = quota_tracker.into_hit().filter(|_| !status.success());
+    // finished its work, and a signal or Ctrl-C ended it for another reason.
+    let quota = quota_tracker
+        .into_hit()
+        .filter(|_| is_quota_exit_status(&status));
     if let Some(hit) = &quota {
         record_quota_pause(backend, hit);
     }
@@ -558,6 +571,21 @@ where
         captured_session_id,
         quota,
     })
+}
+
+/// Whether `event` shows the agent still doing work (calling tools).
+fn is_work_progress(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. }
+    )
+}
+
+/// Whether an exit could have been caused by a quota error: a non-zero exit
+/// code, excluding signal deaths and the conventional SIGINT/SIGTERM codes
+/// (130, 143) a wrapper reports when the user interrupts the run.
+fn is_quota_exit_status(status: &std::process::ExitStatus) -> bool {
+    matches!(status.code(), Some(code) if code != 0 && code != 130 && code != 143)
 }
 
 /// Logs a detected quota error and records the backend's shared pause.
@@ -1390,6 +1418,36 @@ mod tests {
             run_script(r#"echo '{"content":"usage limit reached, resets in 1h"}'; exit 1"#).await;
         assert!(!result.status.success());
         assert!(result.quota.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_quota_message_followed_by_tool_use_is_ignored() {
+        // The CLI reported a limit, then kept working (extra usage, an
+        // internal retry); the later failure isn't a quota exit.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script(
+            "echo 'usage limit reached, resets in 1h' >&2; echo 'usage limit reached'; \
+             sleep 0.3; echo 'tool:Bash'; exit 1",
+        )
+        .await;
+        assert!(!result.status.success());
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::paused_until("script").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_quota_message_on_interrupted_run_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script("echo 'usage limit reached' >&2; exit 130").await;
+        assert!(result.quota.is_none());
+        let result = run_script("echo 'usage limit reached' >&2; kill -TERM $$").await;
+        assert!(result.status.code().is_none());
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::paused_until("script").is_none());
     }
 
     #[test]

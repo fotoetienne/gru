@@ -583,6 +583,13 @@ pub(crate) mod test_support {
             if let Some(id) = line.strip_prefix("init:") {
                 *self.captured.lock().unwrap() = Some(id.to_string());
             }
+            if let Some(name) = line.strip_prefix("tool:") {
+                return vec![AgentEvent::ToolUse {
+                    tool_name: name.to_string(),
+                    tool_use_id: "t1".to_string(),
+                    input_summary: None,
+                }];
+            }
             vec![AgentEvent::Ping]
         }
 

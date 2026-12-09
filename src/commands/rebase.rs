@@ -700,6 +700,10 @@ pub(crate) async fn abort_rebase(worktree_path: &Path) -> Result<()> {
         .arg("-C")
         .arg(worktree_path)
         .args(["rebase", "--abort"])
+        // `-C` must pick the repo even when run from a git hook.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
         .await
         .context("Failed to abort rebase")?;
@@ -825,15 +829,6 @@ pub(crate) fn derive_events_dir(checkout_path: &Path) -> PathBuf {
     checkout_path.to_path_buf()
 }
 
-/// Spawns the agent with inlined rebase instructions to resolve conflicts.
-///
-/// `checkout_path` is the git worktree where the agent runs (its `cwd`).
-/// `events_dir` is the directory where `events.jsonl` is written; this is
-/// typically the minion metadata directory (one level above `checkout/`)
-/// so the rebase session's events sit alongside the main agent's events.
-///
-/// Uses a 30-minute default timeout if none is provided.
-/// Returns the agent's exit code.
 /// Result of a conflict-resolution agent run.
 pub(crate) struct AgentRebaseOutcome {
     /// The agent's exit code.
@@ -842,6 +837,15 @@ pub(crate) struct AgentRebaseOutcome {
     pub(crate) quota_exhausted: bool,
 }
 
+/// Spawns the agent with inlined rebase instructions to resolve conflicts.
+///
+/// `checkout_path` is the git worktree where the agent runs (its `cwd`).
+/// `events_dir` is the directory where `events.jsonl` is written; this is
+/// typically the minion metadata directory (one level above `checkout/`)
+/// so the rebase session's events sit alongside the main agent's events.
+///
+/// Uses a 30-minute default timeout if none is provided.
+/// Returns the agent's exit code and whether it hit its usage quota.
 pub(crate) async fn run_agent_rebase(
     checkout_path: &Path,
     events_dir: &Path,

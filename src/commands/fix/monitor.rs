@@ -1,5 +1,5 @@
 use super::super::rebase::{fetch_base_branch, is_up_to_date};
-use super::agent::invoke_agent_for_reviews;
+use super::agent::{invoke_agent_for_reviews, ResponseQuotaPaused};
 use super::types::{IssueContext, WorktreeContext, MAX_REBASE_ATTEMPTS, MAX_REVIEW_ROUNDS};
 use crate::agent::AgentBackend;
 use crate::ci;
@@ -198,6 +198,40 @@ async fn guard_rebase_push(
 /// `backend` is the Minion's own agent backend, so conflict resolution runs
 /// on the same agent (and profile settings) the Minion was started with,
 /// except where [`rebase_backend`] says that would hijack its resume target.
+/// Undoes a conflict-resolution run cut short by the agent's quota: aborts
+/// any rebase still in progress, returns to `branch`, and resets it to the
+/// commit it pointed at before rebasing. The run's partial work is unpushed
+/// and the next attempt starts over, so nothing of value is discarded.
+async fn discard_interrupted_rebase(
+    checkout_path: &Path,
+    branch: &str,
+    pre_rebase_head: &str,
+) -> Result<()> {
+    use super::super::rebase::{abort_rebase, ensure_on_branch, is_rebase_in_progress};
+
+    if is_rebase_in_progress(checkout_path) {
+        abort_rebase(checkout_path).await?;
+    }
+    ensure_on_branch(checkout_path, branch).await?;
+    let output = TokioCommand::new("git")
+        .arg("-C")
+        .arg(checkout_path)
+        .args(["reset", "--hard", pre_rebase_head])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .await
+        .context("Failed to run git reset")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git reset --hard {} failed: {}",
+        pre_rebase_head,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
 async fn auto_rebase_pr(
     checkout_path: &Path,
     minion_dir: &Path,
@@ -329,6 +363,27 @@ async fn auto_rebase_pr(
             .await?;
             let exit_code = outcome.exit_code;
 
+            // The run itself hit the quota, possibly stopped mid-rebase on
+            // conflicts (detached HEAD, unmerged index). Put the branch back
+            // where it was and try again after the reset instead of escalating.
+            if outcome.quota_exhausted {
+                if let Err(err) =
+                    discard_interrupted_rebase(checkout_path, &local_branch, &pre_rebase_head).await
+                {
+                    log::warn!(
+                        "Failed to clean up rebase interrupted by quota on '{}': {}",
+                        local_branch,
+                        err
+                    );
+                    return Ok(AutoRebaseResult::ConflictUnresolved);
+                }
+                println!(
+                    "⏸️  Agent '{}' quota exhausted during conflict resolution; will retry later",
+                    chosen_key
+                );
+                return Ok(AutoRebaseResult::DeferredForQuota);
+            }
+
             // Defensive check: agent may have checked out a remote tracking ref
             // (e.g. `origin/<branch>`) leaving the worktree in detached HEAD.
             // Treat a recovery failure as ConflictUnresolved rather than an
@@ -340,16 +395,6 @@ async fn auto_rebase_pr(
                     err
                 );
                 return Ok(AutoRebaseResult::ConflictUnresolved);
-            }
-
-            // The run itself hit the quota: try again after the reset
-            // instead of escalating.
-            if outcome.quota_exhausted {
-                println!(
-                    "⏸️  Agent '{}' quota exhausted during conflict resolution; will retry later",
-                    chosen_key
-                );
-                return Ok(AutoRebaseResult::DeferredForQuota);
             }
 
             if exit_code == 0 {
@@ -1408,6 +1453,20 @@ fn quota_defer_wait(until: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
 /// returning the action: `monitor_pr` polls immediately on re-entry, so
 /// returning straight away would re-fetch the same feedback in a tight
 /// GitHub API loop for the whole pause.
+/// Prints that agent runs are deferred, once per pause.
+fn announce_quota_deferral(key: &str, until: DateTime<Utc>) {
+    static ANNOUNCED: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
+    let mut announced = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+    if *announced != Some(until) {
+        *announced = Some(until);
+        println!(
+            "⏸️  Agent '{}' quota exhausted; deferring review and comment responses until {}",
+            key,
+            crate::agent_quota::format_until(until)
+        );
+    }
+}
+
 async fn defer_for_quota(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> Option<LoopAction> {
     defer_for_quota_with(state, ctx, |key| {
         crate::agent_quota::paused_until(key).map(|p| p.until)
@@ -1420,21 +1479,9 @@ async fn defer_for_quota_with(
     ctx: &MonitorContext<'_>,
     pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
 ) -> Option<LoopAction> {
-    // Announce each pause once; re-checks happen every few minutes.
-    static ANNOUNCED: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
     let key = ctx.backend.config_key();
     let until = pause_end(key)?;
-    {
-        let mut announced = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
-        if *announced != Some(until) {
-            *announced = Some(until);
-            println!(
-                "⏸️  Agent '{}' quota exhausted; deferring agent runs until {}",
-                key,
-                crate::agent_quota::format_until(until)
-            );
-        }
-    }
+    announce_quota_deferral(key, until);
     let wait = quota_defer_wait(until, Utc::now());
     Some(
         sleep_with_timeout(wait, state, ctx)
@@ -1603,6 +1650,13 @@ async fn handle_new_reviews(
             reset_attempt_count(&ctx.wt_ctx.minion_id).await;
             LoopAction::Continue
         }
+        Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some() => {
+            // Not a real round: refund it and keep the baseline so the same
+            // feedback is picked up after the reset (threads the agent already
+            // replied to are filtered out then).
+            state.review_round = state.review_round.saturating_sub(1);
+            handle_response_quota(state, ctx, &e, pushed, "review feedback").await
+        }
         Err(e) => {
             log::warn!("⚠️  Failed to address review comments: {:#}", e);
             log::warn!("   You can address them manually");
@@ -1613,6 +1667,39 @@ async fn handle_new_reviews(
             }
             LoopAction::Break
         }
+    }
+}
+
+/// Handles a review or comment response that ran out of quota partway: keeps
+/// the session ID it reported, leaves the baseline alone, and waits before
+/// the next poll. The caller refunds the response round.
+async fn handle_response_quota(
+    state: &mut MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+    err: &anyhow::Error,
+    pushed: bool,
+    what: &str,
+) -> LoopAction {
+    let captured = err
+        .downcast_ref::<ResponseQuotaPaused>()
+        .and_then(|q| q.captured);
+    state.record_session_id(ctx.wt_ctx, captured);
+    if !pushed {
+        println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
+        state.terminal_result = Some(MonitorResult::PushRefused);
+        return LoopAction::Break;
+    }
+    println!(
+        "⏸️  Agent '{}' quota exhausted while addressing {}; will retry after the reset",
+        ctx.backend.config_key(),
+        what
+    );
+    match defer_for_quota(state, ctx).await {
+        Some(action) => action,
+        // The pause couldn't be recorded; still don't retry right away.
+        None => sleep_with_timeout(QUOTA_DEFER_POLL, state, ctx)
+            .await
+            .unwrap_or(LoopAction::Continue),
     }
 }
 
@@ -1828,6 +1915,10 @@ async fn handle_new_issue_comments(
             save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
             reset_attempt_count(&ctx.wt_ctx.minion_id).await;
             LoopAction::Continue
+        }
+        Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some() => {
+            state.issue_comment_round = state.issue_comment_round.saturating_sub(1);
+            handle_response_quota(state, ctx, &e, pushed, "PR comments").await
         }
         Err(e) => {
             log::warn!("⚠️  Failed to address PR comments: {:#}", e);
@@ -2848,6 +2939,15 @@ pub(crate) async fn monitor_pr_lifecycle(
             break;
         }
 
+        // While the Minion's own agent is paused on quota, review and
+        // comment responses can't run. Hold that feedback (without moving
+        // the baseline) so conflicts and failed CI, which can use a
+        // fallback agent, are still noticed.
+        let agent_key = ctx.backend.config_key();
+        if let Some(pause) = crate::agent_quota::paused_until(agent_key) {
+            announce_quota_deferral(agent_key, pause.until);
+        }
+        let hold_feedback = move || crate::agent_quota::paused_until(agent_key).is_some();
         let monitor = pr_monitor::monitor_pr(
             &ctx.issue_ctx.host,
             &ctx.issue_ctx.owner,
@@ -2856,6 +2956,7 @@ pub(crate) async fn monitor_pr_lifecycle(
             remaining,
             state.review_baseline,
             &ctx.wt_ctx.minion_id,
+            &hold_feedback,
         );
         // monitor_pr keeps polling internally until an event, so a quiet PR
         // never reaches handle_pr_event. While a merge is pending or queued,
@@ -3041,6 +3142,57 @@ mod tests {
     /// Minimal AgentBackend stub for tests that never invoke the backend.
     struct DummyBackend;
 
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn test_discard_interrupted_rebase_restores_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        std::fs::write(p.join("f"), "base\n").unwrap();
+        git(p, &["add", "f"]);
+        git(p, &["commit", "-qm", "base"]);
+        git(p, &["checkout", "-qb", "feature"]);
+        std::fs::write(p.join("f"), "feature\n").unwrap();
+        git(p, &["commit", "-qam", "feature"]);
+        let feature_head = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["checkout", "-q", "main"]);
+        std::fs::write(p.join("f"), "main\n").unwrap();
+        git(p, &["commit", "-qam", "main"]);
+        git(p, &["checkout", "-q", "feature"]);
+        // Stopped on conflicts, as an agent cut off by its quota would be.
+        git(p, &["rebase", "main"]);
+        assert!(super::super::super::rebase::is_rebase_in_progress(p));
+
+        discard_interrupted_rebase(p, "feature", &feature_head)
+            .await
+            .unwrap();
+
+        assert!(!super::super::super::rebase::is_rebase_in_progress(p));
+        assert_eq!(git(p, &["symbolic-ref", "--short", "HEAD"]), "feature");
+        assert_eq!(git(p, &["rev-parse", "HEAD"]), feature_head);
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+    }
+
     #[test]
     fn test_rebase_backend_uses_minion_backend_unless_it_resumes_latest() {
         let own = DummyBackend;
@@ -3183,7 +3335,7 @@ mod tests {
             timeout_opt: None,
             monitor_timeout: Duration::from_secs(7200),
         };
-        let state = MonitorLoopState::new(Utc::now(), 0);
+        let state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
 
         // Not paused: no deferral, no sleep.
         let before = tokio::time::Instant::now();

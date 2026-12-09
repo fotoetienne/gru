@@ -271,7 +271,7 @@ async fn handle_quota_pause(
         when
     );
     println!(
-        "   Resume afterwards with `gru resume {}` (gru lab does this automatically).",
+        "   Resume afterwards with `gru resume {}` (a running `gru lab` does this automatically).",
         wt_ctx.minion_id
     );
 }

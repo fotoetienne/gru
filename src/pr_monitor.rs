@@ -439,6 +439,10 @@ struct CheckRunsResponse {
 /// should pass this value as `baseline` on the next invocation so that:
 /// - Already-handled reviews are not re-fetched.
 /// - Reviews posted during event handling (rebase, review response) are caught.
+///
+/// `hold_feedback` is checked before each poll; while it returns `true`, new
+/// reviews and comments are held (see [`poll_holding_feedback`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn monitor_pr(
     host: &str,
     owner: &str,
@@ -447,6 +451,7 @@ pub(crate) async fn monitor_pr(
     max_duration: Option<Duration>,
     baseline: Option<DateTime<Utc>>,
     minion_id: &str,
+    hold_feedback: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(MonitorResult, DateTime<Utc>)> {
     let start_time = Instant::now();
 
@@ -496,8 +501,9 @@ pub(crate) async fn monitor_pr(
         }
 
         // Race the polling iteration against Ctrl+C and the deadline
+        let hold = hold_feedback();
         tokio::select! {
-            result = poll_once(host, owner, repo, pr_number, &mut last_check_time, &mut was_ready, minion_id) => {
+            result = poll_once(host, owner, repo, pr_number, &mut last_check_time, &mut was_ready, minion_id, hold) => {
                 if let Some(monitor_result) = result? {
                     return Ok((monitor_result, last_check_time));
                 }
@@ -610,6 +616,7 @@ pub(crate) fn filter_new_external_reviews(
 ///
 /// Returns `Ok(Some(result))` if an actionable event was detected,
 /// or `Ok(None)` if nothing happened and the caller should sleep and retry.
+#[allow(clippy::too_many_arguments)]
 async fn poll_once(
     host: &str,
     owner: &str,
@@ -618,7 +625,13 @@ async fn poll_once(
     last_check_time: &mut DateTime<Utc>,
     was_ready: &mut bool,
     minion_id: &str,
+    hold_feedback: bool,
 ) -> Result<Option<MonitorResult>> {
+    if hold_feedback {
+        return poll_holding_feedback(host, owner, repo, pr_number, *last_check_time, minion_id)
+            .await;
+    }
+
     // Fetch PR state
     let pr = get_pr(host, owner, repo, pr_number).await?;
 
@@ -812,6 +825,39 @@ async fn poll_once(
     if !issue_comments_fetch_failed && !review_fetch_failed {
         *last_check_time = poll_time;
     }
+    Ok(None)
+}
+
+/// A poll while review and comment responses can't run (the Minion's agent
+/// is paused on quota). New feedback is left for a later poll: the baseline
+/// never advances here, so nothing is lost. Conflicts and failed CI are still
+/// reported, since those can run on a fallback agent. Merge readiness is
+/// skipped for the pause so the PR isn't merged past waiting feedback.
+async fn poll_holding_feedback(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    last_check_time: DateTime<Utc>,
+    minion_id: &str,
+) -> Result<Option<MonitorResult>> {
+    let pr = get_pr(host, owner, repo, pr_number).await?;
+    if let Some(result) = determine_pr_terminal_state(&pr.state, pr.merged) {
+        return Ok(Some(result));
+    }
+    if pr.mergeable == Some(false) {
+        return Ok(Some(MonitorResult::MergeConflict));
+    }
+    let check_runs = get_check_runs(host, owner, repo, &pr.head.sha).await?;
+    if let Some(failed_checks) = count_completed_failures(&check_runs) {
+        return Ok(Some(MonitorResult::FailedChecks(failed_checks)));
+    }
+    log::debug!(
+        "Holding review/comment feedback on PR #{} since {} for {} (agent quota)",
+        pr_number,
+        last_check_time,
+        minion_id
+    );
     Ok(None)
 }
 

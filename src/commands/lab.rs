@@ -1764,7 +1764,8 @@ async fn try_resume_candidate(
 /// session; re-entering them suggests a persistent failure the guard should contain.
 /// The `attempt_count > max_attempts` check in `should_resume_candidate` is the
 /// ultimate circuit breaker — `attempt_count` is incremented by `resume.rs` on every
-/// re-entry, so crash-looping MonitoringPr minions still get terminated.
+/// re-entry (except resumes from a quota pause), so crash-looping MonitoringPr
+/// minions still get terminated.
 fn is_blocked_by_session_guard(
     minion_id: &str,
     phase: &OrchestrationPhase,
@@ -1808,8 +1809,8 @@ fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
 /// resumes it through `gru do`) and Minions still in the agent phase whose
 /// backend is paused. Minions monitoring a PR resume anyway: their review
 /// responses wait for the quota, but CI fixes and auto-rebase can run on
-/// the fallback agent meanwhile. (While a review is being deferred, the PR
-/// monitor reports it ahead of conflicts and CI, so those wait as well.)
+/// the fallback agent meanwhile (the PR monitor holds review and comment
+/// feedback during the pause so conflicts and failed CI are still seen).
 fn held_for_quota(
     config: &LabConfig,
     candidate: &ResumableMinion,
@@ -2552,6 +2553,28 @@ async fn dispatch_due_retries(
 
         // The eligibility check fails open; don't spawn during shutdown.
         if shutting_down() {
+            retry_queue.reinsert(entry);
+            continue;
+        }
+
+        // Claim the issue again: the failed run restored the ready label,
+        // and a `gru do` that auto-resumes an existing Minion (always the
+        // case for a quota wait) doesn't claim it itself. The spawn-failure
+        // path below restores the label.
+        if let Err(e) = github::claim_issue_via_cli(
+            &entry.host,
+            &entry.owner,
+            &entry.repo,
+            entry.issue_number,
+            &entry.ready_label,
+        )
+        .await
+        {
+            log::warn!(
+                "⚠️  Failed to claim retry issue #{}: {} — re-enqueuing",
+                entry.issue_number,
+                e
+            );
             retry_queue.reinsert(entry);
             continue;
         }

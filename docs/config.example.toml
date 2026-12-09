@@ -126,6 +126,8 @@
 # backend until the reset time instead of failing the issue. `gru lab`
 # stops claiming new work for it and requeues the issue for the reset
 # without counting a retry attempt; `gru status` lists paused agents.
+# Pauses are per backend, not per profile: profiles on the same backend
+# pause together even if their `env` points them at different accounts.
 #
 # Agent (built-in or profile) to switch to while another agent is paused.
 # Lab claims new issues with it, and auto-rebase / CI-fix runs for paused
