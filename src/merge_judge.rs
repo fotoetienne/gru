@@ -3127,6 +3127,11 @@ pub(crate) async fn protect_policy_change_at(
     minion_id: Option<&str>,
     state: &mut JudgeState,
 ) {
+    // An observe report whose post failed is retried here too, before the
+    // per-head cache below, so it doesn't wait for the PR to become ready.
+    if observe {
+        retry_pending_observe(host, owner, repo, pr_number, state, minion_id).await;
+    }
     let key = (head_sha.to_string(), base_ref.to_string());
     if state.policy_change_checked.as_ref() == Some(&key) {
         return;
@@ -4045,6 +4050,43 @@ That's my verdict."#;
             protect_policy_change("github.com", "o", "r", "9", false, None, &mut state).await;
         }
         assert!(state.protected_escalated_for("abc", "main"));
+    }
+
+    /// A failed observe report is retried by the readiness-free check even
+    /// when that PR's files were already checked at this head.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_protect_policy_change_retries_pending_observe_report() {
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            "merge_judge::tests::test_protect_policy_change_retries_pending_observe_report",
+            &[
+                ("FAKE_PR", "9"),
+                ("FAKE_FILES", r#"["MERGE_POLICY.md",null]"#),
+            ],
+        ) {
+            let count = |n| crate::github::fake_gh::count(&calls, n);
+            assert_eq!(count("(observe mode)"), 1, "{calls:#?}");
+            assert_eq!(count("pulls/9/files"), 0);
+            return;
+        }
+        let mut state = JudgeState {
+            policy_change_checked: Some(("abc".into(), "main".into())),
+            pending_observe: Some(("abc".into(), policy_change_escalation("MERGE_POLICY.md"))),
+            ..Default::default()
+        };
+        protect_policy_change_at(
+            "github.com",
+            "o",
+            "r",
+            "9",
+            "abc",
+            "main",
+            true,
+            None,
+            &mut state,
+        )
+        .await;
+        assert!(state.pending_observe.is_none());
     }
 
     #[test]
