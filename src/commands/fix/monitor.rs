@@ -921,6 +921,34 @@ async fn handle_ready_to_merge(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
 ) -> LoopAction {
+    // Hold while the head commit is a quota checkpoint (partial work). On
+    // API failure, hold too; the caller waits a poll interval and retries.
+    match crate::github::pr_head_commit_subject(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+    )
+    .await
+    {
+        Ok(subject) if is_quota_checkpoint_subject(&subject) => {
+            println!(
+                "⏸️  PR #{} ends in a quota checkpoint commit — not merging until work lands on top",
+                ctx.pr_number
+            );
+            return LoopAction::Continue;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!(
+                "Failed to read PR #{} head commit: {:#} — holding merge",
+                ctx.pr_number,
+                e
+            );
+            return LoopAction::Continue;
+        }
+    }
+
     // All merge gates pass — remove gru:blocked if it was stale
     if state.issue_was_blocked {
         if let Ok(pr_num) = ctx.pr_number.parse::<u64>() {
@@ -1688,10 +1716,24 @@ async fn checkpoint_quota_interrupted_edits(
     }
     let checkout = &ctx.wt_ctx.checkout_path;
     match crate::ci::checkpoint_uncommitted_changes(checkout, QUOTA_CHECKPOINT_MESSAGE).await {
-        Ok(true) => {
-            println!("💾 Committed the edits of the response interrupted by the agent's quota")
+        Ok(files) if files.is_empty() => {}
+        Ok(files) => {
+            println!("💾 Committed the edits of the response interrupted by the agent's quota");
+            if let Ok(pr_num) = ctx.pr_number.parse::<u64>() {
+                let body = quota_checkpoint_comment(&ctx.wt_ctx.minion_id, &files);
+                if let Err(e) = crate::github::post_comment_via_cli(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    pr_num,
+                    &body,
+                )
+                .await
+                {
+                    log::warn!("⚠️  Could not post the quota checkpoint comment: {:#}", e);
+                }
+            }
         }
-        Ok(false) => {}
         Err(e) => {
             log::warn!(
                 "⚠️  Could not commit the interrupted response's edits: {:#}; discarding them",
@@ -1707,10 +1749,46 @@ async fn checkpoint_quota_interrupted_edits(
     }
 }
 
+/// Subject line of the commit [`checkpoint_quota_interrupted_edits`] makes.
+const QUOTA_CHECKPOINT_SUBJECT: &str =
+    "WIP: edits from a review response interrupted by the agent's usage quota";
+
 /// Commit message for [`checkpoint_quota_interrupted_edits`].
-const QUOTA_CHECKPOINT_MESSAGE: &str =
-    "WIP: edits from a review response interrupted by the agent's usage quota\n\n\
-     The response stopped before committing these changes. It continues after the quota resets.";
+const QUOTA_CHECKPOINT_MESSAGE: &str = concat!(
+    "WIP: edits from a review response interrupted by the agent's usage quota",
+    "\n\nThe response stopped before committing these changes. ",
+    "It continues after the quota resets."
+);
+
+/// Whether a commit subject is a quota checkpoint. While one is the PR's head
+/// commit, [`handle_ready_to_merge`] holds the merge: the checkpoint is
+/// partial work, and may include scratch files the agent never meant to
+/// commit. Any commit on top (the resumed response's, or a human's) releases
+/// the hold.
+fn is_quota_checkpoint_subject(subject: &str) -> bool {
+    subject.trim() == QUOTA_CHECKPOINT_SUBJECT
+}
+
+/// PR comment listing what a quota checkpoint committed, so a reviewer can
+/// spot scratch files before the work continues.
+fn quota_checkpoint_comment(minion_id: &str, files: &[String]) -> String {
+    const MAX_LISTED: usize = 50;
+    let mut body = format!(
+        "💾 Minion {minion_id} ran out of agent quota partway through a review response. \
+         Its uncommitted edits were committed as a WIP checkpoint so they aren't lost:\n\n"
+    );
+    for file in files.iter().take(MAX_LISTED) {
+        body.push_str(&format!("- `{}`\n", file.replace('`', "'")));
+    }
+    if files.len() > MAX_LISTED {
+        body.push_str(&format!("- …and {} more\n", files.len() - MAX_LISTED));
+    }
+    body.push_str(
+        "\nThe response continues after the quota resets. \
+         Gru won't merge this PR while the checkpoint is its latest commit.",
+    );
+    body
+}
 
 /// Handles a review or comment response that ran out of quota partway: keeps
 /// the session ID it reported, leaves the baseline alone, and waits before
@@ -3178,6 +3256,31 @@ mod tests {
     use crate::agent::{AgentBackend, AgentEvent};
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    #[test]
+    fn test_quota_checkpoint_subject_matches_commit_message() {
+        let subject = QUOTA_CHECKPOINT_MESSAGE.lines().next().unwrap();
+        assert!(is_quota_checkpoint_subject(subject));
+        assert!(is_quota_checkpoint_subject(&format!("{subject}\n")));
+        assert!(!is_quota_checkpoint_subject("Address review: fix parser"));
+        assert!(!is_quota_checkpoint_subject(""));
+    }
+
+    #[test]
+    fn test_quota_checkpoint_comment_lists_files() {
+        let files = vec!["src/a.rs".to_string(), "notes`x`.md".to_string()];
+        let body = quota_checkpoint_comment("M001", &files);
+        assert!(body.contains("M001"));
+        assert!(body.contains("- `src/a.rs`"));
+        assert!(body.contains("- `notes'x'.md`"));
+        assert!(body.contains("won't merge"));
+
+        let many: Vec<String> = (0..60).map(|i| format!("f{i}")).collect();
+        let body = quota_checkpoint_comment("M001", &many);
+        assert!(body.contains("- `f49`"));
+        assert!(!body.contains("- `f50`"));
+        assert!(body.contains("and 10 more"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn test_run_bounded_cuts_off_long_rate_limit_wait() {

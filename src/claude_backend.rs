@@ -195,13 +195,19 @@ impl AgentBackend for ClaudeBackend {
     /// (`"is_error": true`, message in `result`) and in a synthetic assistant
     /// message (`"model": "<synthetic>"`), neither of which maps to
     /// `AgentEvent::Error`.
+    ///
+    /// An error `result` can also carry the model's last prose, which may
+    /// discuss usage limits without hitting one. Claude Code's limit notices
+    /// are a single short line, so longer or multi-line results are skipped.
     fn quota_error_text(&self, line: &str) -> Option<String> {
+        /// Longest error `result` treated as a possible limit notice.
+        const MAX_NOTICE_LEN: usize = 300;
         let value: serde_json::Value = serde_json::from_str(line).ok()?;
         match value.get("type").and_then(|t| t.as_str())? {
-            "result" if value.get("is_error").and_then(|e| e.as_bool()) == Some(true) => value
-                .get("result")
-                .and_then(|r| r.as_str())
-                .map(str::to_string),
+            "result" if value.get("is_error").and_then(|e| e.as_bool()) == Some(true) => {
+                let text = value.get("result")?.as_str()?.trim();
+                (text.len() <= MAX_NOTICE_LEN && !text.contains('\n')).then(|| text.to_string())
+            }
             "assistant" => {
                 let message = value.get("message")?;
                 if message.get("model").and_then(|m| m.as_str()) != Some("<synthetic>") {
@@ -1148,5 +1154,19 @@ mod tests {
         // Tool results never count.
         let tool = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"usage limit reached","is_error":true}]}}"#;
         assert!(b.quota_error_text(tool).is_none());
+    }
+
+    #[test]
+    fn test_quota_error_text_skips_prose_in_error_results() {
+        let b = backend();
+        // Multi-line model prose in an error result.
+        let prose = r#"{"type":"result","subtype":"success","is_error":true,"result":"Done.\n\nI added handling for when the usage limit reached message appears."}"#;
+        assert!(b.quota_error_text(prose).is_none());
+        // A long single-line summary.
+        let long = format!(
+            r#"{{"type":"result","subtype":"success","is_error":true,"result":"usage limit reached {}"}}"#,
+            "x".repeat(400)
+        );
+        assert!(b.quota_error_text(&long).is_none());
     }
 }

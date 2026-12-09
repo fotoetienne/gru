@@ -35,6 +35,12 @@ macro_rules! tprintln {
 
 /// Quota waits in a row after which a quota exit counts as an ordinary
 /// failure, so a misdetected quota message can't requeue an issue forever.
+///
+/// The count lives in the retry queue, in memory, so it starts over when
+/// `gru lab` restarts. That's fine for the misdetection guard: each wait is
+/// at least [`MIN_QUOTA_WAIT_MINS`], so a loop would need the Lab restarted
+/// repeatedly to get past the cap. Persisting it on the Minion would also
+/// cover that case if it shows up.
 const MAX_CONSECUTIVE_QUOTA_WAITS: u32 = 10;
 
 /// Shortest quota wait, in minutes. Guards against reset times parsed too

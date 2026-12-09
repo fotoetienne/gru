@@ -1077,13 +1077,17 @@ pub(crate) async fn discard_uncommitted_changes(worktree: &Path) -> Result<()> {
 
 /// Commits everything uncommitted in `worktree` (tracked edits and
 /// untracked files, ignored files aside) with `message`, after aborting any
-/// rebase in progress. Returns `false` if there was nothing to commit.
+/// rebase in progress. Returns the paths it committed (empty if there was
+/// nothing to commit).
 ///
 /// For a quota-interrupted run that started from a clean checkout (see
 /// [`is_checkout_clean`]), so every change is the run's own. Skips commit
 /// hooks: this checkpoints partial work so it isn't lost, and the repo's
 /// hooks may well reject it; CI still checks the pushed commit.
-pub(crate) async fn checkpoint_uncommitted_changes(worktree: &Path, message: &str) -> Result<bool> {
+pub(crate) async fn checkpoint_uncommitted_changes(
+    worktree: &Path,
+    message: &str,
+) -> Result<Vec<String>> {
     if crate::commands::rebase::is_rebase_in_progress(worktree) {
         crate::commands::rebase::abort_rebase(worktree).await?;
     }
@@ -1093,11 +1097,16 @@ pub(crate) async fn checkpoint_uncommitted_changes(worktree: &Path, message: &st
     )
     .await?;
     if status.trim().is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     git_in(worktree, &["add", "--all"]).await?;
+    let staged = git_in(worktree, &["diff", "--cached", "--name-only", "-z"]).await?;
     git_in(worktree, &["commit", "--no-verify", "-q", "-m", message]).await?;
-    Ok(true)
+    Ok(staged
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// Resets `worktree` to `rev` and removes untracked files (ignored ones are
@@ -3081,7 +3090,10 @@ mod tests {
         git(&["commit", "-qm", "base"]);
 
         // Nothing to commit.
-        assert!(!checkpoint_uncommitted_changes(repo, "wip").await.unwrap());
+        assert!(checkpoint_uncommitted_changes(repo, "wip")
+            .await
+            .unwrap()
+            .is_empty());
 
         // A failing pre-commit hook doesn't block the checkpoint.
         let hook = repo.join(".git/hooks/pre-commit");
@@ -3091,9 +3103,12 @@ mod tests {
 
         std::fs::write(repo.join("f"), "fixed\n").unwrap();
         std::fs::write(repo.join("new.rs"), "added\n").unwrap();
-        assert!(checkpoint_uncommitted_changes(repo, "wip: interrupted")
-            .await
-            .unwrap());
+        assert_eq!(
+            checkpoint_uncommitted_changes(repo, "wip: interrupted")
+                .await
+                .unwrap(),
+            vec!["f".to_string(), "new.rs".to_string()]
+        );
         assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
         assert_eq!(git(&["log", "-1", "--format=%s"]), "wip: interrupted");
         assert_eq!(git(&["show", "HEAD:f"]), "fixed");
