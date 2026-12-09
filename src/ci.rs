@@ -1075,38 +1075,79 @@ pub(crate) async fn discard_uncommitted_changes(worktree: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Commits everything uncommitted in `worktree` (tracked edits and
-/// untracked files, ignored files aside) with `message`, after aborting any
-/// rebase in progress. Returns the paths it committed (empty if there was
-/// nothing to commit).
+/// Paths a [`checkpoint_tracked_changes`] call committed, and the untracked
+/// files it left alone.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Checkpoint {
+    pub committed: Vec<String>,
+    pub untracked: Vec<String>,
+}
+
+/// Whether `worktree` has no uncommitted changes to tracked files and no
+/// rebase in progress. Untracked files don't count. `false` if git can't
+/// tell. Precondition for [`checkpoint_tracked_changes`] and
+/// [`reset_tracked_changes`], which only touch tracked files.
+pub(crate) async fn is_tracked_clean(worktree: &Path) -> bool {
+    if crate::commands::rebase::is_rebase_in_progress(worktree) {
+        return false;
+    }
+    match git_in(worktree, &["status", "--porcelain", "--untracked-files=no"]).await {
+        Ok(out) => out.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Commits the uncommitted changes to tracked files in `worktree` with
+/// `message`, after aborting any rebase in progress. Untracked files are
+/// neither staged nor removed: there's no telling a new source file from a
+/// scratch file, so they stay in the worktree for the agent (or a human) to
+/// commit or delete. Their paths are returned so they can be reported.
 ///
-/// For a quota-interrupted run that started from a clean checkout (see
-/// [`is_checkout_clean`]), so every change is the run's own. Skips commit
-/// hooks: this checkpoints partial work so it isn't lost, and the repo's
-/// hooks may well reject it; CI still checks the pushed commit.
-pub(crate) async fn checkpoint_uncommitted_changes(
+/// For a quota-interrupted run that started with tracked files clean (see
+/// [`is_tracked_clean`]), so every tracked change is the run's own. Skips
+/// commit hooks: this checkpoints partial work so it isn't lost, and the
+/// repo's hooks may well reject it; CI still checks the pushed commit.
+pub(crate) async fn checkpoint_tracked_changes(
     worktree: &Path,
     message: &str,
-) -> Result<Vec<String>> {
+) -> Result<Checkpoint> {
     if crate::commands::rebase::is_rebase_in_progress(worktree) {
         crate::commands::rebase::abort_rebase(worktree).await?;
     }
-    let status = git_in(
-        worktree,
-        &["status", "--porcelain", "--untracked-files=all"],
-    )
-    .await?;
-    if status.trim().is_empty() {
-        return Ok(Vec::new());
+    let split = |out: String| -> Vec<String> {
+        out.split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let untracked = split(
+        git_in(
+            worktree,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )
+        .await?,
+    );
+    git_in(worktree, &["add", "--update"]).await?;
+    let committed = split(git_in(worktree, &["diff", "--cached", "--name-only", "-z"]).await?);
+    if !committed.is_empty() {
+        git_in(worktree, &["commit", "--no-verify", "-q", "-m", message]).await?;
     }
-    git_in(worktree, &["add", "--all"]).await?;
-    let staged = git_in(worktree, &["diff", "--cached", "--name-only", "-z"]).await?;
-    git_in(worktree, &["commit", "--no-verify", "-q", "-m", message]).await?;
-    Ok(staged
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect())
+    Ok(Checkpoint {
+        committed,
+        untracked,
+    })
+}
+
+/// Drops uncommitted changes to tracked files, after aborting any rebase in
+/// progress. Untracked files are kept. Fallback for when
+/// [`checkpoint_tracked_changes`] fails, so the run's commits can still be
+/// pushed.
+pub(crate) async fn reset_tracked_changes(worktree: &Path) -> Result<()> {
+    if crate::commands::rebase::is_rebase_in_progress(worktree) {
+        crate::commands::rebase::abort_rebase(worktree).await?;
+    }
+    git_in(worktree, &["reset", "--hard", "HEAD"]).await?;
+    Ok(())
 }
 
 /// Returns the subject line of `worktree`'s HEAD commit.
@@ -3073,7 +3114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_checkpoint_uncommitted_changes_commits_edits_and_new_files() {
+    async fn test_checkpoint_tracked_changes_commits_edits_and_keeps_new_files() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
         let git = |args: &[&str]| -> String {
@@ -3098,10 +3139,11 @@ mod tests {
         git(&["commit", "-qm", "base"]);
 
         // Nothing to commit.
-        assert!(checkpoint_uncommitted_changes(repo, "wip")
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(is_tracked_clean(repo).await);
+        assert_eq!(
+            checkpoint_tracked_changes(repo, "wip").await.unwrap(),
+            Checkpoint::default()
+        );
 
         // A failing pre-commit hook doesn't block the checkpoint.
         let hook = repo.join(".git/hooks/pre-commit");
@@ -3111,16 +3153,34 @@ mod tests {
 
         std::fs::write(repo.join("f"), "fixed\n").unwrap();
         std::fs::write(repo.join("new.rs"), "added\n").unwrap();
+        // Dirty because of `f`; the untracked `new.rs` alone doesn't count.
+        assert!(!is_tracked_clean(repo).await);
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        assert!(is_tracked_clean(repo).await);
+        std::fs::write(repo.join("f"), "fixed\n").unwrap();
         assert_eq!(
-            checkpoint_uncommitted_changes(repo, "wip: interrupted")
+            checkpoint_tracked_changes(repo, "wip: interrupted")
                 .await
                 .unwrap(),
-            vec!["f".to_string(), "new.rs".to_string()]
+            Checkpoint {
+                committed: vec!["f".to_string()],
+                untracked: vec!["new.rs".to_string()],
+            }
         );
-        assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        // The new file stays in the worktree, uncommitted.
+        assert_eq!(
+            git(&["status", "--porcelain", "--untracked-files=all"]),
+            "?? new.rs"
+        );
         assert_eq!(git(&["log", "-1", "--format=%s"]), "wip: interrupted");
         assert_eq!(head_subject(repo).await.unwrap(), "wip: interrupted");
         assert_eq!(git(&["show", "HEAD:f"]), "fixed");
-        assert_eq!(git(&["show", "HEAD:new.rs"]), "added");
+        assert!(repo.join("new.rs").exists());
+
+        // The fallback drops tracked edits and keeps untracked files.
+        std::fs::write(repo.join("f"), "scratch\n").unwrap();
+        reset_tracked_changes(repo).await.unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "fixed\n");
+        assert!(repo.join("new.rs").exists());
     }
 }

@@ -1611,7 +1611,7 @@ async fn handle_new_reviews(
     // (which would be minutes to hours older).
     let session_start = Utc::now() - chrono::Duration::minutes(1);
 
-    let was_clean = crate::ci::is_checkout_clean(&ctx.wt_ctx.checkout_path).await;
+    let was_clean = crate::ci::is_tracked_clean(&ctx.wt_ctx.checkout_path).await;
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
@@ -1697,17 +1697,19 @@ async fn handle_new_reviews(
 }
 
 /// Before pushing after a response that ran out of quota, commits the edits
-/// it left uncommitted (if the checkout was clean before it ran), so the
-/// push's sync isn't refused over a dirty checkout and turned into
-/// `PushRefused`.
+/// to tracked files it left uncommitted (if tracked files were clean before
+/// it ran), so the push's sync isn't refused over a dirty checkout and
+/// turned into `PushRefused`.
 ///
 /// The edits are kept, not discarded: the run may already have posted its
 /// replies ("fixed in ...") before committing. Those threads then count as
 /// answered and won't be handed to the agent again, so discarding would lose
 /// the fix for good. The checkpoint commit is pushed with the run's other
-/// commits; the session that continues after the reset (and CI) sees it. If
-/// the commit fails, the edits are discarded as a last resort so the push
-/// can still go out.
+/// commits; the session that continues after the reset (and CI) sees it.
+/// Untracked files are never staged: they may be scratch files, so they stay
+/// in the worktree for the continuation to commit or delete, and the PR
+/// comment lists them. If the commit fails, the tracked edits are discarded
+/// as a last resort so the push can still go out.
 async fn checkpoint_quota_interrupted_edits(
     ctx: &MonitorContext<'_>,
     agent_result: &Result<Option<Uuid>>,
@@ -1719,12 +1721,14 @@ async fn checkpoint_quota_interrupted_edits(
         return;
     }
     let checkout = &ctx.wt_ctx.checkout_path;
-    match crate::ci::checkpoint_uncommitted_changes(checkout, QUOTA_CHECKPOINT_MESSAGE).await {
-        Ok(files) if files.is_empty() => {}
-        Ok(files) => {
+    match crate::ci::checkpoint_tracked_changes(checkout, QUOTA_CHECKPOINT_MESSAGE).await {
+        Ok(checkpoint) if checkpoint.committed.is_empty() => {}
+        Ok(checkpoint) => {
             println!("💾 Committed the edits of the response interrupted by the agent's quota");
+            // Only a notice: continuing the work keys off the checkpoint
+            // commit (see `continue_quota_checkpoint`), not this comment.
             if let Ok(pr_num) = ctx.pr_number.parse::<u64>() {
-                let body = quota_checkpoint_comment(&ctx.wt_ctx.minion_id, &files);
+                let body = quota_checkpoint_comment(&ctx.wt_ctx.minion_id, &checkpoint);
                 if let Err(e) = crate::github::post_comment_via_cli(
                     &ctx.issue_ctx.host,
                     &ctx.issue_ctx.owner,
@@ -1743,7 +1747,7 @@ async fn checkpoint_quota_interrupted_edits(
                 "⚠️  Could not commit the interrupted response's edits: {:#}; discarding them",
                 e
             );
-            if let Err(e) = crate::ci::discard_uncommitted_changes(checkout).await {
+            if let Err(e) = crate::ci::reset_tracked_changes(checkout).await {
                 log::warn!(
                     "⚠️  Could not discard the interrupted response's edits: {:#}",
                     e
@@ -1773,24 +1777,37 @@ fn is_quota_checkpoint_subject(subject: &str) -> bool {
     subject.trim() == QUOTA_CHECKPOINT_SUBJECT
 }
 
-/// PR comment listing what a quota checkpoint committed, so a reviewer can
-/// spot scratch files before the work continues.
-fn quota_checkpoint_comment(minion_id: &str, files: &[String]) -> String {
+/// PR comment listing what a quota checkpoint committed and the untracked
+/// files it left out, so a reviewer can check them before the work
+/// continues. Ends with the Minion signature, so comment polling skips it.
+fn quota_checkpoint_comment(minion_id: &str, checkpoint: &crate::ci::Checkpoint) -> String {
     const MAX_LISTED: usize = 50;
+    fn push_list(body: &mut String, files: &[String]) {
+        for file in files.iter().take(MAX_LISTED) {
+            body.push_str(&format!("- `{}`\n", file.replace('`', "'")));
+        }
+        if files.len() > MAX_LISTED {
+            body.push_str(&format!("- …and {} more\n", files.len() - MAX_LISTED));
+        }
+    }
     let mut body = format!(
         "💾 Minion {minion_id} ran out of agent quota partway through a review response. \
-         Its uncommitted edits were committed as a WIP checkpoint so they aren't lost:\n\n"
+         Its uncommitted edits to tracked files were committed as a WIP checkpoint so they \
+         aren't lost:\n\n"
     );
-    for file in files.iter().take(MAX_LISTED) {
-        body.push_str(&format!("- `{}`\n", file.replace('`', "'")));
-    }
-    if files.len() > MAX_LISTED {
-        body.push_str(&format!("- …and {} more\n", files.len() - MAX_LISTED));
+    push_list(&mut body, &checkpoint.committed);
+    if !checkpoint.untracked.is_empty() {
+        body.push_str(
+            "\nThese untracked files were left out of the checkpoint and stay in the \
+             Minion's worktree:\n\n",
+        );
+        push_list(&mut body, &checkpoint.untracked);
     }
     body.push_str(
         "\nThe response continues after the quota resets. \
          Gru won't merge this PR while the checkpoint is its latest commit.",
     );
+    body.push_str(&crate::progress_comments::minion_signature(minion_id));
     body
 }
 
@@ -1855,8 +1872,8 @@ async fn continue_quota_checkpoint(
     ));
     let session_start = Utc::now() - chrono::Duration::minutes(1);
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
-    // The checkpoint left the checkout clean, so any new edits are this run's.
-    let was_clean = crate::ci::is_checkout_clean(checkout).await;
+    // The checkpoint left tracked files clean, so any new edits are this run's.
+    let was_clean = crate::ci::is_tracked_clean(checkout).await;
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
         ctx.wt_ctx,
@@ -1919,7 +1936,9 @@ fn quota_checkpoint_continuation_prompt(pr_number: &str) -> String {
          response now.\n\n\
          - Look at the checkpoint (`git show HEAD`) and the PR's feedback, and complete any \
          change that is unfinished.\n\
-         - Remove scratch or temporary files the checkpoint picked up.\n\
+         - The checkpoint holds only edits to tracked files. Run `git status` for untracked \
+         files the interrupted run created: commit the ones that belong to the change and \
+         delete the rest.\n\
          - Commit on top of the checkpoint. Don't amend, squash or drop it.\n\
          - If nothing is left to change, run `git commit --allow-empty -m \"Complete the \
          response interrupted by the agent's quota\"`. Gru won't merge the PR while the \
@@ -2140,7 +2159,7 @@ async fn handle_new_issue_comments(
 
     println!("🔄 Re-invoking to address PR comments...\n");
 
-    let was_clean = crate::ci::is_checkout_clean(&ctx.wt_ctx.checkout_path).await;
+    let was_clean = crate::ci::is_tracked_clean(&ctx.wt_ctx.checkout_path).await;
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
@@ -3428,6 +3447,7 @@ mod tests {
         assert!(prompt.contains(QUOTA_CHECKPOINT_SUBJECT));
         assert!(prompt.contains("--allow-empty"));
         assert!(prompt.contains("Don't amend"));
+        assert!(prompt.contains("git status"));
         // The empty commit it suggests releases the merge hold.
         assert!(!is_quota_checkpoint_subject(
             "Complete the response interrupted by the agent's quota"
@@ -3436,14 +3456,35 @@ mod tests {
 
     #[test]
     fn test_quota_checkpoint_comment_lists_files() {
-        let files = vec!["src/a.rs".to_string(), "notes`x`.md".to_string()];
-        let body = quota_checkpoint_comment("M001", &files);
-        assert!(body.contains("M001"));
+        use crate::ci::Checkpoint;
+        let checkpoint = Checkpoint {
+            committed: vec!["src/a.rs".to_string(), "notes`x`.md".to_string()],
+            untracked: vec!["scratch.txt".to_string()],
+        };
+        let body = quota_checkpoint_comment("M001", &checkpoint);
         assert!(body.contains("- `src/a.rs`"));
         assert!(body.contains("- `notes'x'.md`"));
+        assert!(body.contains("left out of the checkpoint"));
+        assert!(body.contains("- `scratch.txt`"));
         assert!(body.contains("won't merge"));
+        // Signed, so comment polling doesn't treat it as new feedback.
+        assert!(crate::progress_comments::has_minion_signature_for(
+            &body, "M001"
+        ));
 
-        let many: Vec<String> = (0..60).map(|i| format!("f{i}")).collect();
+        let without_untracked = quota_checkpoint_comment(
+            "M001",
+            &Checkpoint {
+                committed: vec!["src/a.rs".to_string()],
+                untracked: vec![],
+            },
+        );
+        assert!(!without_untracked.contains("left out"));
+
+        let many = Checkpoint {
+            committed: (0..60).map(|i| format!("f{i}")).collect(),
+            untracked: vec![],
+        };
         let body = quota_checkpoint_comment("M001", &many);
         assert!(body.contains("- `f49`"));
         assert!(!body.contains("- `f50`"));
