@@ -318,7 +318,7 @@ async fn auto_rebase_pr(
             }
 
             // None uses the 30m default inside run_agent_rebase
-            let exit_code = run_agent_rebase(
+            let outcome = run_agent_rebase(
                 checkout_path,
                 minion_dir,
                 &base_branch,
@@ -327,6 +327,7 @@ async fn auto_rebase_pr(
                 chosen,
             )
             .await?;
+            let exit_code = outcome.exit_code;
 
             // Defensive check: agent may have checked out a remote tracking ref
             // (e.g. `origin/<branch>`) leaving the worktree in detached HEAD.
@@ -341,9 +342,9 @@ async fn auto_rebase_pr(
                 return Ok(AutoRebaseResult::ConflictUnresolved);
             }
 
-            // The run itself hit the quota (the runner recorded the pause):
-            // try again after the reset instead of escalating.
-            if exit_code != 0 && crate::agent_quota::paused_until(chosen_key).is_some() {
+            // The run itself hit the quota: try again after the reset
+            // instead of escalating.
+            if outcome.quota_exhausted {
                 println!(
                     "⏸️  Agent '{}' quota exhausted during conflict resolution; will retry later",
                     chosen_key
@@ -1384,27 +1385,62 @@ fn decide_post_filter_action(feedback: &pr_monitor::ReviewFeedback) -> PostFilte
     }
 }
 
+/// Longest sleep between re-checks while agent runs are deferred for quota.
+const QUOTA_DEFER_POLL: Duration = Duration::from_secs(300);
+
+/// How long to sleep before re-polling while deferred: until the pause ends,
+/// but at most [`QUOTA_DEFER_POLL`] and at least one second.
+fn quota_defer_wait(until: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    until
+        .signed_duration_since(now)
+        .to_std()
+        .unwrap_or_default()
+        .clamp(Duration::from_secs(1), QUOTA_DEFER_POLL)
+}
+
 /// Review and comment responses continue the Minion's own session, so they
 /// can't move to a fallback agent. While its backend is paused on quota,
-/// skip them without advancing the baseline; the next poll after the reset
-/// picks the same feedback up again. CI fixes use this too when no fallback
-/// agent is usable. Returns `true` when deferred.
-fn defer_for_quota(backend: &dyn AgentBackend) -> bool {
-    // Announce each pause once; the monitor polls every few seconds.
+/// skip them without advancing the baseline; a poll after the reset picks
+/// the same feedback up again. CI fixes use this too when no fallback agent
+/// is usable.
+///
+/// Returns `None` when the backend isn't paused. Otherwise sleeps before
+/// returning the action: `monitor_pr` polls immediately on re-entry, so
+/// returning straight away would re-fetch the same feedback in a tight
+/// GitHub API loop for the whole pause.
+async fn defer_for_quota(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> Option<LoopAction> {
+    defer_for_quota_with(state, ctx, |key| {
+        crate::agent_quota::paused_until(key).map(|p| p.until)
+    })
+    .await
+}
+
+async fn defer_for_quota_with(
+    state: &MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+) -> Option<LoopAction> {
+    // Announce each pause once; re-checks happen every few minutes.
     static ANNOUNCED: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
-    let Some(pause) = crate::agent_quota::paused_until(backend.config_key()) else {
-        return false;
-    };
-    let mut announced = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
-    if *announced != Some(pause.until) {
-        *announced = Some(pause.until);
-        println!(
-            "⏸️  Agent '{}' quota exhausted; deferring agent runs until {}",
-            backend.config_key(),
-            crate::agent_quota::format_until(pause.until)
-        );
+    let key = ctx.backend.config_key();
+    let until = pause_end(key)?;
+    {
+        let mut announced = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+        if *announced != Some(until) {
+            *announced = Some(until);
+            println!(
+                "⏸️  Agent '{}' quota exhausted; deferring agent runs until {}",
+                key,
+                crate::agent_quota::format_until(until)
+            );
+        }
     }
-    true
+    let wait = quota_defer_wait(until, Utc::now());
+    Some(
+        sleep_with_timeout(wait, state, ctx)
+            .await
+            .unwrap_or(LoopAction::Continue),
+    )
 }
 
 async fn handle_new_reviews(
@@ -1413,8 +1449,8 @@ async fn handle_new_reviews(
     feedback: pr_monitor::ReviewFeedback,
     check_time: DateTime<Utc>,
 ) -> LoopAction {
-    if defer_for_quota(ctx.backend) {
-        return LoopAction::Continue;
+    if let Some(action) = defer_for_quota(state, ctx).await {
+        return action;
     }
 
     let count = feedback.comments.len() + feedback.bodies.len();
@@ -1715,8 +1751,8 @@ async fn handle_new_issue_comments(
     comments: Vec<pr_monitor::IssueComment>,
     check_time: DateTime<Utc>,
 ) -> LoopAction {
-    if defer_for_quota(ctx.backend) {
-        return LoopAction::Continue;
+    if let Some(action) = defer_for_quota(state, ctx).await {
+        return action;
     }
 
     state.issue_comment_round += 1;
@@ -1838,8 +1874,10 @@ async fn handle_failed_checks(
     // agent while the Minion's own backend is paused on quota. With no
     // usable fallback, wait for the reset rather than burn fix attempts.
     let quota_fallback = crate::agent_quota::aux_fallback_backend(ctx.backend);
-    if quota_fallback.is_none() && defer_for_quota(ctx.backend) {
-        return LoopAction::Continue;
+    if quota_fallback.is_none() {
+        if let Some(action) = defer_for_quota(state, ctx).await {
+            return action;
+        }
     }
     match ci::monitor_and_fix_ci(
         quota_fallback.as_deref().unwrap_or(ctx.backend),
@@ -3113,6 +3151,52 @@ mod tests {
             session_established: None,
         };
         (issue_ctx, wt_ctx)
+    }
+
+    #[test]
+    fn test_quota_defer_wait_is_bounded() {
+        let now = Utc::now();
+        assert_eq!(
+            quota_defer_wait(now + chrono::Duration::hours(4), now),
+            QUOTA_DEFER_POLL
+        );
+        assert_eq!(
+            quota_defer_wait(now + chrono::Duration::seconds(90), now),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            quota_defer_wait(now - chrono::Duration::seconds(5), now),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_quota_deferral_sleeps_before_repolling() {
+        tokio::time::pause();
+        let backend = DummyBackend;
+        let (issue_ctx, wt_ctx) = make_test_fixtures();
+        let ctx = MonitorContext {
+            backend: &backend,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "123",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let state = MonitorLoopState::new(Utc::now(), 0);
+
+        // Not paused: no deferral, no sleep.
+        let before = tokio::time::Instant::now();
+        assert!(defer_for_quota_with(&state, &ctx, |_| None).await.is_none());
+        assert_eq!(before.elapsed(), Duration::ZERO);
+
+        // Paused for hours: each deferral waits a full re-check interval, so
+        // the monitor can't re-poll GitHub in a tight loop.
+        let until = Utc::now() + chrono::Duration::hours(4);
+        let before = tokio::time::Instant::now();
+        let action = defer_for_quota_with(&state, &ctx, |_| Some(until)).await;
+        assert!(matches!(action, Some(LoopAction::Continue)));
+        assert!(before.elapsed() >= QUOTA_DEFER_POLL);
     }
 
     #[tokio::test]

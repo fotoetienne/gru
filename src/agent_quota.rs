@@ -412,9 +412,11 @@ fn quota_dir() -> Option<PathBuf> {
 
 /// Records that `backend_key`'s quota is exhausted until `until`.
 ///
-/// Never shortens an existing pause: if another process already recorded a
-/// later reset time, that one is kept. Errors are logged and swallowed, as
-/// the pause is a best-effort coordination signal.
+/// Doesn't shorten an existing pause: if another process already recorded a
+/// later reset time, that one is kept. This is best-effort, not a guarantee:
+/// the read and the write aren't locked, so two processes recording at the
+/// same moment can race and the earlier reset time can win. Errors are
+/// logged and swallowed, as the pause is a coordination signal only.
 pub(crate) fn record_pause(backend_key: &str, until: DateTime<Utc>, message: &str) {
     let Some(dir) = quota_dir() else {
         log::debug!("Cannot resolve agent quota dir; not recording pause");

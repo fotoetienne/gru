@@ -1773,13 +1773,43 @@ fn is_blocked_by_session_guard(
     resumed_this_session.contains(minion_id) && phase != &OrchestrationPhase::MonitoringPr
 }
 
+/// The quota-paused Minion that owns an issue, if any (see
+/// [`find_quota_paused_owner`]).
+async fn quota_paused_owner(repo_full: &str, issue: u64) -> Option<String> {
+    let repo = repo_full.to_string();
+    with_registry(move |registry| {
+        Ok(find_quota_paused_owner(
+            &registry.find_by_issue(&repo, issue),
+        ))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        log::warn!("⚠️  Failed to read registry for issue #{}: {:#}", issue, e);
+        None
+    })
+}
+
+/// Picks a non-terminal Minion with a recorded quota pause and an existing
+/// worktree: it will resume the issue itself, so Lab must not claim it.
+fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
+    minions
+        .iter()
+        .find(|(_, info)| {
+            info.quota_paused_until.is_some()
+                && info.orchestration_phase == OrchestrationPhase::RunningAgent
+                && info.worktree.exists()
+        })
+        .map(|(id, _)| id.clone())
+}
+
 /// Whether a resume candidate must wait because of an agent quota pause.
 ///
 /// Holds Minions with a pending Lab retry (a quota wait owns the issue and
 /// resumes it through `gru do`) and Minions still in the agent phase whose
 /// backend is paused. Minions monitoring a PR resume anyway: their review
 /// responses wait for the quota, but CI fixes and auto-rebase can run on
-/// the fallback agent meanwhile.
+/// the fallback agent meanwhile. (While a review is being deferred, the PR
+/// monitor reports it ahead of conflicts and CI, so those wait as well.)
 fn held_for_quota(
     config: &LabConfig,
     candidate: &ResumableMinion,
@@ -2178,6 +2208,20 @@ async fn spawn_for_candidate_issues(
             // Prune dead entries first so a recycled PID doesn't cause
             // `is_issue_claimed` to skip this issue before the spawn-time prune runs.
             prune_dead_entries_for_issue(&ctx.full, candidate.number).await;
+
+            // A Minion paused on quota owns its issue even though the ready
+            // label was restored for the requeue. After a Lab restart (the
+            // in-memory quota wait is gone) resume_interrupted_minions picks
+            // it up once its backend is free; claiming here would start a
+            // second worker on the same issue.
+            if let Some(owner) = quota_paused_owner(&ctx.full, candidate.number).await {
+                log::debug!(
+                    "Skipping issue #{}: owned by quota-paused Minion {}",
+                    candidate.number,
+                    owner
+                );
+                continue;
+            }
 
             // Check if issue is already being worked on (by a live process)
             if is_issue_claimed(&ctx.full, Some(candidate.number)).await? {
@@ -4881,6 +4925,29 @@ esac
                 .then_some(until)),
             LabAgentChoice::Paused { .. }
         ));
+    }
+
+    #[test]
+    fn test_find_quota_paused_owner() {
+        let worktree = tempfile::tempdir().unwrap();
+        let mut paused = make_resumable("M001", "fotoetienne/gru", Some(42)).info;
+        paused.worktree = worktree.path().to_path_buf();
+        paused.quota_paused_until = Some(Utc::now() - chrono::Duration::minutes(5));
+        let owner =
+            |info: &MinionInfo| find_quota_paused_owner(&[("M001".to_string(), info.clone())]);
+
+        assert_eq!(owner(&paused), Some("M001".to_string()));
+
+        // No pause recorded, a terminal phase, or a missing worktree: not owned.
+        let mut plain = paused.clone();
+        plain.quota_paused_until = None;
+        assert_eq!(owner(&plain), None);
+        let mut failed = paused.clone();
+        failed.orchestration_phase = OrchestrationPhase::Failed;
+        assert_eq!(owner(&failed), None);
+        let mut gone = paused.clone();
+        gone.worktree = worktree.path().join("missing");
+        assert_eq!(owner(&gone), None);
     }
 
     #[test]

@@ -179,7 +179,8 @@ async fn check_resumption_preconditions(
         }
     }
 
-    // Increment attempt_count for observability.  We do NOT enforce
+    // Increment attempt_count for observability (skipped when resuming from
+    // a quota pause, see `record_resume_attempt`).  We do NOT enforce
     // max_resume_attempts here — that limit is enforced by `gru lab`'s
     // `should_resume_candidate()` for daemon-driven retries.  User-initiated
     // paths (`gru resume`, `gru attach` auto-resume) should not be blocked
@@ -187,7 +188,7 @@ async fn check_resumption_preconditions(
     let mid = minion.minion_id.clone();
     if let Err(e) = with_registry(move |reg| {
         reg.update(&mid, |info| {
-            info.attempt_count = info.attempt_count.saturating_add(1);
+            info.record_resume_attempt();
         })
     })
     .await

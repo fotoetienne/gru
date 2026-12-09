@@ -811,6 +811,17 @@ impl MinionInfo {
         crate::workspace::resolve_checkout_path(&self.worktree)
     }
 
+    /// Counts a resume toward `attempt_count` (which `gru lab` caps with
+    /// `max_resume_attempts`), unless the Minion is resuming from a quota
+    /// pause: hitting a usage quota says nothing about whether the task can
+    /// succeed, so it must not move the Minion toward being marked exhausted.
+    /// Call before the agent runs (`run_agent_phase` clears the pause).
+    pub(crate) fn record_resume_attempt(&mut self) {
+        if self.quota_paused_until.is_none() {
+            self.attempt_count = self.attempt_count.saturating_add(1);
+        }
+    }
+
     /// Clears the PID and its associated start time.
     pub(crate) fn clear_pid(&mut self) {
         self.pid = None;
@@ -1419,6 +1430,25 @@ mod tests {
             mode: MinionMode::Autonomous,
             ..test_support::minion_info()
         }
+    }
+
+    #[test]
+    fn test_record_resume_attempt_skips_quota_resumes() {
+        let mut info = test_minion_info();
+        info.record_resume_attempt();
+        assert_eq!(info.attempt_count, 1);
+
+        // Resuming after a quota pause (even many times) doesn't count.
+        info.quota_paused_until = Some(Utc::now() - chrono::Duration::minutes(1));
+        for _ in 0..5 {
+            info.record_resume_attempt();
+        }
+        assert_eq!(info.attempt_count, 1);
+
+        // Once the agent restarts and clears the pause, resumes count again.
+        info.quota_paused_until = None;
+        info.record_resume_attempt();
+        assert_eq!(info.attempt_count, 2);
     }
 
     #[test]

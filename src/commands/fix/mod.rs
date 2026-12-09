@@ -599,11 +599,11 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                         info.agent_display_name()
                     )
                 })?;
-                // Increment attempt_count for this auto-resume
+                // Count this auto-resume (quota resumes don't count)
                 let mid = minion_id.clone();
                 with_registry(move |reg| {
                     reg.update(&mid, |info| {
-                        info.attempt_count = info.attempt_count.saturating_add(1);
+                        info.record_resume_attempt();
                     })
                 })
                 .await

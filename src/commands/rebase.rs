@@ -123,7 +123,8 @@ pub(crate) async fn handle_rebase(
                 None,
                 None,
             )
-            .await?;
+            .await?
+            .exit_code;
 
             if exit_code == 0 {
                 // Agent succeeded: enforce branch recovery (any failure is a real error).
@@ -833,6 +834,14 @@ pub(crate) fn derive_events_dir(checkout_path: &Path) -> PathBuf {
 ///
 /// Uses a 30-minute default timeout if none is provided.
 /// Returns the agent's exit code.
+/// Result of a conflict-resolution agent run.
+pub(crate) struct AgentRebaseOutcome {
+    /// The agent's exit code.
+    pub(crate) exit_code: i32,
+    /// Whether the run failed because the agent's usage quota is exhausted.
+    pub(crate) quota_exhausted: bool,
+}
+
 pub(crate) async fn run_agent_rebase(
     checkout_path: &Path,
     events_dir: &Path,
@@ -840,7 +849,7 @@ pub(crate) async fn run_agent_rebase(
     timeout: Option<&str>,
     extra_instructions: Option<&str>,
     backend: Option<&dyn crate::agent::AgentBackend>,
-) -> Result<i32> {
+) -> Result<AgentRebaseOutcome> {
     // PR monitoring passes the Minion's own backend; manual `gru rebase` has
     // no Minion agent context and uses the default Claude backend.
     let default_backend;
@@ -873,7 +882,10 @@ pub(crate) async fn run_agent_rebase(
     .await
     .context("Failed to run agent for rebase")?;
 
-    Ok(result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED))
+    Ok(AgentRebaseOutcome {
+        exit_code: result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED),
+        quota_exhausted: result.quota.is_some(),
+    })
 }
 
 #[cfg(test)]
