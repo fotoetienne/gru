@@ -112,6 +112,61 @@ pub(crate) fn resolve_default_agent_name() -> String {
     }
 }
 
+/// Resolves the agent name to use for a repository when the user did not
+/// pass `--agent`: `[repos."<spec>"] agent`, then `[agent] default`, then
+/// `DEFAULT_AGENT`.
+///
+/// `target` is `(host, owner, repo)`; pass `None` when the target repo or its
+/// host is unknown, which skips the `[repos.*]` lookup.
+/// `host` may carry a `:port` or be a `web_url` hostname; it's normalized
+/// before matching.
+///
+/// Config load failures behave like [`resolve_default_agent_name`]: the raw
+/// `[agent] default` is returned so the later [`resolve_agent`] call reports
+/// the real error, and a warning notes that `[repos.*]` was skipped.
+pub(crate) fn resolve_default_agent_name_for_repo(target: Option<(&str, &str, &str)>) -> String {
+    let Some((host, owner, repo)) = target else {
+        return resolve_default_agent_name();
+    };
+    match crate::config::try_load_config_strict() {
+        Ok(Some(c)) => c.default_agent_for_repo(host, owner, repo).to_string(),
+        Ok(None) => DEFAULT_AGENT.to_string(),
+        Err(err) => {
+            // Printed directly rather than via `log::warn!` so `--quiet`
+            // can't hide that a per-repo override was skipped: the command
+            // is about to run a different agent than configured.
+            eprintln!(
+                "⚠️  Failed to load config.toml ({:#}); ignoring [repos.*] agent overrides \
+                 and using [agent] default.",
+                err
+            );
+            crate::config::try_raw_agent_default().unwrap_or_else(|| DEFAULT_AGENT.to_string())
+        }
+    }
+}
+
+/// Picks the agent name for a command targeting `(host, owner, repo)`:
+/// the explicit `--agent` value when given, else
+/// [`resolve_default_agent_name_for_repo`].
+pub(crate) fn agent_name_for_target(
+    explicit: Option<&str>,
+    target: Option<(&str, &str, &str)>,
+) -> String {
+    match explicit {
+        Some(name) => name.to_string(),
+        None => resolve_default_agent_name_for_repo(target),
+    }
+}
+
+/// Fails fast on an explicit `--agent` value that doesn't resolve, before
+/// any GitHub API calls. `None` (no `--agent`) is always OK.
+pub(crate) fn validate_explicit_agent(explicit: Option<&str>) -> anyhow::Result<()> {
+    if let Some(name) = explicit {
+        resolve_agent(name)?;
+    }
+    Ok(())
+}
+
 /// Resolves the Claude Code CLI binary path/name to invoke.
 ///
 /// Used by the entry points that still reference `claude` directly rather than
@@ -186,7 +241,8 @@ pub(crate) fn configured_antigravity_binary() -> String {
 pub(crate) fn interactive_unsupported_error(command: &str, agent_name: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "Agent '{}' does not support interactive sessions, so `gru {}` cannot run with it. \
-         Use `--agent claude` or `--agent pi`, or change [agent] default in config.toml.",
+         Use `--agent claude` or `--agent pi`, or change [repos.\"<owner>/<repo>\"] agent \
+         or [agent] default in config.toml.",
         agent_name,
         command
     )
@@ -537,6 +593,64 @@ mod tests {
 
         let backend = resolve_backend(&agent_name).unwrap();
         assert_eq!(backend.name(), "codex");
+    }
+
+    const PER_REPO_CONFIG: &[u8] = b"[github_hosts.corp]\nhost = \"ghe.corp.com\"\n\n\
+[agent]\ndefault = \"codex\"\n\n\
+[agent.profiles.agy-high]\nbackend = \"antigravity\"\n\n\
+[repos.\"fotoetienne/barehand\"]\nagent = \"agy-high\"\n\n\
+[repos.\"corp:org/svc\"]\nagent = \"pi\"\n";
+
+    #[test]
+    fn test_agent_precedence_cli_then_repo_then_default() {
+        use std::io::Write;
+
+        let mut temp_file = tempfile::NamedTempFile::new().unwrap();
+        temp_file.write_all(PER_REPO_CONFIG).unwrap();
+        temp_file.flush().unwrap();
+        let _guard = crate::config::set_test_config_path(temp_file.path().to_path_buf());
+
+        let barehand = Some(("github.com", "fotoetienne", "barehand"));
+        // --agent wins over everything.
+        assert_eq!(agent_name_for_target(Some("claude"), barehand), "claude");
+        // Then [repos."<spec>"] agent.
+        assert_eq!(agent_name_for_target(None, barehand), "agy-high");
+        // Then [agent] default for repos without an override.
+        assert_eq!(
+            agent_name_for_target(None, Some(("github.com", "fotoetienne", "gru"))),
+            "codex"
+        );
+        // Unknown target (e.g. outside a repo): [agent] default.
+        assert_eq!(agent_name_for_target(None, None), "codex");
+        // Hosts from `resolve_interactive_gh_host` may carry a port.
+        assert_eq!(
+            agent_name_for_target(None, Some(("ghe.corp.com:8443", "Org", "Svc"))),
+            "pi"
+        );
+
+        let resolved = resolve_agent(&agent_name_for_target(None, barehand)).unwrap();
+        assert_eq!(resolved.backend_name, "antigravity");
+        assert_eq!(resolved.profile_name.as_deref(), Some("agy-high"));
+    }
+
+    #[test]
+    fn test_agent_precedence_falls_back_to_builtin_without_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_config_path(dir.path().join("missing.toml"));
+        assert_eq!(
+            agent_name_for_target(None, Some(("github.com", "a", "b"))),
+            DEFAULT_AGENT
+        );
+    }
+
+    #[test]
+    fn test_validate_explicit_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_config_path(dir.path().join("missing.toml"));
+        assert!(validate_explicit_agent(None).is_ok());
+        assert!(validate_explicit_agent(Some("codex")).is_ok());
+        let err = validate_explicit_agent(Some("nope")).unwrap_err();
+        assert!(err.to_string().contains("Unknown agent 'nope'"), "{err}");
     }
 
     #[test]

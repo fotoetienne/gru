@@ -204,6 +204,26 @@
 # model = "sonnet"
 
 # ─────────────────────────────────────────────────────────────────────
+# Per-repository settings
+# ─────────────────────────────────────────────────────────────────────
+# A [repos."<spec>"] table overrides settings for one repository. Keys
+# use the same formats as daemon.repos: "owner/repo", "name:owner/repo"
+# (a named host from github_hosts), or "host/owner/repo". Listing a repo
+# here does not add it to `gru lab` polling; use daemon.repos for that.
+#
+# `agent` picks the backend or [agent.profiles.<name>] profile for new
+# Minions and one-off commands (`gru do`, `gru adopt`, `gru review`,
+# `gru prompt`, `gru chat`, `gru pm`, `gru tpm`) in that repo.
+# Precedence: --agent flag > [repos."<spec>"] agent > [agent] default.
+# Resumed Minions keep the agent they started with.
+#
+# Matching ignores case and any :port. Two keys naming the same repo
+# (e.g. "Owner/Repo" and "github.com/owner/repo") are a config error.
+#
+# [repos."owner/repo"]
+# agent = "agy-high"
+
+# ─────────────────────────────────────────────────────────────────────
 # Merge readiness
 # ─────────────────────────────────────────────────────────────────────
 # Controls when Gru considers a PR safe to merge.

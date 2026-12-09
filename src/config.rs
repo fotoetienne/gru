@@ -29,6 +29,26 @@ pub(crate) struct LabConfig {
 
     #[serde(default)]
     pub(crate) merge: MergeConfig,
+
+    /// Per-repository settings (`[repos."<spec>"]` in TOML). Keys use the same
+    /// formats as `daemon.repos`. An entry here never enrolls a repo into
+    /// `gru lab` polling; it only overrides settings for that repo.
+    #[serde(default)]
+    pub(crate) repos: HashMap<String, RepoConfig>,
+}
+
+/// Per-repository overrides (`[repos."<spec>"]`).
+///
+/// Every field is optional and an empty table is valid on purpose: the key
+/// alone still registers the repo's host (an exact-repo host hint) and takes
+/// part in duplicate-key checks, and more per-repo fields can be added later
+/// without a schema change.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RepoConfig {
+    /// Agent (built-in backend or `[agent.profiles.<name>]` profile) used for
+    /// this repo when `--agent` isn't passed. Overrides `[agent] default`.
+    pub(crate) agent: Option<String>,
 }
 
 /// Merge judge configuration
@@ -640,8 +660,8 @@ fn load_or_warn(path: &Path) -> Option<LabConfig> {
             }
             log::warn!(
                 "Failed to load config file {}: {:#}. Falling back to defaults; \
-                 configured [agent.*] and [github_hosts.*] settings may be ignored \
-                 until this is fixed.",
+                 configured [agent.*], [github_hosts.*] and [repos.*] settings may be \
+                 ignored until this is fixed.",
                 path.display(),
                 err
             );
@@ -817,14 +837,23 @@ pub(crate) fn parse_repo_entry_with_hosts(
 /// somewhere else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostMatch {
-    /// An entry naming this exact `owner/repo`.
+    /// A `daemon.repos` entry naming this exact `owner/repo`.
     Exact,
+    /// A `[repos."<spec>"]` key naming this exact `owner/repo`. Weaker than
+    /// [`HostMatch::Exact`]: those tables exist to pick an agent, so a
+    /// mis-keyed one (`"acme/svc"` instead of `"corp:acme/svc"`) must not
+    /// override the host of the checkout's own remote.
+    ExactRepoOverride,
     /// An entry naming this owner, but a different (or unspecified) repo.
     OwnerOnly,
 }
 
 /// Looks up the host configured for `owner` (optionally narrowed to `repo`)
-/// in `daemon.repos`, along with how specifically the entry matched.
+/// in `daemon.repos` and `[repos.*]` keys, along with how specifically the
+/// entry matched. `daemon.repos` entries are checked first, so on a tie they
+/// win. `[repos.*]` keys only count on an exact `owner/repo` match, reported
+/// as [`HostMatch::ExactRepoOverride`]; they never produce
+/// [`HostMatch::OwnerOnly`].
 ///
 /// An exact `owner/repo` match wins over an owner-only match, so a config that
 /// lists both `acme/widgets` (github.com) and `ghe.example.com/acme/tools`
@@ -841,26 +870,116 @@ pub(crate) fn configured_host_for_repo(
     owner: &str,
     repo: Option<&str>,
 ) -> Option<(String, HostMatch)> {
-    let mut owner_match: Option<String> = None;
-    for entry in &config.daemon.repos {
-        let Some((entry_host, entry_owner, entry_repo)) =
-            parse_repo_entry_with_hosts(entry, &config.github_hosts)
-        else {
-            continue;
-        };
+    let registry = HostRegistry::from_config(config);
+    let parse = |entry: &String| {
+        let (host, entry_owner, entry_repo) =
+            parse_repo_entry_with_hosts(entry, &config.github_hosts)?;
         if !entry_owner.eq_ignore_ascii_case(owner) {
-            continue;
+            return None;
         }
-        if let Some(repo) = repo {
-            if entry_repo.eq_ignore_ascii_case(repo) {
-                return Some((entry_host.to_ascii_lowercase(), HostMatch::Exact));
-            }
+        // Report the API host even when a spec used a `web_url` hostname —
+        // including one a legacy `daemon.repos` entry registered as a host of
+        // its own — since the result becomes `GH_HOST`.
+        let host = registry
+            .api_host_for_web_alias(&host)
+            .or_else(|| registry.canonical_host(&host))
+            .unwrap_or(host);
+        let exact = repo.is_some_and(|r| entry_repo.eq_ignore_ascii_case(r));
+        Some((host.to_ascii_lowercase(), exact))
+    };
+
+    let mut owner_match: Option<String> = None;
+    for (host, exact) in config.daemon.repos.iter().filter_map(parse) {
+        if exact {
+            return Some((host, HostMatch::Exact));
         }
-        if owner_match.is_none() {
-            owner_match = Some(entry_host.to_ascii_lowercase());
+        owner_match.get_or_insert(host);
+    }
+
+    // `[repos.*]` keys only give exact-repo host hints (they exist to pick an
+    // agent, not to describe where an owner's other repos live), and only
+    // when they agree: two keys naming the same owner/repo on different hosts
+    // (e.g. github.com and a GHES instance) can't say which one is meant
+    // here, so leave it to the remote.
+    let mut exact_hosts: Vec<String> = Vec::new();
+    for (host, exact) in sorted_repo_keys(config).filter_map(parse) {
+        if exact && !exact_hosts.contains(&host) {
+            exact_hosts.push(host);
         }
     }
+    if let [host] = exact_hosts.as_slice() {
+        return Some((host.clone(), HostMatch::ExactRepoOverride));
+    }
     owner_match.map(|host| (host, HostMatch::OwnerOnly))
+}
+
+/// Why a parsed `[repos.*]` key can't name a real GitHub repository, if it
+/// can't: owners allow letters, digits, `-` and `_` (Enterprise Managed
+/// User logins); repos allow letters, digits,
+/// `-`, `_` and `.` (but not `.`/`..` or a `.git` suffix); hosts allow
+/// letters, digits, `-` and `.`.
+fn repo_key_problem(host: &str, owner: &str, repo: &str) -> Option<String> {
+    let host_ok = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if !host_ok {
+        return Some(format!("host '{host}' is not a valid hostname"));
+    }
+    // `_` appears in Enterprise Managed User logins (e.g. `alice_acme`).
+    if !owner
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Some(format!(
+            "owner '{owner}' may only contain letters, digits, '-' and '_'"
+        ));
+    }
+    if !repo
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || repo == "."
+        || repo == ".."
+    {
+        return Some(format!(
+            "repo '{repo}' may only contain letters, digits, '-', '_' and '.'"
+        ));
+    }
+    if repo.to_ascii_lowercase().ends_with(".git") {
+        return Some(format!(
+            "repo '{repo}' ends in '.git'; use the repository name without it"
+        ));
+    }
+    None
+}
+
+/// `[repos.*]` keys in sorted order, so lookups that scan them are
+/// deterministic regardless of `HashMap` iteration order.
+fn sorted_repo_keys(config: &LabConfig) -> impl Iterator<Item = &String> {
+    let mut keys: Vec<&String> = config.repos.keys().collect();
+    keys.sort();
+    keys.into_iter()
+}
+
+/// Canonical `(host, owner, repo)` identity for repo matching: the host has
+/// any `:port` stripped, a configured `web_url` hostname is mapped to its API
+/// host, and other hosts go through [`HostRegistry::canonical_host`], falling
+/// back to the lowercased host when unknown; owner and
+/// repo are lowercased (GitHub treats them case-insensitively).
+fn canonical_repo_key(
+    registry: &HostRegistry,
+    host: &str,
+    owner: &str,
+    repo: &str,
+) -> (String, String, String) {
+    let host = strip_host_port(host.trim());
+    // Resolve `web_url` aliases first: a legacy `daemon.repos` entry like
+    // `github.corp.com/org/svc` registers the web hostname as a host of its
+    // own, so `canonical_host` alone would leave it unmapped.
+    let host = registry
+        .api_host_for_web_alias(host)
+        .or_else(|| registry.canonical_host(host))
+        .unwrap_or_else(|| host.to_ascii_lowercase());
+    (host, owner.to_ascii_lowercase(), repo.to_ascii_lowercase())
 }
 
 /// Registry of known GitHub hosts, built from config.
@@ -877,7 +996,7 @@ impl HostRegistry {
     /// Build a `HostRegistry` from a `LabConfig`.
     ///
     /// Includes hosts from `[github_hosts.*]` sections and legacy
-    /// `host/owner/repo` entries in `daemon.repos`.
+    /// `host/owner/repo` entries in `daemon.repos` and `[repos.*]` keys.
     pub(crate) fn from_config(config: &LabConfig) -> Self {
         let mut hosts: HashMap<String, Option<String>> = HashMap::new();
 
@@ -899,13 +1018,31 @@ impl HostRegistry {
         hosts.entry("github.com".to_string()).or_insert(None);
 
         // Add hosts from legacy daemon.repos entries (host/owner/repo format)
+        // and from `[repos.*]` keys, so a GHES repo configured only for agent
+        // selection still resolves its host on `gru do` / `gru review`.
+        // A `[repos.*]` key written with a configured `web_url` hostname names
+        // that entry's API host, so it isn't registered as a host of its own
+        // (which would make `canonical_host` return it unchanged).
+        // Only `[repos.*]` keys get this treatment; `daemon.repos` entries
+        // keep their long-standing behavior of registering as-is.
+        let mut registry = Self { hosts };
         for repo in &config.daemon.repos {
             if let Some((host, _, _)) = parse_repo_entry_with_hosts(repo, &config.github_hosts) {
-                hosts.entry(host.to_ascii_lowercase()).or_insert(None);
+                registry
+                    .hosts
+                    .entry(host.to_ascii_lowercase())
+                    .or_insert(None);
+            }
+        }
+        for repo in config.repos.keys() {
+            if let Some((host, _, _)) = parse_repo_entry_with_hosts(repo, &config.github_hosts) {
+                if registry.canonical_host(&host).is_none() {
+                    registry.hosts.insert(host.to_ascii_lowercase(), None);
+                }
             }
         }
 
-        Self { hosts }
+        registry
     }
 
     /// All hostnames recognized when matching a GitHub URL: every API host plus
@@ -932,6 +1069,17 @@ impl HostRegistry {
     /// Every configured `web_url` value, verbatim.
     pub(crate) fn web_urls(&self) -> impl Iterator<Item = &str> {
         self.hosts.values().flatten().map(String::as_str)
+    }
+
+    /// The API host whose configured `web_url` uses `host` as its hostname,
+    /// when that differs from `host` itself. Unlike [`Self::canonical_host`],
+    /// this applies even when `host` is also registered as a host of its own.
+    pub(crate) fn api_host_for_web_alias(&self, host: &str) -> Option<String> {
+        self.hosts.iter().find_map(|(api_host, web_url)| {
+            let web_host = web_url_to_host(web_url.as_deref()?)?;
+            (web_host.eq_ignore_ascii_case(host) && !api_host.eq_ignore_ascii_case(host))
+                .then(|| api_host.clone())
+        })
     }
 
     /// Maps any recognized hostname back to its canonical API host.
@@ -1108,6 +1256,12 @@ impl LabConfig {
 # model = "gemini-4-neon-high"
 # effort = "high"
 
+# # Per-repository agent. Keys use the daemon.repos formats; listing a repo
+# # here doesn't add it to `gru lab` polling.
+# # Precedence: --agent > [repos."<spec>"] agent > [agent] default.
+# [repos."owner/repo"]
+# agent = "agy-high"
+
 # [merge]
 # # Confidence threshold (1-10) for the merge-readiness judge (default: 8)
 # confidence_threshold = 8
@@ -1253,6 +1407,7 @@ impl LabConfig {
 
         config.validate_github_hosts()?;
         config.validate_agent()?;
+        config.validate_repo_overrides()?;
 
         Ok(config)
     }
@@ -1315,6 +1470,13 @@ impl LabConfig {
         let mut table: toml::Table = toml::from_str(&contents)
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
         table.remove("agent");
+        // Keep `[repos.*]` keys (they register hosts) but drop their values:
+        // an agent typo there must not drop `[github_hosts.*]` entries either.
+        if let Some(toml::Value::Table(repos)) = table.get_mut("repos") {
+            for (_, value) in repos.iter_mut() {
+                *value = toml::Value::Table(toml::Table::new());
+            }
+        }
         let config: LabConfig = toml::Value::Table(table)
             .try_into()
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
@@ -1389,6 +1551,7 @@ impl LabConfig {
 
         self.validate_github_hosts()?;
         self.validate_agent()?;
+        self.validate_repo_overrides()?;
 
         // Validate repo format and host name references
         for repo in &self.daemon.repos {
@@ -1844,6 +2007,152 @@ impl LabConfig {
         }
 
         Ok(())
+    }
+
+    /// Validate every `[repos."<spec>"]` entry.
+    ///
+    /// Keys must parse with [`parse_repo_entry_with_hosts`] (named hosts must
+    /// exist in `[github_hosts]`), no two keys may name the same canonical
+    /// `(host, owner, repo)`, and `agent`, when set, must name a built-in
+    /// backend or an `[agent.profiles.<name>]` profile.
+    fn validate_repo_overrides(&self) -> Result<()> {
+        let registry = HostRegistry::from_config(self);
+        let mut seen: HashMap<(String, String, String), &str> = HashMap::new();
+        for spec in sorted_repo_keys(self) {
+            if let Some((name, _)) = spec.split_once(':') {
+                if !name.is_empty()
+                    && !name.contains('.')
+                    && !name.contains('/')
+                    && !self.github_hosts.contains_key(name)
+                {
+                    anyhow::bail!(
+                        "[repos.\"{}\"]: unknown host name '{}'. Add a [github_hosts.{}] \
+                         section to config.toml, or use the 'host/owner/repo' form (a \
+                         'name:' prefix must be a [github_hosts] name; a hostname, with or \
+                         without a port, goes before the first '/')",
+                        spec,
+                        name,
+                        name
+                    );
+                }
+            }
+            let Some((host, owner, repo)) = parse_repo_entry_with_hosts(spec, &self.github_hosts)
+            else {
+                anyhow::bail!(
+                    "[repos.\"{}\"]: invalid repo spec. Expected 'owner/repo', \
+                     'host/owner/repo', or 'name:owner/repo'",
+                    spec
+                );
+            };
+            // `parse_repo_entry_with_hosts` is lenient (it's shared with remote
+            // parsing), so keys like "git@github.com:o/r", "o/r.git" or
+            // " o/r" would parse but never match a real repo, silently leaving
+            // the override unused. Reject them here.
+            if let Some(problem) = repo_key_problem(&host, &owner, &repo) {
+                anyhow::bail!(
+                    "[repos.\"{}\"]: {}. Expected 'owner/repo', 'host/owner/repo', or \
+                     'name:owner/repo'",
+                    spec,
+                    problem
+                );
+            }
+            let key = canonical_repo_key(&registry, &host, &owner, &repo);
+            if let Some(other) = seen.get(&key) {
+                anyhow::bail!(
+                    "[repos.\"{}\"]: names the same repository as [repos.\"{}\"] ({}/{}/{})",
+                    spec,
+                    other,
+                    key.0,
+                    key.1,
+                    key.2
+                );
+            }
+            seen.insert(key, spec);
+
+            if let Some(agent) = &self.repos[spec].agent {
+                if !crate::agent_registry::AVAILABLE_AGENTS.contains(&agent.as_str())
+                    && !self.agent.profiles.contains_key(agent)
+                {
+                    anyhow::bail!(
+                        "[repos.\"{}\"]: unknown agent '{}'. Available: {}",
+                        spec,
+                        agent,
+                        self.agent.available_agent_names().join(", ")
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The `[repos."<spec>"] agent` configured for `(host, owner, repo)`, if
+    /// any.
+    ///
+    /// Both the config keys and the inputs are normalized by
+    /// `canonical_repo_key` before comparing: `:port` is stripped, a
+    /// configured `web_url` hostname is mapped to its API host
+    /// ([`HostRegistry::api_host_for_web_alias`], then
+    /// [`HostRegistry::canonical_host`]), and everything is compared
+    /// case-insensitively.
+    pub(crate) fn agent_for_repo(&self, host: &str, owner: &str, repo: &str) -> Option<&str> {
+        if self.repos.is_empty() {
+            return None;
+        }
+        let registry = HostRegistry::from_config(self);
+        let wanted = canonical_repo_key(&registry, host, owner, repo);
+        sorted_repo_keys(self).find_map(|spec| {
+            let (h, o, r) = parse_repo_entry_with_hosts(spec, &self.github_hosts)?;
+            if canonical_repo_key(&registry, &h, &o, &r) == wanted {
+                self.repos[spec].agent.as_deref()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The agent for a new Minion or stateless command in `(host, owner,
+    /// repo)` when `--agent` wasn't passed: `[repos."<spec>"] agent`, then
+    /// `[agent] default`.
+    pub(crate) fn default_agent_for_repo(&self, host: &str, owner: &str, repo: &str) -> &str {
+        self.agent_for_repo(host, owner, repo)
+            .unwrap_or(&self.agent.default)
+    }
+
+    /// `[repos.*]` entries that share `(owner, repo)` with a `daemon.repos`
+    /// entry on a different host, as `(repos_key, daemon_entry)` pairs.
+    ///
+    /// Usually means a GHES user wrote `[repos."corp/svc"]` (github.com)
+    /// instead of `[repos."corp:corp/svc"]`. `[repos.*]` entries with no
+    /// `daemon.repos` counterpart are intentional non-Lab overrides and are
+    /// not reported.
+    pub(crate) fn repo_override_host_mismatches(&self) -> Vec<(String, String)> {
+        let registry = HostRegistry::from_config(self);
+        let mut out = Vec::new();
+        for spec in sorted_repo_keys(self) {
+            let Some((h, o, r)) = parse_repo_entry_with_hosts(spec, &self.github_hosts) else {
+                continue;
+            };
+            let key = canonical_repo_key(&registry, &h, &o, &r);
+            let mut exact = false;
+            let mut mismatch: Option<&String> = None;
+            for entry in &self.daemon.repos {
+                let Some((dh, downer, drepo)) =
+                    parse_repo_entry_with_hosts(entry, &self.github_hosts)
+                else {
+                    continue;
+                };
+                let dkey = canonical_repo_key(&registry, &dh, &downer, &drepo);
+                if dkey == key {
+                    exact = true;
+                } else if dkey.1 == key.1 && dkey.2 == key.2 && mismatch.is_none() {
+                    mismatch = Some(entry);
+                }
+            }
+            if let (false, Some(entry)) = (exact, mismatch) {
+                out.push((spec.clone(), entry.clone()));
+            }
+        }
+        out
     }
 
     /// Get poll interval as Duration
@@ -4158,5 +4467,460 @@ binary = "/opt/claude"
         let dir = tempfile::tempdir().unwrap();
         let _guard = super::set_test_config_path(dir.path().join("never-created.toml"));
         assert!(super::try_load_config_strict().unwrap().is_none());
+    }
+
+    // ── Per-repo settings ([repos."<spec>"]) ─────────────────────────
+
+    const REPOS_BASE: &str = r#"
+[github_hosts.corp]
+host = "ghe.corp.com"
+web_url = "https://github.corp.com"
+
+[agent]
+default = "claude"
+
+[agent.profiles.agy-high]
+backend = "antigravity"
+effort = "high"
+"#;
+
+    fn repos_cfg(extra: &str) -> Result<LabConfig> {
+        load_partial_str(&format!("{REPOS_BASE}\n{extra}"))
+    }
+
+    #[test]
+    fn test_repos_parse_all_spec_formats() {
+        let cfg = repos_cfg(
+            r#"
+[repos."fotoetienne/barehand"]
+agent = "agy-high"
+
+[repos."corp:org/svc"]
+agent = "codex"
+
+[repos."ghe.other.com/team/tool"]
+agent = "pi"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.agent_for_repo("github.com", "fotoetienne", "barehand"),
+            Some("agy-high")
+        );
+        assert_eq!(
+            cfg.agent_for_repo("ghe.corp.com", "org", "svc"),
+            Some("codex")
+        );
+        assert_eq!(
+            cfg.agent_for_repo("ghe.other.com", "team", "tool"),
+            Some("pi")
+        );
+        assert_eq!(cfg.agent_for_repo("github.com", "fotoetienne", "gru"), None);
+        // Same owner/repo on another host doesn't match.
+        assert_eq!(
+            cfg.agent_for_repo("ghe.corp.com", "fotoetienne", "barehand"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_repos_absent_is_empty() {
+        let cfg = repos_cfg("").unwrap();
+        assert!(cfg.repos.is_empty());
+        assert_eq!(cfg.agent_for_repo("github.com", "a", "b"), None);
+        assert_eq!(cfg.default_agent_for_repo("github.com", "a", "b"), "claude");
+    }
+
+    #[test]
+    fn test_repos_entry_without_agent_falls_back_to_default() {
+        let cfg = repos_cfg("[repos.\"a/b\"]\n").unwrap();
+        assert_eq!(cfg.agent_for_repo("github.com", "a", "b"), None);
+        assert_eq!(cfg.default_agent_for_repo("github.com", "a", "b"), "claude");
+    }
+
+    #[test]
+    fn test_agent_for_repo_canonical_matching() {
+        let cfg = repos_cfg(
+            r#"
+[repos."Corp:Org/Svc"]
+agent = "agy-high"
+
+[repos."Owner/Repo"]
+agent = "codex"
+"#,
+        );
+        // "Corp" isn't a defined host name (names are case-sensitive keys).
+        assert!(cfg.is_err());
+
+        let cfg = repos_cfg(
+            r#"
+[repos."corp:Org/Svc"]
+agent = "agy-high"
+
+[repos."Owner/Repo"]
+agent = "codex"
+"#,
+        )
+        .unwrap();
+        // Case-insensitive host/owner/repo.
+        assert_eq!(
+            cfg.agent_for_repo("GHE.Corp.COM", "org", "SVC"),
+            Some("agy-high")
+        );
+        // `:port` is stripped from the lookup host.
+        assert_eq!(
+            cfg.agent_for_repo("ghe.corp.com:8443", "org", "svc"),
+            Some("agy-high")
+        );
+        // A web_url hostname maps to its API host.
+        assert_eq!(
+            cfg.agent_for_repo("github.corp.com", "org", "svc"),
+            Some("agy-high")
+        );
+        assert_eq!(
+            cfg.agent_for_repo("GitHub.com", "owner", "repo"),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn test_agent_for_repo_ported_key_matches() {
+        let cfg = repos_cfg("[repos.\"ghe.corp.com:8443/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        assert_eq!(cfg.agent_for_repo("ghe.corp.com", "org", "svc"), Some("pi"));
+        assert_eq!(
+            cfg.agent_for_repo("github.corp.com:443", "org", "svc"),
+            Some("pi")
+        );
+    }
+
+    #[test]
+    fn test_repos_rejects_duplicate_canonical_keys() {
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"Owner/Repo\"]\nagent = \"pi\"\n\
+             [repos.\"github.com/owner/repo\"]\nagent = \"codex\"\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
+
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"corp:org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"ghe.corp.com/org/svc\"]\nagent = \"codex\"\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
+
+        // web_url hostname form collides with the API host form too.
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"corp:org/svc\"]\nagent = \"codex\"\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_rejects_unknown_host_name() {
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"nope:org/svc\"]\nagent = \"pi\"\n"
+        ));
+        assert!(msg.contains("unknown host name 'nope'"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_rejects_malformed_specs() {
+        for spec in [
+            "just-a-name",
+            "a/b/c/d",
+            "/repo",
+            "owner/",
+            "nodot/owner/repo",
+            ":o/r",
+        ] {
+            let msg = profile_err(&format!(
+                "{REPOS_BASE}\n[repos.\"{spec}\"]\nagent = \"pi\"\n"
+            ));
+            assert!(msg.contains("invalid repo spec"), "{spec}: {msg}");
+        }
+    }
+
+    #[test]
+    fn test_repos_rejects_unknown_agent() {
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"a/b\"]\nagent = \"agy-low\"\n"
+        ));
+        assert!(msg.contains("unknown agent 'agy-low'"), "{msg}");
+        assert!(msg.contains("agy-high"), "lists profiles: {msg}");
+    }
+
+    #[test]
+    fn test_repos_rejects_unknown_field() {
+        let msg = profile_err(&format!("{REPOS_BASE}\n[repos.\"a/b\"]\nagnet = \"pi\"\n"));
+        assert!(msg.contains("agnet"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_validated_by_full_load() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "[daemon]\nrepos = [\"a/b\"]\n\n[repos.\"a/b\"]\nagent = \"nope\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        let err = LabConfig::load(temp_file.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown agent 'nope'"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn test_repos_bad_agent_does_not_drop_github_hosts() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "{REPOS_BASE}\n[repos.\"ghe.solo.com/org/svc\"]\nagnet = \"typo\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        let cfg = LabConfig::load_hosts_only(temp_file.path()).unwrap();
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("ghe.corp.com").as_deref(),
+            Some("ghe.corp.com")
+        );
+        assert_eq!(
+            registry.canonical_host("ghe.solo.com").as_deref(),
+            Some("ghe.solo.com")
+        );
+    }
+
+    #[test]
+    fn test_repos_register_hosts_and_configured_host() {
+        let cfg = repos_cfg("[repos.\"ghe.solo.com/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("GHE.solo.com").as_deref(),
+            Some("ghe.solo.com")
+        );
+        assert_eq!(
+            configured_host_for_repo(&cfg, "Org", Some("SVC")),
+            Some(("ghe.solo.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        // [repos.*] keys are not owner-level host hints for sibling repos.
+        assert_eq!(configured_host_for_repo(&cfg, "org", Some("other")), None);
+        assert_eq!(configured_host_for_repo(&cfg, "org", None), None);
+    }
+
+    #[test]
+    fn test_configured_host_daemon_exact_beats_repos_owner_only() {
+        let mut cfg = repos_cfg("[repos.\"ghe.solo.com/org/other\"]\n").unwrap();
+        cfg.daemon.repos = vec!["org/svc".to_string()];
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("github.com".to_string(), HostMatch::Exact))
+        );
+    }
+
+    #[test]
+    fn test_repos_do_not_enroll_lab_polling() {
+        let cfg = repos_cfg("[repos.\"a/b\"]\nagent = \"pi\"\n").unwrap();
+        assert!(cfg.daemon.repos.is_empty());
+    }
+
+    #[test]
+    fn test_repo_override_host_mismatches() {
+        let mut cfg = repos_cfg(
+            r#"
+[repos."org/svc"]
+agent = "pi"
+
+[repos."corp:org/ok"]
+agent = "pi"
+
+[repos."solo/thing"]
+agent = "pi"
+"#,
+        )
+        .unwrap();
+        cfg.daemon.repos = vec![
+            "corp:org/svc".to_string(),
+            "ghe.corp.com/org/ok".to_string(),
+        ];
+        assert_eq!(
+            cfg.repo_override_host_mismatches(),
+            vec![("org/svc".to_string(), "corp:org/svc".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_repo_override_no_mismatch_when_exact_entry_also_exists() {
+        let mut cfg = repos_cfg("[repos.\"org/svc\"]\nagent = \"pi\"\n").unwrap();
+        cfg.daemon.repos = vec!["org/svc".to_string(), "corp:org/svc".to_string()];
+        assert!(cfg.repo_override_host_mismatches().is_empty());
+    }
+
+    #[test]
+    fn test_repos_rejects_empty_agent() {
+        let msg = profile_err(&format!("{REPOS_BASE}\n[repos.\"a/b\"]\nagent = \"\"\n"));
+        assert!(msg.contains("unknown agent ''"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_rejects_ported_duplicate() {
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"ghe.corp.com:8443/org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"ghe.corp.com/org/svc\"]\nagent = \"codex\"\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_web_url_key_resolves_to_api_host() {
+        let cfg = repos_cfg("[repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("ghe.corp.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        assert_eq!(cfg.agent_for_repo("ghe.corp.com", "org", "svc"), Some("pi"));
+    }
+
+    #[test]
+    fn test_daemon_repos_web_url_host_still_registered_as_is() {
+        let mut cfg = repos_cfg("").unwrap();
+        cfg.daemon.repos = vec!["github.corp.com/org/svc".to_string()];
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("github.corp.com").as_deref(),
+            Some("github.corp.com")
+        );
+    }
+
+    #[test]
+    fn test_agent_resolution_loader_ignores_broken_repos() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "{REPOS_BASE}\n[repos.\"nope:o/r\"]\nagent = \"zzz\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        assert!(LabConfig::load_partial(temp_file.path()).is_err());
+        let cfg = LabConfig::load_for_agent_resolution(temp_file.path()).unwrap();
+        assert!(cfg.agent.profiles.contains_key("agy-high"));
+    }
+
+    #[test]
+    fn test_conflicting_repos_hosts_are_ambiguous() {
+        let cfg = repos_cfg(
+            "[repos.\"org/svc\"]\nagent = \"pi\"\n[repos.\"ghe.corp.com/org/svc\"]\nagent = \"codex\"\n",
+        )
+        .unwrap();
+        assert_eq!(configured_host_for_repo(&cfg, "org", Some("svc")), None);
+        assert_eq!(configured_host_for_repo(&cfg, "org", Some("other")), None);
+        // The agent lookup still picks by the actual host.
+        assert_eq!(cfg.agent_for_repo("github.com", "org", "svc"), Some("pi"));
+        assert_eq!(
+            cfg.agent_for_repo("ghe.corp.com", "org", "svc"),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn test_daemon_web_alias_entry_matches_named_repos_key() {
+        let mut cfg = repos_cfg("[repos.\"corp:org/svc\"]\nagent = \"pi\"\n").unwrap();
+        cfg.daemon.repos = vec!["github.corp.com/org/svc".to_string()];
+        // Lab dispatch passes the raw daemon.repos host.
+        assert_eq!(
+            cfg.agent_for_repo("github.corp.com", "org", "svc"),
+            Some("pi")
+        );
+        assert!(cfg.repo_override_host_mismatches().is_empty());
+        // Legacy registry behavior is unchanged.
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("github.corp.com").as_deref(),
+            Some("github.corp.com")
+        );
+    }
+
+    #[test]
+    fn test_web_alias_duplicates_rejected_with_legacy_daemon_entry() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "{REPOS_BASE}\n[daemon]\nrepos = [\"github.corp.com/org/svc\"]\n\n\
+             [repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"corp:org/svc\"]\nagent = \"codex\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        let err = LabConfig::load(temp_file.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("names the same repository"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn test_configured_host_maps_web_alias_even_when_registered_by_daemon_repos() {
+        // A legacy web-form daemon.repos entry registers github.corp.com as a
+        // host of its own; GH_HOST must still be the API host.
+        let mut cfg = repos_cfg("[repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        cfg.daemon.repos = vec!["github.corp.com/org/other".to_string()];
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("ghe.corp.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("other")),
+            Some(("ghe.corp.com".to_string(), HostMatch::Exact))
+        );
+    }
+
+    #[test]
+    fn test_repos_rejects_keys_that_parse_but_cannot_match() {
+        for (spec, needle) in [
+            ("git@github.com:o/r", "owner 'git@github.com:o'"),
+            ("o/r.git", "ends in '.git'"),
+            (" o/r", "owner ' o'"),
+            ("o/r ", "repo 'r '"),
+            ("o/r#1", "repo 'r#1'"),
+            ("ghe_corp.com/o/r", "host 'ghe_corp.com'"),
+            ("o/..", "repo '..'"),
+        ] {
+            let msg = profile_err(&format!(
+                "{REPOS_BASE}\n[repos.\"{spec}\"]\nagent = \"pi\"\n"
+            ));
+            assert!(msg.contains(needle), "{spec}: {msg}");
+        }
+        // Valid names with dots, underscores and dashes are fine, including
+        // Enterprise Managed User owners like `alice_acme`.
+        let cfg = repos_cfg(
+            "[repos.\"my-org/my_repo.rs\"]\nagent = \"pi\"\n\
+             [repos.\"alice_acme/project\"]\nagent = \"codex\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.agent_for_repo("github.com", "my-org", "my_repo.rs"),
+            Some("pi")
+        );
+        assert_eq!(
+            cfg.agent_for_repo("github.com", "Alice_Acme", "project"),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn test_empty_repos_table_is_valid_host_hint() {
+        // Intentional: an empty table is allowed (future per-repo fields) and
+        // still acts as an exact-repo host hint and a duplicate-check key.
+        let cfg = repos_cfg("[repos.\"ghe.solo.com/org/svc\"]\n").unwrap();
+        assert_eq!(cfg.agent_for_repo("ghe.solo.com", "org", "svc"), None);
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("ghe.solo.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"org/svc\"]\n[repos.\"github.com/org/svc\"]\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
     }
 }
