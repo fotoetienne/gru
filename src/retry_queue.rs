@@ -93,6 +93,24 @@ pub struct RetryEntry {
     pub reset_at: Option<DateTime<Utc>>,
 }
 
+impl RetryEntry {
+    /// Time until this entry is due: the earlier of `due_at` and, for quota
+    /// waits, the wall-clock `reset_at` (which keeps counting while the
+    /// machine sleeps). Zero once due.
+    pub fn remaining(&self, now: Instant, wall_now: DateTime<Utc>) -> Duration {
+        let monotonic = self.due_at.saturating_duration_since(now);
+        match self.reset_at {
+            Some(reset) => monotonic.min(
+                reset
+                    .signed_duration_since(wall_now)
+                    .to_std()
+                    .unwrap_or_default(),
+            ),
+            None => monotonic,
+        }
+    }
+}
+
 /// In-memory retry queue for the lab poll loop.
 ///
 /// Tracks failed or incomplete Minion runs and schedules them for re-dispatch
@@ -301,9 +319,7 @@ impl RetryQueue {
         let due_keys: Vec<String> = self
             .entries
             .iter()
-            .filter(|(_, entry)| {
-                entry.due_at <= now || entry.reset_at.is_some_and(|reset| reset <= wall_now)
-            })
+            .filter(|(_, entry)| entry.remaining(now, wall_now).is_zero())
             .map(|(key, _)| key.clone())
             .collect();
 
@@ -374,8 +390,9 @@ impl RetryQueue {
 
     /// Get all pending retry entries (for status display).
     pub fn pending_entries(&self) -> Vec<&RetryEntry> {
+        let (now, wall_now) = (Instant::now(), Utc::now());
         let mut entries: Vec<&RetryEntry> = self.entries.values().collect();
-        entries.sort_by_key(|e| e.due_at);
+        entries.sort_by_key(|e| e.remaining(now, wall_now));
         entries
     }
 
@@ -492,6 +509,32 @@ mod tests {
         let due = queue.take_due();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].kind, RetryKind::QuotaWait);
+    }
+
+    #[test]
+    fn test_remaining_uses_earlier_of_monotonic_and_wall_clock() {
+        let mut queue = RetryQueue::new(3, 300);
+        queue.enqueue_quota_wait(
+            "github.com",
+            "owner",
+            "repo",
+            42,
+            0,
+            0,
+            Utc::now() + chrono::Duration::hours(4),
+            "claude",
+            "quota",
+            "gru:todo",
+        );
+        let mut entry = queue.pending_entries()[0].clone();
+        let (now, wall_now) = (Instant::now(), Utc::now());
+        assert!(entry.remaining(now, wall_now) > Duration::from_secs(3 * 3600));
+        // After a suspend, the wall clock has moved on but `due_at` hasn't.
+        entry.reset_at = Some(wall_now + chrono::Duration::minutes(10));
+        let left = entry.remaining(now, wall_now);
+        assert!(left <= Duration::from_secs(600) && left > Duration::from_secs(590));
+        entry.reset_at = Some(wall_now - chrono::Duration::minutes(1));
+        assert!(entry.remaining(now, wall_now).is_zero());
     }
 
     #[test]

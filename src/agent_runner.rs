@@ -309,16 +309,16 @@ where
 
     let mut reader = BufReader::new(stdout);
 
-    // Shared so detections survive if the forwarding task has to be aborted
-    // (a grandchild still holding the pipe after the agent exits).
-    let stderr_quota = std::sync::Arc::new(std::sync::Mutex::new(QuotaTracker::default()));
+    // Shared so detections, and an unterminated last line, survive if the
+    // forwarding task has to be aborted (a grandchild still holding the pipe
+    // after the agent exits).
+    let stderr_quota = std::sync::Arc::new(std::sync::Mutex::new(StderrQuotaState::default()));
     let stderr_task = child.stderr.take().map(|stderr| {
-        let tracker = stderr_quota.clone();
+        let state = stderr_quota.clone();
         tokio::spawn(async move {
             let mut stderr = stderr;
             let mut out = tokio::io::stderr();
             let mut chunk = [0u8; 8192];
-            let mut pending = Vec::new();
             loop {
                 match stderr.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
@@ -330,20 +330,12 @@ where
                         // the blocking write off the runtime's worker threads.
                         let _ = out.write_all(&chunk[..n]).await;
                         let _ = out.flush().await;
-                        let lines = split_stderr_lines(&mut pending, &chunk[..n]);
-                        let mut tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
-                        for line in &lines {
-                            tracker.observe(line);
-                        }
+                        state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .feed(&chunk[..n]);
                     }
                 }
-            }
-            if !pending.is_empty() {
-                let rest = String::from_utf8_lossy(&pending).into_owned();
-                tracker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .observe(&rest);
             }
         })
     });
@@ -570,7 +562,7 @@ where
         }
     }
     let stderr_tracker =
-        std::mem::take(&mut *stderr_quota.lock().unwrap_or_else(|e| e.into_inner()));
+        std::mem::take(&mut *stderr_quota.lock().unwrap_or_else(|e| e.into_inner())).finish();
     let stderr_hit_at = stderr_tracker.hit_at();
     if let Some(hit) = stderr_tracker.into_hit() {
         if stderr_hit_is_stale(stderr_hit_at, last_work_progress_at) {
@@ -635,6 +627,33 @@ fn is_work_progress(event: &AgentEvent) -> bool {
 /// (130, 143) a wrapper reports when the user interrupts the run.
 fn is_quota_exit_status(status: &std::process::ExitStatus) -> bool {
     matches!(status.code(), Some(code) if code != 0 && code != 130 && code != 143)
+}
+
+/// Quota detection state for the agent's stderr: the tracker plus the bytes
+/// of a line not yet ended by `\n`/`\r`.
+#[derive(Default)]
+struct StderrQuotaState {
+    tracker: QuotaTracker,
+    pending: Vec<u8>,
+}
+
+impl StderrQuotaState {
+    fn feed(&mut self, chunk: &[u8]) {
+        for line in split_stderr_lines(&mut self.pending, chunk) {
+            self.tracker.observe(&line);
+        }
+    }
+
+    /// The tracker, after checking any unterminated last line (a quota
+    /// message printed without a newline, possibly by a run whose forwarding
+    /// task had to be aborted).
+    fn finish(mut self) -> QuotaTracker {
+        if !self.pending.is_empty() {
+            let rest = String::from_utf8_lossy(&self.pending).into_owned();
+            self.tracker.observe(&rest);
+        }
+        self.tracker
+    }
 }
 
 /// Longest stderr line kept for quota detection. Longer runs of output with
@@ -1548,6 +1567,13 @@ mod tests {
         let result = run_pi_script(script).await;
         assert!(result.status.success());
         assert!(result.quota.is_none());
+    }
+
+    #[test]
+    fn test_stderr_state_checks_unterminated_last_line() {
+        let mut state = StderrQuotaState::default();
+        state.feed(b"progress\rQuota exceeded. Resets in 2h");
+        assert!(state.finish().into_hit().is_some());
     }
 
     #[test]

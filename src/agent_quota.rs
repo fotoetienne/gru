@@ -657,6 +657,17 @@ pub(crate) fn aux_fallback_backend(
     )
 }
 
+/// Whether the CLI of agent `name` (a built-in backend or profile) can be
+/// found. `false` if the name doesn't resolve.
+pub(crate) fn agent_executable_available(
+    name: &str,
+    config: Option<&crate::config::LabConfig>,
+) -> bool {
+    crate::agent_registry::resolve_agent_with_config(name, config)
+        .map(|r| backend_executable_available(&*r.backend))
+        .unwrap_or(false)
+}
+
 /// Whether `backend`'s CLI can be found: its configured binary as a path,
 /// or by name on `$PATH`. Resolving a backend doesn't check this.
 fn backend_executable_available(backend: &dyn crate::agent::AgentBackend) -> bool {

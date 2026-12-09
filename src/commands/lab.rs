@@ -914,11 +914,25 @@ enum LabAgentChoice<'a> {
 
 /// Picks the agent for new Lab work: `primary` unless its backend is paused
 /// on quota, then `[agent] quota_fallback` if that runs on a different,
-/// unpaused backend. `pause_end` returns a backend's pause end, if paused.
+/// unpaused backend whose CLI is installed. `pause_end` returns a backend's
+/// pause end, if paused.
 fn choose_lab_agent<'a>(
     config: &'a LabConfig,
     primary: &'a str,
     pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+) -> LabAgentChoice<'a> {
+    choose_lab_agent_with(config, primary, pause_end, |name| {
+        crate::agent_quota::agent_executable_available(name, Some(config))
+    })
+}
+
+/// [`choose_lab_agent`] with an injected "is this agent's CLI installed"
+/// check, for tests.
+fn choose_lab_agent_with<'a>(
+    config: &'a LabConfig,
+    primary: &'a str,
+    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+    is_available: impl Fn(&str) -> bool,
 ) -> LabAgentChoice<'a> {
     let primary_key = config.agent_backend_key(primary);
     let Some(until) = pause_end(primary_key) else {
@@ -927,7 +941,17 @@ fn choose_lab_agent<'a>(
     if let Some(fallback) = config.agent.quota_fallback.as_deref() {
         let fallback_key = config.agent_backend_key(fallback);
         if fallback_key != primary_key && pause_end(fallback_key).is_none() {
-            return LabAgentChoice::Use(fallback);
+            // Claiming with an uninstalled fallback would only fail to
+            // spawn and use up retry attempts; wait for the reset instead.
+            if is_available(fallback) {
+                return LabAgentChoice::Use(fallback);
+            }
+            log::warn!(
+                "Agent '{}' is paused (quota) but fallback agent '{}' isn't installed; \
+                 waiting for the reset",
+                primary,
+                fallback
+            );
         }
     }
     LabAgentChoice::Paused {
@@ -2959,14 +2983,14 @@ async fn dispatch_due_retries(
 /// Log a summary of pending retry queue entries.
 fn log_retry_queue_status(retry_queue: &RetryQueue) {
     let entries = retry_queue.pending_entries();
-    let now = Instant::now();
+    let (now, wall_now) = (Instant::now(), Utc::now());
     tprintln!("🔄 Retry queue: {} pending", entries.len());
     for entry in entries {
-        let remaining = if entry.due_at > now {
-            let secs = (entry.due_at - now).as_secs();
-            format!("due in {}s", secs)
-        } else {
+        let left = entry.remaining(now, wall_now);
+        let remaining = if left.is_zero() {
             "due now".to_string()
+        } else {
+            format!("due in {}s", left.as_secs())
         };
         tprintln!(
             "   • {}/{}#{} ({} retry, attempt {}) — {}",
@@ -5236,7 +5260,7 @@ esac
     fn test_choose_lab_agent_uses_primary_when_not_paused() {
         let config = quota_lab_config(Some("claude"));
         assert_eq!(
-            choose_lab_agent(&config, "agy-high", |_| None),
+            choose_lab_agent_with(&config, "agy-high", |_| None, |_| true),
             LabAgentChoice::Use("agy-high")
         );
     }
@@ -5247,8 +5271,12 @@ esac
         let config = quota_lab_config(None);
         let until = Utc::now() + chrono::Duration::hours(1);
         assert_eq!(
-            choose_lab_agent(&config, "agy-high", |k| (k == "antigravity")
-                .then_some(until)),
+            choose_lab_agent_with(
+                &config,
+                "agy-high",
+                |k| (k == "antigravity").then_some(until),
+                |_| true
+            ),
             LabAgentChoice::Paused {
                 agent_key: "antigravity".to_string(),
                 until
@@ -5261,20 +5289,39 @@ esac
         let config = quota_lab_config(Some("claude"));
         let until = Utc::now() + chrono::Duration::hours(1);
         assert_eq!(
-            choose_lab_agent(&config, "agy-high", |k| (k == "antigravity")
-                .then_some(until)),
+            choose_lab_agent_with(
+                &config,
+                "agy-high",
+                |k| (k == "antigravity").then_some(until),
+                |_| true
+            ),
             LabAgentChoice::Use("claude")
         );
         // Fallback paused as well: wait.
         assert!(matches!(
-            choose_lab_agent(&config, "agy-high", |_| Some(until)),
+            choose_lab_agent_with(&config, "agy-high", |_| Some(until), |_| true),
             LabAgentChoice::Paused { .. }
         ));
         // Fallback on the same backend as the paused agent: wait.
         let config = quota_lab_config(Some("antigravity"));
         assert!(matches!(
-            choose_lab_agent(&config, "agy-high", |k| (k == "antigravity")
-                .then_some(until)),
+            choose_lab_agent_with(
+                &config,
+                "agy-high",
+                |k| (k == "antigravity").then_some(until),
+                |_| true
+            ),
+            LabAgentChoice::Paused { .. }
+        ));
+        // Fallback not installed: wait rather than claim with it.
+        let config = quota_lab_config(Some("claude"));
+        assert!(matches!(
+            choose_lab_agent_with(
+                &config,
+                "agy-high",
+                |k| (k == "antigravity").then_some(until),
+                |_| false
+            ),
             LabAgentChoice::Paused { .. }
         ));
     }
