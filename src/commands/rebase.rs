@@ -225,7 +225,13 @@ pub(crate) async fn check_clean_worktree(worktree_path: &Path) -> Result<()> {
     let output = Command::new("git")
         .arg("-C")
         .arg(worktree_path)
-        .args(["status", "--porcelain"])
+        // Always list untracked files, whatever `status.showUntrackedFiles`
+        // says: a clean result authorizes quota cleanup (`git clean`) of an
+        // interrupted conflict-resolution run.
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
         .await
         .context("Failed to check working tree status")?;

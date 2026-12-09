@@ -74,6 +74,12 @@ const QUOTA_PHRASES: &[&str] = &[
 const NOT_YET_PHRASES: &[&str] = &["approaching", "nearing", "almost"];
 
 /// Phrases that introduce a relative reset time ("Resets in 4h18m13s").
+///
+/// Order matters: markers here and in [`ABSOLUTE_MARKERS`] are tried in list
+/// order, not by where they appear in the text, and relative markers before
+/// absolute ones. A message with both "try again in 30s" and "resets in 4h"
+/// takes "resets in", which names the quota reset rather than a request
+/// retry. Keep the "reset" phrases first when adding markers.
 const RELATIVE_MARKERS: &[&str] = &[
     "resets in",
     "reset in",
@@ -630,8 +636,10 @@ pub(crate) fn format_until(until: DateTime<Utc>) -> String {
 /// Uses `[agent] quota_fallback` if set, else `claude` (the agent these runs
 /// used before per-Minion backends existed). Returns `None` when `backend`
 /// isn't paused, when the fallback runs on the same backend, when the
-/// fallback is paused too, or when it can't be resolved — callers then use
-/// the Minion's own backend as before.
+/// fallback is paused too, when it can't be resolved, or when its executable
+/// isn't installed (e.g. `quota_fallback` unset and only Pi or agy present)
+/// — callers then use the Minion's own backend, so these runs defer for the
+/// reset instead of failing to spawn.
 pub(crate) fn aux_fallback_backend(
     backend: &dyn crate::agent::AgentBackend,
 ) -> Option<Box<dyn crate::agent::AgentBackend>> {
@@ -645,7 +653,15 @@ pub(crate) fn aux_fallback_backend(
         &name,
         |n| crate::agent_registry::resolve_agent_with_config(n, config.as_ref()),
         |key| paused_until(key).map(|p| p.until),
+        backend_executable_available,
     )
+}
+
+/// Whether `backend`'s CLI can be found: its configured binary as a path,
+/// or by name on `$PATH`. Resolving a backend doesn't check this.
+fn backend_executable_available(backend: &dyn crate::agent::AgentBackend) -> bool {
+    let cmd = backend.build_oneshot_command(std::path::Path::new("."), "", "github.com");
+    which::which(cmd.as_std().get_program()).is_ok()
 }
 
 /// Pure core of [`aux_fallback_backend`] with injected agent resolution and
@@ -655,6 +671,7 @@ fn aux_fallback_with(
     fallback_name: &str,
     resolve: impl Fn(&str) -> anyhow::Result<crate::agent_registry::ResolvedAgent>,
     pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+    is_available: impl Fn(&dyn crate::agent::AgentBackend) -> bool,
 ) -> Option<Box<dyn crate::agent::AgentBackend>> {
     let until = pause_end(backend.config_key())?;
     let resolved = match resolve(fallback_name) {
@@ -671,6 +688,15 @@ fn aux_fallback_with(
     };
     let fallback_key = resolved.backend.config_key();
     if fallback_key == backend.config_key() || pause_end(fallback_key).is_some() {
+        return None;
+    }
+    if !is_available(&*resolved.backend) {
+        log::warn!(
+            "Agent '{}' is paused (quota) but fallback agent '{}' isn't installed; \
+             waiting for the reset",
+            backend.config_key(),
+            fallback_name
+        );
         return None;
     }
     log::info!(
@@ -1024,19 +1050,40 @@ mod tests {
         let later = Utc::now() + ChronoDuration::hours(1);
 
         // Not paused: keep the Minion's own backend.
-        assert!(aux_fallback_with(&agy, "claude", resolve_builtin, |_| None).is_none());
+        assert!(aux_fallback_with(&agy, "claude", resolve_builtin, |_| None, |_| true).is_none());
 
         // Paused: switch to the fallback.
         let paused_agy = |k: &str| (k == "antigravity").then_some(later);
-        let fb = aux_fallback_with(&agy, "claude", resolve_builtin, paused_agy).unwrap();
+        let fb = aux_fallback_with(&agy, "claude", resolve_builtin, paused_agy, |_| true).unwrap();
         assert_eq!(fb.config_key(), "claude");
 
         // Fallback paused too, or on the same backend: no switch.
-        assert!(aux_fallback_with(&agy, "claude", resolve_builtin, |_| Some(later)).is_none());
-        assert!(aux_fallback_with(&agy, "antigravity", resolve_builtin, paused_agy).is_none());
+        assert!(
+            aux_fallback_with(&agy, "claude", resolve_builtin, |_| Some(later), |_| true).is_none()
+        );
+        assert!(
+            aux_fallback_with(&agy, "antigravity", resolve_builtin, paused_agy, |_| true).is_none()
+        );
 
         // Unknown fallback: no switch.
-        assert!(aux_fallback_with(&agy, "nope", resolve_builtin, paused_agy).is_none());
+        assert!(aux_fallback_with(&agy, "nope", resolve_builtin, paused_agy, |_| true).is_none());
+
+        // Fallback not installed: no switch, so the run defers for the reset.
+        assert!(
+            aux_fallback_with(&agy, "claude", resolve_builtin, paused_agy, |_| false).is_none()
+        );
+    }
+
+    #[test]
+    fn backend_executable_availability_checks_the_configured_binary() {
+        let missing = crate::claude_backend::ClaudeBackend::new(
+            None,
+            Some("/nonexistent/gru-test-claude".into()),
+            None,
+        );
+        assert!(!backend_executable_available(&missing));
+        let present = crate::claude_backend::ClaudeBackend::new(None, Some("/bin/sh".into()), None);
+        assert!(backend_executable_available(&present));
     }
 
     #[test]

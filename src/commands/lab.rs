@@ -941,14 +941,7 @@ fn quota_pause_end(agent_key: &str) -> Option<DateTime<Utc>> {
     crate::agent_quota::paused_until(agent_key).map(|p| p.until)
 }
 
-/// Converts a wall-clock time to an `Instant` (now, if already past).
-fn instant_for(until: DateTime<Utc>) -> Instant {
-    let wait = until
-        .signed_duration_since(Utc::now())
-        .to_std()
-        .unwrap_or_default();
-    Instant::now() + wait
-}
+use crate::retry_queue::instant_for;
 
 /// Handles a resumed Minion (`gru resume`, no retry entry) that exited with
 /// `EXIT_QUOTA_EXHAUSTED`, with the same bounds as [`handle_quota_exit`]:
@@ -979,7 +972,7 @@ async fn handle_resumed_quota_exit(
         .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause())
         .max(Utc::now() + chrono::Duration::minutes(MIN_QUOTA_WAIT_MINS));
 
-    let waits = retry_queue.record_resume_quota_wait(minion_id, instant_for(until));
+    let waits = retry_queue.record_resume_quota_wait(minion_id, until);
     if waits > MAX_CONSECUTIVE_QUOTA_WAITS {
         // Something keeps reporting a quota error right after every reset
         // (or the detection is wrong). Leaving the Minion paused would stall
@@ -1116,7 +1109,7 @@ async fn handle_quota_exit(
         meta.issue_number,
         meta.retry_attempt,
         quota_waits,
-        instant_for(until),
+        until,
         &agent_key,
         &format!("agent '{}' quota exhausted", agent_key),
         &meta.ready_label,
@@ -2015,11 +2008,11 @@ fn held_for_quota(
             return true;
         }
     }
-    if let Some(until) = retry_queue.resume_quota_hold(&candidate.minion_id, Instant::now()) {
+    if let Some(until) = retry_queue.resume_quota_hold(&candidate.minion_id, Utc::now()) {
         log::debug!(
-            "Skipping resume of {}: its last resume stopped on quota ({}s left)",
+            "Skipping resume of {}: its last resume stopped on quota (until {})",
             candidate.minion_id,
-            until.saturating_duration_since(Instant::now()).as_secs()
+            crate::agent_quota::format_until(until)
         );
         return true;
     }
@@ -2825,6 +2818,7 @@ async fn dispatch_due_retries(
             );
             let mut entry = entry;
             entry.due_at = instant_for(until);
+            entry.reset_at = Some(until);
             retry_queue.reinsert(entry);
             continue;
         }
@@ -5359,7 +5353,7 @@ esac
             42,
             0,
             0,
-            Instant::now(),
+            Utc::now(),
             "claude",
             "quota",
             labels::TODO,
@@ -5384,7 +5378,7 @@ esac
         // wait even once the shared pause file is gone.
         let mut queue = RetryQueue::new(3, 300);
         let other = make_resumable("M003", "fotoetienne/gru", Some(44));
-        queue.record_resume_quota_wait("M003", Instant::now() + Duration::from_secs(300));
+        queue.record_resume_quota_wait("M003", Utc::now() + chrono::Duration::minutes(5));
         assert!(held_for_quota(&config, &other, &queue, |_| None));
         queue.clear_resume_quota_waits("M003");
         assert!(!held_for_quota(&config, &other, &queue, |_| None));

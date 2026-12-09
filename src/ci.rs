@@ -1045,7 +1045,15 @@ pub(crate) async fn is_checkout_clean(worktree: &Path) -> bool {
     if crate::commands::rebase::is_rebase_in_progress(worktree) {
         return false;
     }
-    match git_in(worktree, &["status", "--porcelain"]).await {
+    // `--untracked-files=all` overrides `status.showUntrackedFiles=no`: a
+    // clean result here authorizes `git clean`, so untracked files must
+    // always be listed.
+    match git_in(
+        worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )
+    .await
+    {
         Ok(out) => out.trim().is_empty(),
         Err(_) => false,
     }
@@ -2975,5 +2983,50 @@ mod tests {
             std::fs::read_to_string(repo.join("draft.rs")).unwrap(),
             "keep me\n"
         );
+    }
+
+    #[tokio::test]
+    async fn test_clean_checks_see_untracked_files_despite_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        git(&["add", "f"]);
+        git(&["commit", "-qm", "base"]);
+        git(&["config", "status.showUntrackedFiles", "no"]);
+        assert!(is_checkout_clean(repo).await);
+        assert!(crate::commands::rebase::check_clean_worktree(repo)
+            .await
+            .is_ok());
+
+        // Hidden from a plain `git status` by the config, but not from the
+        // checks that authorize `git clean`.
+        std::fs::create_dir(repo.join("notes")).unwrap();
+        std::fs::write(repo.join("notes/draft.md"), "keep\n").unwrap();
+        assert!(!is_checkout_clean(repo).await);
+        assert!(crate::commands::rebase::check_clean_worktree(repo)
+            .await
+            .is_err());
     }
 }

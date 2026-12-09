@@ -13,7 +13,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::time::Instant;
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
 
@@ -315,28 +315,35 @@ where
     let stderr_task = child.stderr.take().map(|stderr| {
         let tracker = stderr_quota.clone();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
+            let mut stderr = stderr;
             let mut out = tokio::io::stderr();
-            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut pending = Vec::new();
             loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
+                match stderr.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        // Forward the raw bytes (keeps `\r` progress output
-                        // intact) and ignore write errors: a closed stderr
+                    Ok(n) => {
+                        // Forward each chunk as soon as it's read, so `\r`
+                        // progress redraws show up without waiting for a
+                        // newline. Write errors are ignored: a closed stderr
                         // must not stop quota detection. Tokio's stderr does
-                        // the blocking write off the runtime's worker threads;
-                        // the flush makes each line visible as it arrives.
-                        let _ = out.write_all(&buf).await;
+                        // the blocking write off the runtime's worker threads.
+                        let _ = out.write_all(&chunk[..n]).await;
                         let _ = out.flush().await;
-                        let line = String::from_utf8_lossy(&buf);
-                        tracker
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .observe(line.trim_end_matches(['\n', '\r']));
+                        let lines = split_stderr_lines(&mut pending, &chunk[..n]);
+                        let mut tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                        for line in &lines {
+                            tracker.observe(line);
+                        }
                     }
                 }
+            }
+            if !pending.is_empty() {
+                let rest = String::from_utf8_lossy(&pending).into_owned();
+                tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe(&rest);
             }
         })
     });
@@ -628,6 +635,33 @@ fn is_work_progress(event: &AgentEvent) -> bool {
 /// (130, 143) a wrapper reports when the user interrupts the run.
 fn is_quota_exit_status(status: &std::process::ExitStatus) -> bool {
     matches!(status.code(), Some(code) if code != 0 && code != 130 && code != 143)
+}
+
+/// Longest stderr line kept for quota detection. Longer runs of output with
+/// no line break are passed on in pieces, so the buffer can't grow without
+/// bound.
+const MAX_STDERR_LINE_LEN: usize = 8192;
+
+/// Appends `chunk` to `pending` and returns the complete lines in it. Both
+/// `\n` and `\r` end a line, so `\r` progress redraws don't pile up. A line
+/// longer than [`MAX_STDERR_LINE_LEN`] is returned in pieces.
+fn split_stderr_lines(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for &byte in chunk {
+        if byte == b'\n' || byte == b'\r' {
+            if !pending.is_empty() {
+                lines.push(String::from_utf8_lossy(pending).into_owned());
+                pending.clear();
+            }
+        } else {
+            pending.push(byte);
+            if pending.len() >= MAX_STDERR_LINE_LEN {
+                lines.push(String::from_utf8_lossy(pending).into_owned());
+                pending.clear();
+            }
+        }
+    }
+    lines
 }
 
 /// An exit status with code 1, for a run that exited 0 but reported a
@@ -1514,6 +1548,36 @@ mod tests {
         let result = run_pi_script(script).await;
         assert!(result.status.success());
         assert!(result.quota.is_none());
+    }
+
+    #[test]
+    fn test_split_stderr_lines() {
+        let mut pending = Vec::new();
+        assert!(split_stderr_lines(&mut pending, b"Quota exceeded. Resets").is_empty());
+        assert_eq!(
+            split_stderr_lines(&mut pending, b" in 2h\nnext"),
+            vec!["Quota exceeded. Resets in 2h".to_string()]
+        );
+        // `\r` redraws end lines too; empty segments are dropped.
+        assert_eq!(
+            split_stderr_lines(&mut pending, b"\r\n|\r/\r"),
+            vec!["next".to_string(), "|".to_string(), "/".to_string()]
+        );
+        assert!(pending.is_empty());
+        // A long run with no line break is passed on in bounded pieces.
+        let long = vec![b'x'; MAX_STDERR_LINE_LEN * 2 + 5];
+        let lines = split_stderr_lines(&mut pending, &long);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.len() == MAX_STDERR_LINE_LEN));
+        assert_eq!(pending.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_quota_on_unterminated_stderr_is_detected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let result = run_script("printf 'usage limit reached' >&2; exit 1").await;
+        assert!(result.quota.is_some());
     }
 
     #[tokio::test]
