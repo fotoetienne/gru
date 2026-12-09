@@ -68,6 +68,17 @@ pub(crate) const EXIT_ALREADY_RUNNING: i32 = 3;
 /// requeues the issue for the reset time without counting a retry attempt.
 pub(crate) const EXIT_QUOTA_EXHAUSTED: i32 = 4;
 
+/// Maps an agent's raw exit code onto one that can't be mistaken for Gru's
+/// reserved `gru do`/`gru resume` exit codes (`EXIT_ALREADY_RUNNING`,
+/// `EXIT_QUOTA_EXHAUSTED`), which Lab interprets specially.
+pub(crate) fn non_reserved_exit_code(code: i32) -> i32 {
+    if code == EXIT_ALREADY_RUNNING || code == EXIT_QUOTA_EXHAUSTED {
+        1
+    } else {
+        code
+    }
+}
+
 /// How long to keep draining the agent's stderr after it exits. A
 /// grandchild that inherited the pipe can hold it open indefinitely.
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -298,9 +309,12 @@ where
 
     let mut reader = BufReader::new(stdout);
 
+    // Shared so detections survive if the forwarding task has to be aborted
+    // (a grandchild still holding the pipe after the agent exits).
+    let stderr_quota = std::sync::Arc::new(std::sync::Mutex::new(QuotaTracker::default()));
     let stderr_task = child.stderr.take().map(|stderr| {
+        let tracker = stderr_quota.clone();
         tokio::spawn(async move {
-            let mut tracker = QuotaTracker::default();
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
             loop {
@@ -308,14 +322,23 @@ where
                 match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
+                        // Forward the raw bytes (keeps `\r` progress output
+                        // intact) and ignore write errors: a closed stderr
+                        // must not stop quota detection.
+                        {
+                            use std::io::Write;
+                            let mut err = std::io::stderr().lock();
+                            let _ = err.write_all(&buf);
+                            let _ = err.flush();
+                        }
                         let line = String::from_utf8_lossy(&buf);
-                        let line = line.trim_end_matches(['\n', '\r']);
-                        eprintln!("{}", line);
-                        tracker.observe(line);
+                        tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .observe(line.trim_end_matches(['\n', '\r']));
                     }
                 }
             }
-            tracker
         })
     });
 
@@ -503,17 +526,18 @@ where
     let mut quota_tracker = stdout_quota;
     if let Some(mut task) = stderr_task {
         match timeout(STDERR_DRAIN_TIMEOUT, &mut task).await {
-            Ok(Ok(stderr_tracker)) => {
-                if let Some(hit) = stderr_tracker.into_hit() {
-                    quota_tracker.merge(hit);
-                }
-            }
+            Ok(Ok(())) => {}
             Ok(Err(e)) => log::debug!("stderr forwarding task failed: {}", e),
             Err(_) => {
                 log::debug!("Agent stderr still open after exit; stopping forwarding");
                 task.abort();
             }
         }
+    }
+    let stderr_hit =
+        std::mem::take(&mut *stderr_quota.lock().unwrap_or_else(|e| e.into_inner())).into_hit();
+    if let Some(hit) = stderr_hit {
+        quota_tracker.merge(hit);
     }
 
     // Now check if there was a stream error
@@ -1366,5 +1390,30 @@ mod tests {
             run_script(r#"echo '{"content":"usage limit reached, resets in 1h"}'; exit 1"#).await;
         assert!(!result.status.success());
         assert!(result.quota.is_none());
+    }
+
+    #[test]
+    fn test_non_reserved_exit_code() {
+        assert_eq!(non_reserved_exit_code(EXIT_ALREADY_RUNNING), 1);
+        assert_eq!(non_reserved_exit_code(EXIT_QUOTA_EXHAUSTED), 1);
+        assert_eq!(non_reserved_exit_code(2), 2);
+        assert_eq!(non_reserved_exit_code(137), 137);
+    }
+
+    #[tokio::test]
+    async fn test_grandchild_holding_stderr_does_not_hang_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let started = std::time::Instant::now();
+        // The background sleep keeps the stderr pipe open after `sh` exits.
+        let result =
+            run_script("sleep 10 >/dev/null & echo 'usage limit reached' >&2; exit 1").await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "runner waited for the grandchild: {:?}",
+            started.elapsed()
+        );
+        assert!(result.quota.is_some());
     }
 }

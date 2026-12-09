@@ -1643,10 +1643,13 @@ impl LabConfig {
                 );
             }
         }
-        if self.agent.quota_default_pause_mins == 0 {
+        let pause = self.agent.quota_default_pause_mins;
+        if pause == 0 || pause > crate::agent_quota::MAX_QUOTA_PAUSE_MINS {
             anyhow::bail!(
-                "agent.quota_default_pause_mins must be a positive integer (got 0). \
+                "agent.quota_default_pause_mins must be between 1 and {} (got {}). \
                  Remove the field to use the default ({} minutes).",
+                crate::agent_quota::MAX_QUOTA_PAUSE_MINS,
+                pause,
                 crate::agent_quota::DEFAULT_QUOTA_PAUSE_MINS
             );
         }

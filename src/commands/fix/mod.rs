@@ -313,7 +313,9 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
             return Ok(EXIT_QUOTA_EXHAUSTED);
         }
         if !result.status.success() {
-            return Ok(result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED));
+            return Ok(crate::agent_runner::non_reserved_exit_code(
+                result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED),
+            ));
         }
     }
 

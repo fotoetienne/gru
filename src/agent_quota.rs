@@ -42,6 +42,9 @@ pub(crate) const DEFAULT_QUOTA_PAUSE_MINS: u64 = 60;
 /// supported CLI reports.
 const MAX_PAUSE_SECS: i64 = 8 * 24 * 60 * 60;
 
+/// Upper bound for `[agent] quota_default_pause_mins`.
+pub(crate) const MAX_QUOTA_PAUSE_MINS: u64 = (MAX_PAUSE_SECS / 60) as u64;
+
 /// Longest line kept as the "previous line" for split-message detection.
 const MAX_PREV_LINE_LEN: usize = 500;
 
@@ -64,6 +67,11 @@ const QUOTA_PHRASES: &[&str] = &[
     "weekly limit reached",
     "session limit reached",
 ];
+
+/// Lowercase phrases that mark a warning about an approaching limit rather
+/// than an exhausted one ("Approaching usage limit · resets 3pm"). Lines
+/// containing any of these never count as a quota error.
+const NOT_YET_PHRASES: &[&str] = &["approaching", "nearing", "% of your", "almost"];
 
 /// Phrases that introduce a relative reset time ("Resets in 4h18m13s").
 const RELATIVE_MARKERS: &[&str] = &[
@@ -98,16 +106,17 @@ impl QuotaExhausted {
     /// The time to pause until: the reported reset time, or `now` plus the
     /// configured default pause when the message didn't give one.
     pub(crate) fn pause_until(&self, now: DateTime<Utc>) -> DateTime<Utc> {
-        self.reset_at
-            .unwrap_or_else(|| now + ChronoDuration::minutes(default_pause_mins() as i64))
+        self.reset_at.unwrap_or_else(|| now + default_pause())
     }
 }
 
-/// Returns the configured default pause in minutes.
-fn default_pause_mins() -> u64 {
-    crate::config::try_load_agent_config_lenient()
+/// Returns the configured default pause (for messages without a reset time).
+pub(crate) fn default_pause() -> ChronoDuration {
+    let mins = crate::config::try_load_agent_config_lenient()
         .map(|c| c.agent.quota_default_pause_mins)
         .unwrap_or(DEFAULT_QUOTA_PAUSE_MINS)
+        .clamp(1, MAX_QUOTA_PAUSE_MINS);
+    ChronoDuration::minutes(mins as i64)
 }
 
 /// Classifies `text` as a quota error, extracting the reset time if present.
@@ -119,7 +128,9 @@ pub(crate) fn detect_quota_text(text: &str) -> Option<QuotaExhausted> {
 /// [`detect_quota_text`] with an explicit clock, for tests.
 pub(crate) fn detect_quota_text_at(text: &str, now: DateTime<Local>) -> Option<QuotaExhausted> {
     let lower = text.to_lowercase();
-    if !QUOTA_PHRASES.iter().any(|p| lower.contains(p)) {
+    if !QUOTA_PHRASES.iter().any(|p| lower.contains(p))
+        || NOT_YET_PHRASES.iter().any(|p| lower.contains(p))
+    {
         return None;
     }
     Some(QuotaExhausted {
@@ -149,7 +160,7 @@ pub(crate) fn parse_reset_time(text: &str, now: DateTime<Local>) -> Option<DateT
         .or_else(|| {
             ABSOLUTE_MARKERS.iter().find_map(|marker| {
                 let rest = after_marker(&lower, marker)?;
-                parse_clock_prefix(rest, now)
+                parse_clock_prefix(rest, now).or_else(|| parse_weekday_clock(rest, now))
             })
         })?;
     let ahead = candidate.signed_duration_since(now_utc).num_seconds();
@@ -274,6 +285,42 @@ fn parse_clock_prefix(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>>
     if candidate <= now {
         let tomorrow = (now.date_naive() + ChronoDuration::days(1)).and_time(time);
         candidate = Local.from_local_datetime(&tomorrow).earliest()?;
+    }
+    Some(candidate.with_timezone(&Utc))
+}
+
+/// Parses `<weekday> <time>` (e.g. `mon 9am`, `friday, 3:30 pm`) as the next
+/// such weekday at that local time, for weekly limits.
+fn parse_weekday_clock(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>> {
+    use chrono::Datelike;
+    const DAYS: [(&str, chrono::Weekday); 7] = [
+        ("mon", chrono::Weekday::Mon),
+        ("tue", chrono::Weekday::Tue),
+        ("wed", chrono::Weekday::Wed),
+        ("thu", chrono::Weekday::Thu),
+        ("fri", chrono::Weekday::Fri),
+        ("sat", chrono::Weekday::Sat),
+        ("sun", chrono::Weekday::Sun),
+    ];
+    let text = text.trim_start();
+    let word: String = text
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if word.len() < 3 {
+        return None;
+    }
+    let (_, weekday) = DAYS.iter().find(|(prefix, _)| word.starts_with(prefix))?;
+    let rest = text[word.len()..].trim_start_matches([',', ' ', '.']);
+    // Read the time as if for today, then move it to the target weekday.
+    let today_at = parse_clock_prefix(rest, now)?.with_timezone(&Local);
+    let time = today_at.time();
+    let ahead = (weekday.num_days_from_monday() + 7 - now.weekday().num_days_from_monday()) % 7;
+    let mut date = now.date_naive() + ChronoDuration::days(ahead as i64);
+    let mut candidate = Local.from_local_datetime(&date.and_time(time)).earliest()?;
+    if candidate <= now {
+        date += ChronoDuration::days(7);
+        candidate = Local.from_local_datetime(&date.and_time(time)).earliest()?;
     }
     Some(candidate.with_timezone(&Utc))
 }
@@ -649,6 +696,34 @@ mod tests {
 
         let hit = detect_quota_text_at("Quota exceeded. Resets in 30 days.", now).unwrap();
         assert_eq!(hit.reset_at, None);
+    }
+
+    #[test]
+    fn approaching_limit_warnings_are_ignored() {
+        let now = at(10, 0);
+        for msg in [
+            "Approaching usage limit · resets 3pm",
+            "You've used 90% of your weekly limit reached soon",
+            "Nearing your usage limit",
+        ] {
+            assert!(detect_quota_text_at(msg, now).is_none(), "{msg}");
+        }
+    }
+
+    #[test]
+    fn weekly_limit_with_weekday_reset() {
+        use chrono::Datelike;
+        // 2026-06-15 is a Monday.
+        let now = at(10, 0);
+        let hit = detect_quota_text_at("Weekly limit reached ∙ resets Thu 9am", now).unwrap();
+        let local = hit.reset_at.unwrap().with_timezone(&Local);
+        assert_eq!(local.weekday(), chrono::Weekday::Thu);
+        assert_eq!((local.hour(), local.minute()), (9, 0));
+        assert_eq!(secs_until(&hit, now), 3 * 86400 - 3600);
+
+        // Same weekday, time already past: next week.
+        let hit = detect_quota_text_at("Weekly limit reached ∙ resets Mon 9am", now).unwrap();
+        assert_eq!(secs_until(&hit, now), 7 * 86400 - 3600);
     }
 
     #[test]

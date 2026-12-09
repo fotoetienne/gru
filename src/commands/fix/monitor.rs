@@ -120,6 +120,9 @@ enum AutoRebaseResult {
     RebasedAndPushed,
     /// Conflicts could not be resolved automatically.
     ConflictUnresolved,
+    /// Conflicts need an agent, but every candidate agent is paused on
+    /// quota. Not a failed attempt; retried on a later poll.
+    DeferredForQuota,
 }
 
 /// Appended to the conflict-resolution prompt during auto-rebase: Gru does
@@ -301,15 +304,27 @@ async fn auto_rebase_pr(
             // recover if the agent leaves the worktree in detached HEAD state.
             let local_branch = get_current_branch(checkout_path).await?;
 
-            // None uses the 30m default inside run_agent_rebase
             let quota_fallback = crate::agent_quota::aux_fallback_backend(backend);
+            let chosen = rebase_backend(backend, quota_fallback.as_deref());
+            // `None` makes run_agent_rebase use the default agent.
+            let chosen_key =
+                chosen.map_or(crate::agent_registry::DEFAULT_AGENT, |b| b.config_key());
+            if crate::agent_quota::paused_until(chosen_key).is_some() {
+                println!(
+                    "⏸️  Agent '{}' quota exhausted; deferring conflict resolution",
+                    chosen_key
+                );
+                return Ok(AutoRebaseResult::DeferredForQuota);
+            }
+
+            // None uses the 30m default inside run_agent_rebase
             let exit_code = run_agent_rebase(
                 checkout_path,
                 minion_dir,
                 &base_branch,
                 None,
                 Some(AUTO_REBASE_NO_PUSH_NOTE),
-                rebase_backend(backend, quota_fallback.as_deref()),
+                chosen,
             )
             .await?;
 
@@ -324,6 +339,16 @@ async fn auto_rebase_pr(
                     err
                 );
                 return Ok(AutoRebaseResult::ConflictUnresolved);
+            }
+
+            // The run itself hit the quota (the runner recorded the pause):
+            // try again after the reset instead of escalating.
+            if exit_code != 0 && crate::agent_quota::paused_until(chosen_key).is_some() {
+                println!(
+                    "⏸️  Agent '{}' quota exhausted during conflict resolution; will retry later",
+                    chosen_key
+                );
+                return Ok(AutoRebaseResult::DeferredForQuota);
             }
 
             if exit_code == 0 {
@@ -1362,7 +1387,8 @@ fn decide_post_filter_action(feedback: &pr_monitor::ReviewFeedback) -> PostFilte
 /// Review and comment responses continue the Minion's own session, so they
 /// can't move to a fallback agent. While its backend is paused on quota,
 /// skip them without advancing the baseline; the next poll after the reset
-/// picks the same feedback up again. Returns `true` when deferred.
+/// picks the same feedback up again. CI fixes use this too when no fallback
+/// agent is usable. Returns `true` when deferred.
 fn defer_for_quota(backend: &dyn AgentBackend) -> bool {
     // Announce each pause once; the monitor polls every few seconds.
     static ANNOUNCED: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
@@ -1373,7 +1399,7 @@ fn defer_for_quota(backend: &dyn AgentBackend) -> bool {
     if *announced != Some(pause.until) {
         *announced = Some(pause.until);
         println!(
-            "⏸️  Agent '{}' quota exhausted; deferring review/comment responses until {}",
+            "⏸️  Agent '{}' quota exhausted; deferring agent runs until {}",
             backend.config_key(),
             crate::agent_quota::format_until(pause.until)
         );
@@ -1387,15 +1413,15 @@ async fn handle_new_reviews(
     feedback: pr_monitor::ReviewFeedback,
     check_time: DateTime<Utc>,
 ) -> LoopAction {
+    if defer_for_quota(ctx.backend) {
+        return LoopAction::Continue;
+    }
+
     let count = feedback.comments.len() + feedback.bodies.len();
     println!(
         "💬 Detected {} new review feedback item(s) on PR #{}",
         count, ctx.pr_number
     );
-
-    if defer_for_quota(ctx.backend) {
-        return LoopAction::Continue;
-    }
 
     // Best-effort idempotency check (#867): drop inline comments on threads
     // where the bot user has already posted a reply. Belt on top of the
@@ -1809,8 +1835,12 @@ async fn handle_failed_checks(
     };
 
     // CI fixes are stateless one-shots, so they can run on the fallback
-    // agent while the Minion's own backend is paused on quota.
+    // agent while the Minion's own backend is paused on quota. With no
+    // usable fallback, wait for the reset rather than burn fix attempts.
     let quota_fallback = crate::agent_quota::aux_fallback_backend(ctx.backend);
+    if quota_fallback.is_none() && defer_for_quota(ctx.backend) {
+        return LoopAction::Continue;
+    }
     match ci::monitor_and_fix_ci(
         quota_fallback.as_deref().unwrap_or(ctx.backend),
         &ctx.issue_ctx.host,
@@ -1876,6 +1906,9 @@ async fn handle_failed_checks(
             println!("❌ CI fix could not be pushed; stopping monitoring (see PR comment)");
             state.terminal_result = Some(MonitorResult::PushRefused);
             return LoopAction::Break;
+        }
+        Err(e) if ci::is_ci_quota_paused(&e) => {
+            println!("⏸️  CI fix agent quota exhausted; will retry after the reset\n");
         }
         Err(e) => {
             println!("⚠️  CI auto-fix error: {:#}", e);
@@ -1961,6 +1994,14 @@ async fn handle_merge_conflict(
             state.rebase_cooldown_cycles = REBASE_COOLDOWN_CYCLES;
             // review_baseline already set unconditionally at function entry.
             println!("✅ Branch already up-to-date, continuing to monitor PR...\n");
+            LoopAction::Continue
+        }
+        Ok(AutoRebaseResult::DeferredForQuota) => {
+            // Not a real attempt; give it back. The cooldown spaces out the
+            // fetch-and-rebase probes while the quota is paused.
+            state.rebase_attempts = state.rebase_attempts.saturating_sub(1);
+            state.rebase_cooldown_cycles = REBASE_COOLDOWN_CYCLES;
+            println!("🔄 Continuing to monitor PR...\n");
             LoopAction::Continue
         }
         Ok(AutoRebaseResult::ConflictUnresolved) => {

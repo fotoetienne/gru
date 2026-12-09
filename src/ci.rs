@@ -1002,6 +1002,7 @@ pub(crate) async fn invoke_ci_fix(
     };
 
     match result {
+        Ok(run_result) if run_result.quota.is_some() => Err(CiQuotaPaused.into()),
         Ok(run_result) => {
             let code = run_result.status.code().unwrap_or(128);
             if code != 0 {
@@ -1399,6 +1400,26 @@ impl fmt::Display for CiPushRefused {
 
 impl std::error::Error for CiPushRefused {}
 
+/// The CI fix agent stopped because its usage quota is exhausted. Not a
+/// failed fix attempt: the monitor retries on a later cycle instead of
+/// escalating.
+#[derive(Debug)]
+pub(crate) struct CiQuotaPaused;
+
+impl fmt::Display for CiQuotaPaused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CI fix agent's usage quota is exhausted")
+    }
+}
+
+impl std::error::Error for CiQuotaPaused {}
+
+/// Whether `err` (anywhere in its chain) is a [`CiQuotaPaused`].
+pub(crate) fn is_ci_quota_paused(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<CiQuotaPaused>().is_some())
+}
+
 /// Whether `err` (anywhere in its chain) is a [`CiPushRefused`].
 pub(crate) fn is_ci_push_refused(err: &anyhow::Error) -> bool {
     err.chain()
@@ -1696,6 +1717,7 @@ async fn run_ci_fix_attempt(
                 );
             }
         }
+        Err(e) if is_ci_quota_paused(&e) => return Err(e),
         Err(e) => {
             eprintln!("⚠️  Agent CI fix failed: {}", e);
             match decide_after_no_commits(attempt, MAX_CI_FIX_ATTEMPTS) {
@@ -2770,5 +2792,29 @@ mod tests {
         let line = "error: failed to push some refs";
         let out = redact_url_userinfo(line);
         assert_eq!(out, line);
+    }
+
+    #[tokio::test]
+    async fn test_invoke_ci_fix_reports_quota_as_ci_quota_paused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let backend = crate::agent::test_support::ScriptBackend::new(
+            "echo 'You have hit your usage limit. Try again in 3 hours.' >&2; exit 1",
+            false,
+        );
+        let events = tempfile::tempdir().unwrap();
+        let err = invoke_ci_fix(
+            &backend,
+            events.path(),
+            events.path(),
+            "github.com",
+            "minion/issue-1-M001",
+            &[],
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_ci_quota_paused(&err), "{err:#}");
+        assert!(crate::agent_quota::paused_until("script").is_some());
     }
 }

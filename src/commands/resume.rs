@@ -447,7 +447,9 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
             if agent_only {
                 cleanup_registry(&wt_ctx.minion_id).await;
             }
-            return Ok(result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED));
+            return Ok(crate::agent_runner::non_reserved_exit_code(
+                result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED),
+            ));
         }
     }
 

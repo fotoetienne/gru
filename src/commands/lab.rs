@@ -33,6 +33,14 @@ macro_rules! tprintln {
     }};
 }
 
+/// Quota waits in a row after which a quota exit counts as an ordinary
+/// failure, so a misdetected quota message can't requeue an issue forever.
+const MAX_CONSECUTIVE_QUOTA_WAITS: u32 = 10;
+
+/// Shortest quota wait, in minutes. Guards against reset times parsed too
+/// short (e.g. "try again in 30 seconds") turning into a respawn loop.
+const MIN_QUOTA_WAIT_MINS: i64 = 5;
+
 /// How often the lab runs the periodic recovery scan for orphaned in-progress issues.
 /// Not user-configurable — this is an implementation cadence, not a config knob.
 const RECOVERY_SCAN_INTERVAL: Duration = Duration::from_secs(300);
@@ -67,6 +75,8 @@ struct SpawnMeta {
     /// Backend key of the agent the child was started with, for quota
     /// pauses (see `agent_quota`).
     agent_key: String,
+    /// Consecutive quota waits so far — carried through from RetryEntry.
+    quota_waits: u32,
 }
 
 /// Tracks auto-recovery resets per issue to detect thrashing loops.
@@ -702,8 +712,18 @@ async fn handle_failed_exit(
     }
 
     if status.code() == Some(EXIT_QUOTA_EXHAUSTED) {
-        handle_quota_exit(meta, elapsed, retry_queue).await;
-        return;
+        if meta.quota_waits < MAX_CONSECUTIVE_QUOTA_WAITS {
+            handle_quota_exit(meta, elapsed, retry_queue).await;
+            return;
+        }
+        // Something keeps reporting a quota error right after every reset
+        // (or the detection is wrong). Fall through to the normal failure
+        // path so the circuit breaker can eventually flag a human.
+        log::warn!(
+            "⚠️  Issue #{} hit an agent quota {} times in a row — treating this exit as a failure",
+            meta.issue_number,
+            meta.quota_waits + 1
+        );
     }
 
     // A worker may have finished or marked the issue as needing human
@@ -916,10 +936,12 @@ async fn handle_quota_exit(meta: &SpawnMeta, elapsed: Duration, retry_queue: &mu
         Ok(registry
             .find_by_issue(&repo_full, issue)
             .into_iter()
+            .filter(|(_, info)| !info.orchestration_phase.is_terminal())
             .filter_map(|(_, info)| {
                 info.quota_paused_until
                     .map(|until| (until, info.agent_name))
             })
+            .filter(|(until, _)| *until > Utc::now())
             .max_by_key(|(until, _)| *until))
     })
     .await
@@ -933,15 +955,12 @@ async fn handle_quota_exit(meta: &SpawnMeta, elapsed: Duration, retry_queue: &mu
             (key, until)
         }
         None => {
-            let until = quota_pause_end(&meta.agent_key).unwrap_or_else(|| {
-                let mins = crate::config::try_load_agent_config_lenient()
-                    .map(|c| c.agent.quota_default_pause_mins)
-                    .unwrap_or(crate::agent_quota::DEFAULT_QUOTA_PAUSE_MINS);
-                Utc::now() + chrono::Duration::minutes(mins as i64)
-            });
+            let until = quota_pause_end(&meta.agent_key)
+                .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause());
             (meta.agent_key.clone(), until)
         }
     };
+    let until = until.max(Utc::now() + chrono::Duration::minutes(MIN_QUOTA_WAIT_MINS));
 
     tprintln!(
         "⏸️  Issue #{} paused after {:.0}s: agent '{}' quota exhausted; requeued for {} \
@@ -958,6 +977,7 @@ async fn handle_quota_exit(meta: &SpawnMeta, elapsed: Duration, retry_queue: &mu
         &meta.repo,
         meta.issue_number,
         meta.retry_attempt,
+        meta.quota_waits,
         instant_for(until),
         &agent_key,
         &format!("agent '{}' quota exhausted", agent_key),
@@ -1832,6 +1852,16 @@ async fn resume_interrupted_minions(
             !blocked
         })
         .filter(|c| !held_for_quota(config, c, retry_queue, quota_pause_end))
+        // A retry dispatched this cycle owns the issue until its `gru do`
+        // registers itself; don't resume the old Minion alongside it.
+        .filter(|c| {
+            !children.iter().any(|child| {
+                child.spawn_meta.as_ref().is_some_and(|meta| {
+                    c.info.issue == Some(meta.issue_number)
+                        && c.info.repo == github::repo_slug(&meta.owner, &meta.repo)
+                })
+            })
+        })
         .collect();
     if resumable.is_empty() {
         return Ok(0);
@@ -2018,6 +2048,7 @@ async fn try_spawn_for_issue(
                     spawned_at: Instant::now(),
                     retry_attempt: 0, // first attempt, not a retry
                     agent_key: agent_key.to_string(),
+                    quota_waits: 0,
                 }),
             });
             tprintln!("✨ Spawned Minion for {}/issues/{}", ctx.spec, issue_number);
@@ -2506,6 +2537,7 @@ async fn dispatch_due_retries(
                         spawned_at: Instant::now(),
                         retry_attempt: entry.attempt, // carry through for next failure
                         agent_key: config.agent_backend_key(agent_name).to_string(),
+                        quota_waits: entry.quota_waits,
                     }),
                 });
                 dispatched += 1;
@@ -4684,6 +4716,7 @@ esac
             spawned_at: Instant::now(),
             retry_attempt: 1,
             agent_key: "claude".to_string(),
+            quota_waits: 0,
         };
         let mut retries = RetryQueue::new(3, 300);
         assert!(retries.enqueue_failure(
@@ -4772,6 +4805,7 @@ esac
             // would trip the circuit breaker.
             retry_attempt: 1,
             agent_key: "antigravity".to_string(),
+            quota_waits: 0,
         };
         let mut retries = RetryQueue::new(1, 300);
         handle_failed_exit(
@@ -4874,6 +4908,7 @@ esac
             "fotoetienne",
             "gru",
             42,
+            0,
             0,
             Instant::now(),
             "claude",
@@ -5166,6 +5201,7 @@ esac
             spawned_at: Instant::now(),
             retry_attempt: 0,
             agent_key: "claude".to_string(),
+            quota_waits: 0,
         };
         assert_eq!(meta.issue_number, 42);
         assert!(meta.spawned_at.elapsed() < Duration::from_secs(60));

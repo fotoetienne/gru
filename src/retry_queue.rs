@@ -68,6 +68,9 @@ pub struct RetryEntry {
     /// before dispatch. Dispatch re-checks it and pushes `due_at` out if a
     /// peer extended the pause meanwhile.
     pub quota_agent: Option<String>,
+    /// Consecutive quota waits for this issue, so Lab can stop requeueing
+    /// an issue that keeps "hitting the quota" (e.g. a misdetected message).
+    pub quota_waits: u32,
 }
 
 /// In-memory retry queue for the lab poll loop.
@@ -144,6 +147,7 @@ impl RetryQueue {
                 host: host.to_string(),
                 ready_label: ready_label.to_string(),
                 quota_agent: None,
+                quota_waits: 0,
             },
         );
 
@@ -164,6 +168,7 @@ impl RetryQueue {
         repo: &str,
         issue_number: u64,
         current_attempt: u32,
+        previous_quota_waits: u32,
         due_at: Instant,
         quota_agent: &str,
         reason: &str,
@@ -194,6 +199,7 @@ impl RetryQueue {
                 host: host.to_string(),
                 ready_label: ready_label.to_string(),
                 quota_agent: Some(quota_agent.to_string()),
+                quota_waits: previous_quota_waits.saturating_add(1),
             },
         );
     }
@@ -242,6 +248,7 @@ impl RetryQueue {
                 host: host.to_string(),
                 ready_label: ready_label.to_string(),
                 quota_agent: None,
+                quota_waits: 0,
             },
         );
     }
@@ -364,6 +371,7 @@ mod tests {
             "repo",
             42,
             1,
+            0,
             due,
             "antigravity",
             "quota",
@@ -375,6 +383,7 @@ mod tests {
         assert_eq!(entry.attempt, 1, "quota waits don't count as attempts");
         assert_eq!(entry.due_at, due);
         assert_eq!(entry.quota_agent.as_deref(), Some("antigravity"));
+        assert_eq!(entry.quota_waits, 1);
         assert!(queue.take_due().is_empty(), "not due before the reset");
 
         // The attempt budget is untouched: one real failure is still allowed
@@ -400,6 +409,7 @@ mod tests {
             "owner",
             "repo",
             42,
+            0,
             0,
             Instant::now(),
             "claude",
@@ -525,6 +535,7 @@ mod tests {
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
                 quota_agent: None,
+                quota_waits: 0,
             },
         );
 
@@ -555,6 +566,7 @@ mod tests {
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
                 quota_agent: None,
+                quota_waits: 0,
             },
         );
 
@@ -585,6 +597,7 @@ mod tests {
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
                 quota_agent: None,
+                quota_waits: 0,
             },
         );
 
@@ -605,6 +618,7 @@ mod tests {
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
                 quota_agent: None,
+                quota_waits: 0,
             },
         );
 
@@ -710,6 +724,7 @@ mod tests {
             host: "github.com".to_string(),
             ready_label: "gru:todo".to_string(),
             quota_agent: None,
+            quota_waits: 0,
         };
 
         queue.reinsert(entry);

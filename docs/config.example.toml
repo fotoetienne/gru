@@ -129,11 +129,13 @@
 #
 # Agent (built-in or profile) to switch to while another agent is paused.
 # Lab claims new issues with it, and auto-rebase / CI-fix runs for paused
-# Minions use it (a Minion's own session always stays on its own agent).
-# When unset, Lab waits for the reset and those runs use "claude".
+# Minions use it. A Minion's own session always stays on its own agent, so
+# review responses wait for the reset. When unset, Lab waits for the reset
+# and those runs use "claude"; if no other agent is usable, they wait too.
 # quota_fallback = "claude"
 #
-# Pause length in minutes when the quota message gives no reset time.
+# Pause length in minutes when the quota message gives no reset time
+# (1 to 11520).
 # quota_default_pause_mins = 60
 
 # [agent.claude]
