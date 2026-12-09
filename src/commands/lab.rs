@@ -55,9 +55,16 @@ struct SpawnedChild {
     /// Set for newly claimed issues so we can restore labels on early exit.
     /// None for resumed minions (they were already in-progress).
     spawn_meta: Option<SpawnMeta>,
-    /// Minion ID for `gru resume` children, so a quota exit can lift the
-    /// once-per-session resume guard for it.
-    resumed_minion: Option<String>,
+    /// Set for `gru resume` children, so a quota exit can lift the
+    /// once-per-session resume guard for the Minion (or escalate it).
+    resumed_minion: Option<ResumedMinion>,
+}
+
+/// The Minion a `gru resume` child is working on.
+struct ResumedMinion {
+    minion_id: String,
+    /// GitHub host of the Minion's repo, for escalation comments.
+    host: String,
 }
 
 /// Metadata needed to restore labels when a spawned process exits early
@@ -624,12 +631,11 @@ async fn reap_children(
             Ok(Some(status)) => {
                 log::info!("Minion process exited with status: {}", status);
 
-                if let Some(minion_id) = children[i].resumed_minion.clone() {
+                if let Some(resumed) = &children[i].resumed_minion {
                     if status.code() == Some(EXIT_QUOTA_EXHAUSTED) {
-                        handle_resumed_quota_exit(&minion_id, retry_queue, resumed_this_session)
-                            .await;
+                        handle_resumed_quota_exit(resumed, retry_queue, resumed_this_session).await;
                     } else {
-                        retry_queue.clear_resume_quota_waits(&minion_id);
+                        retry_queue.clear_resume_quota_waits(&resumed.minion_id);
                     }
                 }
 
@@ -920,28 +926,23 @@ fn instant_for(until: DateTime<Utc>) -> Instant {
 /// Handles a resumed Minion (`gru resume`, no retry entry) that exited with
 /// `EXIT_QUOTA_EXHAUSTED`, with the same bounds as [`handle_quota_exit`]:
 /// it is held for at least [`MIN_QUOTA_WAIT_MINS`], and after
-/// [`MAX_CONSECUTIVE_QUOTA_WAITS`] quota exits in a row it stays blocked by
-/// the session guard like any other failed resume.
+/// [`MAX_CONSECUTIVE_QUOTA_WAITS`] quota exits in a row the Minion is marked
+/// Failed and the issue escalated, like the `gru do` path's circuit breaker.
 async fn handle_resumed_quota_exit(
-    minion_id: &str,
+    resumed: &ResumedMinion,
     retry_queue: &mut RetryQueue,
     resumed_this_session: &mut HashSet<String>,
 ) {
+    let minion_id = resumed.minion_id.as_str();
     let mid = minion_id.to_string();
-    let recorded = with_registry(move |registry| {
-        Ok(registry
-            .get(&mid)
-            .map(|info| (info.quota_paused_until, info.agent_name.clone())))
-    })
-    .await
-    .unwrap_or_else(|e| {
-        log::warn!("⚠️  Failed to read registry for quota exit: {:#}", e);
-        None
-    });
-    let (recorded_until, agent) = recorded.unwrap_or_default();
-    let shared_until = (!agent.is_empty())
-        .then(|| quota_pause_end(&agent))
-        .flatten();
+    let info = with_registry(move |registry| Ok(registry.get(&mid).cloned()))
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!("⚠️  Failed to read registry for quota exit: {:#}", e);
+            None
+        });
+    let recorded_until = info.as_ref().and_then(|i| i.quota_paused_until);
+    let shared_until = info.as_ref().and_then(|i| quota_pause_end(&i.agent_name));
     let until = recorded_until
         .max(shared_until)
         .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause())
@@ -949,12 +950,28 @@ async fn handle_resumed_quota_exit(
 
     let waits = retry_queue.record_resume_quota_wait(minion_id, instant_for(until));
     if waits > MAX_CONSECUTIVE_QUOTA_WAITS {
-        log::warn!(
-            "⚠️  Resumed Minion {} hit an agent quota {} times in a row — not resuming it \
-             again this session",
+        // Something keeps reporting a quota error right after every reset
+        // (or the detection is wrong). Leaving the Minion paused would stall
+        // the issue silently: it still owns it (see find_quota_paused_owner).
+        tprintln!(
+            "⚠️  Resumed Minion {} hit an agent quota {} times in a row — marking it failed",
             minion_id,
             waits
         );
+        retry_queue.clear_resume_quota_waits(minion_id);
+        match &info {
+            Some(info) => {
+                let reason = format!(
+                    "its agent reported an exhausted usage quota {} times in a row",
+                    waits
+                );
+                mark_exhausted_minion(minion_id, info, &resumed.host, &reason).await;
+            }
+            None => log::warn!(
+                "⚠️  Minion {} is no longer in the registry; cannot escalate it",
+                minion_id
+            ),
+        }
         return;
     }
     tprintln!(
@@ -1763,6 +1780,7 @@ fn quota_reclaim_target(candidate: &ResumableMinion) -> Option<(&str, &str, u64)
 /// Returns `true` if the resume was successful and the child was added to `children`.
 async fn try_resume_candidate(
     candidate: &ResumableMinion,
+    host: &str,
     children: &mut Vec<SpawnedChild>,
 ) -> bool {
     match spawn_resume(&candidate.minion_id).await {
@@ -1790,7 +1808,10 @@ async fn try_resume_candidate(
             }
             children.push(SpawnedChild {
                 child,
-                resumed_minion: Some(candidate.minion_id.clone()),
+                resumed_minion: Some(ResumedMinion {
+                    minion_id: candidate.minion_id.clone(),
+                    host: host.to_string(),
+                }),
                 spawn_meta: None, // Resumed minions don't need label restoration
             });
             true
@@ -2023,7 +2044,7 @@ async fn resume_interrupted_minions(
         // Record this minion as attempted regardless of outcome
         resumed_this_session.insert(candidate.minion_id.clone());
 
-        if try_resume_candidate(candidate, children).await {
+        if try_resume_candidate(candidate, &host, children).await {
             resumed += 1;
             *available -= 1;
         } else if let Some((owner, repo, issue)) = reclaim {

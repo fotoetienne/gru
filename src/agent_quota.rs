@@ -324,7 +324,22 @@ fn parse_weekday_clock(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>
         .chars()
         .take_while(|c| c.is_ascii_alphabetic())
         .collect();
-    if word.len() < 3 {
+    // A bare abbreviation or a full day name, not any word that happens to
+    // start with one ("resets monthly" isn't Monday).
+    const LONG_NAMES: &[&str] = &[
+        "monday",
+        "tuesday",
+        "tues",
+        "wednesday",
+        "weds",
+        "thursday",
+        "thur",
+        "thurs",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    if word.len() != 3 && !LONG_NAMES.contains(&word.as_str()) {
         return None;
     }
     let (_, weekday) = DAYS.iter().find(|(prefix, _)| word.starts_with(prefix))?;
@@ -349,6 +364,8 @@ fn parse_weekday_clock(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>
 #[derive(Debug, Default)]
 pub(crate) struct QuotaTracker {
     hit: Option<QuotaExhausted>,
+    /// When the current `hit` was first seen.
+    hit_at: Option<std::time::Instant>,
     prev_line: Option<String>,
 }
 
@@ -387,10 +404,16 @@ impl QuotaTracker {
 
     /// Records a detection, preferring one that carries a reset time.
     pub(crate) fn merge(&mut self, hit: QuotaExhausted) {
+        self.hit_at = Some(std::time::Instant::now());
         match &self.hit {
             Some(existing) if existing.reset_at.is_some() && hit.reset_at.is_none() => {}
             _ => self.hit = Some(hit),
         }
+    }
+
+    /// When a quota message was last seen, if there is a detection.
+    pub(crate) fn hit_at(&self) -> Option<std::time::Instant> {
+        self.hit.as_ref().and(self.hit_at)
     }
 
     /// Forgets any detection so far (the agent kept working after it).
@@ -473,7 +496,11 @@ fn record_pause_in(
     };
     let json = serde_json::to_string(&pause)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    // Unique per process and per call, so concurrent writers in one process
+    // (e.g. a CI fix and a review response) don't share a temp file.
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     let result = (|| {
         let mut file = fs::File::create(&temp)?;
         file.write_all(json.as_bytes())?;
@@ -760,6 +787,15 @@ mod tests {
         // Same weekday, time already past: next week.
         let hit = detect_quota_text_at("Weekly limit reached ∙ resets Mon 9am", now).unwrap();
         assert_eq!(secs_until(&hit, now), 7 * 86400 - 3600);
+    }
+
+    #[test]
+    fn words_starting_with_a_day_name_are_not_weekdays() {
+        let now = at(10, 0);
+        let hit = detect_quota_text_at("Usage limit reached; resets monthly 9am", now).unwrap();
+        assert_eq!(hit.reset_at, None);
+        let hit = detect_quota_text_at("Usage limit reached; resets Thursday 9am", now).unwrap();
+        assert!(hit.reset_at.is_some());
     }
 
     #[test]

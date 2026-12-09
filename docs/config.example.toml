@@ -128,6 +128,9 @@
 # without counting a retry attempt; `gru status` lists paused agents.
 # Pauses are per backend, not per profile: profiles on the same backend
 # pause together even if their `env` points them at different accounts.
+# Any Gru run can record a pause, including `gru review` and `gru prompt`.
+# While a Minion's agent is paused, its PR monitor holds review and comment
+# feedback and skips auto-merge until the reset, even for an approved PR.
 #
 # Agent (built-in or profile) to switch to while another agent is paused.
 # Lab claims new issues with it, and auto-rebase / CI-fix runs for paused

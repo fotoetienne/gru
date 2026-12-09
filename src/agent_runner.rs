@@ -345,6 +345,9 @@ where
     // Quota detections from stdout: non-JSON lines, structured error
     // records, and `AgentEvent::Error` messages.
     let mut stdout_quota = QuotaTracker::default();
+    // When the runner last read a tool event from stdout (see
+    // `STDERR_QUOTA_GRACE`).
+    let mut last_work_progress_at: Option<Instant> = None;
 
     // Parse timeout if provided
     let max_timeout = if let Some(timeout_str) = timeout_opt {
@@ -452,6 +455,7 @@ where
             // read now may predate a quota error already read from stderr.
             if events.iter().any(is_work_progress) {
                 stdout_quota.clear();
+                last_work_progress_at = Some(Instant::now());
             }
 
             // Watch for quota messages. JSON lines are only inspected
@@ -543,10 +547,15 @@ where
             }
         }
     }
-    let stderr_hit =
-        std::mem::take(&mut *stderr_quota.lock().unwrap_or_else(|e| e.into_inner())).into_hit();
-    if let Some(hit) = stderr_hit {
-        quota_tracker.merge(hit);
+    let stderr_tracker =
+        std::mem::take(&mut *stderr_quota.lock().unwrap_or_else(|e| e.into_inner()));
+    let stderr_hit_at = stderr_tracker.hit_at();
+    if let Some(hit) = stderr_tracker.into_hit() {
+        if stderr_hit_is_stale(stderr_hit_at, last_work_progress_at) {
+            log::debug!("Ignoring stderr quota message: the agent kept working after it");
+        } else {
+            quota_tracker.merge(hit);
+        }
     }
 
     // Now check if there was a stream error
@@ -569,6 +578,20 @@ where
         captured_session_id,
         quota,
     })
+}
+
+/// How long after a stderr quota message stdout tool events may still be
+/// buffered output from before it. Tool events read later than this mean the
+/// agent kept working, so the message doesn't explain how the run ended.
+const STDERR_QUOTA_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether a stderr quota detection seen at `hit_at` is outdated because the
+/// runner read stdout tool events well after it.
+fn stderr_hit_is_stale(hit_at: Option<Instant>, last_work_progress_at: Option<Instant>) -> bool {
+    match (hit_at, last_work_progress_at) {
+        (Some(hit), Some(progress)) => progress > hit + STDERR_QUOTA_GRACE,
+        _ => false,
+    }
 }
 
 /// Whether `event` shows the agent still doing work (calling tools).
@@ -1430,6 +1453,43 @@ mod tests {
         assert!(!result.status.success());
         assert!(result.quota.is_none());
         assert!(crate::agent_quota::paused_until("script").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_stderr_quota_followed_by_later_tool_use_is_ignored() {
+        // The CLI warned on stderr, then kept working well past the
+        // pipe-buffer race window before failing for another reason.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script(
+            "echo 'usage limit reached, resets in 1h' >&2; sleep 3; echo 'tool:Bash'; exit 1",
+        )
+        .await;
+        assert!(!result.status.success());
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::paused_until("script").is_none());
+    }
+
+    #[test]
+    fn test_stderr_hit_is_stale() {
+        let now = Instant::now();
+        assert!(!stderr_hit_is_stale(None, Some(now)));
+        assert!(!stderr_hit_is_stale(Some(now), None));
+        // Buffered stdout read just after (or before) the stderr hit.
+        assert!(!stderr_hit_is_stale(
+            Some(now),
+            Some(now + Duration::from_millis(500))
+        ));
+        assert!(!stderr_hit_is_stale(
+            Some(now + Duration::from_secs(1)),
+            Some(now)
+        ));
+        // Tool activity well after it.
+        assert!(stderr_hit_is_stale(
+            Some(now),
+            Some(now + Duration::from_secs(10))
+        ));
     }
 
     #[tokio::test]
