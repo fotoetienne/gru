@@ -457,12 +457,32 @@ pub(crate) async fn monitor_pr(
     // Uses get_pr (which has retry logic) rather than a separate labels endpoint;
     // poll_once will re-fetch the PR on its first iteration, but the one-time
     // startup cost is negligible compared to simplifying poll_once's interface.
-    let seed_pr = get_pr(host, owner, repo, pr_number).await?;
-    let mut was_ready = seed_pr.has_label(READY_TO_MERGE_LABEL);
+    //
+    // The seed lookup and each poll are raced against the deadline and
+    // Ctrl+C: a GitHub call can sit in a rate-limit sleep for up to a full
+    // window (~1h), which would otherwise overrun `max_duration` by that much
+    // or swallow Ctrl+C (once a previous monitor_pr call has installed
+    // Tokio's SIGINT handler, the default terminate-on-SIGINT no longer
+    // applies). Dropping the call kills `gh` (kill_on_drop) and leaves any
+    // shared rate-limit signal in place, since that signal is written before
+    // the sleep starts.
+    let deadline = max_duration.map(|max| start_time + max);
 
-    // Register the Ctrl+C listener once to avoid signal loss between iterations
+    // Register the Ctrl+C listener once, before the seed lookup, to avoid
+    // signal loss between iterations.
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
+
+    let seed_pr = tokio::select! {
+        seed = race_deadline(deadline, get_pr(host, owner, repo, pr_number)) => match seed {
+            Some(pr) => pr?,
+            None => return Ok((MonitorResult::Timeout, last_check_time)),
+        },
+        _ = &mut ctrl_c => {
+            return Ok((MonitorResult::Interrupted, last_check_time));
+        }
+    };
+    let mut was_ready = seed_pr.has_label(READY_TO_MERGE_LABEL);
 
     let mut consecutive_idle_cycles: u32 = 0;
 
@@ -475,7 +495,7 @@ pub(crate) async fn monitor_pr(
             }
         }
 
-        // Race the polling iteration against Ctrl+C
+        // Race the polling iteration against Ctrl+C and the deadline
         tokio::select! {
             result = poll_once(host, owner, repo, pr_number, &mut last_check_time, &mut was_ready, minion_id) => {
                 if let Some(monitor_result) = result? {
@@ -484,6 +504,9 @@ pub(crate) async fn monitor_pr(
             }
             _ = &mut ctrl_c => {
                 return Ok((MonitorResult::Interrupted, last_check_time));
+            }
+            _ = until_deadline(deadline) => {
+                return Ok((MonitorResult::Timeout, last_check_time));
             }
         }
 
@@ -513,7 +536,29 @@ pub(crate) async fn monitor_pr(
             _ = &mut ctrl_c => {
                 return Ok((MonitorResult::Interrupted, last_check_time));
             }
+            _ = until_deadline(deadline) => {
+                return Ok((MonitorResult::Timeout, last_check_time));
+            }
         }
+    }
+}
+
+/// Resolve at `deadline`, or never when there is none.
+async fn until_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run `fut` unless `deadline` passes first; `None` means the deadline won.
+async fn race_deadline<T>(
+    deadline: Option<Instant>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        out = fut => Some(out),
+        _ = until_deadline(deadline) => None,
     }
 }
 
@@ -1627,6 +1672,36 @@ pub(crate) async fn get_pr_created_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- deadline racing tests ---
+
+    #[tokio::test(start_paused = true)]
+    async fn test_race_deadline_cuts_long_wait_at_deadline() {
+        // Stands in for a GitHub call stuck in a ~28 min rate-limit sleep.
+        let start = Instant::now();
+        let deadline = Some(start + Duration::from_secs(300));
+        let out = race_deadline(deadline, sleep(Duration::from_secs(1_671))).await;
+        assert!(out.is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_race_deadline_returns_output_before_deadline() {
+        let deadline = Some(Instant::now() + Duration::from_secs(300));
+        assert_eq!(race_deadline(deadline, async { 7 }).await, Some(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_race_deadline_without_deadline_waits_for_future() {
+        let start = Instant::now();
+        let out = race_deadline(None, async {
+            sleep(Duration::from_secs(1_671)).await;
+            1
+        })
+        .await;
+        assert_eq!(out, Some(1));
+        assert_eq!(start.elapsed(), Duration::from_secs(1_671));
+    }
 
     #[test]
     fn test_format_push_safety_note_tells_agent_not_to_push() {

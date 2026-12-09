@@ -41,7 +41,7 @@ pub(crate) const JITTER_SECS: u64 = 5;
 /// ~60 minutes, so anything >2h ahead is implausible. Past epochs are
 /// unconditionally treated as expired (see `read_rate_limit_until`) — this
 /// threshold only bounds the future direction.
-const STALE_THRESHOLD_SECS: u64 = 2 * 60 * 60;
+pub(crate) const STALE_THRESHOLD_SECS: u64 = 2 * 60 * 60;
 
 /// Sanitize a hostname into a filesystem-safe component by replacing any
 /// character that isn't an ASCII alphanumeric with `_`.

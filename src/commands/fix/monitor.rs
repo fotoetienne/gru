@@ -526,6 +526,9 @@ async fn post_exit_notification_if_needed(
         .args([
             "pr", "comment", pr_number, "--repo", &repo_full, "--body", &body,
         ])
+        // Runs under EXIT_NOTIFICATION_TIMEOUT; if that cuts it off, kill
+        // `gh` so it can't post after we've logged the notification as skipped.
+        .kill_on_drop(true)
         .output()
         .await;
 
@@ -1615,6 +1618,15 @@ async fn push_pending_commits(
             false
         }
     }
+}
+
+/// Upper bound on the best-effort exit notification after PR monitoring
+/// ends. Normal runs take a few seconds; anything longer is a rate-limit wait.
+const EXIT_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Run `fut` for at most `limit`. Returns `false` if it was cut off.
+async fn run_bounded(limit: Duration, fut: impl std::future::Future<Output = ()>) -> bool {
+    timeout(limit, fut).await.is_ok()
 }
 
 /// How long `push_pending_commits` keeps retrying while origin is
@@ -2788,15 +2800,25 @@ pub(crate) async fn monitor_pr_lifecycle(
     // post a notification if so.
     if let Some(baseline) = state.review_baseline {
         save_review_check_time(&ctx.wt_ctx.minion_id, baseline).await;
-        post_exit_notification_if_needed(
+        // Best-effort: bound it so a rate-limit sleep (or the shared gate)
+        // inside its GitHub calls can't keep the Minion running for a full
+        // reset window after the monitor budget is spent. Dropping the
+        // calls kills `gh` and leaves any shared reset signal for peers.
+        let notify = post_exit_notification_if_needed(
             &ctx.issue_ctx.owner,
             &ctx.issue_ctx.repo,
             &ctx.issue_ctx.host,
             ctx.pr_number,
             &ctx.wt_ctx.minion_id,
             baseline,
-        )
-        .await;
+        );
+        if !run_bounded(EXIT_NOTIFICATION_TIMEOUT, notify).await {
+            log::warn!(
+                "⚠️  Skipped exit notification on PR #{}: GitHub calls exceeded {}s (likely rate limited)",
+                ctx.pr_number,
+                EXIT_NOTIFICATION_TIMEOUT.as_secs(),
+            );
+        }
     }
 
     state.terminal_result
@@ -2876,6 +2898,23 @@ mod tests {
     use crate::agent::{AgentBackend, AgentEvent};
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    #[tokio::test(start_paused = true)]
+    async fn test_run_bounded_cuts_off_long_rate_limit_wait() {
+        let start = tokio::time::Instant::now();
+        let done = run_bounded(
+            EXIT_NOTIFICATION_TIMEOUT,
+            tokio::time::sleep(Duration::from_secs(1_671)),
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(start.elapsed(), EXIT_NOTIFICATION_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_run_bounded_completes_fast_future() {
+        assert!(run_bounded(EXIT_NOTIFICATION_TIMEOUT, async {}).await);
+    }
 
     /// Minimal AgentBackend stub for tests that never invoke the backend.
     struct DummyBackend;
