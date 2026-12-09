@@ -186,7 +186,10 @@ async fn check_resumption_preconditions(
     let mid = minion.minion_id.clone();
     if let Err(e) = with_registry(move |reg| {
         reg.update(&mid, |info| {
-            info.attempt_count = info.attempt_count.saturating_add(1);
+            // Resuming after a quota pause is not a failed attempt.
+            if info.quota_paused_until.is_none() {
+                info.attempt_count = info.attempt_count.saturating_add(1);
+            }
         })
     })
     .await
@@ -436,6 +439,17 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
 
     // Check agent result — non-zero exit means failure
     if let Some(ref result) = agent_result {
+        if let Some(until) = result.quota_paused_until {
+            println!(
+                "⏸️  Agent quota exhausted. Minion {} is paused until {}; resume it after the reset.",
+                wt_ctx.minion_id,
+                crate::agent_quota::format_pause_until(until, chrono::Utc::now())
+            );
+            if agent_only {
+                cleanup_registry(&wt_ctx.minion_id).await;
+            }
+            return Ok(agent_exit_code(&agent_result));
+        }
         if !result.status.success() {
             println!("❌ Agent session exited with non-zero status");
             if agent_only {

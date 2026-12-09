@@ -211,6 +211,32 @@ pub(crate) fn parse_line(trimmed: &str) -> Vec<StreamOutput> {
                 }
             }
         }
+
+        // Final `result` line of a failed run. Claude Code reports usage
+        // limits here (e.g. `"result":"Claude AI usage limit reached|<epoch>"`),
+        // so surface it as an error event for quota detection.
+        if wrapper.get("type").and_then(|t| t.as_str()) == Some("result")
+            && wrapper.get("is_error").and_then(|v| v.as_bool()) == Some(true)
+        {
+            let message = wrapper
+                .get("result")
+                .and_then(|r| r.as_str())
+                .filter(|r| !r.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    wrapper
+                        .get("subtype")
+                        .and_then(|t| t.as_str())
+                        .map(|t| format!("Claude Code run ended: {t}"))
+                })
+                .unwrap_or_else(|| "Claude Code run ended with an error".to_string());
+            return vec![StreamOutput::Event(ClaudeEvent::Error {
+                error: ErrorInfo {
+                    error_type: "result".to_string(),
+                    message,
+                },
+            })];
+        }
     }
 
     // Try conversation message (verbose output with tool results).
@@ -321,6 +347,23 @@ mod tests {
         let json = r#"{"type":"ping"}"#;
         let event: ClaudeEvent = serde_json::from_str(json).unwrap();
         assert!(matches!(event, ClaudeEvent::Ping));
+    }
+
+    #[test]
+    fn test_parse_line_error_result_becomes_error_event() {
+        let line = r#"{"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached|1765220400"}"#;
+        match parse_line(line).as_slice() {
+            [StreamOutput::Event(ClaudeEvent::Error { error })] => {
+                assert_eq!(error.message, "Claude AI usage limit reached|1765220400");
+            }
+            other => panic!("Expected one Error event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_line_successful_result_is_ignored() {
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#;
+        assert!(parse_line(line).is_empty());
     }
 
     #[test]

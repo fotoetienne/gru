@@ -115,6 +115,7 @@ pub(super) async fn setup_worktree(
         agent_profile: agent.profile_name.clone(),
         timeout_deadline,
         attempt_count: 1,
+        quota_paused_until: None,
         no_watch: opts.no_watch,
         last_review_check_time: None,
         wake_reason: None,

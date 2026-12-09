@@ -7,8 +7,8 @@ use super::monitor::{monitor_ci_after_fix, monitor_pr_lifecycle};
 use super::pr::handle_pr_creation;
 use super::types::{AgentResult, IssueContext, WorktreeContext};
 use crate::agent::AgentBackend;
-use crate::agent_runner::EXIT_CODE_SIGNAL_TERMINATED;
-use crate::minion_registry::{is_session_established, OrchestrationPhase};
+use crate::agent_runner::{EXIT_CODE_SIGNAL_TERMINATED, EXIT_QUOTA_EXHAUSTED};
+use crate::minion_registry::{is_session_established, with_registry, OrchestrationPhase};
 use crate::pr_monitor;
 use anyhow::Result;
 use tokio::time::Duration;
@@ -102,6 +102,7 @@ pub(crate) async fn run_agent_phase(
     }
 
     update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::RunningAgent).await;
+    set_quota_paused_until(&wt_ctx.minion_id, None).await;
 
     // Resume only if the agent has already run and its session is real.
     // Interrupted during Setup, or never established: start fresh.
@@ -159,7 +160,22 @@ pub(crate) async fn run_agent_phase(
     }
 
     match result {
+        Ok(result) if result.quota_paused_until.is_some() => {
+            // Quota exhaustion is not a task failure: leave the phase at
+            // RunningAgent so the Minion stays resumable with its session and
+            // worktree, pause the backend for every Gru process, and don't
+            // label the issue `gru:failed`. Lab resumes it after the reset.
+            let until = result.quota_paused_until.expect("checked above");
+            crate::agent_quota::record_backend_pause(backend.config_key(), until);
+            set_quota_paused_until(&wt_ctx.minion_id, Some(until)).await;
+            Ok(Some(result))
+        }
         Ok(result) => {
+            if result.status.success() {
+                // A session on this backend just worked, so any pause another
+                // process recorded is over (e.g. the plan was upgraded).
+                crate::agent_quota::clear_backend_pause(backend.config_key());
+            }
             if !result.status.success() {
                 update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::Failed).await;
                 if label_eagerly_on_failure() {
@@ -451,7 +467,33 @@ pub(crate) async fn monitor_pr_phase(
 }
 
 /// Computes the agent exit code from an optional `AgentResult`.
+/// Records (or clears) the quota pause on the Minion's registry entry.
+async fn set_quota_paused_until(minion_id: &str, until: Option<chrono::DateTime<chrono::Utc>>) {
+    let mid = minion_id.to_string();
+    if let Err(e) = with_registry(move |reg| {
+        reg.update(&mid, |info| {
+            info.quota_paused_until = until;
+        })
+    })
+    .await
+    {
+        log::warn!(
+            "⚠️  Failed to update quota pause for {}: {:#}",
+            minion_id,
+            e
+        );
+    }
+}
+
+/// Exit code for a worker whose agent session ended: the agent's own code,
+/// or `EXIT_QUOTA_EXHAUSTED` when it stopped on a quota / usage limit.
 pub(crate) fn agent_exit_code(agent_result: &Option<AgentResult>) -> i32 {
+    if agent_result
+        .as_ref()
+        .is_some_and(|r| r.quota_paused_until.is_some())
+    {
+        return EXIT_QUOTA_EXHAUSTED;
+    }
     agent_result
         .as_ref()
         .map(|r| r.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED))
@@ -485,6 +527,7 @@ mod tests {
         let result = AgentResult {
             status: exit_status(0),
             captured_session_id: None,
+            quota_paused_until: None,
         };
         assert_eq!(agent_exit_code(&Some(result)), 0);
     }
@@ -494,8 +537,19 @@ mod tests {
         let result = AgentResult {
             status: exit_status(1),
             captured_session_id: None,
+            quota_paused_until: None,
         };
         assert_eq!(agent_exit_code(&Some(result)), 1);
+    }
+
+    #[test]
+    fn test_agent_exit_code_quota_pause() {
+        let result = AgentResult {
+            status: exit_status(1),
+            captured_session_id: None,
+            quota_paused_until: Some(chrono::Utc::now()),
+        };
+        assert_eq!(agent_exit_code(&Some(result)), EXIT_QUOTA_EXHAUSTED);
     }
 
     #[test]
@@ -503,6 +557,7 @@ mod tests {
         let result = AgentResult {
             status: exit_status(42),
             captured_session_id: None,
+            quota_paused_until: None,
         };
         assert_eq!(agent_exit_code(&Some(result)), 42);
     }

@@ -260,6 +260,7 @@ mod tests {
             agent_profile: None,
             timeout_deadline: None,
             attempt_count: 1,
+            quota_paused_until: None,
             no_watch: false,
             last_review_check_time: None,
             wake_reason: None,

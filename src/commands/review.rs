@@ -199,6 +199,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         agent_profile: agent.profile_name.clone(),
         timeout_deadline: None,
         attempt_count: 0,
+        quota_paused_until: None,
         no_watch: false,
         last_review_check_time: None,
         wake_reason: None,

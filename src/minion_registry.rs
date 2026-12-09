@@ -650,6 +650,12 @@ pub(crate) struct MinionInfo {
     /// Number of attempts made for this minion (for retry tracking)
     #[serde(default)]
     pub(crate) attempt_count: u32,
+    /// Set when the agent stopped because its backend's quota or usage limit
+    /// ran out: the time the quota resets. The Minion is left resumable
+    /// (its phase is not `Failed`); `gru lab` resumes it once this passes.
+    /// Cleared when the next agent session starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quota_paused_until: Option<DateTime<Utc>>,
     /// Whether to skip watching (PR monitoring) after agent completes
     #[serde(default)]
     pub(crate) no_watch: bool,
@@ -1390,6 +1396,7 @@ pub(crate) mod test_support {
             agent_profile: None,
             timeout_deadline: None,
             attempt_count: 0,
+            quota_paused_until: None,
             no_watch: false,
             last_review_check_time: None,
             wake_reason: None,

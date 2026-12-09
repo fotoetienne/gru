@@ -272,6 +272,20 @@ pub(crate) trait AgentBackend: Send + Sync {
         self.process_names().first().copied().unwrap_or(self.name())
     }
 
+    /// Classifies an error message from this backend as quota or usage-limit
+    /// exhaustion, extracting the reset time when the message gives one.
+    ///
+    /// The runner calls this for every `AgentEvent::Error` and every stderr
+    /// line. The default recognizes the formats of all built-in backends
+    /// (see `agent_quota::detect_quota_exhaustion`); backends with
+    /// differently worded messages can override it.
+    fn detect_quota_exhaustion(
+        &self,
+        message: &str,
+    ) -> Option<crate::agent_quota::QuotaExhaustion> {
+        crate::agent_quota::detect_quota_exhaustion(message, chrono::Utc::now())
+    }
+
     /// Build the command to start a new agent session.
     ///
     /// `github_host` is set as `GH_HOST` on the spawned process so that

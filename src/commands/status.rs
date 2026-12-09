@@ -49,6 +49,34 @@ struct BasicMinionData {
     agent_detail: String,
     is_stale: bool,
     archived_at: Option<DateTime<Utc>>,
+    quota_paused_until: Option<DateTime<Utc>>,
+}
+
+/// Mode label for a stopped Minion that is waiting for its agent quota to
+/// reset, e.g. `paused (quota, 15:04)`. `None` once the pause has passed.
+fn quota_pause_display(until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<String> {
+    until.filter(|u| *u > now).map(|u| {
+        format!(
+            "paused (quota, {})",
+            u.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+        )
+    })
+}
+
+/// Prints agent backends that are paused on a quota / usage limit.
+fn print_paused_backends(paused: &[(String, DateTime<Utc>)], now: DateTime<Utc>) {
+    if paused.is_empty() {
+        return;
+    }
+    println!("⏸️  Agent backends paused on quota (gru lab won't start work on them):");
+    for (backend, until) in paused {
+        println!(
+            "   • {}: until {}",
+            backend,
+            crate::agent_quota::format_pause_until(*until, now)
+        );
+    }
+    println!();
 }
 
 /// Returns the `(compact, verbose)` `AGENT` column values for a Minion:
@@ -432,6 +460,7 @@ pub(crate) async fn handle_status(
                     agent_detail,
                     is_stale,
                     archived_at: info.archived_at,
+                    quota_paused_until: info.quota_paused_until,
                 }
             })
             .collect();
@@ -482,8 +511,11 @@ pub(crate) async fn handle_status(
                     let is_archived = basic.archived_at.is_some() && !is_running;
                     let mode_display = if is_archived {
                         "archived".to_string()
-                    } else {
+                    } else if is_running {
                         mode_display
+                    } else {
+                        quota_pause_display(basic.quota_paused_until, Utc::now())
+                            .unwrap_or(mode_display)
                     };
                     let uptime = calculate_uptime(basic.started_at);
                     // Get current branch from checkout path (checks for detached HEAD, branch changes, etc.)
@@ -520,6 +552,8 @@ pub(crate) async fn handle_status(
     // Print version notification if already available — never waits.
     // Placed here (before early returns) so the notification is shown even with no minions.
     crate::version_check::print_if_ready(&mut version_rx);
+
+    print_paused_backends(&crate::agent_quota::paused_backends(), Utc::now());
 
     // Filter by ID if provided
     if let Some(filter_id) = id {
@@ -647,6 +681,20 @@ mod tests {
     }
 
     // --- calculate_uptime tests ---
+
+    #[test]
+    fn test_quota_pause_display_only_while_paused() {
+        let now = Utc::now();
+        assert!(
+            quota_pause_display(Some(now + chrono::Duration::hours(1)), now)
+                .is_some_and(|s| s.starts_with("paused (quota, "))
+        );
+        assert_eq!(
+            quota_pause_display(Some(now - chrono::Duration::minutes(1)), now),
+            None
+        );
+        assert_eq!(quota_pause_display(None, now), None);
+    }
 
     #[test]
     fn test_calculate_uptime_seconds() {

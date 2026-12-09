@@ -25,7 +25,7 @@ use worktree::setup_worktree;
 
 use crate::agent_registry;
 use crate::agent_runner::{
-    is_stuck_or_timeout_error, parse_timeout, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
+    is_stuck_or_timeout_error, parse_timeout, EXIT_ALREADY_RUNNING, EXIT_QUOTA_EXHAUSTED,
 };
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{with_registry, MinionMode, OrchestrationPhase};
@@ -296,11 +296,12 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
         Err(e) => return Err(e),
     };
 
-    // Check agent result — non-zero exit means failure
-    if let Some(ref result) = agent_result {
-        if !result.status.success() {
-            return Ok(result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED));
-        }
+    // Check agent result — non-zero exit means failure (or a quota pause)
+    if agent_result
+        .as_ref()
+        .is_some_and(|result| !result.status.success())
+    {
+        return Ok(worker::agent_exit_code(&agent_result));
     }
 
     // Phase 4: Create PR
@@ -587,7 +588,10 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                 let mid = minion_id.clone();
                 with_registry(move |reg| {
                     reg.update(&mid, |info| {
-                        info.attempt_count = info.attempt_count.saturating_add(1);
+                        // Resuming after a quota pause is not a failed attempt.
+                        if info.quota_paused_until.is_none() {
+                            info.attempt_count = info.attempt_count.saturating_add(1);
+                        }
                     })
                 })
                 .await
@@ -716,13 +720,34 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     // Report a recorded worker failure without leaking the backend's exit
     // code into the Lab's reserved gru do exit codes.
     let minion_id = wt_ctx.minion_id;
-    let failed = with_registry(move |registry| {
-        Ok(registry
-            .get(&minion_id)
-            .is_some_and(|info| info.orchestration_phase == OrchestrationPhase::Failed))
+    let mid = minion_id.clone();
+    let (failed, quota_paused_until) = with_registry(move |registry| {
+        Ok(registry.get(&mid).map_or((false, None), |info| {
+            (
+                info.orchestration_phase == OrchestrationPhase::Failed,
+                info.quota_paused_until,
+            )
+        }))
     })
     .await?;
-    Ok(i32::from(failed))
+    if failed {
+        return Ok(1);
+    }
+    if let Some(until) = quota_paused_until {
+        // Not a failure: the Minion is resumable once the quota resets.
+        println!(
+            "\n⏸️  Agent quota exhausted. Minion {} is paused until {}.",
+            minion_id,
+            crate::agent_quota::format_pause_until(until, Utc::now())
+        );
+        println!(
+            "   The issue was not marked failed. After the reset, run `gru resume {}` \
+             (or `gru do {}`) to continue the same session.",
+            minion_id, issue
+        );
+        return Ok(EXIT_QUOTA_EXHAUSTED);
+    }
+    Ok(0)
 }
 
 /// Whether to echo a resume agent mismatch to the terminal: only when the

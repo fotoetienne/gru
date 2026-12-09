@@ -120,6 +120,13 @@
 # Can be overridden per-run with `gru do 42 --agent codex`.
 # For codex setup details, see docs/AGENTS.md.
 # default = "claude"
+#
+# When an agent CLI reports that its quota or usage limit is used up, Gru
+# pauses that backend until the reset time the CLI reports: `gru lab` stops
+# claiming work for it and requeues the paused issue without counting a
+# failed attempt. If the message gives no reset time, Gru waits this many
+# minutes instead. `gru status` lists paused backends.
+# quota_default_wait_mins = 60
 
 # [agent.claude]
 # Override the Claude Code CLI binary path. Useful if claude is

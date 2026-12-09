@@ -415,11 +415,38 @@ async fn run_agent_session_inner(
 
     let agent_run = run_result?;
 
+    let now = chrono::Utc::now();
+    let quota_paused_until = agent_run
+        .quota
+        .as_ref()
+        .map(|q| q.pause_until(now, crate::agent_quota::default_quota_wait()));
+    if let (Some(q), Some(until)) = (&agent_run.quota, quota_paused_until) {
+        log::warn!(
+            "⏸️  {} quota exhausted for Minion {}: {:?}. Pausing until {}{}",
+            backend.name(),
+            wt_ctx.minion_id,
+            q.message,
+            crate::agent_quota::format_pause_until(until, now),
+            if q.reset_at.is_none() {
+                " (no reset time reported; using [agent] quota_default_wait_mins)"
+            } else {
+                ""
+            }
+        );
+    }
+
     // Post final completion comment
     {
         progress_tracker.set_phase(MinionPhase::Completed);
 
-        let final_message = if agent_run.status.success() {
+        let final_message = if let Some(until) = quota_paused_until {
+            format!(
+                "⏸️ Paused: the `{}` agent's quota or usage limit is used up. \
+                 Work resumes after {}.",
+                backend.config_key(),
+                crate::agent_quota::format_pause_until(until, now)
+            )
+        } else if agent_run.status.success() {
             if agent_run.token_usage.total_tokens() > 0 {
                 format!(
                     "✅ Task completed successfully! (tokens: {})",
@@ -448,7 +475,15 @@ async fn run_agent_session_inner(
     }
 
     // Finish the progress display
-    if agent_run.status.success() {
+    if let Some(until) = quota_paused_until {
+        progress.finish_with_message(&format!(
+            "⏸️  Paused issue {}: agent quota exhausted until {}",
+            issue_ctx
+                .issue_num
+                .map_or("?".to_string(), |n| n.to_string()),
+            crate::agent_quota::format_pause_until(until, now)
+        ));
+    } else if agent_run.status.success() {
         progress.finish_with_message(&format!(
             "✅ Completed issue {}",
             issue_ctx
@@ -467,6 +502,7 @@ async fn run_agent_session_inner(
     Ok(AgentResult {
         status: agent_run.status,
         captured_session_id: agent_run.captured_session_id,
+        quota_paused_until,
     })
 }
 

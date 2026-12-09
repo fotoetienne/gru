@@ -109,6 +109,7 @@ git commit --no-verify
   - `upgrade.rs` - Install the latest GitHub release (`cargo install` or prebuilt binary swap)
   - `child_process.rs` - Child process management utilities
 - `src/agent.rs` - AgentBackend trait and AgentEvent model for multi-agent support
+- `src/agent_quota.rs` - Agent quota/usage-limit detection (reset-time parsing) and per-backend pause files shared across processes
 - `src/agent_registry.rs` - Backend registration and resolution (maps agent names to backends)
 - `src/agent_runner.rs` - Generic agent execution and monitoring (backend-agnostic)
 - `src/claude_backend.rs` - Claude Code CLI backend implementation (implements AgentBackend)
@@ -329,6 +330,7 @@ When making changes, keep docs in sync:
 │   ├── next_id.txt     # Minion ID counter
 │   ├── minions.json    # Persistent Minion registry
 │   ├── minions.json.lock  # Registry file lock
+│   ├── agent_quota_until_<backend>.txt  # Unix epoch until which a backend is paused on quota
 │   ├── logs/           # Lab and worker logs
 │   │   ├── lab.log     # `gru lab` output (rotated: lab.log.1, lab.log.2, ...)
 │   │   └── <owner>-<repo>-issue-<n>.log, resume-<id>.log  # Per-worker logs, pruned after 30 days

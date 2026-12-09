@@ -104,6 +104,15 @@ pub(crate) struct AgentConfig {
     /// messages and `gru stop` patterns) deterministic.
     #[serde(default)]
     pub(crate) profiles: BTreeMap<String, AgentProfileConfig>,
+
+    /// Minutes to pause a backend after a quota / usage-limit error whose
+    /// message gives no reset time (`[agent] quota_default_wait_mins`).
+    #[serde(default = "default_quota_wait_mins")]
+    pub(crate) quota_default_wait_mins: u64,
+}
+
+fn default_quota_wait_mins() -> u64 {
+    crate::agent_quota::DEFAULT_QUOTA_WAIT_MINS
 }
 
 impl AgentConfig {
@@ -161,6 +170,7 @@ impl Default for AgentConfig {
             codex: CodexAgentConfig::default(),
             antigravity: AntigravityAgentConfig::default(),
             profiles: BTreeMap::new(),
+            quota_default_wait_mins: default_quota_wait_mins(),
         }
     }
 }

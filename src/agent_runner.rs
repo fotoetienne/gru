@@ -6,10 +6,13 @@
 //! and passes normalized `AgentEvent` values to the caller's callback.
 
 use crate::agent::{AgentBackend, AgentEvent, TimestampedEventRef, TokenUsage};
+use crate::agent_quota::QuotaExhaustion;
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -60,6 +63,24 @@ pub(crate) fn session_id_persister(minion_id: String) -> SessionIdCallback {
 /// generic catch-all. 3 is outside both ranges and not reserved by any
 /// convention relevant here (SIGINT = 130, panic = 101).
 pub(crate) const EXIT_ALREADY_RUNNING: i32 = 3;
+
+/// Internal CLI contract: exit code returned by `gru do` when the agent
+/// stopped because its backend's quota or usage limit is used up. The Minion
+/// is left resumable and the backend's pause is recorded in
+/// `agent_quota`; Lab requeues the issue for the reset time without counting
+/// a failed attempt.
+pub(crate) const EXIT_QUOTA_EXHAUSTED: i32 = 4;
+
+/// Number of trailing stderr lines kept for quota detection. Quota messages
+/// are printed just before the CLI exits.
+const STDERR_TAIL_LINES: usize = 20;
+
+/// Number of consecutive stderr lines joined for quota detection.
+const STDERR_QUOTA_WINDOW: usize = 3;
+
+/// How long to wait for the stderr reader after the agent exits. A
+/// grandchild that inherited the pipe can keep it open indefinitely.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Classification of inactivity state based on elapsed time since last event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +159,78 @@ pub(crate) struct AgentRunResult {
     /// (see `AgentBackend::captured_session_id`). Always `None` for backends
     /// that honor Gru's pre-generated session ID.
     pub(crate) captured_session_id: Option<String>,
+    /// Set when the agent exited unsuccessfully after reporting (as an
+    /// `Error` event or on stderr) that its quota or usage limit is used up.
+    /// Always `None` for a successful exit, since CLIs report transient
+    /// limits they then recover from.
+    pub(crate) quota: Option<QuotaExhaustion>,
+}
+
+/// Keeps the more informative of two quota detections: a later one wins
+/// unless it lost a reset time the earlier one had.
+fn merge_quota(best: &mut Option<QuotaExhaustion>, new: QuotaExhaustion) {
+    if best
+        .as_ref()
+        .map_or(true, |b| new.reset_at.is_some() || b.reset_at.is_none())
+    {
+        *best = Some(new);
+    }
+}
+
+/// Forwards the agent's stderr to Gru's own stderr (preserving the previous
+/// inherited-stderr behavior) and keeps its last `STDERR_TAIL_LINES`
+/// non-empty lines in `tail` for quota detection after the agent exits.
+fn spawn_stderr_forwarder<R>(
+    stderr: R,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        use std::io::Write as _;
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            {
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(&buf);
+                let _ = err.flush();
+            }
+            let line = String::from_utf8_lossy(&buf).trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+            if tail.len() == STDERR_TAIL_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(line);
+        }
+    })
+}
+
+/// Runs quota detection over a stderr tail. Each line is checked joined with
+/// the next `STDERR_QUOTA_WINDOW - 1` lines, so a message the CLI wrapped
+/// ("Resets in\n4h18m13s.") still yields its reset time.
+fn detect_quota_in_lines(
+    backend: &dyn AgentBackend,
+    lines: &VecDeque<String>,
+) -> Option<QuotaExhaustion> {
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut best = None;
+    for i in 0..lines.len() {
+        let end = (i + STDERR_QUOTA_WINDOW).min(lines.len());
+        if let Some(q) = backend.detect_quota_exhaustion(&lines[i..end].join("\n")) {
+            merge_quota(&mut best, q);
+        }
+    }
+    best
 }
 
 /// Parses a timeout string into a Duration.
@@ -242,6 +335,9 @@ where
     // This is defensive — backends should already set this in build_command(),
     // but forcing it here prevents silent failures from misconfigured commands.
     cmd.stdout(std::process::Stdio::piped());
+    // Stderr is piped (instead of inherited) so quota messages printed there
+    // can be detected; `spawn_stderr_scanner` forwards every byte.
+    cmd.stderr(std::process::Stdio::piped());
 
     // Clear any usage accumulated by a prior invocation before spawning
     // this one. A backend instance is reused across independent
@@ -278,6 +374,15 @@ where
         .context("Failed to capture stdout from agent process")?;
 
     let mut reader = BufReader::new(stdout);
+
+    // Trailing stderr lines (scanned for quota messages after exit) and
+    // quota errors seen in `Error` events.
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|stderr| spawn_stderr_forwarder(stderr, Arc::clone(&stderr_tail)));
+    let mut event_quota: Option<QuotaExhaustion> = None;
 
     // Parse timeout if provided
     let max_timeout = if let Some(timeout_str) = timeout_opt {
@@ -382,6 +487,12 @@ where
                 // Log the event to events.jsonl
                 log_event(events_dir, &event).await?;
 
+                if let AgentEvent::Error { ref message } = event {
+                    if let Some(q) = backend.detect_quota_exhaustion(message) {
+                        merge_quota(&mut event_quota, q);
+                    }
+                }
+
                 if matches!(event, AgentEvent::Finished { usage: Some(_) }) {
                     got_finished_usage = true;
                 }
@@ -445,14 +556,36 @@ where
     // Always wait for the process
     let status = child.wait().await.context("Failed to wait for child")?;
 
+    if let Some(task) = stderr_task {
+        let abort = task.abort_handle();
+        if timeout(STDERR_DRAIN_TIMEOUT, task).await.is_err() {
+            abort.abort();
+        }
+    }
+
     // Now check if there was a stream error
     stream_result?;
+
+    let quota = if status.success() {
+        None
+    } else {
+        let from_stderr = {
+            let tail = stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+            detect_quota_in_lines(backend, &tail)
+        };
+        let mut quota = event_quota;
+        if let Some(q) = from_stderr {
+            merge_quota(&mut quota, q);
+        }
+        quota
+    };
 
     // Return the exit status and token usage for caller to handle
     Ok(AgentRunResult {
         status,
         token_usage,
         captured_session_id,
+        quota,
     })
 }
 
@@ -1054,6 +1187,91 @@ mod tests {
         let mut cmd = TokioCommand::new("sh");
         cmd.arg("-c").arg(script);
         cmd
+    }
+
+    #[tokio::test]
+    async fn test_stderr_quota_message_sets_quota_on_failure() {
+        // agy wraps its quota message across lines on stderr; the reset time
+        // must still be extracted.
+        let backend = ScriptBackend::new("", false);
+        let events_dir = tempfile::tempdir().unwrap();
+        let result = run_agent_with_stream_monitoring(
+            sh("printf 'ok\\n'; printf '⚠ Individual quota reached. Resets in\\n4h18m13s.\\n' >&2; exit 1"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let quota = result.quota.expect("quota detected");
+        let expected = chrono::Utc::now() + chrono::Duration::seconds(4 * 3600 + 18 * 60 + 13);
+        let reset = quota.reset_at.expect("reset time");
+        assert!((reset - expected).num_seconds().abs() <= 5);
+    }
+
+    #[tokio::test]
+    async fn test_quota_message_ignored_on_successful_exit() {
+        let backend = ScriptBackend::new("", false);
+        let events_dir = tempfile::tempdir().unwrap();
+        let result = run_agent_with_stream_monitoring(
+            sh("printf 'usage limit reached, resets in 5m\\n' >&2; exit 0"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(result.status.success());
+        assert!(result.quota.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_ordinary_failure_has_no_quota() {
+        let backend = ScriptBackend::new("", false);
+        let events_dir = tempfile::tempdir().unwrap();
+        let result = run_agent_with_stream_monitoring(
+            sh("printf 'boom\\n' >&2; exit 1"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.quota.is_none());
+    }
+
+    #[test]
+    fn test_merge_quota_keeps_reset_time() {
+        let with_reset = QuotaExhaustion {
+            message: "a".into(),
+            reset_at: Some(chrono::Utc::now()),
+        };
+        let without = QuotaExhaustion {
+            message: "b".into(),
+            reset_at: None,
+        };
+        let mut best = None;
+        merge_quota(&mut best, with_reset.clone());
+        merge_quota(&mut best, without.clone());
+        assert_eq!(best, Some(with_reset));
+        let mut best = None;
+        merge_quota(&mut best, without);
+        let later = QuotaExhaustion {
+            message: "c".into(),
+            reset_at: None,
+        };
+        merge_quota(&mut best, later.clone());
+        assert_eq!(best, Some(later));
     }
 
     #[tokio::test]
