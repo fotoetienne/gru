@@ -111,11 +111,17 @@ impl QuotaExhausted {
 }
 
 /// Returns the configured default pause (for messages without a reset time).
+///
+/// Read from config once per process and cached: it's only consulted after
+/// a quota stop, and a config edit takes effect on the next run.
 pub(crate) fn default_pause() -> ChronoDuration {
-    let mins = crate::config::try_load_agent_config_lenient()
-        .map(|c| c.agent.quota_default_pause_mins)
-        .unwrap_or(DEFAULT_QUOTA_PAUSE_MINS)
-        .clamp(1, MAX_QUOTA_PAUSE_MINS);
+    static MINS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let mins = *MINS.get_or_init(|| {
+        crate::config::try_load_agent_config_lenient()
+            .map(|c| c.agent.quota_default_pause_mins)
+            .unwrap_or(DEFAULT_QUOTA_PAUSE_MINS)
+            .clamp(1, MAX_QUOTA_PAUSE_MINS)
+    });
     ChronoDuration::minutes(mins as i64)
 }
 

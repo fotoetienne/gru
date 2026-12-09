@@ -1267,6 +1267,12 @@ pub(crate) fn find_wake_candidates(
         .collect()
 }
 
+/// Whether a Completed Minion's monitor exited during a quota pause that has
+/// since ended (`monitor_pr_phase` clears the field when monitoring restarts).
+fn quota_wait_over(info: &MinionInfo, now: DateTime<Utc>) -> bool {
+    matches!(info.quota_pause_end(), Some(until) if until <= now)
+}
+
 /// Returns true if a Completed minion should be woken up based on PR and review state.
 ///
 /// Conditions (any of the following, when `pr_open` is true):
@@ -1432,7 +1438,11 @@ async fn find_minions_needing_wake(
         let since = info.last_review_check_time.unwrap_or(info.started_at);
         let unaddressed = pr_monitor::count_unaddressed_reviews(&reviews, &minion_id, since);
 
-        if !should_wake_minion(pr_open, unaddressed, has_merge_conflict) {
+        // Its monitor exited during a quota pause that has now ended, so
+        // held feedback (comments, failed CI) may still need handling even
+        // when no formal review or conflict shows up here.
+        let quota_wait_over = quota_wait_over(&info, Utc::now());
+        if !should_wake_minion(pr_open, unaddressed, has_merge_conflict) && !quota_wait_over {
             log::debug!(
                 "No wake needed for {} (pr_open={}, unaddressed={}, conflict={})",
                 minion_id,
@@ -1486,8 +1496,18 @@ async fn find_minions_needing_wake(
                 format!("Rebase PR #{} to resolve merge conflicts", pr_number)
             }
             (false, false) => {
-                // should_wake_minion returned true, so at least one trigger must be set.
-                unreachable!("should_wake_minion returned true with no trigger");
+                // Only the ended quota pause triggered this wake.
+                tprintln!(
+                    "🔔 Waking up {} (issue #{}, {}): agent quota reset; resuming PR #{}",
+                    minion_id,
+                    issue_display,
+                    info.repo,
+                    pr_number
+                );
+                format!(
+                    "Resume monitoring PR #{} after the agent quota reset",
+                    pr_number
+                )
             }
         };
         let mid = minion_id.clone();
@@ -5651,6 +5671,19 @@ esac
         info.quota_paused_until = Some(Utc::now() - chrono::Duration::minutes(1));
         let minions = vec![("M001".to_string(), info)];
         assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
+    }
+
+    #[test]
+    fn test_quota_wait_over_after_recorded_pause_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let now = Utc::now();
+        let mut info = make_completed_minion(Some("10"), 0);
+        assert!(!quota_wait_over(&info, now));
+        info.quota_paused_until = Some(now + chrono::Duration::hours(1));
+        assert!(!quota_wait_over(&info, now));
+        info.quota_paused_until = Some(now - chrono::Duration::minutes(1));
+        assert!(quota_wait_over(&info, now));
     }
 
     #[test]

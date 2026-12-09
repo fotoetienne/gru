@@ -386,6 +386,26 @@ struct TtlArchiveCandidate {
     quota_paused_until: Option<DateTime<Utc>>,
 }
 
+/// Records on each paused Minion any extension of its backend's shared
+/// pause, so the extended deadline is kept after the Minion's own recorded
+/// reset passes (when [`MinionInfo::quota_pause_end`] stops merging in the
+/// shared pause). Runs on every archive scan, i.e. each Lab poll.
+fn persist_quota_extensions(registry: &mut MinionRegistry) -> Result<()> {
+    let extended: Vec<(String, DateTime<Utc>)> = registry
+        .list()
+        .into_iter()
+        .filter_map(|(id, info)| {
+            let recorded = info.quota_paused_until?;
+            let end = info.quota_pause_end()?;
+            (end > recorded).then_some((id, end))
+        })
+        .collect();
+    for (id, end) in extended {
+        registry.update(&id, |info| info.quota_paused_until = Some(end))?;
+    }
+    Ok(())
+}
+
 /// Whether a stopped Minion has been idle past the archive TTL.
 ///
 /// A quota-paused Minion is waiting, not abandoned: its TTL clock starts at
@@ -429,6 +449,7 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
 
     // Phase 1: Collect candidates — stopped, non-archived, no PR (sync, lock held briefly)
     let candidates: Vec<TtlArchiveCandidate> = with_registry(|registry| {
+        persist_quota_extensions(registry)?;
         let minions = registry.list();
         let candidates = minions
             .iter()
@@ -2530,6 +2551,31 @@ mod tests {
             now,
             ttl
         ));
+    }
+
+    #[test]
+    fn test_persist_quota_extensions_keeps_extended_deadline() {
+        let temp_dir = tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(temp_dir.path().join("gru")).unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let now = Utc::now();
+        let mut paused = test_minion_info();
+        paused.quota_paused_until = Some(now + chrono::Duration::hours(1));
+        let agent = paused.agent_name.clone();
+        registry.register("M001".to_string(), paused).unwrap();
+        registry
+            .register("M002".to_string(), test_minion_info())
+            .unwrap();
+
+        // A peer extends the backend's pause to four days.
+        let extended = now + chrono::Duration::days(4);
+        crate::agent_quota::record_pause(&agent, extended, "weekly limit");
+        persist_quota_extensions(&mut registry).unwrap();
+
+        let recorded = registry.get("M001").unwrap().quota_paused_until.unwrap();
+        assert_eq!(recorded.timestamp(), extended.timestamp());
+        // Minions that weren't paused stay unpaused.
+        assert_eq!(registry.get("M002").unwrap().quota_paused_until, None);
     }
 
     #[test]

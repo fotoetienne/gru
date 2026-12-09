@@ -1455,10 +1455,14 @@ fn quota_defer_wait(until: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
 /// GitHub API loop for the whole pause.
 /// Prints that agent runs are deferred, once per pause.
 fn announce_quota_deferral(key: &str, until: DateTime<Utc>) {
-    static ANNOUNCED: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
+    // Keyed by agent too, so two backends paused until the same moment
+    // each announce.
+    static ANNOUNCED: std::sync::Mutex<Option<(String, DateTime<Utc>)>> =
+        std::sync::Mutex::new(None);
     let mut announced = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
-    if *announced != Some(until) {
-        *announced = Some(until);
+    let current = (key.to_string(), until);
+    if announced.as_ref() != Some(&current) {
+        *announced = Some(current);
         println!(
             "⏸️  Agent '{}' quota exhausted; deferring review and comment responses until {}",
             key,
@@ -1587,6 +1591,7 @@ async fn handle_new_reviews(
     // (which would be minutes to hours older).
     let session_start = Utc::now() - chrono::Duration::minutes(1);
 
+    let was_clean = crate::ci::is_checkout_clean(&ctx.wt_ctx.checkout_path).await;
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
@@ -1598,6 +1603,7 @@ async fn handle_new_reviews(
         &ctx.issue_ctx.host,
     )
     .await;
+    discard_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
 
     // Post-hoc backstop for #805: even with the prompt-level constraint
     // added in #804, the agent may post duplicate inline replies. Run the
@@ -1667,6 +1673,29 @@ async fn handle_new_reviews(
             }
             LoopAction::Break
         }
+    }
+}
+
+/// Before pushing after a response that ran out of quota, drops the edits it
+/// left uncommitted (if the checkout was clean before it ran), so the push's
+/// sync isn't refused over a dirty checkout and turned into `PushRefused`.
+/// The feedback is answered again from scratch after the reset; commits the
+/// run made are kept and still pushed.
+async fn discard_quota_interrupted_edits(
+    ctx: &MonitorContext<'_>,
+    agent_result: &Result<Option<Uuid>>,
+    was_clean: bool,
+) {
+    let stopped_on_quota =
+        matches!(agent_result, Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some());
+    if !stopped_on_quota || !was_clean {
+        return;
+    }
+    if let Err(e) = crate::ci::discard_uncommitted_changes(&ctx.wt_ctx.checkout_path).await {
+        log::warn!(
+            "⚠️  Could not discard the interrupted response's edits: {:#}",
+            e
+        );
     }
 }
 
@@ -1881,6 +1910,7 @@ async fn handle_new_issue_comments(
 
     println!("🔄 Re-invoking to address PR comments...\n");
 
+    let was_clean = crate::ci::is_checkout_clean(&ctx.wt_ctx.checkout_path).await;
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
@@ -1892,6 +1922,7 @@ async fn handle_new_issue_comments(
         &ctx.issue_ctx.host,
     )
     .await;
+    discard_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
     // Push even if the agent run failed (e.g. timed out): its commits are
     // complete units it chose to make, and before Gru took over pushing the
     // agent would already have pushed them itself. Holding them back would

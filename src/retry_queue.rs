@@ -29,7 +29,7 @@ impl std::fmt::Display for RetryKind {
         match self {
             RetryKind::Continuation => write!(f, "continuation"),
             RetryKind::Failure => write!(f, "failure"),
-            RetryKind::QuotaWait => write!(f, "quota wait"),
+            RetryKind::QuotaWait => write!(f, "quota-wait"),
         }
     }
 }

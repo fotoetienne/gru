@@ -965,7 +965,7 @@ pub(crate) async fn invoke_ci_fix(
     let cmd = backend.build_ci_fix_command(worktree_path, &prompt, github_host);
     let timeout_str = format!("{}s", CI_FIX_TIMEOUT_SECS);
     // Only clean up after a quota stop if the edits left behind are the run's own.
-    let was_clean = has_no_tracked_changes(worktree_path).await;
+    let was_clean = is_checkout_clean(worktree_path).await;
 
     // Collect the last few significant events so we can print them on failure
     // without requiring the caller to open events.jsonl.
@@ -1036,13 +1036,16 @@ pub(crate) async fn invoke_ci_fix(
     }
 }
 
-/// Whether `worktree` is a git checkout with no uncommitted tracked changes
-/// and no rebase in progress. `false` if git can't tell.
-async fn has_no_tracked_changes(worktree: &Path) -> bool {
+/// Whether `worktree` is a git checkout with nothing uncommitted (tracked
+/// changes or untracked files, ignored files aside) and no rebase in
+/// progress. `false` if git can't tell. Only then is everything
+/// [`discard_uncommitted_changes`] would drop the work of the run that
+/// followed: an untracked file that run staged would otherwise be deleted.
+pub(crate) async fn is_checkout_clean(worktree: &Path) -> bool {
     if crate::commands::rebase::is_rebase_in_progress(worktree) {
         return false;
     }
-    match git_in(worktree, &["status", "--porcelain", "--untracked-files=no"]).await {
+    match git_in(worktree, &["status", "--porcelain"]).await {
         Ok(out) => out.trim().is_empty(),
         Err(_) => false,
     }
@@ -1051,7 +1054,7 @@ async fn has_no_tracked_changes(worktree: &Path) -> bool {
 /// Drops edits a CI fix run left uncommitted when its quota ran out: aborts
 /// any rebase it started and resets tracked files to HEAD. Commits it made
 /// are kept, and untracked files are left alone.
-async fn discard_uncommitted_changes(worktree: &Path) -> Result<()> {
+pub(crate) async fn discard_uncommitted_changes(worktree: &Path) -> Result<()> {
     if crate::commands::rebase::is_rebase_in_progress(worktree) {
         crate::commands::rebase::abort_rebase(worktree).await?;
     }
@@ -2927,5 +2930,33 @@ mod tests {
         .unwrap_err();
         assert!(is_ci_quota_paused(&err), "{err:#}");
         assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "base\n");
+
+        // An untracked file from before the run makes the checkout not
+        // clean: if the run stages it and stops, nothing is reset.
+        std::fs::write(repo.join("draft.rs"), "keep me\n").unwrap();
+        let script = format!(
+            // Unset hook env (pre-commit sets GIT_INDEX_FILE) so `-C` picks the test repo.
+            "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; git -C '{}' add draft.rs; \
+             echo edit >> '{}'; echo 'usage limit reached' >&2; exit 1",
+            repo.display(),
+            repo.join("f").display()
+        );
+        let backend = crate::agent::test_support::ScriptBackend::new(&script, false);
+        let err = invoke_ci_fix(
+            &backend,
+            &repo,
+            &tmp.path().join("events"),
+            "github.com",
+            "minion/issue-1-M001",
+            &[],
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_ci_quota_paused(&err), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("draft.rs")).unwrap(),
+            "keep me\n"
+        );
     }
 }
