@@ -3842,8 +3842,9 @@ async fn sweep_policy_allows_merge(
         });
     }
 
+    // The repo's own agent (`[repos."<spec>"] agent`), else the default.
     let backend = match crate::agent_registry::resolve_backend_with_config(
-        &config.agent.default,
+        config.default_agent_for_repo(host, owner, repo),
         Some(config),
     ) {
         Ok(b) => b,

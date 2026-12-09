@@ -2201,7 +2201,8 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
 /// the policy file, cancel any merge-queue
 /// entry or auto-merge, even ones Gru has no local record of. Observe mode
 /// takes no action, and so does a PR without `gru:auto-merge`: a merge a
-/// maintainer requested on a PR that never opted in is theirs to keep.
+/// maintainer requested on a PR that never opted in is theirs to keep. A
+/// merge Gru has pending is cancelled regardless of label or policy.
 /// `policy_applies` is the caller's knowledge; `None` looks the policy up
 /// (a failed lookup counts as "applies", erring toward holding the merge)
 /// and records a successful lookup in `state`. The lookups run only when
@@ -2226,8 +2227,14 @@ pub(crate) async fn cancel_unapproved_merge(
             return false;
         }
     };
-    let nothing_to_cancel = !todo.opted_in || !(todo.disable_auto_merge || todo.dequeue);
-    if !nothing_to_cancel {
+    // A merge Gru itself queued (or enabled) is always cancelled here: its
+    // approval no longer stands, and the opt-in or policy checks below
+    // exist to spare merges a maintainer requested, not Gru's own. E.g. a
+    // human removed `gru:auto-merge` from a PR Gru had queued.
+    let gru_owns = state.has_pending_merge();
+    let nothing_to_cancel =
+        !(todo.disable_auto_merge || todo.dequeue) || (!todo.opted_in && !gru_owns);
+    if !nothing_to_cancel && !gru_owns {
         let applies = match policy_applies {
             Some(a) => a,
             None => match load_merge_policy(host, owner, repo).await {
@@ -2928,10 +2935,10 @@ async fn link_target_lacks_policy(host: &str, owner: &str, repo: &str, dir: &str
     )
     .await
     .context("Failed to look up a symlinked policy directory's target")?;
-    link_target_lacks_policy_from(&output)
+    link_target_lacks_policy_from(&output, dir)
 }
 
-fn link_target_lacks_policy_from(json: &str) -> Result<bool> {
+fn link_target_lacks_policy_from(json: &str, dir: &str) -> Result<bool> {
     let val: serde_json::Value =
         serde_json::from_str(json).context("Failed to parse symlink target lookup")?;
     if let Some(errors) = val.get("errors").filter(|e| !e.is_null()) {
@@ -2942,7 +2949,11 @@ fn link_target_lacks_policy_from(json: &str) -> Result<bool> {
         .filter(|v| !v.is_null())
         .context("Symlink target lookup returned no repository")?;
     let Some(object) = repository.get("object").filter(|o| !o.is_null()) else {
-        return Ok(true); // dangling link
+        // Nothing at the path. For a top-level target that's a dangling
+        // link. For a nested one (`a/b`), GitHub also returns null when an
+        // intermediate directory (`a`) is itself a symlink, which could
+        // hide a policy: fail closed.
+        return Ok(!dir.contains('/'));
     };
     if object.get("__typename").and_then(|t| t.as_str()) != Some("Tree") {
         return Ok(false);
@@ -3805,6 +3816,42 @@ That's my verdict."#;
         assert!(!state.has_pending_cancel());
     }
 
+    /// A human removed `gru:auto-merge` from a PR Gru had queued: the
+    /// unapproved-merge check must still cancel Gru's own merge (even with
+    /// no policy), not just drop its record. Without a pending merge, the
+    /// same PR's merge is a maintainer's and is left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cancel_unapproved_merge_cancels_gru_merge_after_opt_in_removed() {
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            "merge_judge::tests::test_cancel_unapproved_merge_cancels_gru_merge_after_opt_in_removed",
+            &[("FAKE_PR", "9"), ("FAKE_OPT_IN", "no")],
+        ) {
+            let n = crate::github::fake_gh::count(&calls, "disablePullRequestAutoMerge");
+            assert_eq!(n, 1, "{calls:#?}");
+            // The policy and file checks are skipped for Gru's own merge.
+            assert_eq!(crate::github::fake_gh::count(&calls, "pulls/9/files"), 0);
+            return;
+        }
+        let mut state = JudgeState::default();
+        state.set_queued_merge(PendingMerge {
+            head_sha: "abc".to_string(),
+            base_ref: "main".to_string(),
+            direct: true,
+        });
+        assert!(
+            cancel_unapproved_merge("github.com", "o", "r", "9", false, Some(false), &mut state)
+                .await
+        );
+        assert!(!state.has_pending_merge());
+        assert!(!state.has_pending_cancel());
+        // No pending merge now: a maintainer's merge, left alone.
+        assert!(
+            cancel_unapproved_merge("github.com", "o", "r", "9", false, Some(false), &mut state)
+                .await
+        );
+    }
+
     #[test]
     fn test_unapproved_cancel_failure_is_its_own_kind() {
         let mut state = JudgeState::default();
@@ -3892,15 +3939,20 @@ That's my verdict."#;
                 r#"{{"data":{{"repository":{{"object":{{"__typename":"Tree","entries":[{names}]}}}}}}}}"#
             )
         };
-        assert!(link_target_lacks_policy_from(&tree(r#"{"name":"README.md"}"#)).unwrap());
-        assert!(!link_target_lacks_policy_from(&tree(r#"{"name":"MERGE_POLICY.md"}"#)).unwrap());
+        assert!(link_target_lacks_policy_from(&tree(r#"{"name":"README.md"}"#), "shared").unwrap());
+        assert!(
+            !link_target_lacks_policy_from(&tree(r#"{"name":"MERGE_POLICY.md"}"#), "shared")
+                .unwrap()
+        );
         // Dangling link: nothing there.
         let dangling = r#"{"data":{"repository":{"object":null}}}"#;
-        assert!(link_target_lacks_policy_from(dangling).unwrap());
+        assert!(link_target_lacks_policy_from(dangling, "shared").unwrap());
+        // Nested target: null may mean a symlinked intermediate directory.
+        assert!(!link_target_lacks_policy_from(dangling, "shared/docs").unwrap());
         // A link to a link (Blob): can't rule a policy out.
         let chained = r#"{"data":{"repository":{"object":{"__typename":"Blob"}}}}"#;
-        assert!(!link_target_lacks_policy_from(chained).unwrap());
-        assert!(link_target_lacks_policy_from(r#"{"errors":[{}]}"#).is_err());
+        assert!(!link_target_lacks_policy_from(chained, "shared").unwrap());
+        assert!(link_target_lacks_policy_from(r#"{"errors":[{}]}"#, "shared").is_err());
     }
 
     #[test]
