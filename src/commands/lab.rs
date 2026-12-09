@@ -2753,25 +2753,29 @@ fn resume_target_agent(mut minions: Vec<(String, MinionInfo)>) -> Option<String>
 
 /// When a due retry must keep waiting for an agent quota, if at all.
 ///
-/// An auto-resume (`resume_agent`) and a quota wait (`quota_agent`) run on
-/// fixed backends, so the retry waits for the later of their pauses. Only a
-/// fresh start can switch to the quota fallback; it waits only when `choice`
-/// found no usable agent.
+/// An auto-resume (`resume_agent`) runs on its fixed backend, so it waits for
+/// that backend's pause and the quota backend's (`quota_agent`), whichever
+/// ends later. A fresh start runs on `choice` (possibly the quota fallback),
+/// so it waits when `choice` found no usable agent, and for a recorded quota
+/// backend's pause.
 fn retry_hold_until(
     resume_agent: Option<&str>,
     quota_agent: Option<&str>,
     choice: &LabAgentChoice<'_>,
     pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
-    if resume_agent.is_none() && quota_agent.is_none() {
-        return match choice {
-            LabAgentChoice::Paused { until, .. } => Some(*until),
-            LabAgentChoice::Use(_) => None,
-        };
+    let choice_pause = match choice {
+        LabAgentChoice::Paused { until, .. } => Some(*until),
+        LabAgentChoice::Use(_) => None,
+    };
+    match resume_agent {
+        // Auto-resume: the Minion keeps its own backend, so the repo's
+        // agent choice doesn't matter.
+        Some(agent) => pause_end(agent).max(quota_agent.and_then(&pause_end)),
+        // Fresh start (e.g. a quota wait whose worktree is gone): it runs
+        // on `choice`, so honor that pause as well as the quota backend's.
+        None => choice_pause.max(quota_agent.and_then(&pause_end)),
     }
-    resume_agent
-        .and_then(&pause_end)
-        .max(quota_agent.and_then(&pause_end))
 }
 
 async fn dispatch_due_retries(
@@ -3601,6 +3605,22 @@ async fn recover_stuck_in_progress_issues(
                     );
                     continue;
                 }
+            }
+
+            // A Minion waiting out a quota pause owns the issue with no
+            // process running (a direct resume that stopped on quota keeps
+            // gru:in-progress). That's an intentional wait, not orphaned work:
+            // the resume scan picks it up after the reset, and repeated quota
+            // stops are bounded by MAX_CONSECUTIVE_QUOTA_WAITS. Counting it
+            // here would escalate to gru:blocked after a few long pauses.
+            if let Some(owner) = quota_paused_owner(&full_repo, issue.number).await {
+                log::debug!(
+                    "Recovery scan: skipping issue #{} in {} — owned by quota-paused Minion {}",
+                    issue.number,
+                    repo_spec,
+                    owner
+                );
+                continue;
             }
 
             // The claim check above may have run during a cancelled retry;
@@ -6037,6 +6057,17 @@ esac
         assert_eq!(
             retry_hold_until(Some("claude"), None, &paused, pauses),
             None
+        );
+        // Quota wait whose worktree is gone (fresh start): its old backend
+        // has recovered, but the repo's agent is paused with no fallback.
+        assert_eq!(
+            retry_hold_until(None, Some("claude"), &paused, pauses),
+            Some(until)
+        );
+        // ...and with a usable choice, it still waits for the quota backend.
+        assert_eq!(
+            retry_hold_until(None, Some("codex"), &fallback, pauses),
+            Some(later)
         );
         // Both set: the later pause wins.
         assert_eq!(
