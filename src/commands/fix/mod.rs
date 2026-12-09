@@ -599,11 +599,16 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                         info.agent_display_name()
                     )
                 })?;
-                // Count this auto-resume (refunded if it stops on quota)
+                // Count this auto-resume (refunded if it stops on quota) and
+                // drop the pause from the previous run. Otherwise a worker
+                // that fails before its agent phase clears it would leave
+                // RunningAgent + a pause behind, and `worker_outcome` would
+                // report an ordinary failure as a quota pause (exit 4).
                 let mid = minion_id.clone();
                 with_registry(move |reg| {
                     reg.update(&mid, |info| {
                         info.record_resume_attempt();
+                        info.quota_paused_until = None;
                     })
                 })
                 .await

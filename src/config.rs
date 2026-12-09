@@ -1632,6 +1632,17 @@ impl LabConfig {
                 self.agent.available_agent_names().join(", ")
             );
         }
+        Ok(())
+    }
+
+    /// Validate every `[agent.*]` setting except `[agent] default`.
+    ///
+    /// Split out so agent resolution for an explicit or recorded name (see
+    /// [`try_load_agent_config`]) still works when the only problem is a
+    /// default that names a since-deleted profile.
+    fn validate_agent_settings(&self) -> Result<()> {
+        self.validate_agent_profiles()?;
+
         if let Some(fallback) = &self.agent.quota_fallback {
             if !crate::agent_registry::AVAILABLE_AGENTS.contains(&fallback.as_str())
                 && !self.agent.profiles.contains_key(fallback)
@@ -1653,16 +1664,6 @@ impl LabConfig {
                 crate::agent_quota::DEFAULT_QUOTA_PAUSE_MINS
             );
         }
-        Ok(())
-    }
-
-    /// Validate every `[agent.*]` setting except `[agent] default`.
-    ///
-    /// Split out so agent resolution for an explicit or recorded name (see
-    /// [`try_load_agent_config`]) still works when the only problem is a
-    /// default that names a since-deleted profile.
-    fn validate_agent_settings(&self) -> Result<()> {
-        self.validate_agent_profiles()?;
 
         if self.agent.claude.ci_fix_max_turns == Some(0) {
             anyhow::bail!(
@@ -4520,6 +4521,32 @@ binary = "/opt/claude"
             LabConfig::load_for_agent_resolution(bad_agent.path()).unwrap_err()
         );
         assert!(msg.contains("agent.claude.binary"), "{msg}");
+    }
+
+    #[test]
+    fn test_load_for_agent_resolution_validates_quota_settings() {
+        // `gru do` and its workers load config this way; the quota fields
+        // must be checked here too, not only by the full Lab load.
+        for (toml, field) in [
+            (
+                "[agent]\nquota_default_pause_mins = 0\n",
+                "quota_default_pause_mins",
+            ),
+            (
+                "[agent]\nquota_default_pause_mins = 999999\n",
+                "quota_default_pause_mins",
+            ),
+            ("[agent]\nquota_fallback = \"nope\"\n", "quota_fallback"),
+        ] {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(toml.as_bytes()).unwrap();
+            file.flush().unwrap();
+            let msg = format!(
+                "{:#}",
+                LabConfig::load_for_agent_resolution(file.path()).unwrap_err()
+            );
+            assert!(msg.contains(field), "{toml}: {msg}");
+        }
     }
 
     #[test]
