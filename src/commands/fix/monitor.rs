@@ -1430,20 +1430,11 @@ fn quota_defer_wait(until: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
         .clamp(Duration::from_secs(1), QUOTA_DEFER_POLL)
 }
 
-/// Review and comment responses continue the Minion's own session, so they
-/// can't move to a fallback agent. While its backend is paused on quota,
-/// skip them without advancing the baseline; a poll after the reset picks
-/// the same feedback up again. CI fixes use this too when no fallback agent
-/// is usable.
-///
-/// Returns `None` when the backend isn't paused. Otherwise sleeps before
-/// returning the action: `monitor_pr` polls immediately on re-entry, so
-/// returning straight away would re-fetch the same feedback in a tight
-/// GitHub API loop for the whole pause.
 /// Prints that agent runs are deferred, once per pause.
 fn announce_quota_deferral(key: &str, until: DateTime<Utc>) {
     // Keyed by agent too, so two backends paused until the same moment
-    // each announce.
+    // each announce. A std mutex is fine here: the lock is never held across
+    // an `.await`, and the critical section is a compare and a print.
     static ANNOUNCED: std::sync::Mutex<Option<(String, DateTime<Utc>)>> =
         std::sync::Mutex::new(None);
     let mut announced = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1458,6 +1449,16 @@ fn announce_quota_deferral(key: &str, until: DateTime<Utc>) {
     }
 }
 
+/// Review and comment responses continue the Minion's own session, so they
+/// can't move to a fallback agent. While its backend is paused on quota,
+/// skip them without advancing the baseline; a poll after the reset picks
+/// the same feedback up again. CI fixes use this too when no fallback agent
+/// is usable.
+///
+/// Returns `None` when the backend isn't paused. Otherwise sleeps before
+/// returning the action: `monitor_pr` polls immediately on re-entry, so
+/// returning straight away would re-fetch the same feedback in a tight
+/// GitHub API loop for the whole pause.
 async fn defer_for_quota(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> Option<LoopAction> {
     defer_for_quota_with(state, ctx, |key| {
         crate::agent_quota::paused_until(key).map(|p| p.until)
@@ -3357,6 +3358,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_quota_deferral_sleeps_before_repolling() {
+        // Paused time auto-advances when the runtime is otherwise idle, so
+        // the deferral's sleep completes immediately in virtual time.
         tokio::time::pause();
         let backend = DummyBackend;
         let (issue_ctx, wt_ctx) = make_test_fixtures();

@@ -379,7 +379,9 @@ fn parse_weekday_clock(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>
 #[derive(Debug, Default)]
 pub(crate) struct QuotaTracker {
     hit: Option<QuotaExhausted>,
-    /// When the current `hit` was first seen.
+    /// When a quota message was last seen (updated on every detection, not
+    /// just the first). The runner compares it with the last stdout tool
+    /// event, so a later repeat of the message must move it forward.
     hit_at: Option<std::time::Instant>,
     prev_line: Option<String>,
 }
@@ -417,7 +419,8 @@ impl QuotaTracker {
         self.prev_line = Some(prev);
     }
 
-    /// Records a detection, preferring one that carries a reset time.
+    /// Records a detection, preferring one that carries a reset time, and
+    /// moves `hit_at` to now.
     pub(crate) fn merge(&mut self, hit: QuotaExhausted) {
         self.hit_at = Some(std::time::Instant::now());
         match &self.hit {

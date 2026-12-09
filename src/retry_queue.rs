@@ -314,15 +314,16 @@ impl RetryQueue {
     }
 
     /// Records that a directly resumed Minion stopped on quota and must not
-    /// be resumed before `until`. Returns how many resumes in a row have now
-    /// stopped on quota.
+    /// be resumed before `until`. An existing hold is never shortened, like
+    /// the shared pause. Returns how many resumes in a row have now stopped
+    /// on quota.
     pub fn record_resume_quota_wait(&mut self, minion_id: &str, until: Instant) -> u32 {
         let hold = self
             .resume_quota_holds
             .entry(minion_id.to_string())
             .or_insert(ResumeQuotaHold { waits: 0, until });
         hold.waits = hold.waits.saturating_add(1);
-        hold.until = until;
+        hold.until = hold.until.max(until);
         hold.waits
     }
 
@@ -783,6 +784,9 @@ mod tests {
         assert_eq!(queue.resume_quota_hold("M1", now), None);
         assert_eq!(queue.record_resume_quota_wait("M1", later), 1);
         assert_eq!(queue.record_resume_quota_wait("M1", later), 2);
+        // An earlier deadline doesn't shorten the hold.
+        assert_eq!(queue.record_resume_quota_wait("M1", Instant::now()), 3);
+        assert_eq!(queue.resume_quota_hold("M1", Instant::now()), Some(later));
         assert_eq!(queue.resume_quota_hold("M1", now), Some(later));
         assert_eq!(queue.resume_quota_hold("M1", later), None);
         assert_eq!(queue.resume_quota_hold("M2", now), None);
