@@ -1826,24 +1826,25 @@ const MAX_CHECKPOINT_CONTINUATIONS: u32 = 3;
 /// of the PR, this resumes the session with a continuation prompt once the
 /// quota allows.
 ///
-/// Returns `None` when there's nothing to continue (or the continuation
-/// budget is spent), so the caller handles the event as usual.
+/// Runs from the top of the monitor loop, so a quiet PR gets here too (the
+/// loop wakes at least every [`QUIET_RECONCILE_INTERVAL`], and at the reset
+/// while a checkpoint is pending). While the backend is still paused it
+/// returns `None` without waiting, so CI fixes and rebases, which can use a
+/// fallback agent, aren't held up.
+///
+/// Returns `None` when there's nothing to continue yet (or the continuation
+/// budget is spent), so the caller polls as usual.
 async fn continue_quota_checkpoint(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
 ) -> Option<LoopAction> {
+    if !quota_checkpoint_pending(state, ctx).await {
+        return None;
+    }
+    if crate::agent_quota::paused_until(ctx.backend.config_key()).is_some() {
+        return None;
+    }
     let checkout = &ctx.wt_ctx.checkout_path;
-    // Cheap local check first; only a checkpoint at HEAD can be pending.
-    let local = crate::ci::head_subject(checkout).await.ok()?;
-    if !is_quota_checkpoint_subject(&local) {
-        return None;
-    }
-    if state.checkpoint_continuations >= MAX_CHECKPOINT_CONTINUATIONS {
-        return None;
-    }
-    if let Some(action) = defer_for_quota(state, ctx).await {
-        return Some(action);
-    }
     // Someone may have pushed on top already, which finishes it.
     match crate::github::pr_head_commit_subject(
         &ctx.issue_ctx.host,
@@ -1925,6 +1926,35 @@ async fn continue_quota_checkpoint(
             LoopAction::Continue
         }
     })
+}
+
+/// Whether a quota checkpoint is HEAD and [`continue_quota_checkpoint`] will
+/// still try to finish it. A local check only (no API call).
+async fn quota_checkpoint_pending(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> bool {
+    state.checkpoint_continuations < MAX_CHECKPOINT_CONTINUATIONS
+        && crate::ci::head_subject(&ctx.wt_ctx.checkout_path)
+            .await
+            .is_ok_and(|subject| is_quota_checkpoint_subject(&subject))
+}
+
+/// How long the monitor loop may wait for an event while a quota checkpoint
+/// is pending: until the pause ends (at least a second), so the continuation
+/// starts at the reset rather than at the next quiet-PR wake-up.
+fn checkpoint_wake_interval(
+    interval: Duration,
+    pause_end: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Duration {
+    match pause_end {
+        Some(until) => interval.min(
+            until
+                .signed_duration_since(now)
+                .to_std()
+                .unwrap_or_default()
+                .max(Duration::from_secs(1)),
+        ),
+        None => interval,
+    }
 }
 
 /// Prompt for [`continue_quota_checkpoint`].
@@ -2349,6 +2379,21 @@ async fn handle_merge_conflict(
     // behavior and avoid reprocessing reply-review artifacts.
     state.review_baseline = Some(check_time);
 
+    // The auto-rebase needs a clean worktree, and a pending quota checkpoint
+    // may have left untracked files for the continuation to commit or
+    // delete. Wait for it rather than spend rebase attempts on a refusal.
+    if quota_checkpoint_pending(state, ctx).await
+        && !crate::ci::is_checkout_clean(&ctx.wt_ctx.checkout_path).await
+    {
+        println!(
+            "⏸️  Merge conflict on PR #{}: rebasing after the response interrupted by the \
+             agent's quota finishes",
+            ctx.pr_number
+        );
+        state.rebase_cooldown_cycles = REBASE_COOLDOWN_CYCLES;
+        return LoopAction::Continue;
+    }
+
     if state.rebase_attempts >= MAX_REBASE_ATTEMPTS {
         println!(
             "❌ Reached maximum rebase attempts ({}), escalating",
@@ -2738,22 +2783,6 @@ async fn handle_pr_event(
                 return action;
             }
             return LoopAction::Continue;
-        }
-    }
-
-    // Finish a review response a quota cut off, before handling new events.
-    // Its threads may all have replies already, so feedback polling alone
-    // would never get back to it.
-    if !matches!(
-        event,
-        Ok((MonitorResult::Merged, _))
-            | Ok((MonitorResult::Closed, _))
-            | Ok((MonitorResult::Interrupted, _))
-            | Ok((MonitorResult::Timeout, _))
-            | Err(_)
-    ) {
-        if let Some(action) = continue_quota_checkpoint(state, ctx).await {
-            return action;
         }
     }
 
@@ -3235,13 +3264,24 @@ pub(crate) async fn monitor_pr_lifecycle(
             break;
         }
 
+        // Finish a review response a quota cut off. Its threads may all
+        // have replies already, so no feedback event would bring it back.
+        if let Some(action) = continue_quota_checkpoint(&mut state, &ctx).await {
+            match action {
+                LoopAction::Continue => continue,
+                LoopAction::Break => break,
+            }
+        }
+        let checkpoint_pending = quota_checkpoint_pending(&state, &ctx).await;
+
         // While the Minion's own agent is paused on quota, review and
         // comment responses can't run. Hold that feedback (without moving
         // the baseline) so conflicts and failed CI, which can use a
         // fallback agent, are still noticed.
         let agent_key = ctx.backend.config_key();
-        if let Some(pause) = crate::agent_quota::paused_until(agent_key) {
-            announce_quota_deferral(agent_key, pause.until);
+        let pause_end = crate::agent_quota::paused_until(agent_key).map(|p| p.until);
+        if let Some(until) = pause_end {
+            announce_quota_deferral(agent_key, until);
         }
         let hold_feedback = move || crate::agent_quota::paused_until(agent_key).is_some();
         let monitor = pr_monitor::monitor_pr(
@@ -3270,6 +3310,11 @@ pub(crate) async fn monitor_pr_lifecycle(
             PENDING_MERGE_CHECK_INTERVAL
         } else {
             QUIET_RECONCILE_INTERVAL
+        };
+        let interval = if checkpoint_pending {
+            checkpoint_wake_interval(interval, pause_end, Utc::now())
+        } else {
+            interval
         };
         let event = match tokio::time::timeout(interval, monitor).await {
             Ok(event) => event,
@@ -3438,6 +3483,27 @@ mod tests {
         assert!(is_quota_checkpoint_subject(&format!("{subject}\n")));
         assert!(!is_quota_checkpoint_subject("Address review: fix parser"));
         assert!(!is_quota_checkpoint_subject(""));
+    }
+
+    #[test]
+    fn test_checkpoint_wake_interval_stops_at_reset() {
+        let now = Utc::now();
+        let quiet = Duration::from_secs(300);
+        assert_eq!(checkpoint_wake_interval(quiet, None, now), quiet);
+        assert_eq!(
+            checkpoint_wake_interval(quiet, Some(now + chrono::Duration::seconds(90)), now),
+            Duration::from_secs(90)
+        );
+        // A later reset doesn't stretch the usual wake-up.
+        assert_eq!(
+            checkpoint_wake_interval(quiet, Some(now + chrono::Duration::hours(2)), now),
+            quiet
+        );
+        // An already-passed reset wakes almost at once, not in a tight loop.
+        assert_eq!(
+            checkpoint_wake_interval(quiet, Some(now - chrono::Duration::seconds(5)), now),
+            Duration::from_secs(1)
+        );
     }
 
     #[test]
