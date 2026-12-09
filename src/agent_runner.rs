@@ -316,6 +316,7 @@ where
         let tracker = stderr_quota.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
+            let mut out = tokio::io::stderr();
             let mut buf = Vec::new();
             loop {
                 buf.clear();
@@ -324,13 +325,11 @@ where
                     Ok(_) => {
                         // Forward the raw bytes (keeps `\r` progress output
                         // intact) and ignore write errors: a closed stderr
-                        // must not stop quota detection.
-                        {
-                            use std::io::Write;
-                            let mut err = std::io::stderr().lock();
-                            let _ = err.write_all(&buf);
-                            let _ = err.flush();
-                        }
+                        // must not stop quota detection. Tokio's stderr does
+                        // the blocking write off the runtime's worker threads;
+                        // the flush makes each line visible as it arrives.
+                        let _ = out.write_all(&buf).await;
+                        let _ = out.flush().await;
                         let line = String::from_utf8_lossy(&buf);
                         tracker
                             .lock()

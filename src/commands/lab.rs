@@ -1917,7 +1917,9 @@ fn held_for_quota(
     if candidate.info.orchestration_phase != OrchestrationPhase::RunningAgent {
         return false;
     }
-    match pause_end(&candidate.info.agent_name) {
+    // `agent_name` is recorded as the canonical backend key; mapping it
+    // anyway keeps this right if a profile name ever ends up there.
+    match pause_end(config.agent_backend_key(&candidate.info.agent_name)) {
         Some(until) => {
             log::info!(
                 "⏸️  Not resuming {}: agent '{}' quota exhausted until {}",
