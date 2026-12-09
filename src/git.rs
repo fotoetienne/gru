@@ -1719,6 +1719,37 @@ pub(crate) async fn has_unpushed_commits(worktree_path: &Path, branch: &str) -> 
     }
 }
 
+/// Paths changed by the commits [`has_unpushed_commits`] would publish
+/// (renames listed as a deletion plus an addition). Errors if there is no
+/// pushed base to compare against.
+pub(crate) async fn outgoing_changed_paths(
+    worktree_path: &Path,
+    branch: &str,
+) -> Result<Vec<String>> {
+    validate_branch_name(branch)?;
+    let base = match resolve_ref(worktree_path, &synced_ref(branch)).await? {
+        Some(sha) => Some(sha),
+        None => resolve_ref(worktree_path, &format!("refs/remotes/origin/{branch}")).await?,
+    }
+    .context("No pushed base to compare outgoing commits against")?;
+    let out = run_git_in(
+        worktree_path,
+        &["diff", "--name-only", "--no-renames", "-z", &base, "HEAD"],
+    )
+    .await?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git diff --name-only failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 /// Fetches `origin/<branch>` and returns its tip, or `None` if it doesn't exist.
 #[cfg(test)]
 async fn fetch_remote_tip(worktree_path: &Path, branch: &str) -> Result<Option<String>> {
@@ -3487,6 +3518,30 @@ mod tests {
         assert!(has_unpushed_commits(&mine, "feature").await.unwrap());
         sync_and_push(&mine, "feature").await.unwrap();
         assert!(!has_unpushed_commits(&mine, "feature").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_outgoing_changed_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        assert!(outgoing_changed_paths(&mine, "feature")
+            .await
+            .unwrap()
+            .is_empty());
+        std::fs::create_dir_all(mine.join(".github")).unwrap();
+        std::fs::write(mine.join(".github/MERGE_POLICY.md"), "rules").unwrap();
+        git_ok(&mine, &["add", "."]);
+        git_ok(&mine, &["commit", "-m", "add policy"]);
+        assert_eq!(
+            outgoing_changed_paths(&mine, "feature").await.unwrap(),
+            vec![".github/MERGE_POLICY.md".to_string()]
+        );
+        sync_and_push(&mine, "feature").await.unwrap();
+        assert!(outgoing_changed_paths(&mine, "feature")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

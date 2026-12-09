@@ -233,6 +233,31 @@
 # Higher = more conservative. The judge must score >= this value
 # before Gru will merge a PR.
 # confidence_threshold = 8
+#
+# Repos can add merge rules in prose in a MERGE_POLICY.md file, read from the
+# default branch (.github/, then the root, then docs/). This setting controls
+# how the judge applies that policy:
+#   "enforce" (default) - merge or escalate according to the verdict
+#   "observe"           - post the verdict the judge would have reached (once
+#                         per head SHA) without merging or labeling.
+#                         Observe mode turns off Gru's auto-merge in repos
+#                         with a policy: merge those PRs by hand. A Minion's
+#                         judge failures, including a policy file Gru can't
+#                         read, are reported in a comment instead of
+#                         labeling PRs. The Lab's sweep skips such PRs and
+#                         retries on the next sweep without commenting.
+# policy_mode applies to every repo the Lab watches; there is no per-repo
+# override yet.
+#
+# Repos without a MERGE_POLICY.md keep their merge behavior, with these
+# differences, all erring toward not merging:
+#   - Gru lists each ready PR's changed files (one extra API call per PR per
+#     check or sweep). If that listing fails, Gru cancels any GitHub
+#     auto-merge. A Minion counts it as a judge failure, so repeated failures
+#     escalate the PR with gru:needs-human-review; the Lab's sweep skips the
+#     PR and retries on the next sweep.
+#   - A PR that adds a MERGE_POLICY.md is always escalated for human review.
+# policy_mode = "enforce"
 
 # ─────────────────────────────────────────────────────────────────────
 # Full GHES example

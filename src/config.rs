@@ -58,14 +58,32 @@ pub(crate) struct MergeConfig {
     /// Only merge when the judge's confidence >= this value.
     #[serde(default = "default_confidence_threshold")]
     pub(crate) confidence_threshold: u8,
+
+    /// How the judge acts on a repo's `MERGE_POLICY.md`. `enforce` (default)
+    /// merges or escalates per the verdict; `observe` posts the hypothetical
+    /// verdict once per head SHA and takes no merge or label action.
+    #[serde(default)]
+    pub(crate) policy_mode: PolicyMode,
 }
 
 impl Default for MergeConfig {
     fn default() -> Self {
         Self {
             confidence_threshold: default_confidence_threshold(),
+            policy_mode: PolicyMode::default(),
         }
     }
+}
+
+/// Merge policy mode (`[merge] policy_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PolicyMode {
+    /// Act on the judge's verdict (merge or escalate).
+    #[default]
+    Enforce,
+    /// Report the verdict the judge would have reached without acting on it.
+    Observe,
 }
 
 fn default_confidence_threshold() -> u8 {
@@ -473,6 +491,26 @@ impl Drop for TestConfigGuard {
 pub(crate) fn try_load_config() -> Option<LabConfig> {
     let path = current_config_path()?;
     load_or_warn(&path)
+}
+
+/// `[merge]` settings from the current config file, read independently of
+/// every other section (see [`LabConfig::load_merge_config`]), so a mistake
+/// elsewhere (e.g. an `[agent] default` naming a deleted profile) can't
+/// discard a configured `policy_mode`. `Ok(None)` means no config file.
+pub(crate) fn try_load_merge_config() -> Result<Option<MergeConfig>> {
+    let Some(path) = current_config_path() else {
+        return Ok(None);
+    };
+    // try_exists, not exists: a file whose metadata can't be read (e.g. a
+    // parent directory without search permission) is an error, not "no
+    // config", so the caller's observe fallback applies.
+    if !path
+        .try_exists()
+        .with_context(|| format!("Failed to check config file {}", path.display()))?
+    {
+        return Ok(None);
+    }
+    LabConfig::load_merge_config(&path).map(Some)
 }
 
 /// Raw `[agent] default` from the current config file, read without
@@ -1227,6 +1265,12 @@ impl LabConfig {
 # [merge]
 # # Confidence threshold (1-10) for the merge-readiness judge (default: 8)
 # confidence_threshold = 8
+#
+# # How to apply a repo's MERGE_POLICY.md: "enforce" (default) or "observe"
+# # (post the would-be verdict once per head SHA, never merge or label).
+# # Observe mode turns off Gru's auto-merge in repos with a policy: merge
+# # those PRs by hand.
+# policy_mode = "enforce"
 "#
     }
 
@@ -1392,6 +1436,23 @@ impl LabConfig {
         config.validate_agent_settings()?;
 
         Ok(config)
+    }
+
+    /// Parse only the `[merge]` table (defaults when it's absent). Errors if
+    /// the file isn't valid TOML or `[merge]` itself is invalid.
+    pub(crate) fn load_merge_config(path: &Path) -> Result<MergeConfig> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+        Self::parse_merge_config(&contents)
+            .with_context(|| format!("Failed to read [merge] in {}", path.display()))
+    }
+
+    fn parse_merge_config(contents: &str) -> Result<MergeConfig> {
+        let mut table: toml::Table = toml::from_str(contents).context("Invalid TOML")?;
+        match table.remove("merge") {
+            None => Ok(MergeConfig::default()),
+            Some(merge) => merge.try_into().context("Invalid [merge] settings"),
+        }
     }
 
     /// Parse config for host/repo lookups, ignoring the `[agent]` table.
@@ -2934,6 +2995,7 @@ repos = ["owner/repo"]
 
         let config = LabConfig::load(temp_file.path()).unwrap();
         assert_eq!(config.merge.confidence_threshold, 8);
+        assert_eq!(config.merge.policy_mode, PolicyMode::Enforce);
     }
 
     #[test]
@@ -3017,6 +3079,7 @@ repos = ["owner/repo"]
 
 [merge]
 confidence_threshold = 6
+policy_mode = "observe"
 "#;
         let mut temp_file = NamedTempFile::new().unwrap();
         temp_file.write_all(config_toml.as_bytes()).unwrap();
@@ -3024,6 +3087,7 @@ confidence_threshold = 6
 
         let config = LabConfig::load(temp_file.path()).unwrap();
         assert_eq!(config.merge.confidence_threshold, 6);
+        assert_eq!(config.merge.policy_mode, PolicyMode::Observe);
     }
 
     #[test]
@@ -4025,6 +4089,56 @@ repos = ["owner/repo"]
     }
 
     // ── Agent profiles ([agent.profiles.<name>]) ──────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn test_try_load_merge_config_unreadable_metadata_is_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("locked");
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join("config.toml");
+        std::fs::write(&path, "[merge]\npolicy_mode = \"observe\"\n").unwrap();
+        let _guard = set_test_config_path(path.clone());
+        assert_eq!(
+            try_load_merge_config().unwrap().unwrap().policy_mode,
+            PolicyMode::Observe
+        );
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = try_load_merge_config();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root can read through a 000 directory, so the check only means
+        // something for a normal user.
+        if !running_as_root() {
+            assert!(result.is_err(), "{result:?}");
+        }
+        // A genuinely missing file is still "no config".
+        let _guard = set_test_config_path(dir.path().join("missing.toml"));
+        assert!(try_load_merge_config().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        // SAFETY: geteuid has no preconditions and can't fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn test_parse_merge_config_ignores_other_sections() {
+        // An [agent] default naming a missing profile fails full loading but
+        // must not discard the merge settings.
+        let toml_str =
+            "[agent]\ndefault = \"deleted-profile\"\n\n[merge]\npolicy_mode = \"observe\"\n";
+        assert!(load_partial_str(toml_str).is_err());
+        let merge = LabConfig::parse_merge_config(toml_str).unwrap();
+        assert_eq!(merge.policy_mode, PolicyMode::Observe);
+        // Absent [merge]: defaults.
+        let merge = LabConfig::parse_merge_config("[daemon]\n").unwrap();
+        assert_eq!(merge.policy_mode, PolicyMode::Enforce);
+        // An invalid [merge] or file is an error, not a silent default.
+        assert!(LabConfig::parse_merge_config("[merge]\npolicy_mode = \"maybe\"\n").is_err());
+        assert!(LabConfig::parse_merge_config("not toml [").is_err());
+    }
 
     fn load_partial_str(toml_str: &str) -> Result<LabConfig> {
         let mut temp_file = NamedTempFile::new().unwrap();
