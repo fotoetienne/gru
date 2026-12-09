@@ -749,6 +749,11 @@ const READY_TO_MERGE_SLEEP_SECS: u64 = 30;
 /// PR is otherwise quiet.
 const PENDING_MERGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often a quiet PR (no event, nothing pending) is checked for a
+/// policy-file change and for a GitHub merge no verdict backs (e.g. one a
+/// human enabled after startup). `monitor_pr` reports neither.
+const QUIET_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+
 /// Attempts to cancel GitHub's merge before handling a not-ready event
 /// (backoff 10s, 20s between them, then 30s before deferring the event).
 const CANCEL_BEFORE_DISPATCH_ATTEMPTS: u32 = 3;
@@ -1989,6 +1994,38 @@ fn handle_interrupted(ctx: &MonitorContext<'_>) -> LoopAction {
 
 /// Sleep for `backoff` (capped at the remaining monitor timeout), aborting on
 /// Ctrl+C. Returns `Some(LoopAction::Break)` if interrupted, `None` otherwise.
+/// Checks `monitor_pr` doesn't do, for a PR with no event: escalate (or
+/// report) a policy-file change whatever the PR's readiness, and cancel a
+/// GitHub merge no verdict backs (one enabled after startup). An approved
+/// pending merge is left to `revoke_pending_merge_if_withdrawn`; observe
+/// mode and PRs without `gru:auto-merge` take no cancel (inside the call).
+async fn quiet_reconcile(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
+    let observe = state.policy_mode == PolicyMode::Observe;
+    merge_judge::protect_policy_change(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        observe,
+        Some(&ctx.wt_ctx.minion_id),
+        &mut state.judge_state,
+    )
+    .await;
+    if !state.judge_state.has_pending_merge() && state.judge_state.policy_applies() != Some(false) {
+        let policy_applies = state.judge_state.policy_applies();
+        merge_judge::cancel_unapproved_merge(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            observe,
+            policy_applies,
+            &mut state.judge_state,
+        )
+        .await;
+    }
+}
+
 /// True once the monitor's overall time budget is used up.
 fn monitor_deadline_passed(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> bool {
     ctx.monitor_timeout
@@ -2654,6 +2691,11 @@ pub(crate) async fn monitor_pr_lifecycle(
         timeout_opt,
         monitor_timeout,
     };
+    // A policy-file change on a PR that's quiet from the start would
+    // otherwise wait for the first event or quiet check.
+    if pr_open {
+        quiet_reconcile(&mut state, &ctx).await;
+    }
 
     loop {
         // Guard: check if the outer lifecycle budget is exhausted before starting
@@ -2688,44 +2730,48 @@ pub(crate) async fn monitor_pr_lifecycle(
         // The same goes for an escalation step (e.g. cancelling GitHub's
         // merge) that failed: retry it even if ReadyToMerge stops arriving
         // (opt-in removed) or other events keep arriving.
-        let event = if state.judge_state.has_pending_merge()
+        // Otherwise a quiet PR is still checked every
+        // QUIET_RECONCILE_INTERVAL (see quiet_reconcile).
+        let interval = if state.judge_state.has_pending_merge()
             || state.judge_state.has_pending_escalation()
             || state.judge_state.has_pending_cancel()
         {
-            match tokio::time::timeout(PENDING_MERGE_CHECK_INTERVAL, monitor).await {
-                Ok(event) => event,
-                Err(_) if crate::shutdown::global().is_triggered() => continue,
-                Err(_) => {
-                    merge_judge::revoke_pending_merge_if_withdrawn(
-                        &ctx.issue_ctx.host,
-                        &ctx.issue_ctx.owner,
-                        &ctx.issue_ctx.repo,
-                        ctx.pr_number,
-                        &mut state.judge_state,
-                    )
-                    .await;
-                    merge_judge::retry_pending_escalation(
-                        &ctx.issue_ctx.host,
-                        &ctx.issue_ctx.owner,
-                        &ctx.issue_ctx.repo,
-                        ctx.pr_number,
-                        Some(&ctx.wt_ctx.minion_id),
-                        &mut state.judge_state,
-                    )
-                    .await;
-                    merge_judge::retry_pending_cancel(
-                        &ctx.issue_ctx.host,
-                        &ctx.issue_ctx.owner,
-                        &ctx.issue_ctx.repo,
-                        ctx.pr_number,
-                        &mut state.judge_state,
-                    )
-                    .await;
-                    continue;
-                }
-            }
+            PENDING_MERGE_CHECK_INTERVAL
         } else {
-            monitor.await
+            QUIET_RECONCILE_INTERVAL
+        };
+        let event = match tokio::time::timeout(interval, monitor).await {
+            Ok(event) => event,
+            Err(_) if crate::shutdown::global().is_triggered() => continue,
+            Err(_) => {
+                merge_judge::revoke_pending_merge_if_withdrawn(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    &mut state.judge_state,
+                )
+                .await;
+                merge_judge::retry_pending_escalation(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    Some(&ctx.wt_ctx.minion_id),
+                    &mut state.judge_state,
+                )
+                .await;
+                merge_judge::retry_pending_cancel(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    &mut state.judge_state,
+                )
+                .await;
+                quiet_reconcile(&mut state, &ctx).await;
+                continue;
+            }
         };
 
         let action = handle_pr_event(event, &mut state, &ctx).await;
