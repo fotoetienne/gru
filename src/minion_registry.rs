@@ -389,7 +389,9 @@ struct TtlArchiveCandidate {
 /// Whether a stopped Minion has been idle past the archive TTL.
 ///
 /// A quota-paused Minion is waiting, not abandoned: its TTL clock starts at
-/// the pause's end, so multi-day pauses don't archive it before it resumes.
+/// the pause's end (including a peer's extension of the shared backend pause,
+/// see [`MinionInfo::quota_pause_end`]), so multi-day pauses don't archive it
+/// before it resumes.
 fn ttl_expired(
     last_activity: DateTime<Utc>,
     quota_paused_until: Option<DateTime<Utc>>,
@@ -438,7 +440,7 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
                 repo: info.repo.clone(),
                 issue: info.issue,
                 last_activity: info.last_activity,
-                quota_paused_until: info.quota_paused_until,
+                quota_paused_until: info.quota_pause_end(),
             })
             .collect();
         Ok(candidates)
@@ -516,7 +518,7 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
                         && (!by_ttl
                             || ttl_expired(
                                 info.last_activity,
-                                info.quota_paused_until,
+                                info.quota_pause_end(),
                                 archive_now,
                                 ttl,
                             ))
@@ -861,6 +863,21 @@ impl MinionInfo {
     /// Every agent run of an existing Minion goes through a resume that
     /// counted itself; a brand-new Minion's first run is at zero, so the
     /// refund saturates there.
+    /// When this Minion's quota pause ends: its recorded pause, or the shared
+    /// backend pause if a peer has extended it since (the retry waits for
+    /// that). `None` if the Minion isn't paused on quota.
+    pub(crate) fn quota_pause_end(&self) -> Option<DateTime<Utc>> {
+        self.quota_pause_end_with(|key| crate::agent_quota::paused_until(key).map(|p| p.until))
+    }
+
+    fn quota_pause_end_with(
+        &self,
+        shared: impl Fn(&str) -> Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        let recorded = self.quota_paused_until?;
+        Some(shared(&self.agent_name).map_or(recorded, |until| until.max(recorded)))
+    }
+
     pub(crate) fn record_quota_exit(&mut self, until: DateTime<Utc>) {
         self.quota_paused_until = Some(until);
         self.attempt_count = self.attempt_count.saturating_sub(1);
@@ -2448,6 +2465,32 @@ mod tests {
         let info = registry.get("M001").unwrap();
         // pending_review_sha should default to None for old entries
         assert_eq!(info.pending_review_sha, None);
+    }
+
+    #[test]
+    fn test_quota_pause_end_follows_shared_extension() {
+        let now = Utc::now();
+        let mut info = test_minion_info();
+        let extended = now + chrono::Duration::days(4);
+        // Not paused: a shared pause on its backend doesn't matter.
+        assert_eq!(info.quota_pause_end_with(|_| Some(extended)), None);
+
+        info.quota_paused_until = Some(now + chrono::Duration::hours(1));
+        // A peer extended the backend's pause to four days.
+        assert_eq!(
+            info.quota_pause_end_with(|_| Some(extended)),
+            Some(extended)
+        );
+        // The shared pause expired or is shorter: the recorded one stands.
+        assert_eq!(info.quota_pause_end_with(|_| None), info.quota_paused_until);
+        // The TTL runs from the extended reset.
+        let stale = now - chrono::Duration::hours(30);
+        assert!(!ttl_expired(
+            stale,
+            info.quota_pause_end_with(|_| Some(extended)),
+            now + chrono::Duration::days(2),
+            chrono::Duration::hours(24)
+        ));
     }
 
     #[test]
