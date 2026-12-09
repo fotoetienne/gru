@@ -533,7 +533,23 @@ where
     }
 
     // Always wait for the process
-    let status = child.wait().await.context("Failed to wait for child")?;
+    let mut status = child.wait().await.context("Failed to wait for child")?;
+
+    // Some CLIs (Pi in JSON mode) exit 0 after a failed request and report
+    // the failure only in the stream. Treat that as a failed run, so callers
+    // don't count it as a success and quota detection (gated on a failed
+    // exit) can see it. The message already went through `stdout_quota` as
+    // an `AgentEvent::Error`.
+    if let Some(message) = backend.take_terminal_error() {
+        if status.success() && stream_result.is_ok() {
+            log::warn!(
+                "Agent '{}' exited 0 but its run ended with an error: {}",
+                backend.config_key(),
+                message
+            );
+            status = failed_exit_status();
+        }
+    }
 
     let mut quota_tracker = stdout_quota;
     if let Some(mut task) = stderr_task {
@@ -612,6 +628,21 @@ fn is_work_progress(event: &AgentEvent) -> bool {
 /// (130, 143) a wrapper reports when the user interrupts the run.
 fn is_quota_exit_status(status: &std::process::ExitStatus) -> bool {
     matches!(status.code(), Some(code) if code != 0 && code != 130 && code != 143)
+}
+
+/// An exit status with code 1, for a run that exited 0 but reported a
+/// terminal error (see `AgentBackend::take_terminal_error`).
+fn failed_exit_status() -> std::process::ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(1 << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(1)
+    }
 }
 
 /// Logs a detected quota error and records the backend's shared pause.
@@ -1390,6 +1421,99 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// Pi's JSON-mode output for a run whose provider request failed, as
+    /// `Agent::handleRunFailure` emits it (message_start / message_end /
+    /// turn_end / agent_end with a `stopReason: "error"` assistant message),
+    /// wrapped in a shell script that then exits `exit_code`.
+    fn pi_failed_run_script(error: &str, will_retry: bool, exit_code: i32) -> String {
+        let msg = format!(
+            r#"{{"role":"assistant","content":[{{"type":"text","text":""}}],"provider":"openai","model":"gpt-x","stopReason":"error","errorMessage":"{error}","timestamp":1}}"#
+        );
+        let lines = [
+            r#"{"type":"agent_start"}"#.to_string(),
+            format!(r#"{{"type":"message_start","message":{msg}}}"#),
+            format!(r#"{{"type":"message_end","message":{msg}}}"#),
+            format!(r#"{{"type":"turn_end","message":{msg},"toolResults":[]}}"#),
+            format!(r#"{{"type":"agent_end","messages":[{msg}],"willRetry":{will_retry}}}"#),
+        ];
+        let quoted: Vec<String> = lines.iter().map(|l| format!("'{l}'")).collect();
+        format!("printf '%s\\n' {}; exit {exit_code}", quoted.join(" "))
+    }
+
+    async fn run_pi_script(script: &str) -> AgentRunResult {
+        let backend = crate::pi_backend::PiBackend::default();
+        let events_dir = tempfile::tempdir().unwrap();
+        run_agent_with_stream_monitoring(
+            sh(script),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_pi_zero_exit_quota_failure_is_a_quota_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let script = pi_failed_run_script(
+            "429 You exceeded your current quota, please check your plan and billing details.",
+            false,
+            0,
+        );
+        let result = run_pi_script(&script).await;
+        assert!(!result.status.success(), "terminal error must fail the run");
+        assert!(result.quota.is_some(), "quota detected despite exit 0");
+        assert!(crate::agent_quota::paused_until("pi").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_pi_zero_exit_other_failure_fails_without_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let script = pi_failed_run_script("500 Internal server error", false, 0);
+        let result = run_pi_script(&script).await;
+        assert!(!result.status.success());
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::paused_until("pi").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pi_retried_failure_then_success_is_a_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        // Pi retries a rate-limited request itself (`willRetry`), and the
+        // retry succeeds.
+        let failed = pi_failed_run_script("429 Rate limit exceeded", true, 0);
+        let failed = failed.trim_end_matches("; exit 0");
+        let script = format!(
+            "{failed}; printf '%s\\n' '{{\"type\":\"agent_start\"}}' \
+             '{{\"type\":\"agent_end\",\"messages\":[{{\"role\":\"assistant\",\"stopReason\":\"stop\"}}]}}'; exit 0"
+        );
+        let result = run_pi_script(&script).await;
+        assert!(result.status.success());
+        assert!(result.quota.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pi_quota_text_in_tool_result_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        // A tool result that mentions a quota, and a successful run.
+        let script = r#"printf '%s\n' '{"type":"agent_start"}' '{"type":"tool_execution_end","toolCallId":"t1","toolName":"read","result":{"content":[{"type":"text","text":"Error: You exceeded your current quota"}]},"isError":true}' '{"type":"agent_end","messages":[{"role":"toolResult","stopReason":"error","errorMessage":"You exceeded your current quota"},{"role":"assistant","stopReason":"stop"}]}'; exit 0"#;
+        let result = run_pi_script(script).await;
+        assert!(result.status.success());
+        assert!(result.quota.is_none());
     }
 
     #[tokio::test]

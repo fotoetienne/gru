@@ -524,6 +524,18 @@ pub(crate) trait AgentBackend: Send + Sync {
     fn quota_error_text(&self, _line: &str) -> Option<String> {
         None
     }
+
+    /// Returns (and forgets) the error the last invocation's stream reported
+    /// as how the run ended, for CLIs that can exit 0 after a failed request.
+    ///
+    /// The runner calls this once after the process exits. If it returns
+    /// `Some` for a zero exit, the run is treated as failed (exit status 1),
+    /// so callers and quota detection see the failure instead of a success.
+    /// The message must already have been emitted as `AgentEvent::Error`.
+    /// Defaults to `None`.
+    fn take_terminal_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Shared test doubles for code that drives an `AgentBackend`.
