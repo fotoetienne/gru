@@ -3226,6 +3226,20 @@ async fn sweep_orphaned_auto_merge_prs(
                         state,
                     )
                     .await;
+                    // Nor is any monitor left to escalate (or report) a
+                    // policy-file change: do it here, ready or not.
+                    merge_judge::protect_policy_change_at(
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num,
+                        &pr.head_ref_oid,
+                        &pr.base_ref_name,
+                        config.merge.policy_mode == PolicyMode::Observe,
+                        merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                        state,
+                    )
+                    .await;
                 }
                 continue;
             }
