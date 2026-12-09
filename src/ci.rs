@@ -1075,6 +1075,31 @@ pub(crate) async fn discard_uncommitted_changes(worktree: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Commits everything uncommitted in `worktree` (tracked edits and
+/// untracked files, ignored files aside) with `message`, after aborting any
+/// rebase in progress. Returns `false` if there was nothing to commit.
+///
+/// For a quota-interrupted run that started from a clean checkout (see
+/// [`is_checkout_clean`]), so every change is the run's own. Skips commit
+/// hooks: this checkpoints partial work so it isn't lost, and the repo's
+/// hooks may well reject it; CI still checks the pushed commit.
+pub(crate) async fn checkpoint_uncommitted_changes(worktree: &Path, message: &str) -> Result<bool> {
+    if crate::commands::rebase::is_rebase_in_progress(worktree) {
+        crate::commands::rebase::abort_rebase(worktree).await?;
+    }
+    let status = git_in(
+        worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )
+    .await?;
+    if status.trim().is_empty() {
+        return Ok(false);
+    }
+    git_in(worktree, &["add", "--all"]).await?;
+    git_in(worktree, &["commit", "--no-verify", "-q", "-m", message]).await?;
+    Ok(true)
+}
+
 /// Resets `worktree` to `rev` and removes untracked files (ignored ones are
 /// kept). For cleanup after a quota-interrupted run that started from a
 /// clean checkout.
@@ -3028,5 +3053,50 @@ mod tests {
         assert!(crate::commands::rebase::check_clean_worktree(repo)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_uncommitted_changes_commits_edits_and_new_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        git(&["add", "f"]);
+        git(&["commit", "-qm", "base"]);
+
+        // Nothing to commit.
+        assert!(!checkpoint_uncommitted_changes(repo, "wip").await.unwrap());
+
+        // A failing pre-commit hook doesn't block the checkpoint.
+        let hook = repo.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+
+        std::fs::write(repo.join("f"), "fixed\n").unwrap();
+        std::fs::write(repo.join("new.rs"), "added\n").unwrap();
+        assert!(checkpoint_uncommitted_changes(repo, "wip: interrupted")
+            .await
+            .unwrap());
+        assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "wip: interrupted");
+        assert_eq!(git(&["show", "HEAD:f"]), "fixed");
+        assert_eq!(git(&["show", "HEAD:new.rs"]), "added");
     }
 }

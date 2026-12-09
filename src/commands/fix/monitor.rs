@@ -1591,7 +1591,7 @@ async fn handle_new_reviews(
         &ctx.issue_ctx.host,
     )
     .await;
-    discard_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
 
     // Post-hoc backstop for #805: even with the prompt-level constraint
     // added in #804, the agent may post duplicate inline replies. Run the
@@ -1664,12 +1664,19 @@ async fn handle_new_reviews(
     }
 }
 
-/// Before pushing after a response that ran out of quota, drops the edits it
-/// left uncommitted (if the checkout was clean before it ran), so the push's
-/// sync isn't refused over a dirty checkout and turned into `PushRefused`.
-/// The feedback is answered again from scratch after the reset; commits the
-/// run made are kept and still pushed.
-async fn discard_quota_interrupted_edits(
+/// Before pushing after a response that ran out of quota, commits the edits
+/// it left uncommitted (if the checkout was clean before it ran), so the
+/// push's sync isn't refused over a dirty checkout and turned into
+/// `PushRefused`.
+///
+/// The edits are kept, not discarded: the run may already have posted its
+/// replies ("fixed in ...") before committing. Those threads then count as
+/// answered and won't be handed to the agent again, so discarding would lose
+/// the fix for good. The checkpoint commit is pushed with the run's other
+/// commits; the session that continues after the reset (and CI) sees it. If
+/// the commit fails, the edits are discarded as a last resort so the push
+/// can still go out.
+async fn checkpoint_quota_interrupted_edits(
     ctx: &MonitorContext<'_>,
     agent_result: &Result<Option<Uuid>>,
     was_clean: bool,
@@ -1679,13 +1686,31 @@ async fn discard_quota_interrupted_edits(
     if !stopped_on_quota || !was_clean {
         return;
     }
-    if let Err(e) = crate::ci::discard_uncommitted_changes(&ctx.wt_ctx.checkout_path).await {
-        log::warn!(
-            "⚠️  Could not discard the interrupted response's edits: {:#}",
-            e
-        );
+    let checkout = &ctx.wt_ctx.checkout_path;
+    match crate::ci::checkpoint_uncommitted_changes(checkout, QUOTA_CHECKPOINT_MESSAGE).await {
+        Ok(true) => {
+            println!("💾 Committed the edits of the response interrupted by the agent's quota")
+        }
+        Ok(false) => {}
+        Err(e) => {
+            log::warn!(
+                "⚠️  Could not commit the interrupted response's edits: {:#}; discarding them",
+                e
+            );
+            if let Err(e) = crate::ci::discard_uncommitted_changes(checkout).await {
+                log::warn!(
+                    "⚠️  Could not discard the interrupted response's edits: {:#}",
+                    e
+                );
+            }
+        }
     }
 }
+
+/// Commit message for [`checkpoint_quota_interrupted_edits`].
+const QUOTA_CHECKPOINT_MESSAGE: &str =
+    "WIP: edits from a review response interrupted by the agent's usage quota\n\n\
+     The response stopped before committing these changes. It continues after the quota resets.";
 
 /// Handles a review or comment response that ran out of quota partway: keeps
 /// the session ID it reported, leaves the baseline alone, and waits before
@@ -1910,7 +1935,7 @@ async fn handle_new_issue_comments(
         &ctx.issue_ctx.host,
     )
     .await;
-    discard_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
     // Push even if the agent run failed (e.g. timed out): its commits are
     // complete units it chose to make, and before Gru took over pushing the
     // agent would already have pushed them itself. Holding them back would
