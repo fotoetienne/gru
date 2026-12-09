@@ -1749,6 +1749,15 @@ async fn should_resume_candidate(
     true
 }
 
+/// The issue to claim before resuming `candidate`: set only for a Minion
+/// paused on quota, whose exit gave the issue back to the ready label.
+fn quota_reclaim_target(candidate: &ResumableMinion) -> Option<(&str, &str, u64)> {
+    candidate.info.quota_paused_until?;
+    let issue = candidate.info.issue?;
+    let (owner, repo) = candidate.info.repo.split_once('/')?;
+    Some((owner, repo, issue))
+}
+
 /// Spawn a resume process for a candidate and write its PID to the registry.
 ///
 /// Returns `true` if the resume was successful and the child was added to `children`.
@@ -1993,12 +2002,43 @@ async fn resume_interrupted_minions(
             candidate.info.orchestration_phase,
         );
 
+        // A quota exit restored the ready label for the requeue. If this
+        // Lab restarted since, that retry is gone and the issue still looks
+        // available: claim it again before the resume works on it.
+        let reclaim = quota_reclaim_target(candidate);
+        if let Some((owner, repo, issue)) = reclaim {
+            if let Err(e) =
+                github::claim_issue_via_cli(&host, owner, repo, issue, &config.daemon.label).await
+            {
+                log::warn!(
+                    "⚠️  Failed to reclaim issue #{} before resuming {}: {} — will retry",
+                    issue,
+                    candidate.minion_id,
+                    e
+                );
+                continue;
+            }
+        }
+
         // Record this minion as attempted regardless of outcome
         resumed_this_session.insert(candidate.minion_id.clone());
 
         if try_resume_candidate(candidate, children).await {
             resumed += 1;
             *available -= 1;
+        } else if let Some((owner, repo, issue)) = reclaim {
+            if let Err(e) = github::edit_labels_via_cli(
+                &host,
+                owner,
+                repo,
+                issue,
+                &[config.daemon.label.as_str()],
+                &[labels::IN_PROGRESS],
+            )
+            .await
+            {
+                log::warn!("⚠️  Failed to restore labels on issue #{}: {}", issue, e);
+            }
         }
     }
 
@@ -5059,6 +5099,15 @@ esac
             labels::TODO,
         );
         assert!(held_for_quota(&config, &candidate, &queue, |_| None));
+
+        // Only quota-paused Minions are reclaimed before resuming.
+        assert_eq!(quota_reclaim_target(&candidate), None);
+        let mut paused = make_resumable("M004", "fotoetienne/gru", Some(45));
+        paused.info.quota_paused_until = Some(Utc::now());
+        assert_eq!(
+            quota_reclaim_target(&paused),
+            Some(("fotoetienne", "gru", 45))
+        );
 
         // A direct resume that just stopped on quota is held for its minimum
         // wait even once the shared pause file is gone.

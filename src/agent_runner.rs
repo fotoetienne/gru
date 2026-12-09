@@ -445,15 +445,13 @@ where
             // Parse the line through the backend
             let events = backend.parse_events(trimmed);
 
-            // Tool activity after a quota message means the CLI recovered
-            // (extra usage, an internal retry) and kept working, so an
-            // earlier message no longer explains how the run ends.
+            // Tool activity after a quota message on stdout means the CLI
+            // recovered (extra usage, an internal retry) and kept working,
+            // so that message no longer explains how the run ends. stderr
+            // detections are left alone: stdout is buffered, so a tool event
+            // read now may predate a quota error already read from stderr.
             if events.iter().any(is_work_progress) {
                 stdout_quota.clear();
-                stderr_quota
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
             }
 
             // Watch for quota messages. JSON lines are only inspected
@@ -1427,14 +1425,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
 
-        let result = run_script(
-            "echo 'usage limit reached, resets in 1h' >&2; echo 'usage limit reached'; \
-             sleep 0.3; echo 'tool:Bash'; exit 1",
-        )
-        .await;
+        let result =
+            run_script("echo 'usage limit reached, resets in 1h'; echo 'tool:Bash'; exit 1").await;
         assert!(!result.status.success());
         assert!(result.quota.is_none());
         assert!(crate::agent_quota::paused_until("script").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_stderr_quota_survives_stdout_tool_events() {
+        // No sleep: the stderr reader may see the quota error before the
+        // runner reads the (older, buffered) stdout tool event, or after.
+        // Either order must still count as a quota exit.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script(
+            "echo 'tool:Bash'; echo 'usage limit reached, resets in 1h' >&2; \
+             echo 'tool:Read'; exit 1",
+        )
+        .await;
+        assert!(result.quota.is_some());
     }
 
     #[tokio::test]
