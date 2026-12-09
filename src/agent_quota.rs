@@ -177,7 +177,7 @@ pub(crate) fn parse_reset_time(text: &str, now: DateTime<Local>) -> Option<DateT
         .or_else(|| {
             RELATIVE_MARKERS.iter().find_map(|marker| {
                 let rest = after_marker(&lower, marker)?;
-                parse_duration_prefix(rest).map(|d| now_utc + d)
+                now_utc.checked_add_signed(parse_duration_prefix(rest)?)
             })
         })
         .or_else(|| {
@@ -209,7 +209,9 @@ fn parse_epoch_suffix(lower: &str) -> Option<DateTime<Utc>> {
 
 /// Parses a leading duration such as `4h18m13s`, `2 hours 13 minutes`, or
 /// `4 days, 2 hours and 5 min`. Stops at the first token that isn't a
-/// `<number><unit>` pair; returns `None` if no pair was found.
+/// `<number><unit>` pair; returns `None` if no pair was found or the total
+/// exceeds `MAX_PAUSE_SECS` (checked before building the `Duration`, since
+/// huge values overflow Chrono's ranges and its constructors panic).
 fn parse_duration_prefix(text: &str) -> Option<ChronoDuration> {
     let mut chars = text.chars().peekable();
     let mut total_secs: i64 = 0;
@@ -247,6 +249,9 @@ fn parse_duration_prefix(text: &str) -> Option<ChronoDuration> {
         };
         let n: i64 = digits.parse().ok()?;
         total_secs = total_secs.checked_add(n.checked_mul(multiplier)?)?;
+        if total_secs > MAX_PAUSE_SECS {
+            return None;
+        }
         found = true;
     }
     found.then(|| ChronoDuration::seconds(total_secs))
@@ -764,6 +769,17 @@ mod tests {
 
         let hit = detect_quota_text_at("Quota exceeded. Resets in 30 days.", now).unwrap();
         assert_eq!(hit.reset_at, None);
+
+        // Values that fit in i64 seconds but overflow Chrono's date range
+        // fall back to the default pause instead of panicking.
+        for msg in [
+            "Quota exceeded. Resets in 10000000000000s",
+            "Quota exceeded. Resets in 9223372036854775807s",
+            "Quota exceeded. Resets in 100000000000 days",
+        ] {
+            let hit = detect_quota_text_at(msg, now).unwrap();
+            assert_eq!(hit.reset_at, None, "{msg}");
+        }
     }
 
     #[test]

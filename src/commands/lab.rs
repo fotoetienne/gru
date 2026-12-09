@@ -5,7 +5,7 @@ use crate::labels;
 use crate::merge_judge::{self, JudgeAction, JudgeResponse, JudgeState};
 use crate::minion_registry::{with_registry, MinionInfo, MinionMode, OrchestrationPhase};
 use crate::pr_monitor;
-use crate::retry_queue::RetryQueue;
+use crate::retry_queue::{RetryKind, RetryQueue};
 use crate::tmux::TmuxGuard;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
@@ -41,6 +41,22 @@ const MAX_CONSECUTIVE_QUOTA_WAITS: u32 = 10;
 /// short (e.g. "try again in 30 seconds") turning into a respawn loop.
 const MIN_QUOTA_WAIT_MINS: i64 = 5;
 
+/// A run at least this long before its quota exit made real progress, so
+/// it restarts the [`MAX_CONSECUTIVE_QUOTA_WAITS`] count. Misdetection loops
+/// show up as quick exits right after spawn; a long task on a tight quota
+/// window shouldn't be treated as one.
+const QUOTA_WAIT_PROGRESS_THRESHOLD: Duration = Duration::from_secs(20 * 60);
+
+/// Quota waits to count before this exit: `previous`, or 0 if the run was
+/// long enough to count as progress.
+fn quota_waits_before(previous: u32, elapsed: Duration) -> u32 {
+    if elapsed >= QUOTA_WAIT_PROGRESS_THRESHOLD {
+        0
+    } else {
+        previous
+    }
+}
+
 /// How often the lab runs the periodic recovery scan for orphaned in-progress issues.
 /// Not user-configurable — this is an implementation cadence, not a config knob.
 const RECOVERY_SCAN_INTERVAL: Duration = Duration::from_secs(300);
@@ -65,6 +81,9 @@ struct ResumedMinion {
     minion_id: String,
     /// GitHub host of the Minion's repo, for escalation comments.
     host: String,
+    /// When the resume was spawned, to tell real progress from a quick
+    /// quota exit (see [`QUOTA_WAIT_PROGRESS_THRESHOLD`]).
+    spawned_at: Instant,
 }
 
 /// Metadata needed to restore labels when a spawned process exits early
@@ -714,8 +733,9 @@ async fn handle_failed_exit(
     }
 
     if status.code() == Some(EXIT_QUOTA_EXHAUSTED) {
-        if meta.quota_waits < MAX_CONSECUTIVE_QUOTA_WAITS {
-            handle_quota_exit(meta, elapsed, retry_queue).await;
+        let quota_waits = quota_waits_before(meta.quota_waits, elapsed);
+        if quota_waits < MAX_CONSECUTIVE_QUOTA_WAITS {
+            handle_quota_exit(meta, quota_waits, elapsed, retry_queue).await;
             return;
         }
         // Something keeps reporting a quota error right after every reset
@@ -724,7 +744,7 @@ async fn handle_failed_exit(
         log::warn!(
             "⚠️  Issue #{} hit an agent quota {} times in a row — treating this exit as a failure",
             meta.issue_number,
-            meta.quota_waits + 1
+            quota_waits + 1
         );
     }
 
@@ -941,6 +961,10 @@ async fn handle_resumed_quota_exit(
     resumed_this_session: &mut HashSet<String>,
 ) {
     let minion_id = resumed.minion_id.as_str();
+    if resumed.spawned_at.elapsed() >= QUOTA_WAIT_PROGRESS_THRESHOLD {
+        // The run made progress before hitting the quota; start a new count.
+        retry_queue.clear_resume_quota_waits(minion_id);
+    }
     let mid = minion_id.to_string();
     let info = with_registry(move |registry| Ok(registry.get(&mid).cloned()))
         .await
@@ -1034,7 +1058,14 @@ fn quota_paused_minion_ids(minions: &[(String, MinionInfo)]) -> Vec<String> {
 /// (so it can never reach `gru:blocked` this way) and restores the ready
 /// label. The Minion stays resumable, so the requeued `gru do` picks up the
 /// same worktree and session.
-async fn handle_quota_exit(meta: &SpawnMeta, elapsed: Duration, retry_queue: &mut RetryQueue) {
+/// `quota_waits` is the count of consecutive waits before this one (already
+/// reset if the run made progress).
+async fn handle_quota_exit(
+    meta: &SpawnMeta,
+    quota_waits: u32,
+    elapsed: Duration,
+    retry_queue: &mut RetryQueue,
+) {
     // Prefer what the worker recorded on the Minion: its own backend and
     // pause end. Fall back to the shared pause for the agent lab spawned.
     let repo_full = github::repo_slug(&meta.owner, &meta.repo);
@@ -1084,7 +1115,7 @@ async fn handle_quota_exit(meta: &SpawnMeta, elapsed: Duration, retry_queue: &mu
         &meta.repo,
         meta.issue_number,
         meta.retry_attempt,
-        meta.quota_waits,
+        quota_waits,
         instant_for(until),
         &agent_key,
         &format!("agent '{}' quota exhausted", agent_key),
@@ -1888,6 +1919,7 @@ async fn try_resume_candidate(
                 resumed_minion: Some(ResumedMinion {
                     minion_id: candidate.minion_id.clone(),
                     host: host.to_string(),
+                    spawned_at: Instant::now(),
                 }),
                 spawn_meta: None, // Resumed minions don't need label restoration
             });
@@ -2107,6 +2139,31 @@ async fn resume_interrupted_minions(
         // available: claim it again before the resume works on it.
         let reclaim = quota_reclaim_target(candidate);
         if let Some((owner, repo, issue)) = reclaim {
+            // A human may have stopped the work during the wait. The retry
+            // dispatcher drops those retries; the resume must too, or it
+            // would claim the issue right back.
+            match github::has_any_label_via_cli(&host, owner, repo, issue, labels::NO_RETRY).await {
+                Ok(Some(label)) => {
+                    log::info!(
+                        "⏭️  Issue #{} has {} — not resuming quota-paused {}",
+                        issue,
+                        label,
+                        candidate.minion_id
+                    );
+                    fail_quota_paused_minions(&candidate.info.repo, issue).await;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!(
+                        "⚠️  Failed to check labels on issue #{} before resuming {}: {} — will retry",
+                        issue,
+                        candidate.minion_id,
+                        e
+                    );
+                    continue;
+                }
+            }
             if let Err(e) =
                 github::claim_issue_via_cli(&host, owner, repo, issue, &config.daemon.label).await
             {
@@ -2750,26 +2807,29 @@ async fn dispatch_due_retries(
             continue;
         }
 
-        // Claim the issue again: the failed run restored the ready label,
-        // and a `gru do` that auto-resumes an existing Minion (always the
-        // case for a quota wait) doesn't claim it itself. The spawn-failure
-        // path below restores the label.
-        if let Err(e) = github::claim_issue_via_cli(
-            &entry.host,
-            &entry.owner,
-            &entry.repo,
-            entry.issue_number,
-            &entry.ready_label,
-        )
-        .await
-        {
-            log::warn!(
-                "⚠️  Failed to claim retry issue #{}: {} — re-enqueuing",
+        // Claim a quota-wait issue again: the quota exit restored the ready
+        // label, and the `gru do` that auto-resumes the paused Minion doesn't
+        // claim it itself. Other retries start a fresh Minion whose `gru do`
+        // claims the issue, so claiming here would only make it warn about a
+        // race. The spawn-failure path below restores the label.
+        if entry.kind == RetryKind::QuotaWait {
+            if let Err(e) = github::claim_issue_via_cli(
+                &entry.host,
+                &entry.owner,
+                &entry.repo,
                 entry.issue_number,
-                e
-            );
-            retry_queue.reinsert(entry);
-            continue;
+                &entry.ready_label,
+            )
+            .await
+            {
+                log::warn!(
+                    "⚠️  Failed to claim retry issue #{}: {} — re-enqueuing",
+                    entry.issue_number,
+                    e
+                );
+                retry_queue.reinsert(entry);
+                continue;
+            }
         }
 
         tprintln!(
@@ -5079,7 +5139,7 @@ esac
         let entries = retries.pending_entries();
         assert_eq!(entries.len(), 1);
         let entry = entries[0];
-        assert_eq!(entry.kind, crate::retry_queue::RetryKind::QuotaWait);
+        assert_eq!(entry.kind, RetryKind::QuotaWait);
         assert_eq!(entry.attempt, 1, "quota exits don't use up retry attempts");
         assert_eq!(entry.quota_agent.as_deref(), Some("antigravity"));
         let wait = entry.due_at.saturating_duration_since(Instant::now());
@@ -5180,6 +5240,14 @@ esac
             ("M003".to_string(), done),
         ]);
         assert_eq!(ids, vec!["M001".to_string()]);
+    }
+
+    #[test]
+    fn test_quota_waits_reset_after_long_run() {
+        let short = QUOTA_WAIT_PROGRESS_THRESHOLD - Duration::from_secs(1);
+        assert_eq!(quota_waits_before(7, short), 7);
+        assert_eq!(quota_waits_before(7, QUOTA_WAIT_PROGRESS_THRESHOLD), 0);
+        assert_eq!(quota_waits_before(0, Duration::from_secs(3600)), 0);
     }
 
     #[test]
