@@ -120,6 +120,21 @@
 # Can be overridden per-run with `gru do 42 --agent codex`.
 # For codex setup details, see docs/AGENTS.md.
 # default = "claude"
+#
+# When an agent reports that its usage quota is exhausted (e.g. agy's
+# "Individual quota reached ... Resets in 4h18m13s"), Gru pauses that
+# backend until the reset time instead of failing the issue. `gru lab`
+# stops claiming new work for it and requeues the issue for the reset
+# without counting a retry attempt; `gru status` lists paused agents.
+#
+# Agent (built-in or profile) to switch to while another agent is paused.
+# Lab claims new issues with it, and auto-rebase / CI-fix runs for paused
+# Minions use it (a Minion's own session always stays on its own agent).
+# When unset, Lab waits for the reset and those runs use "claude".
+# quota_fallback = "claude"
+#
+# Pause length in minutes when the quota message gives no reset time.
+# quota_default_pause_mins = 60
 
 # [agent.claude]
 # Override the Claude Code CLI binary path. Useful if claude is

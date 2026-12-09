@@ -130,12 +130,21 @@ else pushed to it while you were working. Do not run `git push` at all.\n";
 
 /// Picks the backend for auto-rebase conflict resolution: the Minion's own,
 /// unless its resume command continues the latest session in the worktree
-/// (Codex `resume --last`). A rebase session there would replace the
+/// (Codex `resume --last`), or its quota is paused and a fallback agent is
+/// available (`quota_fallback`). A rebase session there would replace the
 /// implementation conversation as the resume target, so those Minions use
 /// Claude (`run_agent_rebase`'s fallback, `DEFAULT_AGENT`) for this
 /// auxiliary run instead (`None`) — the same agent auto-rebase always used
 /// before profiles existed.
-fn rebase_backend(backend: &dyn AgentBackend) -> Option<&dyn AgentBackend> {
+fn rebase_backend<'a>(
+    backend: &'a dyn AgentBackend,
+    quota_fallback: Option<&'a dyn AgentBackend>,
+) -> Option<&'a dyn AgentBackend> {
+    // While the Minion's backend is paused on quota, use the fallback agent
+    // (see `agent_quota::aux_fallback_backend`).
+    if let Some(fallback) = quota_fallback {
+        return Some(fallback);
+    }
     if backend.resumes_latest_session() {
         log::info!(
             "Agent '{}' resumes its latest session, so auto-rebase conflict \
@@ -293,13 +302,14 @@ async fn auto_rebase_pr(
             let local_branch = get_current_branch(checkout_path).await?;
 
             // None uses the 30m default inside run_agent_rebase
+            let quota_fallback = crate::agent_quota::aux_fallback_backend(backend);
             let exit_code = run_agent_rebase(
                 checkout_path,
                 minion_dir,
                 &base_branch,
                 None,
                 Some(AUTO_REBASE_NO_PUSH_NOTE),
-                rebase_backend(backend),
+                rebase_backend(backend, quota_fallback.as_deref()),
             )
             .await?;
 
@@ -1349,6 +1359,28 @@ fn decide_post_filter_action(feedback: &pr_monitor::ReviewFeedback) -> PostFilte
     }
 }
 
+/// Review and comment responses continue the Minion's own session, so they
+/// can't move to a fallback agent. While its backend is paused on quota,
+/// skip them without advancing the baseline; the next poll after the reset
+/// picks the same feedback up again. Returns `true` when deferred.
+fn defer_for_quota(backend: &dyn AgentBackend) -> bool {
+    // Announce each pause once; the monitor polls every few seconds.
+    static ANNOUNCED: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
+    let Some(pause) = crate::agent_quota::paused_until(backend.config_key()) else {
+        return false;
+    };
+    let mut announced = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+    if *announced != Some(pause.until) {
+        *announced = Some(pause.until);
+        println!(
+            "⏸️  Agent '{}' quota exhausted; deferring review/comment responses until {}",
+            backend.config_key(),
+            crate::agent_quota::format_until(pause.until)
+        );
+    }
+    true
+}
+
 async fn handle_new_reviews(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
@@ -1360,6 +1392,10 @@ async fn handle_new_reviews(
         "💬 Detected {} new review feedback item(s) on PR #{}",
         count, ctx.pr_number
     );
+
+    if defer_for_quota(ctx.backend) {
+        return LoopAction::Continue;
+    }
 
     // Best-effort idempotency check (#867): drop inline comments on threads
     // where the bot user has already posted a reply. Belt on top of the
@@ -1653,6 +1689,10 @@ async fn handle_new_issue_comments(
     comments: Vec<pr_monitor::IssueComment>,
     check_time: DateTime<Utc>,
 ) -> LoopAction {
+    if defer_for_quota(ctx.backend) {
+        return LoopAction::Continue;
+    }
+
     state.issue_comment_round += 1;
 
     if state.issue_comment_round > MAX_REVIEW_ROUNDS {
@@ -1768,8 +1808,11 @@ async fn handle_failed_checks(
         }
     };
 
+    // CI fixes are stateless one-shots, so they can run on the fallback
+    // agent while the Minion's own backend is paused on quota.
+    let quota_fallback = crate::agent_quota::aux_fallback_backend(ctx.backend);
     match ci::monitor_and_fix_ci(
-        ctx.backend,
+        quota_fallback.as_deref().unwrap_or(ctx.backend),
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
         &ctx.issue_ctx.repo,
@@ -2922,9 +2965,22 @@ mod tests {
     #[test]
     fn test_rebase_backend_uses_minion_backend_unless_it_resumes_latest() {
         let own = DummyBackend;
-        assert!(rebase_backend(&own).is_some());
+        assert!(rebase_backend(&own, None).is_some());
         let codex = crate::codex_backend::CodexBackend::new(None, None);
-        assert!(rebase_backend(&codex).is_none());
+        assert!(rebase_backend(&codex, None).is_none());
+    }
+
+    #[test]
+    fn test_rebase_backend_prefers_quota_fallback() {
+        let own = DummyBackend;
+        let fallback = crate::codex_backend::CodexBackend::new(None, None);
+        let chosen = rebase_backend(&own, Some(&fallback)).expect("fallback");
+        assert_eq!(chosen.name(), fallback.name());
+        // Even when the Minion's backend resumes its latest session.
+        let codex = crate::codex_backend::CodexBackend::new(None, None);
+        let claude = crate::claude_backend::ClaudeBackend::default();
+        let chosen = rebase_backend(&codex, Some(&claude)).expect("fallback");
+        assert_eq!(chosen.name(), claude.name());
     }
 
     impl AgentBackend for DummyBackend {

@@ -2,6 +2,7 @@ use crate::agent::AgentBackend;
 use crate::agent_registry;
 use crate::agent_runner::{
     is_stuck_or_timeout_error, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
+    EXIT_QUOTA_EXHAUSTED,
 };
 use crate::commands::fix::{
     agent_exit_code, create_pr_phase, effective_start_phase, fetch_issue_details, monitor_pr_phase,
@@ -436,6 +437,11 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
 
     // Check agent result — non-zero exit means failure
     if let Some(ref result) = agent_result {
+        if result.quota.is_some() {
+            // run_agent_phase recorded the pause and kept the phase resumable.
+            cleanup_registry(&wt_ctx.minion_id).await;
+            return Ok(EXIT_QUOTA_EXHAUSTED);
+        }
         if !result.status.success() {
             println!("❌ Agent session exited with non-zero status");
             if agent_only {

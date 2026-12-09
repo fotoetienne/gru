@@ -524,6 +524,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         no_watch: false,
         last_review_check_time: initial_review_baseline(&meta),
         wake_reason: None,
+        quota_paused_until: None,
         archived_at: None,
         pending_review_sha: None,
         session_established: initial_session_established(&*agent.backend),
@@ -994,6 +995,7 @@ mod tests {
             no_watch: false,
             last_review_check_time: None,
             wake_reason: None,
+            quota_paused_until: None,
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
@@ -1088,6 +1090,7 @@ mod tests {
         super::super::types::AgentResult {
             status: std::process::ExitStatus::from_raw((code & 0xff) << 8),
             captured_session_id: captured,
+            quota: None,
         }
     }
 

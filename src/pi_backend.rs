@@ -1628,4 +1628,15 @@ mod tests {
         let args = serde_json::json!({});
         assert_eq!(format_pi_tool_summary("edit", Some(&args)), "Edit: file");
     }
+
+    #[test]
+    fn test_provider_quota_error_is_detected() {
+        let b = backend();
+        let line = r#"{"type":"error","message":"429 You exceeded your current quota, please check your plan and billing details."}"#;
+        let AgentEvent::Error { message } = single(b.parse_events(line)) else {
+            panic!("expected error event");
+        };
+        let hit = crate::agent_quota::detect_quota_text(&message).expect("quota");
+        assert_eq!(hit.reset_at, None);
+    }
 }

@@ -19,6 +19,9 @@ pub enum RetryKind {
     Continuation,
     /// Agent crashed, timed out, or stalled. Backoff retry, fresh session.
     Failure,
+    /// Agent stopped on an exhausted usage quota. Due at the quota reset;
+    /// doesn't count as a failure attempt.
+    QuotaWait,
 }
 
 impl std::fmt::Display for RetryKind {
@@ -26,6 +29,7 @@ impl std::fmt::Display for RetryKind {
         match self {
             RetryKind::Continuation => write!(f, "continuation"),
             RetryKind::Failure => write!(f, "failure"),
+            RetryKind::QuotaWait => write!(f, "quota wait"),
         }
     }
 }
@@ -60,6 +64,10 @@ pub struct RetryEntry {
     /// `config.daemon.label` through the spawn path so retries preserve a
     /// customized pickup label instead of falling back to `gru:todo`.
     pub ready_label: String,
+    /// For quota waits: the backend key (`agent_quota`) whose pause must end
+    /// before dispatch. Dispatch re-checks it and pushes `due_at` out if a
+    /// peer extended the pause meanwhile.
+    pub quota_agent: Option<String>,
 }
 
 /// In-memory retry queue for the lab poll loop.
@@ -135,10 +143,59 @@ impl RetryQueue {
                 workspace_path,
                 host: host.to_string(),
                 ready_label: ready_label.to_string(),
+                quota_agent: None,
             },
         );
 
         true
+    }
+
+    /// Enqueue a retry for an issue whose agent stopped on an exhausted
+    /// quota, due when the quota resets.
+    ///
+    /// Unlike [`RetryQueue::enqueue_failure`] this never refuses and keeps
+    /// `current_attempt` unchanged: hitting a quota says nothing about
+    /// whether the task can succeed, so it must not trip the circuit breaker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_quota_wait(
+        &mut self,
+        host: &str,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        current_attempt: u32,
+        due_at: Instant,
+        quota_agent: &str,
+        reason: &str,
+        ready_label: &str,
+    ) {
+        let key = entry_key(host, owner, repo, issue_number);
+        log::info!(
+            "⏸️  Enqueuing quota wait for {}/{}#{} (due in {}s): {}",
+            owner,
+            repo,
+            issue_number,
+            due_at.saturating_duration_since(Instant::now()).as_secs(),
+            reason
+        );
+        self.entries.insert(
+            key,
+            RetryEntry {
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+                issue_number,
+                kind: RetryKind::QuotaWait,
+                attempt: current_attempt,
+                due_at,
+                reason: reason.to_string(),
+                session_id: None,
+                minion_id: None,
+                workspace_path: None,
+                host: host.to_string(),
+                ready_label: ready_label.to_string(),
+                quota_agent: Some(quota_agent.to_string()),
+            },
+        );
     }
 
     /// Enqueue a continuation retry with fixed 1-second delay.
@@ -184,6 +241,7 @@ impl RetryQueue {
                 workspace_path: Some(workspace_path),
                 host: host.to_string(),
                 ready_label: ready_label.to_string(),
+                quota_agent: None,
             },
         );
     }
@@ -208,7 +266,7 @@ impl RetryQueue {
         // Continuation retries get priority
         due.sort_by_key(|e| match e.kind {
             RetryKind::Continuation => 0,
-            RetryKind::Failure => 1,
+            RetryKind::Failure | RetryKind::QuotaWait => 1,
         });
 
         due
@@ -294,6 +352,63 @@ mod tests {
         assert_eq!(backoff_delay(5, 300), Duration::from_secs(160));
         // attempt 6: 10s * 2^5 = 320s → capped at 300s
         assert_eq!(backoff_delay(6, 300), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn test_enqueue_quota_wait_keeps_attempt_and_due_time() {
+        let mut queue = RetryQueue::new(1, 300);
+        let due = Instant::now() + Duration::from_secs(4 * 3600);
+        queue.enqueue_quota_wait(
+            "github.com",
+            "owner",
+            "repo",
+            42,
+            1,
+            due,
+            "antigravity",
+            "quota",
+            "gru:todo",
+        );
+        assert!(queue.has_pending("github.com", "owner", "repo", 42));
+        let entry = queue.pending_entries()[0].clone();
+        assert_eq!(entry.kind, RetryKind::QuotaWait);
+        assert_eq!(entry.attempt, 1, "quota waits don't count as attempts");
+        assert_eq!(entry.due_at, due);
+        assert_eq!(entry.quota_agent.as_deref(), Some("antigravity"));
+        assert!(queue.take_due().is_empty(), "not due before the reset");
+
+        // The attempt budget is untouched: one real failure is still allowed
+        // from attempt 0 even though a quota wait happened at attempt 1.
+        assert!(queue.enqueue_failure(
+            "github.com",
+            "owner",
+            "repo",
+            7,
+            0,
+            "boom",
+            None,
+            None,
+            "gru:todo"
+        ));
+    }
+
+    #[test]
+    fn test_quota_wait_entry_is_due_after_reset() {
+        let mut queue = RetryQueue::new(3, 300);
+        queue.enqueue_quota_wait(
+            "github.com",
+            "owner",
+            "repo",
+            42,
+            0,
+            Instant::now(),
+            "claude",
+            "quota",
+            "gru:todo",
+        );
+        let due = queue.take_due();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].kind, RetryKind::QuotaWait);
     }
 
     #[test]
@@ -409,6 +524,7 @@ mod tests {
                 workspace_path: None,
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
+                quota_agent: None,
             },
         );
 
@@ -438,6 +554,7 @@ mod tests {
                 workspace_path: None,
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
+                quota_agent: None,
             },
         );
 
@@ -467,6 +584,7 @@ mod tests {
                 workspace_path: None,
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
+                quota_agent: None,
             },
         );
 
@@ -486,6 +604,7 @@ mod tests {
                 workspace_path: Some(PathBuf::from("/tmp")),
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
+                quota_agent: None,
             },
         );
 
@@ -590,6 +709,7 @@ mod tests {
             workspace_path: None,
             host: "github.com".to_string(),
             ready_label: "gru:todo".to_string(),
+            quota_agent: None,
         };
 
         queue.reinsert(entry);

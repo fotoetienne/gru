@@ -26,6 +26,7 @@ use worktree::setup_worktree;
 use crate::agent_registry;
 use crate::agent_runner::{
     is_stuck_or_timeout_error, parse_timeout, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
+    EXIT_QUOTA_EXHAUSTED,
 };
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{with_registry, MinionMode, OrchestrationPhase};
@@ -298,6 +299,19 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
 
     // Check agent result — non-zero exit means failure
     if let Some(ref result) = agent_result {
+        if result.quota.is_some() {
+            // Paused on quota: release ownership so a later resume can claim
+            // the Minion. The phase stays RunningAgent (see run_agent_phase).
+            let mid = wt_ctx.minion_id.clone();
+            let _ = with_registry(move |reg| {
+                reg.update(&mid, |info| {
+                    info.clear_pid();
+                    info.mode = MinionMode::Stopped;
+                })
+            })
+            .await;
+            return Ok(EXIT_QUOTA_EXHAUSTED);
+        }
         if !result.status.success() {
             return Ok(result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED));
         }
@@ -716,13 +730,50 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     // Report a recorded worker failure without leaking the backend's exit
     // code into the Lab's reserved gru do exit codes.
     let minion_id = wt_ctx.minion_id;
-    let failed = with_registry(move |registry| {
+    let lookup_id = minion_id.clone();
+    let outcome = with_registry(move |registry| {
         Ok(registry
-            .get(&minion_id)
-            .is_some_and(|info| info.orchestration_phase == OrchestrationPhase::Failed))
+            .get(&lookup_id)
+            .map(|info| worker_outcome(&info.orchestration_phase, info.quota_paused_until)))
     })
-    .await?;
-    Ok(i32::from(failed))
+    .await?
+    .unwrap_or(WorkerOutcome::Done);
+    match outcome {
+        WorkerOutcome::Done => Ok(0),
+        WorkerOutcome::Failed => Ok(1),
+        WorkerOutcome::QuotaPaused(until) => {
+            println!(
+                "⏸️  Minion {} paused until {}: the agent's usage quota is exhausted. \
+                 The issue was not marked failed; run `gru resume {}` after the reset.",
+                minion_id,
+                crate::agent_quota::format_until(until),
+                minion_id
+            );
+            Ok(EXIT_QUOTA_EXHAUSTED)
+        }
+    }
+}
+
+/// How a `gru do` worker ended, as recorded in the registry.
+#[derive(Debug, PartialEq)]
+enum WorkerOutcome {
+    Done,
+    Failed,
+    /// Agent stopped on an exhausted quota; resumable after the given time.
+    QuotaPaused(chrono::DateTime<Utc>),
+}
+
+fn worker_outcome(
+    phase: &OrchestrationPhase,
+    quota_paused_until: Option<chrono::DateTime<Utc>>,
+) -> WorkerOutcome {
+    match (phase, quota_paused_until) {
+        (OrchestrationPhase::Failed, _) => WorkerOutcome::Failed,
+        // Phase is RunningAgent while paused; any later phase means the
+        // agent got past the pause and the field is stale.
+        (OrchestrationPhase::RunningAgent, Some(until)) => WorkerOutcome::QuotaPaused(until),
+        _ => WorkerOutcome::Done,
+    }
 }
 
 /// Whether to echo a resume agent mismatch to the terminal: only when the
@@ -763,6 +814,31 @@ mod tests {
     use super::*;
     use crate::agent_runner::AgentRunnerError;
     use types::IssueDetails;
+
+    #[test]
+    fn test_worker_outcome() {
+        let until = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::RunningAgent, Some(until)),
+            WorkerOutcome::QuotaPaused(until)
+        );
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::Failed, Some(until)),
+            WorkerOutcome::Failed
+        );
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::Failed, None),
+            WorkerOutcome::Failed
+        );
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::MonitoringPr, Some(until)),
+            WorkerOutcome::Done
+        );
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::Completed, None),
+            WorkerOutcome::Done
+        );
+    }
 
     #[test]
     fn test_should_echo_resume_mismatch() {

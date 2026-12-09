@@ -428,6 +428,15 @@ async fn run_agent_session_inner(
             } else {
                 "✅ Task completed successfully!".to_string()
             }
+        } else if let Some(quota) = &agent_run.quota {
+            format!(
+                "⏸️ Paused: the `{}` agent's usage quota is exhausted ({}). \
+                 Work resumes on the same branch after {}; to resume by hand run `gru resume {}`.",
+                backend.config_key(),
+                quota.message.replace('\n', " "),
+                crate::agent_quota::format_until(quota.pause_until(chrono::Utc::now())),
+                wt_ctx.minion_id
+            )
         } else {
             "❌ Task failed.".to_string()
         };
@@ -455,6 +464,13 @@ async fn run_agent_session_inner(
                 .issue_num
                 .map_or("?".to_string(), |n| n.to_string())
         ));
+    } else if agent_run.quota.is_some() {
+        progress.finish_with_message(&format!(
+            "⏸️  Paused issue {} (agent quota exhausted)",
+            issue_ctx
+                .issue_num
+                .map_or("?".to_string(), |n| n.to_string())
+        ));
     } else {
         progress.finish_with_message(&format!(
             "❌ Failed to fix issue {}",
@@ -467,6 +483,7 @@ async fn run_agent_session_inner(
     Ok(AgentResult {
         status: agent_run.status,
         captured_session_id: agent_run.captured_session_id,
+        quota: agent_run.quota,
     })
 }
 

@@ -122,6 +122,22 @@ pub(crate) struct AgentConfig {
     /// messages and `gru stop` patterns) deterministic.
     #[serde(default)]
     pub(crate) profiles: BTreeMap<String, AgentProfileConfig>,
+
+    /// Agent (built-in backend or profile) to use while another agent's
+    /// usage quota is exhausted. `gru lab` claims new issues with it, and
+    /// auxiliary runs for paused Minions (auto-rebase conflict resolution,
+    /// CI fixes) use it. When unset, Lab waits for the quota to reset and
+    /// auxiliary runs fall back to `claude`.
+    #[serde(default)]
+    pub(crate) quota_fallback: Option<String>,
+
+    /// How long to pause an agent whose quota message gives no reset time.
+    #[serde(default = "default_quota_pause_mins")]
+    pub(crate) quota_default_pause_mins: u64,
+}
+
+fn default_quota_pause_mins() -> u64 {
+    crate::agent_quota::DEFAULT_QUOTA_PAUSE_MINS
 }
 
 impl AgentConfig {
@@ -179,6 +195,8 @@ impl Default for AgentConfig {
             codex: CodexAgentConfig::default(),
             antigravity: AntigravityAgentConfig::default(),
             profiles: BTreeMap::new(),
+            quota_fallback: None,
+            quota_default_pause_mins: default_quota_pause_mins(),
         }
     }
 }
@@ -1211,6 +1229,14 @@ impl LabConfig {
 # [agent]
 # # Which agent backend or profile to use (default: "claude")
 # default = "claude"
+#
+# # Agent to switch to while another agent's usage quota is exhausted: Lab
+# # claims new issues with it, and auto-rebase / CI-fix runs for paused
+# # Minions use it. Unset: Lab waits for the reset, those runs use "claude".
+# quota_fallback = "claude"
+#
+# # Pause length when a quota message gives no reset time (default: 60)
+# quota_default_pause_mins = 60
 
 # [agent.claude]
 # # Override the Claude Code CLI binary path
@@ -1604,6 +1630,24 @@ impl LabConfig {
                 "Unknown agent.default '{}'. Available: {}",
                 self.agent.default,
                 self.agent.available_agent_names().join(", ")
+            );
+        }
+        if let Some(fallback) = &self.agent.quota_fallback {
+            if !crate::agent_registry::AVAILABLE_AGENTS.contains(&fallback.as_str())
+                && !self.agent.profiles.contains_key(fallback)
+            {
+                anyhow::bail!(
+                    "Unknown agent.quota_fallback '{}'. Available: {}",
+                    fallback,
+                    self.agent.available_agent_names().join(", ")
+                );
+            }
+        }
+        if self.agent.quota_default_pause_mins == 0 {
+            anyhow::bail!(
+                "agent.quota_default_pause_mins must be a positive integer (got 0). \
+                 Remove the field to use the default ({} minutes).",
+                crate::agent_quota::DEFAULT_QUOTA_PAUSE_MINS
             );
         }
         Ok(())
@@ -2116,6 +2160,18 @@ impl LabConfig {
     pub(crate) fn default_agent_for_repo(&self, host: &str, owner: &str, repo: &str) -> &str {
         self.agent_for_repo(host, owner, repo)
             .unwrap_or(&self.agent.default)
+    }
+
+    /// The built-in backend an agent name runs on: the name itself for a
+    /// built-in, the profile's `backend` for a profile. This is the key
+    /// quota pauses are recorded under (see `agent_quota`). Unknown names
+    /// map to themselves.
+    pub(crate) fn agent_backend_key<'a>(&'a self, agent: &'a str) -> &'a str {
+        self.agent
+            .profiles
+            .get(agent)
+            .filter(|_| !crate::agent_registry::AVAILABLE_AGENTS.contains(&agent))
+            .map_or(agent, |p| p.backend.as_str())
     }
 
     /// `[repos.*]` entries that share `(owner, repo)` with a `daemon.repos`

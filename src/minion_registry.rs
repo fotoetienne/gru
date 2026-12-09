@@ -670,6 +670,12 @@ pub(crate) struct MinionInfo {
     /// would take effect for any non-MonitoringPr resume that happens to have wake_reason set.
     #[serde(default)]
     pub(crate) wake_reason: Option<String>,
+    /// Set when the Minion's agent stopped because its usage quota is
+    /// exhausted: the time the quota resets (or the default pause end). The
+    /// Minion stays resumable rather than `Failed`. Cleared when its agent
+    /// next starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quota_paused_until: Option<DateTime<Utc>>,
     /// Timestamp when this minion was auto-archived (PR merged, issue closed, or TTL expired).
     /// Archived minions are hidden from `gru status` by default; use `--all` to show them.
     #[serde(default)]
@@ -1393,6 +1399,7 @@ pub(crate) mod test_support {
             no_watch: false,
             last_review_check_time: None,
             wake_reason: None,
+            quota_paused_until: None,
             archived_at: None,
             pending_review_sha: None,
             session_established: None,

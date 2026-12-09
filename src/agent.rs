@@ -510,6 +510,20 @@ pub(crate) trait AgentBackend: Send + Sync {
     fn sanitize_oneshot_output(&self, raw: &str) -> String {
         raw.to_string()
     }
+
+    /// Extracts the error text from a structured stdout record that the
+    /// backend reports as an error but doesn't map to `AgentEvent::Error`
+    /// (e.g. Claude's `{"type":"result","is_error":true,...}`).
+    ///
+    /// The runner checks the returned text for quota / usage-limit messages
+    /// (see `agent_quota`). It already checks stderr, non-JSON stdout lines,
+    /// and `AgentEvent::Error` messages, so backends whose errors arrive
+    /// that way don't need to override this. Must not return tool output:
+    /// an agent reading a file that mentions a usage limit would otherwise
+    /// pause its own backend. Defaults to `None`.
+    fn quota_error_text(&self, _line: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Shared test doubles for code that drives an `AgentBackend`.

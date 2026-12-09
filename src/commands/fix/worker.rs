@@ -102,6 +102,7 @@ pub(crate) async fn run_agent_phase(
     }
 
     update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::RunningAgent).await;
+    set_quota_paused_until(&wt_ctx.minion_id, None).await;
 
     // Resume only if the agent has already run and its session is real.
     // Interrupted during Setup, or never established: start fresh.
@@ -159,6 +160,15 @@ pub(crate) async fn run_agent_phase(
     }
 
     match result {
+        Ok(result) if !result.status.success() && result.quota.is_some() => {
+            // Quota exhausted: not a task failure. Leave the phase at
+            // RunningAgent so `gru do`/`gru resume`/Lab pick the same
+            // worktree and session back up once the quota resets.
+            if let Some(quota) = &result.quota {
+                handle_quota_pause(backend, wt_ctx, quota).await;
+            }
+            Ok(Some(result))
+        }
         Ok(result) => {
             if !result.status.success() {
                 update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::Failed).await;
@@ -213,6 +223,57 @@ pub(crate) async fn run_agent_phase(
             Err(e)
         }
     }
+}
+
+/// Records `until` (or clears it with `None`) as the Minion's quota pause.
+pub(crate) async fn set_quota_paused_until(
+    minion_id: &str,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    let mid = minion_id.to_string();
+    let result = crate::minion_registry::with_registry(move |registry| {
+        // Skip the write (and the registry save) when nothing changes.
+        if registry
+            .get(&mid)
+            .is_some_and(|info| info.quota_paused_until == until)
+        {
+            return Ok(());
+        }
+        registry.update(&mid, |info| info.quota_paused_until = until)
+    })
+    .await;
+    if let Err(e) = result {
+        log::warn!(
+            "⚠️  Failed to update quota pause for {}: {:#}",
+            minion_id,
+            e
+        );
+    }
+}
+
+/// Handles an agent run that stopped on an exhausted usage quota: records
+/// the pause on the Minion and tells the user when it resets. (The run's
+/// final progress comment already tells the issue.) Labels are left alone:
+/// standalone `gru do` keeps the issue claimed for the resume, and Lab
+/// restores the ready label itself when it requeues the issue.
+async fn handle_quota_pause(
+    backend: &dyn AgentBackend,
+    wt_ctx: &WorktreeContext,
+    quota: &crate::agent_quota::QuotaExhausted,
+) {
+    let until = quota.pause_until(chrono::Utc::now());
+    set_quota_paused_until(&wt_ctx.minion_id, Some(until)).await;
+    let when = crate::agent_quota::format_until(until);
+    println!(
+        "⏸️  Agent '{}' quota exhausted; Minion {} paused until {}",
+        backend.config_key(),
+        wt_ctx.minion_id,
+        when
+    );
+    println!(
+        "   Resume afterwards with `gru resume {}` (gru lab does this automatically).",
+        wt_ctx.minion_id
+    );
 }
 
 /// Runs the PR creation phase (Phase 4).
@@ -485,6 +546,7 @@ mod tests {
         let result = AgentResult {
             status: exit_status(0),
             captured_session_id: None,
+            quota: None,
         };
         assert_eq!(agent_exit_code(&Some(result)), 0);
     }
@@ -494,6 +556,7 @@ mod tests {
         let result = AgentResult {
             status: exit_status(1),
             captured_session_id: None,
+            quota: None,
         };
         assert_eq!(agent_exit_code(&Some(result)), 1);
     }
@@ -503,6 +566,7 @@ mod tests {
         let result = AgentResult {
             status: exit_status(42),
             captured_session_id: None,
+            quota: None,
         };
         assert_eq!(agent_exit_code(&Some(result)), 42);
     }
