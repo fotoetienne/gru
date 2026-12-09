@@ -791,6 +791,9 @@ struct MonitorLoopState {
     /// old conversation and silently started a new one). Already persisted
     /// to the registry; used for all later rounds in this monitor loop.
     replacement_session_id: Option<Uuid>,
+    /// Continuation runs started for a quota checkpoint in this monitor loop
+    /// (see [`continue_quota_checkpoint`]).
+    checkpoint_continuations: u32,
 }
 
 /// How many poll cycles to suppress merge-conflict detection after a successful
@@ -869,6 +872,7 @@ impl MonitorLoopState {
             policy_mode,
             rebase_cooldown_cycles: 0,
             replacement_session_id: None,
+            checkpoint_continuations: 0,
         }
     }
 
@@ -1790,6 +1794,141 @@ fn quota_checkpoint_comment(minion_id: &str, files: &[String]) -> String {
     body
 }
 
+/// Continuation runs per monitor loop for one quota checkpoint. After that,
+/// the merge hold in [`handle_ready_to_merge`] stays until someone commits on
+/// top of the checkpoint.
+const MAX_CHECKPOINT_CONTINUATIONS: u32 = 3;
+
+/// Finishes a review or comment response that a quota cut off.
+///
+/// [`checkpoint_quota_interrupted_edits`] commits the partial edits, and the
+/// interrupted run may already have replied to every thread. Those threads
+/// are then filtered out after the reset, so no feedback round would pick the
+/// work up again. The checkpoint commit itself marks the pending work: it is
+/// on the branch, so this also works after a restart. While it is the head
+/// of the PR, this resumes the session with a continuation prompt once the
+/// quota allows.
+///
+/// Returns `None` when there's nothing to continue (or the continuation
+/// budget is spent), so the caller handles the event as usual.
+async fn continue_quota_checkpoint(
+    state: &mut MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+) -> Option<LoopAction> {
+    let checkout = &ctx.wt_ctx.checkout_path;
+    // Cheap local check first; only a checkpoint at HEAD can be pending.
+    let local = crate::ci::head_subject(checkout).await.ok()?;
+    if !is_quota_checkpoint_subject(&local) {
+        return None;
+    }
+    if state.checkpoint_continuations >= MAX_CHECKPOINT_CONTINUATIONS {
+        return None;
+    }
+    if let Some(action) = defer_for_quota(state, ctx).await {
+        return Some(action);
+    }
+    // Someone may have pushed on top already, which finishes it.
+    match crate::github::pr_head_commit_subject(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+    )
+    .await
+    {
+        Ok(subject) if is_quota_checkpoint_subject(&subject) => {}
+        Ok(_) => return None,
+        Err(e) => {
+            log::warn!("Failed to read PR #{} head commit: {:#}", ctx.pr_number, e);
+            return None;
+        }
+    }
+
+    state.checkpoint_continuations += 1;
+    println!(
+        "🔄 Continuing the response interrupted by the agent's quota ({}/{})...\n",
+        state.checkpoint_continuations, MAX_CHECKPOINT_CONTINUATIONS
+    );
+    let mut prompt = quota_checkpoint_continuation_prompt(ctx.pr_number);
+    prompt.push_str(&pr_monitor::format_push_safety_note(
+        &ctx.wt_ctx.branch_name,
+    ));
+    let session_start = Utc::now() - chrono::Duration::minutes(1);
+    let (session_id, session_established) = state.active_session(ctx.wt_ctx);
+    // The checkpoint left the checkout clean, so any new edits are this run's.
+    let was_clean = crate::ci::is_checkout_clean(checkout).await;
+    let agent_result = invoke_agent_for_reviews(
+        ctx.backend,
+        ctx.wt_ctx,
+        &session_id,
+        session_established,
+        &prompt,
+        ctx.timeout_opt,
+        &ctx.issue_ctx.host,
+    )
+    .await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
+    match pr_monitor::dedup_minion_inline_replies(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        &ctx.wt_ctx.minion_id,
+        session_start,
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(n) => println!("🧹 Removed {} duplicate inline reply comment(s)", n),
+        Err(e) => log::warn!("⚠️  Duplicate inline reply sweep failed: {:#}", e),
+    }
+    let pushed = push_agent_commits(ctx).await;
+
+    Some(match agent_result {
+        Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some() => {
+            // Not a real attempt: the next one starts after the reset.
+            state.checkpoint_continuations = state.checkpoint_continuations.saturating_sub(1);
+            handle_response_quota(state, ctx, &e, pushed, "the interrupted response").await
+        }
+        result if !pushed => {
+            if let Ok(captured) = result {
+                state.record_session_id(ctx.wt_ctx, captured);
+            }
+            println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
+            state.terminal_result = Some(MonitorResult::PushRefused);
+            LoopAction::Break
+        }
+        Ok(captured) => {
+            state.record_session_id(ctx.wt_ctx, captured);
+            println!("✅ Finished the interrupted response");
+            LoopAction::Continue
+        }
+        Err(e) => {
+            log::warn!("⚠️  Continuing the interrupted response failed: {:#}", e);
+            LoopAction::Continue
+        }
+    })
+}
+
+/// Prompt for [`continue_quota_checkpoint`].
+fn quota_checkpoint_continuation_prompt(pr_number: &str) -> String {
+    format!(
+        "Your previous response to feedback on PR #{pr_number} stopped partway because the \
+         agent's usage quota ran out. Gru committed your uncommitted edits as a WIP checkpoint: \
+         the latest commit, \"{QUOTA_CHECKPOINT_SUBJECT}\". The quota has reset, so finish that \
+         response now.\n\n\
+         - Look at the checkpoint (`git show HEAD`) and the PR's feedback, and complete any \
+         change that is unfinished.\n\
+         - Remove scratch or temporary files the checkpoint picked up.\n\
+         - Commit on top of the checkpoint. Don't amend, squash or drop it.\n\
+         - If nothing is left to change, run `git commit --allow-empty -m \"Complete the \
+         response interrupted by the agent's quota\"`. Gru won't merge the PR while the \
+         checkpoint is its latest commit.\n\
+         - Don't reply again to threads you already answered. Reply only to feedback you \
+         hadn't answered yet."
+    )
+}
+
 /// Handles a review or comment response that ran out of quota partway: keeps
 /// the session ID it reported, leaves the baseline alone, and waits before
 /// the next poll. The caller refunds the response round.
@@ -2583,6 +2722,22 @@ async fn handle_pr_event(
         }
     }
 
+    // Finish a review response a quota cut off, before handling new events.
+    // Its threads may all have replies already, so feedback polling alone
+    // would never get back to it.
+    if !matches!(
+        event,
+        Ok((MonitorResult::Merged, _))
+            | Ok((MonitorResult::Closed, _))
+            | Ok((MonitorResult::Interrupted, _))
+            | Ok((MonitorResult::Timeout, _))
+            | Err(_)
+    ) {
+        if let Some(action) = continue_quota_checkpoint(state, ctx).await {
+            return action;
+        }
+    }
+
     match event {
         Ok((MonitorResult::Merged, _)) => handle_merged(state, ctx),
         Ok((MonitorResult::Closed, _)) => handle_closed(state, ctx),
@@ -3264,6 +3419,19 @@ mod tests {
         assert!(is_quota_checkpoint_subject(&format!("{subject}\n")));
         assert!(!is_quota_checkpoint_subject("Address review: fix parser"));
         assert!(!is_quota_checkpoint_subject(""));
+    }
+
+    #[test]
+    fn test_quota_checkpoint_continuation_prompt() {
+        let prompt = quota_checkpoint_continuation_prompt("1006");
+        assert!(prompt.contains("PR #1006"));
+        assert!(prompt.contains(QUOTA_CHECKPOINT_SUBJECT));
+        assert!(prompt.contains("--allow-empty"));
+        assert!(prompt.contains("Don't amend"));
+        // The empty commit it suggests releases the merge hold.
+        assert!(!is_quota_checkpoint_subject(
+            "Complete the response interrupted by the agent's quota"
+        ));
     }
 
     #[test]

@@ -1109,6 +1109,14 @@ pub(crate) async fn checkpoint_uncommitted_changes(
         .collect())
 }
 
+/// Returns the subject line of `worktree`'s HEAD commit.
+pub(crate) async fn head_subject(worktree: &Path) -> Result<String> {
+    Ok(git_in(worktree, &["log", "-1", "--format=%s"])
+        .await?
+        .trim()
+        .to_string())
+}
+
 /// Resets `worktree` to `rev` and removes untracked files (ignored ones are
 /// kept). For cleanup after a quota-interrupted run that started from a
 /// clean checkout.
@@ -3111,6 +3119,7 @@ mod tests {
         );
         assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
         assert_eq!(git(&["log", "-1", "--format=%s"]), "wip: interrupted");
+        assert_eq!(head_subject(repo).await.unwrap(), "wip: interrupted");
         assert_eq!(git(&["show", "HEAD:f"]), "fixed");
         assert_eq!(git(&["show", "HEAD:new.rs"]), "added");
     }
