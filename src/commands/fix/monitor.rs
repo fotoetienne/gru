@@ -3052,9 +3052,12 @@ pub(crate) async fn monitor_pr_lifecycle(
     // quota, so held feedback may still be waiting. Record the pause on the
     // Minion: Lab won't wake it before the reset (which would charge resume
     // attempts for runs that can't respond), and wakes it normally after.
+    // Like an agent-phase quota stop, this gives back the resume attempt
+    // this run used, so a run on the last allowed attempt can still be
+    // woken after the reset.
     if state.terminal_result.is_none() {
         if let Some(pause) = crate::agent_quota::paused_until(ctx.backend.config_key()) {
-            super::worker::set_quota_paused_until(&ctx.wt_ctx.minion_id, Some(pause.until)).await;
+            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, pause.until).await;
         }
     }
 

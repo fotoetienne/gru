@@ -140,7 +140,8 @@
 # quota_fallback = "claude"
 #
 # Pause length in minutes when the quota message gives no reset time
-# (1 to 11520).
+# (1 to 11520). Read once per process: a running `gru lab` picks up a
+# change after it restarts.
 # quota_default_pause_mins = 60
 
 # [agent.claude]

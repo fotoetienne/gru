@@ -251,6 +251,23 @@ pub(crate) async fn set_quota_paused_until(
     }
 }
 
+/// Records a quota stop on the Minion: sets the pause and gives back the
+/// resume attempt this run used (see `MinionInfo::record_quota_exit`).
+pub(crate) async fn record_quota_exit(minion_id: &str, until: chrono::DateTime<chrono::Utc>) {
+    let mid = minion_id.to_string();
+    if let Err(e) = crate::minion_registry::with_registry(move |registry| {
+        registry.update(&mid, |info| info.record_quota_exit(until))
+    })
+    .await
+    {
+        log::warn!(
+            "⚠️  Failed to record quota pause for {}: {:#}",
+            minion_id,
+            e
+        );
+    }
+}
+
 /// Handles an agent run that stopped on an exhausted usage quota: records
 /// the pause on the Minion and tells the user when it resets. (The run's
 /// final progress comment already tells the issue.) Labels are left alone:
@@ -262,18 +279,7 @@ async fn handle_quota_pause(
     quota: &crate::agent_quota::QuotaExhausted,
 ) {
     let until = quota.pause_until(chrono::Utc::now());
-    let mid = wt_ctx.minion_id.clone();
-    if let Err(e) = crate::minion_registry::with_registry(move |registry| {
-        registry.update(&mid, |info| info.record_quota_exit(until))
-    })
-    .await
-    {
-        log::warn!(
-            "⚠️  Failed to record quota pause for {}: {:#}",
-            wt_ctx.minion_id,
-            e
-        );
-    }
+    record_quota_exit(&wt_ctx.minion_id, until).await;
     let when = crate::agent_quota::format_until(until);
     println!(
         "⏸️  Agent '{}' quota exhausted; Minion {} paused until {}",

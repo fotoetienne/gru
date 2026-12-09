@@ -693,7 +693,9 @@ pub(crate) struct MinionInfo {
     #[serde(default)]
     pub(crate) token_usage: Option<TokenUsage>,
     /// Canonical name of the agent backend used by this minion (one of
-    /// `AVAILABLE_AGENTS`, e.g. "claude", "codex") — never a profile name.
+    /// `AVAILABLE_AGENTS`, e.g. "claude", "codex") — never a profile name
+    /// (that goes in `agent_profile`). Quota pause lookups use it directly
+    /// as the backend key.
     #[serde(default = "default_agent_name")]
     pub(crate) agent_name: String,
     /// Named `[agent.profiles.<name>]` preset this minion was started with,

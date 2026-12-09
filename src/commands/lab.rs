@@ -2026,9 +2026,9 @@ fn held_for_quota(
     if candidate.info.orchestration_phase != OrchestrationPhase::RunningAgent {
         return false;
     }
-    // `agent_name` is recorded as the canonical backend key; mapping it
-    // anyway keeps this right if a profile name ever ends up there.
-    match pause_end(config.agent_backend_key(&candidate.info.agent_name)) {
+    // `agent_name` is always the canonical backend key (see `MinionInfo`),
+    // as in every other pause lookup.
+    match pause_end(&candidate.info.agent_name) {
         Some(until) => {
             log::info!(
                 "⏸️  Not resuming {}: agent '{}' quota exhausted until {}",
@@ -5786,6 +5786,23 @@ esac
         info.quota_paused_until = Some(Utc::now() - chrono::Duration::minutes(1));
         let minions = vec![("M001".to_string(), info)];
         assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
+    }
+
+    #[test]
+    fn test_monitor_quota_exit_on_last_attempt_stays_wakeable() {
+        // A wake-up resume on its last allowed attempt whose monitor exits
+        // during a pause gives the attempt back, so it can be woken after
+        // the reset instead of being stuck at the cap.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let mut info = make_completed_minion(Some("10"), 2);
+        info.record_resume_attempt();
+        assert!(find_wake_candidates(&[("M001".to_string(), info.clone())], 3).is_empty());
+
+        info.record_quota_exit(Utc::now() - chrono::Duration::minutes(1));
+        let minions = vec![("M001".to_string(), info.clone())];
+        assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
+        assert!(quota_wait_over(&info, Utc::now()));
     }
 
     #[test]

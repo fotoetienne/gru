@@ -113,7 +113,8 @@ impl QuotaExhausted {
 /// Returns the configured default pause (for messages without a reset time).
 ///
 /// Read from config once per process and cached: it's only consulted after
-/// a quota stop, and a config edit takes effect on the next run.
+/// a quota stop, and a config edit takes effect on the next run (for a
+/// running `gru lab`, after it restarts).
 pub(crate) fn default_pause() -> ChronoDuration {
     static MINS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let mins = *MINS.get_or_init(|| {
@@ -477,12 +478,41 @@ fn quota_dir() -> Option<PathBuf> {
 /// can't overwrite a later reset with an earlier one. Readers don't lock:
 /// the write is an atomic rename. Errors are logged and swallowed, as the
 /// pause is a coordination signal only.
+#[cfg(test)]
 pub(crate) fn record_pause(backend_key: &str, until: DateTime<Utc>, message: &str) {
     let Some(dir) = quota_dir() else {
         log::debug!("Cannot resolve agent quota dir; not recording pause");
         return;
     };
-    if let Err(e) = record_pause_in(&dir, backend_key, until, message, Utc::now()) {
+    record_pause_logged(&dir, backend_key, until, message);
+}
+
+/// [`record_pause`] for async callers. The lock may retry with
+/// `thread::sleep` for tens of seconds under contention, so the update runs
+/// on Tokio's blocking pool instead of stalling a runtime worker. The
+/// directory is resolved first, on the calling thread.
+pub(crate) async fn record_pause_async(backend_key: &str, until: DateTime<Utc>, message: &str) {
+    let Some(dir) = quota_dir() else {
+        log::debug!("Cannot resolve agent quota dir; not recording pause");
+        return;
+    };
+    let key = backend_key.to_string();
+    let message = message.to_string();
+    if let Err(e) = tokio::task::spawn_blocking(move || {
+        record_pause_logged(&dir, &key, until, &message);
+    })
+    .await
+    {
+        log::warn!(
+            "Failed to record quota pause for agent '{}': {}",
+            backend_key,
+            e
+        );
+    }
+}
+
+fn record_pause_logged(dir: &Path, backend_key: &str, until: DateTime<Utc>, message: &str) {
+    if let Err(e) = record_pause_in(dir, backend_key, until, message, Utc::now()) {
         log::warn!(
             "Failed to record quota pause for agent '{}': {:#}",
             backend_key,

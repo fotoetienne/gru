@@ -567,7 +567,7 @@ where
         .into_hit()
         .filter(|_| is_quota_exit_status(&status));
     if let Some(hit) = &quota {
-        record_quota_pause(backend, hit);
+        record_quota_pause(backend, hit).await;
     }
 
     // Return the exit status and token usage for caller to handle
@@ -586,6 +586,12 @@ const STDERR_QUOTA_GRACE: Duration = Duration::from_secs(2);
 
 /// Whether a stderr quota detection seen at `hit_at` is outdated because the
 /// runner read stdout tool events well after it.
+///
+/// Both times are taken when the runner reads the line, not when the agent
+/// wrote it. If the stdout reader falls more than the grace window behind
+/// (heavy load), older buffered tool events can make a real stderr quota
+/// error look stale. That is deliberately biased toward not pausing: the run
+/// is then handled as an ordinary failure, which is the conservative outcome.
 fn stderr_hit_is_stale(hit_at: Option<Instant>, last_work_progress_at: Option<Instant>) -> bool {
     match (hit_at, last_work_progress_at) {
         (Some(hit), Some(progress)) => progress > hit + STDERR_QUOTA_GRACE,
@@ -609,7 +615,9 @@ fn is_quota_exit_status(status: &std::process::ExitStatus) -> bool {
 }
 
 /// Logs a detected quota error and records the backend's shared pause.
-fn record_quota_pause(backend: &dyn AgentBackend, hit: &QuotaExhausted) {
+/// The pause file update runs on the blocking pool (see
+/// `agent_quota::record_pause_async`).
+async fn record_quota_pause(backend: &dyn AgentBackend, hit: &QuotaExhausted) {
     let until = hit.pause_until(chrono::Utc::now());
     let source = if hit.reset_at.is_some() {
         "reported by the agent"
@@ -627,7 +635,7 @@ fn record_quota_pause(backend: &dyn AgentBackend, hit: &QuotaExhausted) {
         crate::agent_quota::format_until(until),
         source
     );
-    crate::agent_quota::record_pause(backend.config_key(), until, &hit.message);
+    crate::agent_quota::record_pause_async(backend.config_key(), until, &hit.message).await;
 }
 
 /// Accumulates token usage from an `AgentEvent` into a running total.
