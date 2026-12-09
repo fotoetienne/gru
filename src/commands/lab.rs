@@ -77,19 +77,25 @@ fn quota_wait_for_minion(
 }
 
 /// Whether the recovery scan should leave an in-progress issue alone because
-/// its Minion is paused on an agent quota. The pause end counts as the
-/// Minion's last activity, so the issue is protected for `threshold` past
-/// the reset, giving the resume path time to pick it up.
+/// its Minion is paused on an agent quota. The pause end — the later of the
+/// Minion's own pause and its backend's (which another Minion may have
+/// extended) — counts as the Minion's last activity, so the issue is
+/// protected for `threshold` past it, giving the resume path time to act.
 fn quota_pause_protects_issue(
     minions: &[(String, MinionInfo)],
     now: DateTime<Utc>,
     threshold: chrono::Duration,
+    backend_paused_until: impl Fn(&str) -> Option<DateTime<Utc>>,
 ) -> bool {
     minions.iter().any(|(_, info)| {
-        !info.orchestration_phase.is_terminal()
-            && info
-                .quota_paused_until
-                .is_some_and(|until| until + threshold > now)
+        if info.orchestration_phase.is_terminal() {
+            return false;
+        }
+        let Some(own) = info.quota_paused_until else {
+            return false;
+        };
+        let until = own.max(backend_paused_until(&info.agent_name).unwrap_or(own));
+        until + threshold > now
     })
 }
 
@@ -3016,6 +3022,7 @@ async fn recover_stuck_in_progress_issues(
                     &registry.find_by_issue(&repo_cl, number),
                     chrono::Utc::now(),
                     threshold,
+                    crate::agent_quota::backend_paused_until,
                 ))
             })
             .await
@@ -3952,18 +3959,57 @@ esac
         info.orchestration_phase = OrchestrationPhase::RunningAgent;
         let entry = |info: &MinionInfo| vec![("M001".to_string(), info.clone())];
 
-        assert!(!quota_pause_protects_issue(&entry(&info), now, threshold));
+        let none = |_: &str| None;
+        assert!(!quota_pause_protects_issue(
+            &entry(&info),
+            now,
+            threshold,
+            none
+        ));
 
         info.quota_paused_until = Some(now - chrono::Duration::minutes(10));
-        assert!(quota_pause_protects_issue(&entry(&info), now, threshold));
+        assert!(quota_pause_protects_issue(
+            &entry(&info),
+            now,
+            threshold,
+            none
+        ));
 
         info.quota_paused_until = Some(now - chrono::Duration::minutes(31));
-        assert!(!quota_pause_protects_issue(&entry(&info), now, threshold));
+        assert!(!quota_pause_protects_issue(
+            &entry(&info),
+            now,
+            threshold,
+            none
+        ));
+
+        // Another Minion extended the backend's pause: keep protecting.
+        let extended = |_: &str| Some(now + chrono::Duration::hours(3));
+        assert!(quota_pause_protects_issue(
+            &entry(&info),
+            now,
+            threshold,
+            extended
+        ));
+
+        // A backend pause alone doesn't protect a Minion that isn't paused.
+        info.quota_paused_until = None;
+        assert!(!quota_pause_protects_issue(
+            &entry(&info),
+            now,
+            threshold,
+            extended
+        ));
 
         // Terminal entries never protect the issue.
         info.quota_paused_until = Some(now + chrono::Duration::hours(1));
         info.orchestration_phase = OrchestrationPhase::Failed;
-        assert!(!quota_pause_protects_issue(&entry(&info), now, threshold));
+        assert!(!quota_pause_protects_issue(
+            &entry(&info),
+            now,
+            threshold,
+            none
+        ));
     }
 
     #[cfg(unix)]

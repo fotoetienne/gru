@@ -21,7 +21,7 @@
 //! locking is used: the worst case of a stale read is one extra session that
 //! hits the quota and re-signals it.
 
-use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::fs;
@@ -75,8 +75,10 @@ static QUOTA_PATTERN: Lazy<Regex> = Lazy::new(|| {
         quota\s+(?:has\s+been\s+)?(?:reached|exceeded|exhausted)   # agy: Individual quota reached
         | exceeded\s+(?:your\s+)?(?:current\s+)?quota              # OpenAI-style APIs
         | insufficient_quota
-        | usage\s+limit                                            # claude / codex: usage limit reached
-        | hit\s+your\s+(?:\S+\s+)?limit                            # claude: You've hit your limit
+        | usage\s+limit\s+(?:has\s+been\s+)?(?:reached|exceeded|hit)  # claude: usage limit reached
+        | reached\s+(?:your\s+)?usage\s+limit
+        | hit\s+your\s+(?:\S+\s+)?limit                            # claude / codex: You've hit your (usage) limit
+        | out\s+of\s+(?:extra\s+)?usage                             # claude: out of extra usage
         | \b(?:5-hour|five-hour|weekly|daily|session|opus|sonnet)\s+limit\s+reached
         ",
     )
@@ -84,9 +86,12 @@ static QUOTA_PATTERN: Lazy<Regex> = Lazy::new(|| {
 });
 
 /// `Resets in 4h18m13s`, `try again in 2 days 3 hours`, `retry in 90s`.
+///
+/// Components may be glued together (`4h18m13s`), so only the last one must
+/// end at a word boundary; that rejects `retry in 7 messages`.
 static RELATIVE_RESET: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)\b(?:resets?|try\s+again|retry|available\s+again)\s+in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)[\s,.]*(?:and\s+)?)+)",
+        r"(?i)\b(?:resets?|try\s+again|retry|available\s+again)\s+in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?:[\s,]+(?:and\s+)?)?)*\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b)",
     )
     .expect("valid relative reset regex")
 });
@@ -100,6 +105,26 @@ static DURATION_PART: Lazy<Regex> = Lazy::new(|| {
 /// Claude Code's legacy `Claude AI usage limit reached|<epoch>` form.
 static EPOCH_RESET: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\|\s*(\d{10})\b").expect("valid epoch regex"));
+
+/// `resets Oct 9, 10am`, `resets on Dec 12 at 3:30 pm` (weekly limits).
+static DATED_RESET: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)\breset(?:s)?\s+(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b",
+    )
+    .expect("valid dated reset regex")
+});
+
+/// `resets Mon 3pm`, `resets on Friday at 9:00 am`.
+static WEEKDAY_RESET: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)\breset(?:s)?\s+(?:on\s+)?(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b",
+    )
+    .expect("valid weekday reset regex")
+});
+
+/// Slack added to wall-clock reset times so a slightly fast local clock
+/// doesn't resume the Minion just before the provider's reset.
+const CLOCK_RESET_SLACK_SECS: i64 = 60;
 
 /// `resets 3pm`, `will reset at 9:30 pm`, `resets at 14:00`.
 static CLOCK_RESET: Lazy<Regex> = Lazy::new(|| {
@@ -161,27 +186,110 @@ pub(crate) fn parse_reset_time(message: &str, now: DateTime<Utc>) -> Option<Date
         }
     }
 
-    if let Some(caps) = CLOCK_RESET.captures(&normalized) {
-        let mut hour: u32 = caps[1].parse().ok()?;
-        let minute: u32 = caps.get(2).map_or(Some(0), |m| m.as_str().parse().ok())?;
-        match caps.get(3).map(|m| m.as_str().to_ascii_lowercase()) {
-            Some(ref ampm) => {
-                if !(1..=12).contains(&hour) {
-                    return None;
-                }
-                hour %= 12;
-                if ampm == "pm" {
-                    hour += 12;
-                }
-            }
-            // A bare number ("resets 3") is too ambiguous to trust; require
-            // either am/pm or an HH:MM form.
-            None if caps.get(2).is_none() => return None,
-            None => {}
-        }
-        return next_local_time(hour, minute, now);
+    let slack = ChronoDuration::seconds(CLOCK_RESET_SLACK_SECS);
+
+    if let Some(caps) = DATED_RESET.captures(&normalized) {
+        let month = month_number(&caps[1])?;
+        let day: u32 = caps[2].parse().ok()?;
+        let hour = hour_24(caps[3].parse().ok()?, Some(&caps[5]))?;
+        let minute: u32 = caps.get(4).map_or(Some(0), |m| m.as_str().parse().ok())?;
+        return next_local_date(month, day, hour, minute, now).map(|t| t + slack);
     }
 
+    if let Some(caps) = WEEKDAY_RESET.captures(&normalized) {
+        let weekday = weekday_number(&caps[1])?;
+        let hour = hour_24(caps[2].parse().ok()?, Some(&caps[4]))?;
+        let minute: u32 = caps.get(3).map_or(Some(0), |m| m.as_str().parse().ok())?;
+        return next_local_weekday(weekday, hour, minute, now).map(|t| t + slack);
+    }
+
+    if let Some(caps) = CLOCK_RESET.captures(&normalized) {
+        let minute: u32 = caps.get(2).map_or(Some(0), |m| m.as_str().parse().ok())?;
+        // A bare number ("resets 3") is too ambiguous to trust; require
+        // either am/pm or an HH:MM form.
+        if caps.get(3).is_none() && caps.get(2).is_none() {
+            return None;
+        }
+        let hour = hour_24(caps[1].parse().ok()?, caps.get(3).map(|m| m.as_str()))?;
+        return next_local_time(hour, minute, now).map(|t| t + slack);
+    }
+
+    None
+}
+
+/// Converts a clock hour to 24-hour form. With `am`/`pm` the hour must be
+/// 1–12; without, it must already be 0–23.
+fn hour_24(hour: u32, ampm: Option<&str>) -> Option<u32> {
+    match ampm.map(str::to_ascii_lowercase).as_deref() {
+        Some(ampm) if (1..=12).contains(&hour) => {
+            Some(hour % 12 + if ampm == "pm" { 12 } else { 0 })
+        }
+        Some(_) => None,
+        None if hour < 24 => Some(hour),
+        None => None,
+    }
+}
+
+fn month_number(name: &str) -> Option<u32> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let prefix = name.get(..3)?.to_ascii_lowercase();
+    MONTHS
+        .iter()
+        .position(|m| *m == prefix)
+        .map(|i| i as u32 + 1)
+}
+
+/// Days from Monday (0) to Sunday (6).
+fn weekday_number(name: &str) -> Option<u32> {
+    const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    let prefix = name.get(..3)?.to_ascii_lowercase();
+    DAYS.iter().position(|d| *d == prefix).map(|i| i as u32)
+}
+
+/// Resolves a local date and time to UTC, taking the earlier instant when a
+/// DST change makes it ambiguous.
+fn local_to_utc(date: chrono::NaiveDate, time: NaiveTime) -> Option<DateTime<Utc>> {
+    Local
+        .from_local_datetime(&date.and_time(time))
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// The next `month/day hour:minute` local time after `now` (this year or next).
+fn next_local_date(
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+    let year = now.with_timezone(&Local).year();
+    (year..=year + 1)
+        .filter_map(|y| chrono::NaiveDate::from_ymd_opt(y, month, day))
+        .filter_map(|date| local_to_utc(date, time))
+        .find(|t| *t > now)
+}
+
+/// The next occurrence of `weekday hour:minute` local time after `now`.
+fn next_local_weekday(
+    weekday: u32,
+    hour: u32,
+    minute: u32,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+    let mut date = now.with_timezone(&Local).date_naive();
+    for _ in 0..8 {
+        if date.weekday().num_days_from_monday() == weekday {
+            if let Some(t) = local_to_utc(date, time).filter(|t| *t > now) {
+                return Some(t);
+            }
+        }
+        date = date.succ_opt()?;
+    }
     None
 }
 
@@ -192,14 +300,10 @@ pub(crate) fn parse_reset_time(message: &str, now: DateTime<Utc>) -> Option<Date
 /// same machine as the CLI.
 fn next_local_time(hour: u32, minute: u32, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
-    let local_now = now.with_timezone(&Local);
-    let mut date = local_now.date_naive();
+    let mut date = now.with_timezone(&Local).date_naive();
     for _ in 0..3 {
-        if let Some(candidate) = Local.from_local_datetime(&date.and_time(time)).earliest() {
-            let candidate = candidate.with_timezone(&Utc);
-            if candidate > now {
-                return Some(candidate);
-            }
+        if let Some(t) = local_to_utc(date, time).filter(|t| *t > now) {
+            return Some(t);
         }
         date = date.succ_opt()?;
     }
@@ -280,14 +384,6 @@ fn record_pause_in(dir: &Path, backend: &str, until: DateTime<Utc>, now: DateTim
     }
 }
 
-fn clear_pause_in(dir: &Path, backend: &str) {
-    match fs::remove_file(pause_path(dir, backend)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => log::debug!("Failed to clear quota pause for {}: {}", backend, e),
-    }
-}
-
 fn paused_backends_in(dir: &Path, now: DateTime<Utc>) -> Vec<(String, DateTime<Utc>)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -314,13 +410,6 @@ pub(crate) fn backend_paused_until(backend: &str) -> Option<DateTime<Utc>> {
 pub(crate) fn record_backend_pause(backend: &str, until: DateTime<Utc>) {
     if let Some(dir) = state_dir() {
         record_pause_in(&dir, backend, until, Utc::now());
-    }
-}
-
-/// Lifts `backend`'s pause, e.g. after a session on it succeeded.
-pub(crate) fn clear_backend_pause(backend: &str) {
-    if let Some(dir) = state_dir() {
-        clear_pause_in(&dir, backend);
     }
 }
 
@@ -394,7 +483,7 @@ mod tests {
         assert!(reset > now());
         assert!(reset <= now() + ChronoDuration::hours(25));
         let local = reset.with_timezone(&Local);
-        assert_eq!((local.hour(), local.minute()), (15, 0));
+        assert_eq!((local.hour(), local.minute()), (15, 1)); // + clock slack
     }
 
     #[test]
@@ -405,7 +494,7 @@ mod tests {
         )
         .expect("quota");
         let local = q.reset_at.expect("reset").with_timezone(&Local);
-        assert_eq!((local.hour(), local.minute()), (21, 30));
+        assert_eq!((local.hour(), local.minute()), (21, 31)); // + clock slack
     }
 
     #[test]
@@ -458,6 +547,69 @@ mod tests {
     }
 
     #[test]
+    fn test_claude_weekly_dated_reset() {
+        let q = detect_quota_exhaustion("Weekly limit reached ∙ resets Dec 12, 10am", now())
+            .expect("quota");
+        let local = q.reset_at.expect("reset").with_timezone(&Local);
+        assert_eq!((local.month(), local.day(), local.hour()), (12, 12, 10));
+        assert!(q.reset_at.unwrap() > now());
+    }
+
+    #[test]
+    fn test_dated_reset_in_the_past_rolls_to_next_year() {
+        let reset =
+            parse_reset_time("usage limit reached, resets Jan 3 at 9:15 pm", now()).expect("reset");
+        let local = reset.with_timezone(&Local);
+        assert_eq!(
+            (
+                local.year(),
+                local.month(),
+                local.day(),
+                local.hour(),
+                local.minute()
+            ),
+            (2027, 1, 3, 21, 16)
+        );
+    }
+
+    #[test]
+    fn test_weekday_reset() {
+        let reset =
+            parse_reset_time("You've hit your limit · resets Mon 3pm", now()).expect("reset");
+        assert!(reset > now() && reset <= now() + ChronoDuration::days(8));
+        let local = reset.with_timezone(&Local);
+        assert_eq!(local.weekday(), chrono::Weekday::Mon);
+        assert_eq!(local.hour(), 15);
+    }
+
+    #[test]
+    fn test_claude_out_of_extra_usage() {
+        assert!(detect_quota_exhaustion("You're out of extra usage · resets 4pm", now()).is_some());
+    }
+
+    #[test]
+    fn test_relative_reset_requires_time_unit_word() {
+        assert_eq!(
+            parse_reset_time("quota exceeded, retry in 7 messages", now()),
+            None
+        );
+        assert_eq!(
+            parse_reset_time("quota exceeded, retry in 90s", now()),
+            Some(now() + ChronoDuration::seconds(90))
+        );
+    }
+
+    #[test]
+    fn test_informational_usage_limit_text_is_not_quota() {
+        for msg in [
+            "Approaching usage limit (80% used)",
+            "See https://example.com/usage limits for details",
+        ] {
+            assert_eq!(detect_quota_exhaustion(msg, now()), None, "{msg}");
+        }
+    }
+
+    #[test]
     fn test_bare_clock_number_is_ignored() {
         assert_eq!(
             parse_reset_time("usage limit reached, resets 3", now()),
@@ -501,7 +653,7 @@ mod tests {
             paused_backends_in(dir.path(), now()),
             vec![("antigravity".to_string(), later)]
         );
-        clear_pause_in(dir.path(), "antigravity");
+        std::fs::remove_file(pause_path(dir.path(), "antigravity")).unwrap();
         assert_eq!(paused_until_in(dir.path(), "antigravity", now()), None);
     }
 

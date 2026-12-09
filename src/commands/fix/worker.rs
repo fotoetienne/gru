@@ -166,16 +166,10 @@ pub(crate) async fn run_agent_phase(
             // worktree, pause the backend for every Gru process, and don't
             // label the issue `gru:failed`. Lab resumes it after the reset.
             let until = result.quota_paused_until.expect("checked above");
-            crate::agent_quota::record_backend_pause(backend.config_key(), until);
             set_quota_paused_until(&wt_ctx.minion_id, Some(until)).await;
             Ok(Some(result))
         }
         Ok(result) => {
-            if result.status.success() {
-                // A session on this backend just worked, so any pause another
-                // process recorded is over (e.g. the plan was upgraded).
-                crate::agent_quota::clear_backend_pause(backend.config_key());
-            }
             if !result.status.success() {
                 update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::Failed).await;
                 if label_eagerly_on_failure() {

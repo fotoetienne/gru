@@ -1004,6 +1004,18 @@ pub(crate) async fn invoke_ci_fix(
     match result {
         Ok(run_result) => {
             let code = run_result.status.code().unwrap_or(128);
+            if let Some(q) = &run_result.quota {
+                // Pause the backend so lab stops claiming work for it. The
+                // CI-fix attempt itself is still counted.
+                let now = chrono::Utc::now();
+                let until = q.pause_until(now, crate::agent_quota::default_quota_wait());
+                crate::agent_quota::record_backend_pause(backend.config_key(), until);
+                eprintln!(
+                    "⏸️  CI fix agent stopped: {} quota exhausted until {}",
+                    backend.config_key(),
+                    crate::agent_quota::format_pause_until(until, now)
+                );
+            }
             if code != 0 {
                 eprintln!(
                     "⚠️  CI fix agent exited with code {}. See {} for details.",

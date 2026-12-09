@@ -186,8 +186,10 @@ async fn check_resumption_preconditions(
     let mid = minion.minion_id.clone();
     if let Err(e) = with_registry(move |reg| {
         reg.update(&mid, |info| {
-            // Resuming after a quota pause is not a failed attempt.
-            if info.quota_paused_until.is_none() {
+            // Resuming after a quota pause is not a failed attempt. The
+            // pause is consumed here so a resume that dies before the agent
+            // starts is counted (and guarded) like any other.
+            if info.quota_paused_until.take().is_none() {
                 info.attempt_count = info.attempt_count.saturating_add(1);
             }
         })

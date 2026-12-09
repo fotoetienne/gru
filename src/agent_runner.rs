@@ -487,10 +487,11 @@ where
                 // Log the event to events.jsonl
                 log_event(events_dir, &event).await?;
 
+                // The last `Error` event decides: an earlier quota-like
+                // error the CLI recovered from must not reclassify a later,
+                // unrelated failure.
                 if let AgentEvent::Error { ref message } = event {
-                    if let Some(q) = backend.detect_quota_exhaustion(message) {
-                        merge_quota(&mut event_quota, q);
-                    }
+                    event_quota = backend.detect_quota_exhaustion(message);
                 }
 
                 if matches!(event, AgentEvent::Finished { usage: Some(_) }) {
@@ -563,9 +564,6 @@ where
         }
     }
 
-    // Now check if there was a stream error
-    stream_result?;
-
     let quota = if status.success() {
         None
     } else {
@@ -579,6 +577,20 @@ where
         }
         quota
     };
+
+    // Now check if there was a stream error. A CLI that reported its quota
+    // and then hung (killed above by stuck/timeout detection) is still a
+    // quota stop, not a stuck task that needs a human.
+    if let Err(e) = stream_result {
+        match quota {
+            Some(ref q) => log::warn!(
+                "Agent stream ended with an error after reporting a quota limit ({:?}): {:#}",
+                q.message,
+                e
+            ),
+            None => return Err(e),
+        }
+    }
 
     // Return the exit status and token usage for caller to handle
     Ok(AgentRunResult {
@@ -1210,6 +1222,28 @@ mod tests {
         let expected = chrono::Utc::now() + chrono::Duration::seconds(4 * 3600 + 18 * 60 + 13);
         let reset = quota.reset_at.expect("reset time");
         assert!((reset - expected).num_seconds().abs() <= 5);
+    }
+
+    #[tokio::test]
+    async fn test_stderr_held_open_by_grandchild_does_not_hang() {
+        // A background process that inherited stderr keeps the pipe open
+        // after the agent exits; the runner must stop draining it promptly.
+        let backend = ScriptBackend::new("", false);
+        let events_dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let result = run_agent_with_stream_monitoring(
+            sh("sleep 30 >/dev/null & printf 'usage limit reached\\n' >&2; exit 1"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(result.status.code(), Some(1));
     }
 
     #[tokio::test]

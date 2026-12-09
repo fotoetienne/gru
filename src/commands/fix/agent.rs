@@ -421,6 +421,9 @@ async fn run_agent_session_inner(
         .as_ref()
         .map(|q| q.pause_until(now, crate::agent_quota::default_quota_wait()));
     if let (Some(q), Some(until)) = (&agent_run.quota, quota_paused_until) {
+        // Pause the backend for every Gru process (lab stops claiming work
+        // for it). Recorded here so every caller of this runner gets it.
+        crate::agent_quota::record_backend_pause(backend.config_key(), until);
         log::warn!(
             "⏸️  {} quota exhausted for Minion {}: {:?}. Pausing until {}{}",
             backend.name(),
@@ -441,8 +444,8 @@ async fn run_agent_session_inner(
 
         let final_message = if let Some(until) = quota_paused_until {
             format!(
-                "⏸️ Paused: the `{}` agent's quota or usage limit is used up. \
-                 Work resumes after {}.",
+                "⏸️ Stopped: the `{}` agent's quota or usage limit is used up \
+                 until {}. The issue is not marked failed.",
                 backend.config_key(),
                 crate::agent_quota::format_pause_until(until, now)
             )

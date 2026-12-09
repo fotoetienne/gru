@@ -588,8 +588,10 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                 let mid = minion_id.clone();
                 with_registry(move |reg| {
                     reg.update(&mid, |info| {
-                        // Resuming after a quota pause is not a failed attempt.
-                        if info.quota_paused_until.is_none() {
+                        // Resuming after a quota pause is not a failed
+                        // attempt. The pause is consumed here so a resume
+                        // that dies before the agent starts is counted.
+                        if info.quota_paused_until.take().is_none() {
                             info.attempt_count = info.attempt_count.saturating_add(1);
                         }
                     })
@@ -733,7 +735,7 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     if failed {
         return Ok(1);
     }
-    if let Some(until) = quota_paused_until {
+    if let Some(until) = quota_paused_until.filter(|until| *until > Utc::now()) {
         // Not a failure: the Minion is resumable once the quota resets.
         println!(
             "\n⏸️  Agent quota exhausted. Minion {} is paused until {}.",
