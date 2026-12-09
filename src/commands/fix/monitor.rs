@@ -3017,6 +3017,16 @@ pub(crate) async fn monitor_pr_lifecycle(
         }
     }
 
+    // Monitoring ended (timeout, interrupt) while the agent is paused on
+    // quota, so held feedback may still be waiting. Record the pause on the
+    // Minion: Lab won't wake it before the reset (which would charge resume
+    // attempts for runs that can't respond), and wakes it normally after.
+    if state.terminal_result.is_none() {
+        if let Some(pause) = crate::agent_quota::paused_until(ctx.backend.config_key()) {
+            super::worker::set_quota_paused_until(&ctx.wt_ctx.minion_id, Some(pause.until)).await;
+        }
+    }
+
     // Persist the final review baseline on monitor exit so the lab wake-up
     // scan knows where to resume without re-processing already-seen reviews.
     // Also check if the PR is still open with unaddressed external reviews and

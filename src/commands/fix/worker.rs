@@ -420,6 +420,8 @@ pub(crate) async fn monitor_pr_phase(
 ) -> Result<()> {
     if let Some(ref pr_num) = pr_number {
         update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::MonitoringPr).await;
+        // A pause recorded when an earlier monitor exited is handled now.
+        set_quota_paused_until(&wt_ctx.minion_id, None).await;
         let result = monitor_pr_lifecycle(
             backend,
             issue_ctx,

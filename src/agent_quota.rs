@@ -458,10 +458,11 @@ fn quota_dir() -> Option<PathBuf> {
 /// Records that `backend_key`'s quota is exhausted until `until`.
 ///
 /// Doesn't shorten an existing pause: if another process already recorded a
-/// later reset time, that one is kept. This is best-effort, not a guarantee:
-/// the read and the write aren't locked, so two processes recording at the
-/// same moment can race and the earlier reset time can win. Errors are
-/// logged and swallowed, as the pause is a coordination signal only.
+/// later reset time, that one is kept. The read, compare and write happen
+/// under a per-backend lock file (`<backend>.lock`), so concurrent recorders
+/// can't overwrite a later reset with an earlier one. Readers don't lock:
+/// the write is an atomic rename. Errors are logged and swallowed, as the
+/// pause is a coordination signal only.
 pub(crate) fn record_pause(backend_key: &str, until: DateTime<Utc>, message: &str) {
     let Some(dir) = quota_dir() else {
         log::debug!("Cannot resolve agent quota dir; not recording pause");
@@ -483,12 +484,19 @@ fn record_pause_in(
     message: &str,
     now: DateTime<Utc>,
 ) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    // Held until this function returns (dropping the file releases it).
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{}.lock", sanitize_key(backend_key))))?;
+    crate::file_lock::lock_with_timeout(&lock)?;
     if let Some(existing) = read_pause_in(dir, backend_key, now) {
         if existing.until >= until {
             return Ok(());
         }
     }
-    fs::create_dir_all(dir)?;
     let path = dir.join(format!("{}.json", sanitize_key(backend_key)));
     let pause = QuotaPause {
         until,
@@ -846,6 +854,28 @@ mod tests {
         assert_eq!(pause.until.timestamp(), until.timestamp());
         assert_eq!(pause.message, "quota");
         assert!(read_pause_in(tmp.path(), "claude", now).is_none());
+    }
+
+    #[test]
+    fn concurrent_recorders_keep_the_latest_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let handles: Vec<_> = (1..=16)
+            .map(|i| {
+                let dir = tmp.path().to_path_buf();
+                std::thread::spawn(move || {
+                    record_pause_in(&dir, "codex", now + ChronoDuration::minutes(i), "q", now)
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let pause = read_pause_in(tmp.path(), "codex", now).unwrap();
+        assert_eq!(pause.until, now + ChronoDuration::minutes(16));
+        // Only the pause file is listed, not the lock file.
+        assert_eq!(list_pauses_in(tmp.path(), now).len(), 1);
     }
 
     #[test]

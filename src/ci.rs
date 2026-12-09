@@ -964,6 +964,8 @@ pub(crate) async fn invoke_ci_fix(
     prompt.push_str(&crate::pr_monitor::format_push_safety_note(branch));
     let cmd = backend.build_ci_fix_command(worktree_path, &prompt, github_host);
     let timeout_str = format!("{}s", CI_FIX_TIMEOUT_SECS);
+    // Only clean up after a quota stop if the edits left behind are the run's own.
+    let was_clean = has_no_tracked_changes(worktree_path).await;
 
     // Collect the last few significant events so we can print them on failure
     // without requiring the caller to open events.jsonl.
@@ -1002,7 +1004,19 @@ pub(crate) async fn invoke_ci_fix(
     };
 
     match result {
-        Ok(run_result) if run_result.quota.is_some() => Err(CiQuotaPaused.into()),
+        Ok(run_result) if run_result.quota.is_some() => {
+            // The fix is retried from scratch after the reset, and that retry
+            // syncs the branch first, which refuses a dirty checkout.
+            if was_clean {
+                if let Err(e) = discard_uncommitted_changes(worktree_path).await {
+                    log::warn!(
+                        "⚠️  Could not discard the interrupted CI fix's edits: {:#}",
+                        e
+                    );
+                }
+            }
+            Err(CiQuotaPaused.into())
+        }
         Ok(run_result) => {
             let code = run_result.status.code().unwrap_or(128);
             if code != 0 {
@@ -1020,6 +1034,50 @@ pub(crate) async fn invoke_ci_fix(
             Err(e)
         }
     }
+}
+
+/// Whether `worktree` is a git checkout with no uncommitted tracked changes
+/// and no rebase in progress. `false` if git can't tell.
+async fn has_no_tracked_changes(worktree: &Path) -> bool {
+    if crate::commands::rebase::is_rebase_in_progress(worktree) {
+        return false;
+    }
+    match git_in(worktree, &["status", "--porcelain", "--untracked-files=no"]).await {
+        Ok(out) => out.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Drops edits a CI fix run left uncommitted when its quota ran out: aborts
+/// any rebase it started and resets tracked files to HEAD. Commits it made
+/// are kept, and untracked files are left alone.
+async fn discard_uncommitted_changes(worktree: &Path) -> Result<()> {
+    if crate::commands::rebase::is_rebase_in_progress(worktree) {
+        crate::commands::rebase::abort_rebase(worktree).await?;
+    }
+    git_in(worktree, &["reset", "--hard", "HEAD"]).await?;
+    Ok(())
+}
+
+/// Runs `git -C <worktree> <args>` and returns its stdout.
+async fn git_in(worktree: &Path, args: &[&str]) -> Result<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .await
+        .with_context(|| format!("Failed to run git {}", args.join(" ")))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Returns a one-line summary of diagnostically useful CI fix events,
@@ -2816,5 +2874,58 @@ mod tests {
         .unwrap_err();
         assert!(is_ci_quota_paused(&err), "{err:#}");
         assert!(crate::agent_quota::paused_until("script").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_quota_interrupted_ci_fix_leaves_clean_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().join("gru")).unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        git(&["add", "f"]);
+        git(&["commit", "-qm", "base"]);
+
+        // The agent edits a tracked file, then runs out of quota.
+        let script = format!(
+            "echo edit >> '{}'; echo 'usage limit reached' >&2; exit 1",
+            repo.join("f").display()
+        );
+        let backend = crate::agent::test_support::ScriptBackend::new(&script, false);
+        let err = invoke_ci_fix(
+            &backend,
+            &repo,
+            &repo,
+            "github.com",
+            "minion/issue-1-M001",
+            &[],
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_ci_quota_paused(&err), "{err:#}");
+        assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "base\n");
     }
 }

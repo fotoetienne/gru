@@ -826,6 +826,13 @@ async fn handle_failed_exit(
             "🚫 Issue #{} exceeded max retry attempts — flagging gru:blocked",
             meta.issue_number,
         );
+        // A quota-paused Minion stays in RunningAgent so it can resume; once
+        // the breaker trips it must not be resumed after the reset.
+        fail_quota_paused_minions(
+            &github::repo_slug(&meta.owner, &meta.repo),
+            meta.issue_number,
+        )
+        .await;
         if let Err(e) = github::edit_labels_via_cli(
             &meta.host,
             &meta.owner,
@@ -980,6 +987,45 @@ async fn handle_resumed_quota_exit(
         crate::agent_quota::format_until(until)
     );
     resumed_this_session.remove(minion_id);
+}
+
+/// Marks every Minion on `issue` still parked on a quota pause as Failed, so
+/// `resume_interrupted_minions` won't pick it up again once the issue has
+/// been handed to a human.
+async fn fail_quota_paused_minions(repo_full: &str, issue: u64) {
+    let repo = repo_full.to_string();
+    let result = with_registry(move |registry| {
+        let ids = quota_paused_minion_ids(&registry.find_by_issue(&repo, issue));
+        for id in &ids {
+            registry.update(id, |info| {
+                info.orchestration_phase = OrchestrationPhase::Failed;
+            })?;
+        }
+        Ok(ids)
+    })
+    .await;
+    match result {
+        Ok(ids) if !ids.is_empty() => {
+            log::info!("Marked quota-paused Minion(s) {} as failed", ids.join(", "))
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!(
+            "⚠️  Failed to mark quota-paused Minions for issue #{} as failed: {:#}",
+            issue,
+            e
+        ),
+    }
+}
+
+/// Non-terminal Minions with a recorded quota pause.
+fn quota_paused_minion_ids(minions: &[(String, MinionInfo)]) -> Vec<String> {
+    minions
+        .iter()
+        .filter(|(_, info)| {
+            info.quota_paused_until.is_some() && !info.orchestration_phase.is_terminal()
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// Handles a `gru do` child that exited with `EXIT_QUOTA_EXHAUSTED`.
@@ -1199,10 +1245,14 @@ const WAKE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// - Not exceed `max_attempts` (bounded autonomy)
 /// - Have a PR monitoring lifecycle (only "do"/"fix" commands; see `MinionInfo::has_pr_monitoring_lifecycle`)
 /// - Not be a `--no-watch` minion (fire-and-forget minions skip PR monitoring on resume)
+/// - Not be waiting on an agent quota pause (its monitor exited during the
+///   pause); waking it before the reset would charge an attempt for a run
+///   that can't respond to anything
 pub(crate) fn find_wake_candidates(
     minions: &[(String, MinionInfo)],
     max_attempts: u32,
 ) -> Vec<String> {
+    let now = Utc::now();
     minions
         .iter()
         .filter(|(_id, info)| {
@@ -1211,6 +1261,7 @@ pub(crate) fn find_wake_candidates(
                 && info.attempt_count < max_attempts
                 && info.has_pr_monitoring_lifecycle()
                 && !info.no_watch
+                && !matches!(info.quota_pause_end(), Some(until) if until > now)
         })
         .map(|(id, _info)| id.clone())
         .collect()
@@ -5090,6 +5141,22 @@ esac
     }
 
     #[test]
+    fn test_quota_paused_minion_ids_skips_terminal_and_unpaused() {
+        let mut paused = make_resumable("M001", "fotoetienne/gru", Some(42)).info;
+        paused.quota_paused_until = Some(Utc::now());
+        let mut plain = paused.clone();
+        plain.quota_paused_until = None;
+        let mut done = paused.clone();
+        done.orchestration_phase = OrchestrationPhase::Failed;
+        let ids = quota_paused_minion_ids(&[
+            ("M001".to_string(), paused),
+            ("M002".to_string(), plain),
+            ("M003".to_string(), done),
+        ]);
+        assert_eq!(ids, vec!["M001".to_string()]);
+    }
+
+    #[test]
     fn test_held_for_quota_waits_for_agent_phase_and_pending_retry() {
         let config = test_lab_config(vec!["fotoetienne/gru"]);
         let until = Utc::now() + chrono::Duration::hours(1);
@@ -5557,6 +5624,22 @@ esac
             candidates.is_empty(),
             "Minion without a PR must not be a candidate"
         );
+    }
+
+    #[test]
+    fn test_find_wake_candidates_waits_for_quota_pause() {
+        // Keep the real ~/.gru pause files out of it.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let mut info = make_completed_minion(Some("10"), 0);
+        info.quota_paused_until = Some(Utc::now() + chrono::Duration::hours(2));
+        let minions = vec![("M001".to_string(), info.clone())];
+        assert!(find_wake_candidates(&minions, 3).is_empty());
+
+        // After the reset it is woken as usual.
+        info.quota_paused_until = Some(Utc::now() - chrono::Duration::minutes(1));
+        let minions = vec![("M001".to_string(), info)];
+        assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
     }
 
     #[test]

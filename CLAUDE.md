@@ -336,7 +336,8 @@ When making changes, keep docs in sync:
 │   ├── minions/        # Per-Minion advisory lockfiles (issue #865)
 │   │   └── <minion_id>.lock  # Held for lifetime of owning worker/resume/attach process
 │   └── agent_quota/    # Agent quota pauses (issue #1005)
-│       └── <backend>.json    # {"until": ..., "message": ...}; ignored once expired
+│       ├── <backend>.json    # {"until": ..., "message": ...}; ignored once expired
+│       └── <backend>.lock    # Serializes pause updates for that backend
 └── archive/            # Completed work (future)
 ```
 
