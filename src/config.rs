@@ -4119,7 +4119,8 @@ repos = ["owner/repo"]
 
     #[cfg(unix)]
     fn running_as_root() -> bool {
-        std::env::var("USER").is_ok_and(|u| u == "root")
+        // SAFETY: geteuid has no preconditions and can't fail.
+        unsafe { libc::geteuid() == 0 }
     }
 
     #[test]

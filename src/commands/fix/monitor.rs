@@ -2171,6 +2171,21 @@ async fn handle_pr_event(
                 break;
             }
         }
+        if cancelled {
+            // A policy-file change needs a human whether or not the PR is
+            // ready yet (the judge only sees ready PRs): label or report it
+            // now. Its files are listed once per head.
+            merge_judge::protect_policy_change(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                state.policy_mode == PolicyMode::Observe,
+                Some(&ctx.wt_ctx.minion_id),
+                &mut state.judge_state,
+            )
+            .await;
+        }
         if !cancelled {
             log::warn!(
                 "Could not cancel GitHub merge for PR #{}; deferring the event so no unjudged \

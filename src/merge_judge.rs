@@ -203,6 +203,10 @@ pub(crate) struct JudgeState {
     /// Head for which the sweeper already escalated a policy-file change
     /// without running the judge, so later sweeps don't re-escalate it.
     protected_escalated_head: Option<(String, String)>,
+    /// Head and base whose changed files were last checked for a policy-file
+    /// change outside the judge (see [`protect_policy_change_at`]), so an
+    /// unchanged PR isn't listed again on every poll.
+    policy_change_checked: Option<(String, String)>,
     /// Base branch of the PR state most recently evaluated.
     last_base_ref: Option<String>,
 }
@@ -268,6 +272,7 @@ impl JudgeState {
             pending_merge_retry_after: None,
             pending_escalation: None,
             protected_escalated_head: None,
+            policy_change_checked: None,
             last_base_ref: None,
         }
     }
@@ -1550,6 +1555,14 @@ pub(crate) async fn evaluate(
             // We can't tell which head we're on, so an earlier head's
             // "no policy" result must not stand (observe mode would label).
             state.policy_applies = None;
+            // Nothing was judged, so a GitHub merge left active (e.g. from
+            // before a restart) isn't backed by a verdict. Cancel it as
+            // unapproved (opt-in and policy checks apply; a failure stays
+            // pending for retry). An approval Gru holds is reconciled by
+            // `revoke_pending_merge_if_withdrawn` instead.
+            if !preloaded.observe && !state.has_pending_merge() {
+                cancel_unapproved_merge(host, owner, repo, pr_number, false, None, state).await;
+            }
             return Err(e);
         }
     };
@@ -2219,19 +2232,33 @@ pub(crate) async fn cancel_unapproved_merge(
     if observe {
         return true;
     }
-    let todo = match read_merge_cancellations(host, owner, repo, pr_number).await {
-        Ok(t) => t,
-        Err(e) => {
-            log::warn!("Failed to read GitHub merge state for PR #{pr_number}: {e:#}");
-            state.note_unapproved_cancel_failed();
-            return false;
-        }
-    };
     // A merge Gru itself queued (or enabled) is always cancelled here: its
     // approval no longer stands, and the opt-in or policy checks below
     // exist to spare merges a maintainer requested, not Gru's own. E.g. a
     // human removed `gru:auto-merge` from a PR Gru had queued.
     let gru_owns = state.has_pending_merge();
+    let todo = match read_merge_cancellations(host, owner, repo, pr_number).await {
+        Ok(t) => t,
+        Err(e) => {
+            log::warn!("Failed to read GitHub merge state for PR #{pr_number}: {e:#}");
+            // The merge state needs GraphQL (unavailable on some GHES
+            // setups). A PR that never opted in and has no merge of Gru's
+            // has nothing this check would cancel: confirm that over REST
+            // so its pushes and event handling aren't blocked.
+            if !gru_owns
+                && fetch_pr_gate(host, owner, repo, pr_number)
+                    .await
+                    .is_ok_and(|g| !g.labels.iter().any(|l| l == labels::AUTO_MERGE))
+            {
+                if state.pending_cancel_unapproved {
+                    state.note_cancel_result(true);
+                }
+                return true;
+            }
+            state.note_unapproved_cancel_failed();
+            return false;
+        }
+    };
     let nothing_to_cancel =
         !(todo.disable_auto_merge || todo.dequeue) || (!todo.opted_in && !gru_owns);
     if !nothing_to_cancel && !gru_owns {
@@ -3037,6 +3064,112 @@ const PROTECTED_FILE_RULE: &str =
     "Protected file: a PR that changes MERGE_POLICY.md always needs human review.";
 
 /// Deterministic verdict for a PR that changes the merge policy file.
+/// A PR changes the policy file at `path`: escalate it for human review
+/// once per head and base (enforce), or report that once per head
+/// (observe). Failed escalation steps are retried via the pending
+/// escalation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_policy_file_change(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    head_sha: &str,
+    base_ref: &str,
+    path: &str,
+    observe: bool,
+    minion_id: Option<&str>,
+    state: &mut JudgeState,
+) {
+    let response = policy_change_escalation(path);
+    if observe {
+        post_observe_verdict_at(
+            host, owner, repo, pr_number, head_sha, state, &response, minion_id,
+        )
+        .await;
+    } else if !state.protected_escalated_for(head_sha, base_ref) {
+        println!(
+            "🚨 PR #{pr_number} in {owner}/{repo} changes {path} — escalating for human review"
+        );
+        state.mark_protected_escalated(head_sha, base_ref);
+        escalate_pr_at(
+            host,
+            owner,
+            repo,
+            pr_number,
+            Some(head_sha.to_string()),
+            Some(base_ref.to_string()),
+            &response,
+            minion_id,
+            state,
+        )
+        .await;
+    }
+}
+
+/// Policy-file protection that doesn't wait for merge readiness: a draft,
+/// failing, or unapproved PR that changes the policy file still gets
+/// `gru:needs-human-review` (or an observe report) as soon as it's seen.
+/// Lists the PR's files once per head and base. A failed listing is only
+/// logged: the PR isn't ready, so it can't merge, and the readiness path
+/// checks again (failing closed) before any merge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn protect_policy_change_at(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    head_sha: &str,
+    base_ref: &str,
+    observe: bool,
+    minion_id: Option<&str>,
+    state: &mut JudgeState,
+) {
+    let key = (head_sha.to_string(), base_ref.to_string());
+    if state.policy_change_checked.as_ref() == Some(&key) {
+        return;
+    }
+    match fetch_pr_changed_files(host, owner, repo, pr_number).await {
+        Ok(files) => {
+            if let Some(path) = find_policy_file_change(&files) {
+                handle_policy_file_change(
+                    host, owner, repo, pr_number, head_sha, base_ref, path, observe, minion_id,
+                    state,
+                )
+                .await;
+            }
+            state.policy_change_checked = Some(key);
+        }
+        Err(e) => log::warn!("Could not check PR #{pr_number} for a policy-file change: {e:#}"),
+    }
+}
+
+/// [`protect_policy_change_at`] for the PR's current head and base, if it
+/// is open and opted in (`gru:auto-merge`): Gru doesn't label or cancel
+/// merges on PRs it wasn't asked to merge.
+pub(crate) async fn protect_policy_change(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    observe: bool,
+    minion_id: Option<&str>,
+    state: &mut JudgeState,
+) {
+    match fetch_pr_gate(host, owner, repo, pr_number).await {
+        Ok(g) if g.state == "open" && g.labels.iter().any(|l| l == labels::AUTO_MERGE) => {
+            protect_policy_change_at(
+                host, owner, repo, pr_number, &g.head, &g.base, observe, minion_id, state,
+            )
+            .await;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!("Could not read PR #{pr_number} to check for a policy-file change: {e:#}")
+        }
+    }
+}
+
 pub(crate) fn policy_change_escalation(path: &str) -> JudgeResponse {
     JudgeResponse {
         confidence: 10,
@@ -3850,6 +3983,66 @@ That's my verdict."#;
             cancel_unapproved_merge("github.com", "o", "r", "9", false, Some(false), &mut state)
                 .await
         );
+    }
+
+    /// Without GraphQL, a PR that never opted in (and has no merge of Gru's)
+    /// passes the unapproved-merge check over REST; an opted-in one doesn't.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cancel_unapproved_merge_rest_fallback_without_graphql() {
+        if crate::github::fake_gh::run_in_child(
+            "merge_judge::tests::test_cancel_unapproved_merge_rest_fallback_without_graphql",
+            &[
+                ("FAKE_PR", "9"),
+                ("FAKE_OPT_IN", "no"),
+                ("FAKE_GRAPHQL", "fail"),
+            ],
+        )
+        .is_some()
+        {
+            // Opted in, same GraphQL failure: blocked, cancel kept pending.
+            let calls = crate::github::fake_gh::run_in_child(
+                "merge_judge::tests::test_cancel_unapproved_merge_rest_fallback_without_graphql",
+                &[
+                    ("FAKE_PR", "9"),
+                    ("FAKE_GRAPHQL", "fail"),
+                    ("FAKE_EXPECT", "blocked"),
+                ],
+            );
+            assert!(calls.is_some());
+            return;
+        }
+        let blocked = std::env::var("FAKE_EXPECT").as_deref() == Ok("blocked");
+        let mut state = JudgeState::default();
+        let ok =
+            cancel_unapproved_merge("github.com", "o", "r", "9", false, None, &mut state).await;
+        assert_eq!(ok, !blocked);
+        assert_eq!(state.has_pending_cancel(), blocked);
+    }
+
+    /// A PR that isn't ready but changes the policy file is escalated
+    /// right away, and its files aren't listed again at the same head.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_protect_policy_change_escalates_unready_pr_once() {
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            "merge_judge::tests::test_protect_policy_change_escalates_unready_pr_once",
+            &[
+                ("FAKE_PR", "9"),
+                ("FAKE_FILES", r#"["MERGE_POLICY.md",null]"#),
+            ],
+        ) {
+            let count = |n| crate::github::fake_gh::count(&calls, n);
+            assert_eq!(count("pulls/9/files"), 1, "{calls:#?}");
+            assert_eq!(count("--add-label gru:needs-human-review"), 1);
+            assert_eq!(count("pr comment 9"), 1);
+            return;
+        }
+        let mut state = JudgeState::default();
+        for _ in 0..2 {
+            protect_policy_change("github.com", "o", "r", "9", false, None, &mut state).await;
+        }
+        assert!(state.protected_escalated_for("abc", "main"));
     }
 
     #[test]

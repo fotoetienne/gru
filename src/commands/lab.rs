@@ -3403,6 +3403,20 @@ async fn sweep_orphaned_auto_merge_prs(
                     state,
                 )
                 .await;
+                // A policy-file change needs a human whether or not the PR
+                // is ready yet: label (or report) it now.
+                merge_judge::protect_policy_change_at(
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &pr.head_ref_oid,
+                    &pr.base_ref_name,
+                    config.merge.policy_mode == PolicyMode::Observe,
+                    merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                    state,
+                )
+                .await;
                 continue;
             }
 
@@ -3773,41 +3787,19 @@ async fn sweep_policy_allows_merge(
     // policy on the default branch, must not leave it silently unmerged
     // with no label.
     if let Some(path) = merge_judge::find_policy_file_change(&changed_files) {
-        let response = merge_judge::policy_change_escalation(path);
-        if config.merge.policy_mode == PolicyMode::Observe {
-            merge_judge::post_observe_verdict_at(
-                host,
-                owner,
-                repo,
-                pr_number,
-                listed_head_sha,
-                judge_state,
-                &response,
-                minion_id,
-            )
-            .await;
-        } else if !judge_state.protected_escalated_for(listed_head_sha, listed_base_ref) {
-            tprintln!(
-                "🚨 Auto-merge sweep: PR #{} in {}/{} changes {} — escalating for human review",
-                pr_number,
-                owner,
-                repo,
-                path,
-            );
-            judge_state.mark_protected_escalated(listed_head_sha, listed_base_ref);
-            merge_judge::escalate_pr_at(
-                host,
-                owner,
-                repo,
-                pr_number,
-                Some(listed_head_sha.to_string()),
-                Some(listed_base_ref.to_string()),
-                &response,
-                minion_id,
-                judge_state,
-            )
-            .await;
-        }
+        merge_judge::handle_policy_file_change(
+            host,
+            owner,
+            repo,
+            pr_number,
+            listed_head_sha,
+            listed_base_ref,
+            path,
+            config.merge.policy_mode == PolicyMode::Observe,
+            minion_id,
+            judge_state,
+        )
+        .await;
         // Already escalated at this head: a human merges it by hand, so
         // leave any merge they requested alone. A failed escalation cancel
         // is retried via the pending escalation.

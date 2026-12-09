@@ -3448,7 +3448,8 @@ pub(crate) mod fake_gh {
     /// in (`gru:auto-merge`, unless `FAKE_OPT_IN=no`) and has GitHub
     /// auto-merge enabled. `FAKE_FILES`
     /// is the changed-files output (or `fail`); `FAKE_POLICY=fail` and
-    /// `FAKE_CANCEL=fail` make those calls fail. No repo has a merge policy.
+    /// `FAKE_CANCEL=fail` make those calls fail, and `FAKE_GRAPHQL=fail` the
+    /// merge-state query (as on a GHES without GraphQL). No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
@@ -3457,6 +3458,7 @@ case "$*" in
         [ "$FAKE_CANCEL" = fail ] && exit 1
         printf '{}\n' ;;
     *autoMergeRequest*)
+        [ "$FAKE_GRAPHQL" = fail ] && exit 1
         labels='{"name":"gru:auto-merge"}'
         [ "$FAKE_OPT_IN" = no ] && labels=''
         printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"},"mergeQueueEntry":null,"labels":{"nodes":['"$labels"']},"timelineItems":{"nodes":[]}}}}}' ;;
@@ -3467,7 +3469,9 @@ case "$*" in
         [ "$FAKE_FILES" = fail ] && exit 1
         printf '%s\n' "$FAKE_FILES" ;;
     *repos/o/r/pulls/"$FAKE_PR"" "*)
-        printf '%s\n' '{"head":"abc","base":"main","labels":["gru:auto-merge"],"state":"open"}' ;;
+        gate_labels='"gru:auto-merge"'
+        [ "$FAKE_OPT_IN" = no ] && gate_labels=''
+        printf '%s\n' '{"head":"abc","base":"main","labels":['"$gate_labels"'],"state":"open"}' ;;
     "api user"*)
         printf 'gru-bot\n' ;;
     *) ;;
