@@ -1611,7 +1611,7 @@ async fn handle_new_reviews(
     // (which would be minutes to hours older).
     let session_start = Utc::now() - chrono::Duration::minutes(1);
 
-    let was_clean = crate::ci::is_tracked_clean(&ctx.wt_ctx.checkout_path).await;
+    let pre_run = crate::ci::pre_run_state(&ctx.wt_ctx.checkout_path).await;
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
@@ -1623,7 +1623,7 @@ async fn handle_new_reviews(
         &ctx.issue_ctx.host,
     )
     .await;
-    checkpoint_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref()).await;
 
     // Post-hoc backstop for #805: even with the prompt-level constraint
     // added in #804, the agent may post duplicate inline replies. Run the
@@ -1699,7 +1699,9 @@ async fn handle_new_reviews(
 /// Before pushing after a response that ran out of quota, commits the edits
 /// to tracked files it left uncommitted (if tracked files were clean before
 /// it ran), so the push's sync isn't refused over a dirty checkout and
-/// turned into `PushRefused`.
+/// turned into `PushRefused`. If the run only created untracked files, the
+/// checkpoint is an empty commit: it still marks the response unfinished,
+/// so [`continue_quota_checkpoint`] picks it up and the merge stays held.
 ///
 /// The edits are kept, not discarded: the run may already have posted its
 /// replies ("fixed in ...") before committing. Those threads then count as
@@ -1713,16 +1715,16 @@ async fn handle_new_reviews(
 async fn checkpoint_quota_interrupted_edits(
     ctx: &MonitorContext<'_>,
     agent_result: &Result<Option<Uuid>>,
-    was_clean: bool,
+    pre_run: Option<&crate::ci::PreRunState>,
 ) {
     let stopped_on_quota =
         matches!(agent_result, Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some());
-    if !stopped_on_quota || !was_clean {
+    let Some(pre_run) = pre_run.filter(|_| stopped_on_quota) else {
         return;
-    }
+    };
     let checkout = &ctx.wt_ctx.checkout_path;
-    match crate::ci::checkpoint_tracked_changes(checkout, QUOTA_CHECKPOINT_MESSAGE).await {
-        Ok(checkpoint) if checkpoint.committed.is_empty() => {}
+    match crate::ci::checkpoint_tracked_changes(checkout, QUOTA_CHECKPOINT_MESSAGE, pre_run).await {
+        Ok(checkpoint) if !checkpoint.made_commit() => {}
         Ok(checkpoint) => {
             println!("💾 Committed the edits of the response interrupted by the agent's quota");
             // Only a notice: continuing the work keys off the checkpoint
@@ -1790,12 +1792,20 @@ fn quota_checkpoint_comment(minion_id: &str, checkpoint: &crate::ci::Checkpoint)
             body.push_str(&format!("- …and {} more\n", files.len() - MAX_LISTED));
         }
     }
-    let mut body = format!(
-        "💾 Minion {minion_id} ran out of agent quota partway through a review response. \
-         Its uncommitted edits to tracked files were committed as a WIP checkpoint so they \
-         aren't lost:\n\n"
-    );
-    push_list(&mut body, &checkpoint.committed);
+    let mut body =
+        format!("💾 Minion {minion_id} ran out of agent quota partway through a review response. ");
+    if checkpoint.committed.is_empty() {
+        body.push_str(
+            "It hadn't changed any tracked files, so Gru made an empty WIP checkpoint commit \
+             to mark the response as unfinished.\n",
+        );
+    } else {
+        body.push_str(
+            "Its uncommitted edits to tracked files were committed as a WIP checkpoint so \
+             they aren't lost:\n\n",
+        );
+        push_list(&mut body, &checkpoint.committed);
+    }
     if !checkpoint.untracked.is_empty() {
         body.push_str(
             "\nThese untracked files were left out of the checkpoint and stay in the \
@@ -1874,7 +1884,7 @@ async fn continue_quota_checkpoint(
     let session_start = Utc::now() - chrono::Duration::minutes(1);
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     // The checkpoint left tracked files clean, so any new edits are this run's.
-    let was_clean = crate::ci::is_tracked_clean(checkout).await;
+    let pre_run = crate::ci::pre_run_state(checkout).await;
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
         ctx.wt_ctx,
@@ -1885,7 +1895,7 @@ async fn continue_quota_checkpoint(
         &ctx.issue_ctx.host,
     )
     .await;
-    checkpoint_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref()).await;
     match pr_monitor::dedup_minion_inline_replies(
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
@@ -2189,7 +2199,7 @@ async fn handle_new_issue_comments(
 
     println!("🔄 Re-invoking to address PR comments...\n");
 
-    let was_clean = crate::ci::is_tracked_clean(&ctx.wt_ctx.checkout_path).await;
+    let pre_run = crate::ci::pre_run_state(&ctx.wt_ctx.checkout_path).await;
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
@@ -2201,7 +2211,7 @@ async fn handle_new_issue_comments(
         &ctx.issue_ctx.host,
     )
     .await;
-    checkpoint_quota_interrupted_edits(ctx, &agent_result, was_clean).await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref()).await;
     // Push even if the agent run failed (e.g. timed out): its commits are
     // complete units it chose to make, and before Gru took over pushing the
     // agent would already have pushed them itself. Holding them back would
@@ -3546,6 +3556,16 @@ mod tests {
             },
         );
         assert!(!without_untracked.contains("left out"));
+
+        let only_untracked = quota_checkpoint_comment(
+            "M001",
+            &Checkpoint {
+                committed: vec![],
+                untracked: vec!["new.rs".to_string()],
+            },
+        );
+        assert!(only_untracked.contains("empty WIP checkpoint"));
+        assert!(only_untracked.contains("- `new.rs`"));
 
         let many = Checkpoint {
             committed: (0..60).map(|i| format!("f{i}")).collect(),
