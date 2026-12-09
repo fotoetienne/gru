@@ -262,7 +262,18 @@ async fn handle_quota_pause(
     quota: &crate::agent_quota::QuotaExhausted,
 ) {
     let until = quota.pause_until(chrono::Utc::now());
-    set_quota_paused_until(&wt_ctx.minion_id, Some(until)).await;
+    let mid = wt_ctx.minion_id.clone();
+    if let Err(e) = crate::minion_registry::with_registry(move |registry| {
+        registry.update(&mid, |info| info.record_quota_exit(until))
+    })
+    .await
+    {
+        log::warn!(
+            "⚠️  Failed to record quota pause for {}: {:#}",
+            wt_ctx.minion_id,
+            e
+        );
+    }
     let when = crate::agent_quota::format_until(until);
     println!(
         "⏸️  Agent '{}' quota exhausted; Minion {} paused until {}",

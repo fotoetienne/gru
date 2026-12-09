@@ -599,7 +599,7 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                         info.agent_display_name()
                     )
                 })?;
-                // Count this auto-resume (quota resumes don't count)
+                // Count this auto-resume (refunded if it stops on quota)
                 let mid = minion_id.clone();
                 with_registry(move |reg| {
                     reg.update(&mid, |info| {

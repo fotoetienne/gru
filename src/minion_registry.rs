@@ -846,14 +846,24 @@ impl MinionInfo {
     }
 
     /// Counts a resume toward `attempt_count` (which `gru lab` caps with
-    /// `max_resume_attempts`), unless the Minion is resuming from a quota
-    /// pause: hitting a usage quota says nothing about whether the task can
-    /// succeed, so it must not move the Minion toward being marked exhausted.
-    /// Call before the agent runs (`run_agent_phase` clears the pause).
+    /// `max_resume_attempts`). If the run then stops on a usage quota,
+    /// [`record_quota_exit`](Self::record_quota_exit) gives the attempt back.
     pub(crate) fn record_resume_attempt(&mut self) {
-        if self.quota_paused_until.is_none() {
-            self.attempt_count = self.attempt_count.saturating_add(1);
-        }
+        self.attempt_count = self.attempt_count.saturating_add(1);
+    }
+
+    /// Records that the agent run stopped on an exhausted usage quota: pauses
+    /// the Minion until `until` and undoes the attempt this run's resume
+    /// counted. Hitting a quota says nothing about whether the task can
+    /// succeed, so it must not move the Minion toward being marked exhausted,
+    /// even when the resume that hit it was already at the cap.
+    ///
+    /// Every agent run of an existing Minion goes through a resume that
+    /// counted itself; a brand-new Minion's first run is at zero, so the
+    /// refund saturates there.
+    pub(crate) fn record_quota_exit(&mut self, until: DateTime<Utc>) {
+        self.quota_paused_until = Some(until);
+        self.attempt_count = self.attempt_count.saturating_sub(1);
     }
 
     /// Clears the PID and its associated start time.
@@ -1467,22 +1477,33 @@ mod tests {
     }
 
     #[test]
-    fn test_record_resume_attempt_skips_quota_resumes() {
+    fn test_quota_exit_refunds_the_resume_attempt() {
+        let until = Utc::now() + chrono::Duration::hours(1);
         let mut info = test_minion_info();
-        info.record_resume_attempt();
-        assert_eq!(info.attempt_count, 1);
+        // A fresh Minion's first run hits the quota: nothing to refund.
+        info.record_quota_exit(until);
+        assert_eq!(info.attempt_count, 0);
+        assert_eq!(info.quota_paused_until, Some(until));
 
-        // Resuming after a quota pause (even many times) doesn't count.
-        info.quota_paused_until = Some(Utc::now() - chrono::Duration::minutes(1));
+        // One genuine failed resume, then many resumes that hit the quota.
+        info.record_resume_attempt();
         for _ in 0..5 {
             info.record_resume_attempt();
+            info.record_quota_exit(until);
         }
         assert_eq!(info.attempt_count, 1);
 
-        // Once the agent restarts and clears the pause, resumes count again.
+        // A resume at the cap that hits the quota leaves it at the cap, so
+        // Lab still resumes it after the reset.
+        info.attempt_count = 3;
+        info.record_resume_attempt();
+        info.record_quota_exit(until);
+        assert_eq!(info.attempt_count, 3);
+
+        // A resume after the reset that runs normally counts.
         info.quota_paused_until = None;
         info.record_resume_attempt();
-        assert_eq!(info.attempt_count, 2);
+        assert_eq!(info.attempt_count, 4);
     }
 
     #[test]

@@ -488,7 +488,10 @@ fn record_pause_in(
 
 /// Returns the active pause for `backend_key`, if any.
 ///
-/// Expired or unreadable pause files are removed.
+/// Expired or unreadable pause files are ignored but never deleted: a reader
+/// can't tell whether another process just replaced the file with a fresh
+/// pause, so deleting could erase it. There's one file per backend, and the
+/// next recorded pause overwrites it.
 pub(crate) fn paused_until(backend_key: &str) -> Option<QuotaPause> {
     read_pause_in(&quota_dir()?, backend_key, Utc::now())
 }
@@ -498,10 +501,7 @@ fn read_pause_in(dir: &Path, backend_key: &str, now: DateTime<Utc>) -> Option<Qu
     let contents = fs::read_to_string(&path).ok()?;
     match serde_json::from_str::<QuotaPause>(&contents) {
         Ok(pause) if pause.until > now => Some(pause),
-        _ => {
-            let _ = fs::remove_file(&path);
-            None
-        }
+        _ => None,
     }
 }
 
@@ -837,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_pause_is_removed_on_read() {
+    fn expired_pause_is_ignored_but_kept_on_read() {
         let tmp = tempfile::tempdir().unwrap();
         let now = Utc::now();
         record_pause_in(
@@ -850,7 +850,23 @@ mod tests {
         .unwrap();
         let later = now + ChronoDuration::minutes(10);
         assert!(read_pause_in(tmp.path(), "codex", later).is_none());
-        assert!(!tmp.path().join("codex.json").exists());
+        assert!(list_pauses_in(tmp.path(), later).is_empty());
+        // Not deleted: a reader could otherwise erase a fresh pause another
+        // process wrote in between.
+        assert!(tmp.path().join("codex.json").exists());
+        // A new pause replaces the expired file.
+        record_pause_in(
+            tmp.path(),
+            "codex",
+            later + ChronoDuration::minutes(5),
+            "q2",
+            later,
+        )
+        .unwrap();
+        assert_eq!(
+            read_pause_in(tmp.path(), "codex", later).unwrap().message,
+            "q2"
+        );
     }
 
     #[test]

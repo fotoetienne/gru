@@ -624,16 +624,12 @@ async fn reap_children(
             Ok(Some(status)) => {
                 log::info!("Minion process exited with status: {}", status);
 
-                // A resume that stopped on quota may resume again once the
-                // quota resets; the paused-agent check in
-                // resume_interrupted_minions holds it until then.
-                if status.code() == Some(EXIT_QUOTA_EXHAUSTED) {
-                    if let Some(minion_id) = &children[i].resumed_minion {
-                        tprintln!(
-                            "⏸️  Resumed Minion {} paused: agent quota exhausted",
-                            minion_id
-                        );
-                        resumed_this_session.remove(minion_id);
+                if let Some(minion_id) = children[i].resumed_minion.clone() {
+                    if status.code() == Some(EXIT_QUOTA_EXHAUSTED) {
+                        handle_resumed_quota_exit(&minion_id, retry_queue, resumed_this_session)
+                            .await;
+                    } else {
+                        retry_queue.clear_resume_quota_waits(&minion_id);
                     }
                 }
 
@@ -919,6 +915,54 @@ fn instant_for(until: DateTime<Utc>) -> Instant {
         .to_std()
         .unwrap_or_default();
     Instant::now() + wait
+}
+
+/// Handles a resumed Minion (`gru resume`, no retry entry) that exited with
+/// `EXIT_QUOTA_EXHAUSTED`, with the same bounds as [`handle_quota_exit`]:
+/// it is held for at least [`MIN_QUOTA_WAIT_MINS`], and after
+/// [`MAX_CONSECUTIVE_QUOTA_WAITS`] quota exits in a row it stays blocked by
+/// the session guard like any other failed resume.
+async fn handle_resumed_quota_exit(
+    minion_id: &str,
+    retry_queue: &mut RetryQueue,
+    resumed_this_session: &mut HashSet<String>,
+) {
+    let mid = minion_id.to_string();
+    let recorded = with_registry(move |registry| {
+        Ok(registry
+            .get(&mid)
+            .map(|info| (info.quota_paused_until, info.agent_name.clone())))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        log::warn!("⚠️  Failed to read registry for quota exit: {:#}", e);
+        None
+    });
+    let (recorded_until, agent) = recorded.unwrap_or_default();
+    let shared_until = (!agent.is_empty())
+        .then(|| quota_pause_end(&agent))
+        .flatten();
+    let until = recorded_until
+        .max(shared_until)
+        .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause())
+        .max(Utc::now() + chrono::Duration::minutes(MIN_QUOTA_WAIT_MINS));
+
+    let waits = retry_queue.record_resume_quota_wait(minion_id, instant_for(until));
+    if waits > MAX_CONSECUTIVE_QUOTA_WAITS {
+        log::warn!(
+            "⚠️  Resumed Minion {} hit an agent quota {} times in a row — not resuming it \
+             again this session",
+            minion_id,
+            waits
+        );
+        return;
+    }
+    tprintln!(
+        "⏸️  Resumed Minion {} paused: agent quota exhausted; resumes after {}",
+        minion_id,
+        crate::agent_quota::format_until(until)
+    );
+    resumed_this_session.remove(minion_id);
 }
 
 /// Handles a `gru do` child that exited with `EXIT_QUOTA_EXHAUSTED`.
@@ -1764,7 +1808,7 @@ async fn try_resume_candidate(
 /// session; re-entering them suggests a persistent failure the guard should contain.
 /// The `attempt_count > max_attempts` check in `should_resume_candidate` is the
 /// ultimate circuit breaker — `attempt_count` is incremented by `resume.rs` on every
-/// re-entry (except resumes from a quota pause), so crash-looping MonitoringPr
+/// re-entry (refunded when the run stops on quota), so crash-looping MonitoringPr
 /// minions still get terminated.
 fn is_blocked_by_session_guard(
     minion_id: &str,
@@ -1806,8 +1850,9 @@ fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
 /// Whether a resume candidate must wait because of an agent quota pause.
 ///
 /// Holds Minions with a pending Lab retry (a quota wait owns the issue and
-/// resumes it through `gru do`) and Minions still in the agent phase whose
-/// backend is paused. Minions monitoring a PR resume anyway: their review
+/// resumes it through `gru do`), Minions whose last direct resume stopped on
+/// quota less than its minimum wait ago (see [`handle_resumed_quota_exit`]),
+/// and Minions still in the agent phase whose backend is paused. Minions monitoring a PR resume anyway: their review
 /// responses wait for the quota, but CI fixes and auto-rebase can run on
 /// the fallback agent meanwhile (the PR monitor holds review and comment
 /// feedback during the pause so conflicts and failed CI are still seen).
@@ -1830,6 +1875,14 @@ fn held_for_quota(
             );
             return true;
         }
+    }
+    if let Some(until) = retry_queue.resume_quota_hold(&candidate.minion_id, Instant::now()) {
+        log::debug!(
+            "Skipping resume of {}: its last resume stopped on quota ({}s left)",
+            candidate.minion_id,
+            until.saturating_duration_since(Instant::now()).as_secs()
+        );
+        return true;
     }
     if candidate.info.orchestration_phase != OrchestrationPhase::RunningAgent {
         return false;
@@ -5006,6 +5059,15 @@ esac
             labels::TODO,
         );
         assert!(held_for_quota(&config, &candidate, &queue, |_| None));
+
+        // A direct resume that just stopped on quota is held for its minimum
+        // wait even once the shared pause file is gone.
+        let mut queue = RetryQueue::new(3, 300);
+        let other = make_resumable("M003", "fotoetienne/gru", Some(44));
+        queue.record_resume_quota_wait("M003", Instant::now() + Duration::from_secs(300));
+        assert!(held_for_quota(&config, &other, &queue, |_| None));
+        queue.clear_resume_quota_waits("M003");
+        assert!(!held_for_quota(&config, &other, &queue, |_| None));
     }
 
     // --- gru do / gru resume command construction (the lab -> worker handoff) ---

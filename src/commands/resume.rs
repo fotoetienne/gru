@@ -179,8 +179,8 @@ async fn check_resumption_preconditions(
         }
     }
 
-    // Increment attempt_count for observability (skipped when resuming from
-    // a quota pause, see `record_resume_attempt`).  We do NOT enforce
+    // Increment attempt_count for observability (given back if the run stops
+    // on a usage quota, see `record_quota_exit`).  We do NOT enforce
     // max_resume_attempts here — that limit is enforced by `gru lab`'s
     // `should_resume_candidate()` for daemon-driven retries.  User-initiated
     // paths (`gru resume`, `gru attach` auto-resume) should not be blocked

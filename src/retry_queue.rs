@@ -85,6 +85,17 @@ pub struct RetryQueue {
     max_attempts: u32,
     /// Maximum backoff delay in seconds.
     max_backoff_secs: u64,
+    /// Quota waits for Minions Lab resumes directly (`gru resume`), which
+    /// have no retry entry. Keyed by Minion ID.
+    resume_quota_holds: HashMap<String, ResumeQuotaHold>,
+}
+
+/// Quota bookkeeping for a directly resumed Minion: how many resumes in a row
+/// stopped on quota, and when it may be resumed again.
+#[derive(Debug, Clone, Copy)]
+struct ResumeQuotaHold {
+    waits: u32,
+    until: Instant,
 }
 
 impl RetryQueue {
@@ -94,6 +105,7 @@ impl RetryQueue {
             entries: HashMap::new(),
             max_attempts,
             max_backoff_secs,
+            resume_quota_holds: HashMap::new(),
         }
     }
 
@@ -299,6 +311,34 @@ impl RetryQueue {
     pub fn has_pending(&self, host: &str, owner: &str, repo: &str, issue_number: u64) -> bool {
         let key = entry_key(host, owner, repo, issue_number);
         self.entries.contains_key(&key)
+    }
+
+    /// Records that a directly resumed Minion stopped on quota and must not
+    /// be resumed before `until`. Returns how many resumes in a row have now
+    /// stopped on quota.
+    pub fn record_resume_quota_wait(&mut self, minion_id: &str, until: Instant) -> u32 {
+        let hold = self
+            .resume_quota_holds
+            .entry(minion_id.to_string())
+            .or_insert(ResumeQuotaHold { waits: 0, until });
+        hold.waits = hold.waits.saturating_add(1);
+        hold.until = until;
+        hold.waits
+    }
+
+    /// Forgets a directly resumed Minion's quota waits (its last resume
+    /// ended for some other reason).
+    pub fn clear_resume_quota_waits(&mut self, minion_id: &str) {
+        self.resume_quota_holds.remove(minion_id);
+    }
+
+    /// When a directly resumed Minion may be resumed again, if that's still
+    /// in the future.
+    pub fn resume_quota_hold(&self, minion_id: &str, now: Instant) -> Option<Instant> {
+        self.resume_quota_holds
+            .get(minion_id)
+            .map(|hold| hold.until)
+            .filter(|until| *until > now)
     }
 
     /// Get all pending retry entries (for status display).
@@ -733,5 +773,21 @@ mod tests {
         let entries = queue.pending_entries();
         assert_eq!(entries[0].due_at, original_due);
         assert_eq!(entries[0].attempt, 2);
+    }
+
+    #[test]
+    fn resume_quota_waits_count_and_hold() {
+        let mut queue = RetryQueue::new(3, 300);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(600);
+        assert_eq!(queue.resume_quota_hold("M1", now), None);
+        assert_eq!(queue.record_resume_quota_wait("M1", later), 1);
+        assert_eq!(queue.record_resume_quota_wait("M1", later), 2);
+        assert_eq!(queue.resume_quota_hold("M1", now), Some(later));
+        assert_eq!(queue.resume_quota_hold("M1", later), None);
+        assert_eq!(queue.resume_quota_hold("M2", now), None);
+        queue.clear_resume_quota_waits("M1");
+        assert_eq!(queue.resume_quota_hold("M1", now), None);
+        assert_eq!(queue.record_resume_quota_wait("M1", later), 1);
     }
 }
