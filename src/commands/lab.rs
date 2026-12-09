@@ -1818,9 +1818,15 @@ async fn should_resume_candidate(
 }
 
 /// The issue to claim before resuming `candidate`: set only for a Minion
-/// paused on quota, whose exit gave the issue back to the ready label.
+/// whose agent run stopped on quota (phase `RunningAgent`), since that exit
+/// gave the issue back to the ready label. A Minion monitoring a PR can also
+/// carry a pause (its monitor exited during one), but its issue was never
+/// released, and the rollback after a failed spawn would wrongly free it.
 fn quota_reclaim_target(candidate: &ResumableMinion) -> Option<(&str, &str, u64)> {
     candidate.info.quota_paused_until?;
+    if candidate.info.orchestration_phase != OrchestrationPhase::RunningAgent {
+        return None;
+    }
     let issue = candidate.info.issue?;
     let (owner, repo) = candidate.info.repo.split_once('/')?;
     Some((owner, repo, issue))
@@ -5198,6 +5204,11 @@ esac
             quota_reclaim_target(&paused),
             Some(("fotoetienne", "gru", 45))
         );
+        // A Minion monitoring a PR keeps its claim; never reclaimed/rolled back.
+        let mut monitoring_paused = make_resumable("M005", "fotoetienne/gru", Some(46));
+        monitoring_paused.info.quota_paused_until = Some(Utc::now());
+        monitoring_paused.info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        assert_eq!(quota_reclaim_target(&monitoring_paused), None);
 
         // A direct resume that just stopped on quota is held for its minimum
         // wait even once the shared pause file is gone.

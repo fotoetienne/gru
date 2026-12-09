@@ -298,6 +298,8 @@ fn parse_clock_prefix(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>>
 
     let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
     let today = now.date_naive().and_time(time);
+    // `earliest()` is `None` for a time in a DST spring-forward gap; the
+    // caller then falls back to the default pause, which is fine.
     let mut candidate = Local.from_local_datetime(&today).earliest()?;
     if candidate <= now {
         let tomorrow = (now.date_naive() + ChronoDuration::days(1)).and_time(time);
@@ -349,6 +351,7 @@ fn parse_weekday_clock(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>
     let time = today_at.time();
     let ahead = (weekday.num_days_from_monday() + 7 - now.weekday().num_days_from_monday()) % 7;
     let mut date = now.date_naive() + ChronoDuration::days(ahead as i64);
+    // `None` in a DST gap; falls back to the default pause (see above).
     let mut candidate = Local.from_local_datetime(&date.and_time(time)).earliest()?;
     if candidate <= now {
         date += ChronoDuration::days(7);
