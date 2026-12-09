@@ -597,8 +597,10 @@ impl JudgeState {
             self.retry_after = None;
             self.failure_escalated = false;
             // A policy-file change must always carry the hold: forget that
-            // it was escalated so the next check escalates it again.
+            // it was escalated so the next check escalates it again, and
+            // re-list its files even at the same head and base.
             self.protected_escalated_head = None;
+            self.policy_change_checked = None;
         }
     }
 }
@@ -4162,10 +4164,13 @@ That's my verdict."#;
     fn test_escalation_cleared_forgets_protected_escalation() {
         let mut state = JudgeState::default();
         state.mark_protected_escalated("abc", "main");
+        state.policy_change_checked = Some(("abc".into(), "main".into()));
         state.mark_label_applied();
         state.mark_escalation_cleared();
         // A removed hold on a policy-file change gets escalated again.
         assert!(!state.protected_escalated_for("abc", "main"));
+        // ...even on an unready PR at the same head: its files are re-checked.
+        assert!(state.policy_change_checked.is_none());
     }
 
     #[test]
