@@ -1051,14 +1051,28 @@ pub(crate) async fn is_checkout_clean(worktree: &Path) -> bool {
     }
 }
 
-/// Drops edits a CI fix run left uncommitted when its quota ran out: aborts
-/// any rebase it started and resets tracked files to HEAD. Commits it made
-/// are kept, and untracked files are left alone.
+/// Drops edits a run left uncommitted when its quota ran out: aborts any
+/// rebase it started, resets tracked files to HEAD and removes untracked
+/// files (ignored ones are kept). Commits it made are kept.
+///
+/// Only call this when [`is_checkout_clean`] held before the run, so every
+/// untracked file is the run's own. Leaving them would make the retry's
+/// clean-checkout check (branch sync, auto-rebase) refuse.
 pub(crate) async fn discard_uncommitted_changes(worktree: &Path) -> Result<()> {
     if crate::commands::rebase::is_rebase_in_progress(worktree) {
         crate::commands::rebase::abort_rebase(worktree).await?;
     }
     git_in(worktree, &["reset", "--hard", "HEAD"]).await?;
+    git_in(worktree, &["clean", "-fd"]).await?;
+    Ok(())
+}
+
+/// Resets `worktree` to `rev` and removes untracked files (ignored ones are
+/// kept). For cleanup after a quota-interrupted run that started from a
+/// clean checkout.
+pub(crate) async fn reset_hard_and_clean(worktree: &Path, rev: &str) -> Result<()> {
+    git_in(worktree, &["reset", "--hard", rev]).await?;
+    git_in(worktree, &["clean", "-fd"]).await?;
     Ok(())
 }
 
@@ -2911,16 +2925,18 @@ mod tests {
         git(&["add", "f"]);
         git(&["commit", "-qm", "base"]);
 
-        // The agent edits a tracked file, then runs out of quota.
+        // The agent edits a tracked file and creates an untracked one, then
+        // runs out of quota. Both are dropped so the retry's sync can run.
         let script = format!(
-            "echo edit >> '{}'; echo 'usage limit reached' >&2; exit 1",
-            repo.join("f").display()
+            "echo edit >> '{}'; echo new > '{}'; echo 'usage limit reached' >&2; exit 1",
+            repo.join("f").display(),
+            repo.join("scratch.rs").display()
         );
         let backend = crate::agent::test_support::ScriptBackend::new(&script, false);
         let err = invoke_ci_fix(
             &backend,
             &repo,
-            &repo,
+            &tmp.path().join("events"),
             "github.com",
             "minion/issue-1-M001",
             &[],
@@ -2930,6 +2946,7 @@ mod tests {
         .unwrap_err();
         assert!(is_ci_quota_paused(&err), "{err:#}");
         assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "base\n");
+        assert!(!repo.join("scratch.rs").exists());
 
         // An untracked file from before the run makes the checkout not
         // clean: if the run stages it and stops, nothing is reset.

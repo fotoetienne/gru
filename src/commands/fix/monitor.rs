@@ -199,8 +199,8 @@ async fn guard_rebase_push(
 /// on the same agent (and profile settings) the Minion was started with,
 /// except where [`rebase_backend`] says that would hijack its resume target.
 /// Undoes a conflict-resolution run cut short by the agent's quota: aborts
-/// any rebase still in progress, returns to `branch`, and resets it to the
-/// commit it pointed at before rebasing. The run's partial work is unpushed
+/// any rebase still in progress, returns to `branch`, resets it to the
+/// commit it pointed at before rebasing, and removes untracked files. The run's partial work is unpushed
 /// and the next attempt starts over, so nothing of value is discarded.
 async fn discard_interrupted_rebase(
     checkout_path: &Path,
@@ -213,23 +213,10 @@ async fn discard_interrupted_rebase(
         abort_rebase(checkout_path).await?;
     }
     ensure_on_branch(checkout_path, branch).await?;
-    let output = TokioCommand::new("git")
-        .arg("-C")
-        .arg(checkout_path)
-        .args(["reset", "--hard", pre_rebase_head])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .await
-        .context("Failed to run git reset")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "git reset --hard {} failed: {}",
-        pre_rebase_head,
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
+    // auto_rebase_pr only starts from a clean checkout (check_clean_worktree
+    // counts untracked files), so untracked files are the run's own; left in
+    // place, they would make the deferred retry's clean check fail.
+    crate::ci::reset_hard_and_clean(checkout_path, pre_rebase_head).await
 }
 
 async fn auto_rebase_pr(
@@ -3223,9 +3210,11 @@ mod tests {
         std::fs::write(p.join("f"), "main\n").unwrap();
         git(p, &["commit", "-qam", "main"]);
         git(p, &["checkout", "-q", "feature"]);
-        // Stopped on conflicts, as an agent cut off by its quota would be.
+        // Stopped on conflicts, as an agent cut off by its quota would be,
+        // after creating a scratch file.
         git(p, &["rebase", "main"]);
         assert!(super::super::super::rebase::is_rebase_in_progress(p));
+        std::fs::write(p.join("scratch.txt"), "notes\n").unwrap();
 
         discard_interrupted_rebase(p, "feature", &feature_head)
             .await

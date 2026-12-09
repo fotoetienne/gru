@@ -2479,6 +2479,21 @@ async fn spawn_for_candidate_issues(
                 continue;
             }
 
+            // `gru do` auto-resumes an existing Minion on its own agent,
+            // whichever agent Lab passes, so don't claim the issue (even with
+            // the fallback) while that Minion's backend is paused.
+            if let Some(key) = resumable_minion_agent(&ctx.full, candidate.number).await {
+                if let Some(until) = quota_pause_end(&key) {
+                    log::debug!(
+                        "Skipping issue #{}: its resumable Minion's agent '{}' is paused until {}",
+                        candidate.number,
+                        key,
+                        crate::agent_quota::format_until(until)
+                    );
+                    continue;
+                }
+            }
+
             // Check if issue has unresolved dependencies (body parsing + API verify)
             let body = candidate.body.as_deref().unwrap_or("");
             let blockers = crate::dependencies::get_blockers(
