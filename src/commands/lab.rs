@@ -4566,9 +4566,13 @@ async fn sweep_policy_allows_merge(
         });
     }
 
-    // The repo's own agent (`[repos."<spec>"] agent`), else the default.
+    // `config` is already validated, so `review_agent` names a known agent.
+    // The review agent (`review_agent`, repo then global), else the repo's own
+    // agent (`[repos."<spec>"] agent`), else the default.
     let backend = match crate::agent_registry::resolve_backend_with_config(
-        config.default_agent_for_repo(host, owner, repo),
+        config
+            .review_agent_for_repo(host, owner, repo)
+            .unwrap_or_else(|| config.default_agent_for_repo(host, owner, repo)),
         Some(config),
     ) {
         Ok(b) => b,
@@ -4584,6 +4588,21 @@ async fn sweep_policy_allows_merge(
             return None;
         }
     };
+    // A quota-paused backend can't produce a verdict, and invoking it would
+    // count failures toward escalation. Wait for the reset, keeping any
+    // unjudged GitHub merge cancelled.
+    if let Some(pause) = crate::agent_quota::paused_until(backend.config_key()) {
+        log::info!(
+            "⏸️  Auto-merge sweep: agent '{}' quota paused until {}; deferring merge judge for PR #{} in {}/{}",
+            backend.config_key(),
+            crate::agent_quota::format_until(pause.until),
+            pr_number,
+            owner,
+            repo
+        );
+        sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+        return None;
+    }
     let workdir = match judge_workdir().await {
         Ok(d) => d,
         Err(e) => {
@@ -5464,6 +5483,7 @@ esac
             "fotoetienne/barehand".to_string(),
             crate::config::RepoConfig {
                 agent: Some("agy-high".to_string()),
+                review_agent: None,
             },
         );
         config

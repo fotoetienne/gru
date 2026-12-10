@@ -699,6 +699,24 @@ fn review_command(
     cmd
 }
 
+/// Backend for the merge judge: the resolved `review_agent` when set and
+/// constructible, else `None` (callers fall back to the Minion's backend).
+fn resolve_judge_backend(review_agent: Option<&str>) -> Option<Box<dyn AgentBackend>> {
+    let name = review_agent?;
+    match crate::agent_registry::resolve_backend(name) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            log::warn!(
+                "⚠️  Failed to resolve review_agent '{}' for the merge judge: {:#}; \
+                 using the Minion's agent.",
+                name,
+                e
+            );
+            None
+        }
+    }
+}
+
 /// Trigger a PR review as a separate process.
 /// `agent` is passed as `--agent` so the review runs on the Minion's own agent.
 /// If `review_timeout` is `Some`, the review is killed after that duration.
@@ -796,6 +814,9 @@ enum LoopAction {
 /// Immutable context shared across all event handlers.
 struct MonitorContext<'a> {
     backend: &'a dyn AgentBackend,
+    /// Backend for the merge judge when a `review_agent` resolved. `None`
+    /// means the judge uses `backend`.
+    judge_backend: Option<Box<dyn AgentBackend>>,
     issue_ctx: &'a IssueContext,
     wt_ctx: &'a WorktreeContext,
     pr_number: &'a str,
@@ -1075,9 +1096,24 @@ async fn handle_ready_to_merge(
         }
     }
 
+    // The judge may run on a different backend than the Minion (`review_agent`).
+    // While that backend is paused on quota, defer without invoking it so quota
+    // errors don't count toward the judge's failure cap and escalate a ready PR.
+    // The caller waits a poll interval before re-checking.
+    let judge_backend = ctx.judge_backend.as_deref().unwrap_or(ctx.backend);
+    if let Some(pause) = crate::agent_quota::paused_until(judge_backend.config_key()) {
+        announce_quota_deferral(judge_backend.config_key(), pause.until);
+        // No verdict can come while paused. `quiet_reconcile` keeps policy-file
+        // protection and cancellation of unapproved merges running (repeated
+        // ReadyToMerge events skip the quiet timeout), and is observe-aware:
+        // in observe mode GitHub merges are left alone.
+        quiet_reconcile(state, ctx).await;
+        return LoopAction::Continue;
+    }
+
     // Invoke the merge-readiness judge.
     match merge_judge::evaluate(
-        ctx.backend,
+        judge_backend,
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
         &ctx.issue_ctx.repo,
@@ -3191,6 +3227,14 @@ pub(crate) async fn monitor_pr_lifecycle(
         );
     }
 
+    // `review_agent` (repo, then global) overrides the agent for the
+    // self-review and the judge. Review responses stay on `backend`.
+    let review_agent = crate::agent_registry::resolve_review_agent_name(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+    );
+
     // Capture timestamp before self-review so that any reviews submitted
     // during the review are not missed when the monitoring loop starts.
     let pre_review_time = chrono::Utc::now();
@@ -3293,7 +3337,7 @@ pub(crate) async fn monitor_pr_lifecycle(
             save_pending_review_sha(&wt_ctx.minion_id, sha).await;
         }
         // Review on the Minion's own agent (profile if still valid, else backend).
-        let review_agent = {
+        let minion_agent = {
             let mid = wt_ctx.minion_id.clone();
             let recorded = minion_registry::with_registry(move |reg| {
                 Ok(reg
@@ -3317,11 +3361,13 @@ pub(crate) async fn monitor_pr_lifecycle(
                 )
             })
         };
+        // An explicit `review_agent` overrides the Minion's own agent.
+        let self_review_agent = review_agent.clone().or(minion_agent);
         match trigger_pr_review(
             pr_number,
             &wt_ctx.checkout_path,
             review_timeout,
-            review_agent.as_deref(),
+            self_review_agent.as_deref(),
         )
         .await
         {
@@ -3418,6 +3464,7 @@ pub(crate) async fn monitor_pr_lifecycle(
     }
     let ctx = MonitorContext {
         backend,
+        judge_backend: resolve_judge_backend(review_agent.as_deref()),
         issue_ctx,
         wt_ctx,
         pr_number,
@@ -3550,8 +3597,21 @@ pub(crate) async fn monitor_pr_lifecycle(
     // this run used, so a run on the last allowed attempt can still be
     // woken after the reset.
     if state.terminal_result.is_none() {
-        if let Some(pause) = crate::agent_quota::paused_until(ctx.backend.config_key()) {
-            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, pause.until).await;
+        // Either the Minion's backend or the judge's review backend may be
+        // paused; record the later reset so Lab wakes the Minion after both.
+        let judge_key = ctx
+            .judge_backend
+            .as_deref()
+            .map(|b| b.config_key())
+            .filter(|k| *k != ctx.backend.config_key());
+        let latest = [Some(ctx.backend.config_key()), judge_key]
+            .into_iter()
+            .flatten()
+            .filter_map(crate::agent_quota::paused_until)
+            .map(|p| p.until)
+            .max();
+        if let Some(until) = latest {
+            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, until).await;
         }
     }
 
@@ -3979,6 +4039,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn judge_backend_is_none_without_review_agent() {
+        assert!(resolve_judge_backend(None).is_none());
+    }
+
+    #[test]
+    fn judge_backend_resolves_for_builtin_name() {
+        assert!(resolve_judge_backend(Some("claude")).is_some());
+    }
+
+    #[test]
+    fn judge_backend_falls_back_to_none_for_unknown_agent() {
+        assert!(resolve_judge_backend(Some("no-such-agent-xyz")).is_none());
+    }
+
     /// Build test fixtures for handle_monitor_error tests.
     fn make_test_fixtures() -> (IssueContext, WorktreeContext) {
         let issue_ctx = IssueContext {
@@ -4030,6 +4105,7 @@ mod tests {
             pr_number: "123",
             timeout_opt: None,
             monitor_timeout: Duration::from_secs(7200),
+            judge_backend: None,
         };
         let state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
 
@@ -4055,6 +4131,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4089,6 +4166,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4112,6 +4190,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4172,6 +4251,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4219,6 +4299,7 @@ mod tests {
         wt_ctx.checkout_path = missing_checkout_path;
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4278,6 +4359,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let mut ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4300,6 +4382,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4346,6 +4429,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",

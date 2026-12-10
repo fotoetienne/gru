@@ -49,6 +49,11 @@ pub(crate) struct RepoConfig {
     /// Agent (built-in backend or `[agent.profiles.<name>]` profile) used for
     /// this repo when `--agent` isn't passed. Overrides `[agent] default`.
     pub(crate) agent: Option<String>,
+
+    /// Agent used for this repo's automated self-reviews and merge-readiness
+    /// judge. Overrides `[agent] review_agent`.
+    #[serde(default)]
+    pub(crate) review_agent: Option<String>,
 }
 
 /// Merge judge configuration
@@ -134,6 +139,11 @@ pub(crate) struct AgentConfig {
     /// How long to pause an agent whose quota message gives no reset time.
     #[serde(default = "default_quota_pause_mins")]
     pub(crate) quota_default_pause_mins: u64,
+
+    /// Agent (built-in backend or profile) for automated self-reviews and the
+    /// merge-readiness judge. Unset means they use the usual agent resolution.
+    #[serde(default)]
+    pub(crate) review_agent: Option<String>,
 }
 
 fn default_quota_pause_mins() -> u64 {
@@ -197,6 +207,7 @@ impl Default for AgentConfig {
             profiles: BTreeMap::new(),
             quota_fallback: None,
             quota_default_pause_mins: default_quota_pause_mins(),
+            review_agent: None,
         }
     }
 }
@@ -1635,6 +1646,22 @@ impl LabConfig {
         Ok(())
     }
 
+    /// `[agent] review_agent` must name a built-in backend or a profile.
+    fn validate_review_agent(&self) -> Result<()> {
+        if let Some(name) = &self.agent.review_agent {
+            if !crate::agent_registry::AVAILABLE_AGENTS.contains(&name.as_str())
+                && !self.agent.profiles.contains_key(name)
+            {
+                anyhow::bail!(
+                    "Unknown agent.review_agent '{}'. Available: {}",
+                    name,
+                    self.agent.available_agent_names().join(", ")
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Validate every `[agent.*]` setting except `[agent] default`.
     ///
     /// Split out so agent resolution for an explicit or recorded name (see
@@ -1642,6 +1669,7 @@ impl LabConfig {
     /// default that names a since-deleted profile.
     fn validate_agent_settings(&self) -> Result<()> {
         self.validate_agent_profiles()?;
+        self.validate_review_agent()?;
 
         if let Some(fallback) = &self.agent.quota_fallback {
             if !crate::agent_registry::AVAILABLE_AGENTS.contains(&fallback.as_str())
@@ -2129,6 +2157,18 @@ impl LabConfig {
                     );
                 }
             }
+            if let Some(agent) = &self.repos[spec].review_agent {
+                if !crate::agent_registry::AVAILABLE_AGENTS.contains(&agent.as_str())
+                    && !self.agent.profiles.contains_key(agent)
+                {
+                    anyhow::bail!(
+                        "[repos.\"{}\"]: unknown review_agent '{}'. Available: {}",
+                        spec,
+                        agent,
+                        self.agent.available_agent_names().join(", ")
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -2143,6 +2183,32 @@ impl LabConfig {
     /// [`HostRegistry::canonical_host`]), and everything is compared
     /// case-insensitively.
     pub(crate) fn agent_for_repo(&self, host: &str, owner: &str, repo: &str) -> Option<&str> {
+        self.repo_setting(host, owner, repo, |r| r.agent.as_deref())
+    }
+
+    /// The agent for automated self-reviews and the merge judge in `(host,
+    /// owner, repo)`: `[repos."<spec>"] review_agent`, then `[agent]
+    /// review_agent`. `None` means neither is set, so the usual agent
+    /// resolution applies.
+    pub(crate) fn review_agent_for_repo(
+        &self,
+        host: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Option<&str> {
+        self.repo_setting(host, owner, repo, |r| r.review_agent.as_deref())
+            .or(self.agent.review_agent.as_deref())
+    }
+
+    /// Looks up a field of the `[repos.*]` entry matching `(host, owner,
+    /// repo)` using the same host/key canonicalization as `agent_for_repo`.
+    fn repo_setting<'a>(
+        &'a self,
+        host: &str,
+        owner: &str,
+        repo: &str,
+        get: impl Fn(&'a RepoConfig) -> Option<&'a str>,
+    ) -> Option<&'a str> {
         if self.repos.is_empty() {
             return None;
         }
@@ -2151,7 +2217,7 @@ impl LabConfig {
         sorted_repo_keys(self).find_map(|spec| {
             let (h, o, r) = parse_repo_entry_with_hosts(spec, &self.github_hosts)?;
             if canonical_repo_key(&registry, &h, &o, &r) == wanted {
-                self.repos[spec].agent.as_deref()
+                get(&self.repos[spec])
             } else {
                 None
             }
@@ -4734,6 +4800,86 @@ agent = "codex"
         ));
         assert!(msg.contains("unknown agent 'agy-low'"), "{msg}");
         assert!(msg.contains("agy-high"), "lists profiles: {msg}");
+    }
+
+    const REVIEW_BASE: &str = r#"
+[agent]
+default = "claude"
+review_agent = "claude-opus"
+
+[agent.profiles.claude-opus]
+backend = "claude"
+model = "claude-opus-5-5"
+
+[repos."fotoetienne/verso"]
+agent = "claude"
+review_agent = "pi"
+
+[repos."fotoetienne/plain"]
+agent = "claude"
+"#;
+
+    #[test]
+    fn test_review_agent_parses_at_both_levels() {
+        let cfg = load_partial_str(REVIEW_BASE).unwrap();
+        assert_eq!(cfg.agent.review_agent.as_deref(), Some("claude-opus"));
+        assert_eq!(
+            cfg.repos["fotoetienne/verso"].review_agent.as_deref(),
+            Some("pi")
+        );
+        assert!(cfg.repos["fotoetienne/plain"].review_agent.is_none());
+    }
+
+    #[test]
+    fn test_review_agent_resolution_order() {
+        let cfg = load_partial_str(REVIEW_BASE).unwrap();
+        // Repo over global.
+        assert_eq!(
+            cfg.review_agent_for_repo("github.com", "fotoetienne", "verso"),
+            Some("pi")
+        );
+        // Repo without review_agent falls back to global.
+        assert_eq!(
+            cfg.review_agent_for_repo("github.com", "fotoetienne", "plain"),
+            Some("claude-opus")
+        );
+        // Unlisted repo falls back to global.
+        assert_eq!(
+            cfg.review_agent_for_repo("github.com", "other", "repo"),
+            Some("claude-opus")
+        );
+        // Nothing set: None, so existing agent resolution applies.
+        let none = load_partial_str("[agent]\ndefault = \"claude\"\n").unwrap();
+        assert_eq!(
+            none.review_agent_for_repo("github.com", "fotoetienne", "verso"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_review_agent_rejects_unknown_global() {
+        let msg = profile_err("[agent]\ndefault = \"claude\"\nreview_agent = \"nope\"\n");
+        assert!(msg.contains("Unknown agent.review_agent 'nope'"), "{msg}");
+    }
+
+    #[test]
+    fn test_review_agent_validated_by_agent_resolution_loader() {
+        let mut f = NamedTempFile::new().unwrap();
+        write!(f, "[agent]\nreview_agent = \"nope\"\n").unwrap();
+        f.flush().unwrap();
+        let err = LabConfig::load_for_agent_resolution(f.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Unknown agent.review_agent 'nope'"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn test_review_agent_rejects_unknown_repo() {
+        let msg = profile_err(
+            "[agent]\ndefault = \"claude\"\n\n[repos.\"a/b\"]\nreview_agent = \"nope\"\n",
+        );
+        assert!(msg.contains("unknown review_agent 'nope'"), "{msg}");
     }
 
     #[test]

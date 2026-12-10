@@ -150,6 +150,13 @@
 # (1 to 11520). Read once per process: a running `gru lab` picks up a
 # change after it restarts.
 # quota_default_pause_mins = 60
+#
+# Agent for automated self-reviews (the `gru review` a Minion runs on its
+# own PR) and the merge-readiness judge. Optional: a built-in backend or the
+# name of a profile (see below). Unset means they use the usual agent
+# resolution. A repo's review_agent (see the per-repo section) overrides this.
+# Review responses (addressing review comments) stay on the Minion's agent.
+# review_agent = "claude-opus"
 
 # [agent.claude]
 # Override the Claude Code CLI binary path. Useful if claude is
@@ -250,8 +257,12 @@
 # Matching ignores case and any :port. Two keys naming the same repo
 # (e.g. "Owner/Repo" and "github.com/owner/repo") are a config error.
 #
+# `review_agent` does the same for automated self-reviews and the merge
+# judge, overriding [agent] review_agent.
+#
 # [repos."owner/repo"]
 # agent = "agy-high"
+# review_agent = "claude-opus"
 
 # ─────────────────────────────────────────────────────────────────────
 # Merge readiness
