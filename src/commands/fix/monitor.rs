@@ -3301,8 +3301,13 @@ pub(crate) async fn monitor_pr_lifecycle(
                     .map(|i| (i.agent_name.clone(), i.agent_profile.clone())))
             })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or_else(|e| {
+                log::warn!("⚠️  Could not read Minion's recorded agent: {:#}", e);
+                None
+            });
+            if recorded.is_none() {
+                log::warn!("⚠️  No recorded agent for Minion; review will use the default agent");
+            }
             recorded.map(|(name, profile)| {
                 let config = crate::config::try_load_agent_config_lenient();
                 crate::agent_registry::recorded_agent_cli_name(
