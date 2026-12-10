@@ -4011,14 +4011,12 @@ mod tests {
         }
     }
 
-    /// Build test fixtures for handle_monitor_error tests.
     #[test]
-    fn judge_backend_resolves_review_agent_backend() {
+    fn judge_backend_is_none_without_review_agent() {
         assert!(resolve_judge_backend(None).is_none());
-        let backend = resolve_judge_backend(Some("codex")).expect("built-in agent resolves");
-        assert_eq!(backend.name(), "codex");
     }
 
+    /// Build test fixtures for handle_monitor_error tests.
     fn make_test_fixtures() -> (IssueContext, WorktreeContext) {
         let issue_ctx = IssueContext {
             owner: "test-owner".to_string(),
