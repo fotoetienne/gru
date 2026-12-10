@@ -1643,7 +1643,6 @@ impl LabConfig {
                 self.agent.available_agent_names().join(", ")
             );
         }
-        self.validate_review_agent()?;
         Ok(())
     }
 
@@ -1670,6 +1669,7 @@ impl LabConfig {
     /// default that names a since-deleted profile.
     fn validate_agent_settings(&self) -> Result<()> {
         self.validate_agent_profiles()?;
+        self.validate_review_agent()?;
 
         if let Some(fallback) = &self.agent.quota_fallback {
             if !crate::agent_registry::AVAILABLE_AGENTS.contains(&fallback.as_str())
@@ -4860,6 +4860,18 @@ agent = "claude"
     fn test_review_agent_rejects_unknown_global() {
         let msg = profile_err("[agent]\ndefault = \"claude\"\nreview_agent = \"nope\"\n");
         assert!(msg.contains("Unknown agent.review_agent 'nope'"), "{msg}");
+    }
+
+    #[test]
+    fn test_review_agent_validated_by_agent_resolution_loader() {
+        let mut f = NamedTempFile::new().unwrap();
+        write!(f, "[agent]\nreview_agent = \"nope\"\n").unwrap();
+        f.flush().unwrap();
+        let err = LabConfig::load_for_agent_resolution(f.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Unknown agent.review_agent 'nope'"),
+            "{err:#}"
+        );
     }
 
     #[test]
