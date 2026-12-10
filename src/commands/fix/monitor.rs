@@ -4016,6 +4016,16 @@ mod tests {
         assert!(resolve_judge_backend(None).is_none());
     }
 
+    #[test]
+    fn judge_backend_resolves_for_builtin_name() {
+        assert!(resolve_judge_backend(Some("claude")).is_some());
+    }
+
+    #[test]
+    fn judge_backend_falls_back_to_none_for_unknown_agent() {
+        assert!(resolve_judge_backend(Some("no-such-agent-xyz")).is_none());
+    }
+
     /// Build test fixtures for handle_monitor_error tests.
     fn make_test_fixtures() -> (IssueContext, WorktreeContext) {
         let issue_ctx = IssueContext {
