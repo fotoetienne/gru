@@ -683,13 +683,31 @@ async fn post_escalation_comment(
     }
 }
 
+/// Builds the `gru review <pr> [--agent <agent>]` command.
+fn review_command(
+    gru_exe: &Path,
+    pr_number: &str,
+    worktree_path: &Path,
+    agent: Option<&str>,
+) -> TokioCommand {
+    let mut cmd = TokioCommand::new(gru_exe);
+    cmd.arg("review").arg(pr_number);
+    if let Some(agent) = agent {
+        cmd.arg("--agent").arg(agent);
+    }
+    cmd.current_dir(worktree_path);
+    cmd
+}
+
 /// Trigger a PR review as a separate process.
+/// `agent` is passed as `--agent` so the review runs on the Minion's own agent.
 /// If `review_timeout` is `Some`, the review is killed after that duration.
 /// If `None`, the review runs without a timeout (Claude's built-in stuck detection applies).
 async fn trigger_pr_review(
     pr_number: &str,
     worktree_path: &Path,
     review_timeout: Option<Duration>,
+    agent: Option<&str>,
 ) -> Result<i32> {
     // Validate PR number format (defense in depth)
     pr_number
@@ -700,10 +718,8 @@ async fn trigger_pr_review(
     // the review runs with the version (and features, e.g. agent profiles)
     // the monitoring process itself is running.
     let gru_exe = std::env::current_exe().context("Failed to determine gru executable path")?;
-    let mut child = TokioCommand::new(&gru_exe)
-        .arg("review")
-        .arg(pr_number)
-        .current_dir(worktree_path)
+    let mut cmd = review_command(&gru_exe, pr_number, worktree_path, agent);
+    let mut child = cmd
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
@@ -3276,7 +3292,34 @@ pub(crate) async fn monitor_pr_lifecycle(
         if let Some(ref sha) = head_sha {
             save_pending_review_sha(&wt_ctx.minion_id, sha).await;
         }
-        match trigger_pr_review(pr_number, &wt_ctx.checkout_path, review_timeout).await {
+        // Review on the Minion's own agent (profile if still valid, else backend).
+        let review_agent = {
+            let mid = wt_ctx.minion_id.clone();
+            let recorded = minion_registry::with_registry(move |reg| {
+                Ok(reg
+                    .get(&mid)
+                    .map(|i| (i.agent_name.clone(), i.agent_profile.clone())))
+            })
+            .await
+            .ok()
+            .flatten();
+            recorded.map(|(name, profile)| {
+                let config = crate::config::try_load_agent_config_lenient();
+                crate::agent_registry::recorded_agent_cli_name(
+                    &name,
+                    profile.as_deref(),
+                    config.as_ref(),
+                )
+            })
+        };
+        match trigger_pr_review(
+            pr_number,
+            &wt_ctx.checkout_path,
+            review_timeout,
+            review_agent.as_deref(),
+        )
+        .await
+        {
             Ok(review_exit_code) => {
                 if review_exit_code == 0 {
                     println!("✅ PR review completed successfully");
@@ -3607,6 +3650,33 @@ pub(crate) async fn monitor_ci_after_fix(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_command_passes_agent_flag() {
+        let cmd = super::review_command(
+            Path::new("/bin/gru"),
+            "42",
+            Path::new("/tmp"),
+            Some("agy-high"),
+        );
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["review", "42", "--agent", "agy-high"]);
+    }
+
+    #[test]
+    fn review_command_omits_agent_flag_when_none() {
+        let cmd = super::review_command(Path::new("/bin/gru"), "42", Path::new("/tmp"), None);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["review", "42"]);
+    }
+
     use super::*;
     use crate::agent::{AgentBackend, AgentEvent};
     use std::path::PathBuf;
