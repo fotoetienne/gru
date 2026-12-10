@@ -4077,6 +4077,7 @@ mod tests {
             pr_number: "123",
             timeout_opt: None,
             monitor_timeout: Duration::from_secs(7200),
+            judge_backend: None,
         };
         let state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
 
