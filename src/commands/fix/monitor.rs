@@ -1103,6 +1103,10 @@ async fn handle_ready_to_merge(
     let judge_backend = ctx.judge_backend.as_deref().unwrap_or(ctx.backend);
     if let Some(pause) = crate::agent_quota::paused_until(judge_backend.config_key()) {
         announce_quota_deferral(judge_backend.config_key(), pause.until);
+        // No verdict can come while paused, so make sure GitHub can't merge
+        // the PR on its own (auto-merge enabled after startup) in the
+        // meantime. Once per pause end, like the Minion-backend hold.
+        cancel_native_merge_for_quota_hold(state, ctx, pause.until).await;
         return LoopAction::Continue;
     }
 
@@ -3592,8 +3596,21 @@ pub(crate) async fn monitor_pr_lifecycle(
     // this run used, so a run on the last allowed attempt can still be
     // woken after the reset.
     if state.terminal_result.is_none() {
-        if let Some(pause) = crate::agent_quota::paused_until(ctx.backend.config_key()) {
-            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, pause.until).await;
+        // Either the Minion's backend or the judge's review backend may be
+        // paused; record the later reset so Lab wakes the Minion after both.
+        let judge_key = ctx
+            .judge_backend
+            .as_deref()
+            .map(|b| b.config_key())
+            .filter(|k| *k != ctx.backend.config_key());
+        let latest = [Some(ctx.backend.config_key()), judge_key]
+            .into_iter()
+            .flatten()
+            .filter_map(crate::agent_quota::paused_until)
+            .map(|p| p.until)
+            .max();
+        if let Some(until) = latest {
+            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, until).await;
         }
     }
 
