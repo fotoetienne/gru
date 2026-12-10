@@ -814,6 +814,9 @@ struct MonitorLoopState {
     /// Continuation runs started for a quota checkpoint in this monitor loop
     /// (see [`continue_quota_checkpoint`]).
     checkpoint_continuations: u32,
+    /// The quota pause end for which GitHub's auto-merge was last cancelled
+    /// (see [`cancel_native_merge_for_quota_hold`]).
+    quota_hold_merge_cancelled: Option<DateTime<Utc>>,
 }
 
 /// How many poll cycles to suppress merge-conflict detection after a successful
@@ -893,6 +896,7 @@ impl MonitorLoopState {
             rebase_cooldown_cycles: 0,
             replacement_session_id: None,
             checkpoint_continuations: 0,
+            quota_hold_merge_cancelled: None,
         }
     }
 
@@ -948,6 +952,9 @@ async fn handle_ready_to_merge(
     // Hold while a response cut off by the agent's quota is unfinished: the
     // PR may lack edits it still has to make. Merging waits for the
     // continuation; deleting the marker file dismisses it.
+    //
+    // Returns `Continue`; the caller waits a poll interval before the next
+    // check, since `monitor_pr` reports ReadyToMerge again right away.
     if response_pending(ctx.wt_ctx) {
         println!(
             "⏸️  PR #{} has a review response interrupted by the agent's quota — not merging \
@@ -1628,7 +1635,8 @@ async fn handle_new_reviews(
         &ctx.issue_ctx.host,
     )
     .await;
-    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref()).await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
+        .await;
 
     // Post-hoc backstop for #805: even with the prompt-level constraint
     // added in #804, the agent may post duplicate inline replies. Run the
@@ -1721,6 +1729,7 @@ async fn checkpoint_quota_interrupted_edits(
     ctx: &MonitorContext<'_>,
     agent_result: &Result<Option<Uuid>>,
     pre_run: Option<&crate::ci::PreRunState>,
+    feedback_through: Option<DateTime<Utc>>,
 ) {
     let stopped_on_quota =
         matches!(agent_result, Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some());
@@ -1730,7 +1739,7 @@ async fn checkpoint_quota_interrupted_edits(
     // Recorded first and whatever the checkout looks like: the run may have
     // committed its edits and answered every thread already, so there can be
     // nothing to checkpoint and no unanswered feedback left to bring it back.
-    mark_response_pending(ctx.wt_ctx);
+    mark_response_pending(ctx.wt_ctx, feedback_through);
     let Some(pre_run) = pre_run else {
         return;
     };
@@ -1777,14 +1786,46 @@ fn quota_pending_path(wt_ctx: &WorktreeContext) -> std::path::PathBuf {
     wt_ctx.minion_dir.join(QUOTA_PENDING_MARKER)
 }
 
+/// What the marker file holds.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct PendingResponse {
+    /// When the response was cut off.
+    #[serde(default)]
+    at: Option<DateTime<Utc>>,
+    /// The review baseline to move to once the response is finished: the poll
+    /// time of the feedback it was handling. General PR comments are filtered
+    /// only by time, so without this the finished response's comments would
+    /// be delivered (and answered) again.
+    #[serde(default)]
+    feedback_through: Option<DateTime<Utc>>,
+}
+
+fn read_pending_response(wt_ctx: &WorktreeContext) -> PendingResponse {
+    std::fs::read_to_string(quota_pending_path(wt_ctx))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
 /// Records that a review or comment response was cut off by the agent's
 /// quota and still has to be finished. Persisted in the Minion directory, so
 /// it survives restarts and is independent of the checkout's commits (a CI
 /// fix on top, or nothing to commit at all). Cleared only when a
 /// continuation completes, or by deleting the file to dismiss it.
-fn mark_response_pending(wt_ctx: &WorktreeContext) {
+///
+/// `feedback_through` is the poll time of the feedback being handled (see
+/// [`PendingResponse`]); the latest one recorded is kept.
+fn mark_response_pending(wt_ctx: &WorktreeContext, feedback_through: Option<DateTime<Utc>>) {
     let path = quota_pending_path(wt_ctx);
-    if let Err(e) = std::fs::write(&path, Utc::now().to_rfc3339()) {
+    let previous = read_pending_response(wt_ctx);
+    let pending = PendingResponse {
+        at: Some(Utc::now()),
+        feedback_through: feedback_through.max(previous.feedback_through),
+    };
+    let written = serde_json::to_string(&pending)
+        .map_err(std::io::Error::from)
+        .and_then(|json| std::fs::write(&path, json));
+    if let Err(e) = written {
         log::warn!(
             "⚠️  Could not record the interrupted response at {}: {}",
             path.display(),
@@ -1856,6 +1897,37 @@ fn quota_checkpoint_comment(minion_id: &str, checkpoint: &crate::ci::Checkpoint)
     body
 }
 
+/// While the Minion's agent is paused, review and comment feedback is held,
+/// but a GitHub auto-merge or merge-queue entry enabled earlier (and left in
+/// place on repos without a merge policy) would still merge the PR past that
+/// feedback once checks pass. Cancel it once per pause. Gru re-requests the
+/// merge itself when it judges the PR ready again. On failure, tries again
+/// on the next pass.
+async fn cancel_native_merge_for_quota_hold(
+    state: &mut MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+    until: DateTime<Utc>,
+) {
+    if state.quota_hold_merge_cancelled == Some(until) {
+        return;
+    }
+    match merge_judge::cancel_github_merge(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+    )
+    .await
+    {
+        Ok(()) => state.quota_hold_merge_cancelled = Some(until),
+        Err(e) => log::warn!(
+            "⚠️  Could not cancel GitHub's merge for PR #{} during the quota hold: {:#}",
+            ctx.pr_number,
+            e
+        ),
+    }
+}
+
 /// Continuation runs per monitor loop for an interrupted response. After
 /// that, the merge hold in [`handle_ready_to_merge`] stays until the marker
 /// file is deleted.
@@ -1914,7 +1986,7 @@ async fn continue_quota_checkpoint(
         &ctx.issue_ctx.host,
     )
     .await;
-    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref()).await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), None).await;
     match pr_monitor::dedup_minion_inline_replies(
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
@@ -1947,13 +2019,27 @@ async fn continue_quota_checkpoint(
         }
         Ok(captured) => {
             state.record_session_id(ctx.wt_ctx, captured);
+            // The feedback it was handling is dealt with: move the baseline
+            // past it so the next poll doesn't deliver it again, without
+            // skipping anything newer than that poll.
+            let through = read_pending_response(ctx.wt_ctx).feedback_through;
             clear_response_pending(ctx.wt_ctx);
+            if let Some(through) = through {
+                if state.review_baseline < Some(through) {
+                    state.review_baseline = Some(through);
+                    save_review_check_time(&ctx.wt_ctx.minion_id, through).await;
+                }
+            }
             println!("✅ Finished the interrupted response");
             LoopAction::Continue
         }
         Err(e) => {
             log::warn!("⚠️  Continuing the interrupted response failed: {:#}", e);
-            LoopAction::Continue
+            // Don't retry the agent right away. Once the retry budget is
+            // spent, the merge hold in `handle_ready_to_merge` stays.
+            sleep_with_timeout(Duration::from_secs(READY_TO_MERGE_SLEEP_SECS), state, ctx)
+                .await
+                .unwrap_or(LoopAction::Continue)
         }
     })
 }
@@ -2249,7 +2335,8 @@ async fn handle_new_issue_comments(
         &ctx.issue_ctx.host,
     )
     .await;
-    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref()).await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
+        .await;
     // Push even if the agent run failed (e.g. timed out): its commits are
     // complete units it chose to make, and before Gru took over pushing the
     // agent would already have pushed them itself. Holding them back would
@@ -3330,6 +3417,7 @@ pub(crate) async fn monitor_pr_lifecycle(
         let pause_end = crate::agent_quota::paused_until(agent_key).map(|p| p.until);
         if let Some(until) = pause_end {
             announce_quota_deferral(agent_key, until);
+            cancel_native_merge_for_quota_hold(&mut state, &ctx, until).await;
         }
         let hold_feedback = move || crate::agent_quota::paused_until(agent_key).is_some();
         let monitor = pr_monitor::monitor_pr(
@@ -3703,11 +3791,29 @@ mod tests {
             session_established: None,
         };
         assert!(!response_pending(&wt_ctx));
-        mark_response_pending(&wt_ctx);
+        let first = Utc::now();
+        mark_response_pending(&wt_ctx, Some(first));
         assert!(response_pending(&wt_ctx));
-        // Independent of the checkout: nothing there to commit.
-        mark_response_pending(&wt_ctx);
+        assert_eq!(
+            read_pending_response(&wt_ctx)
+                .feedback_through
+                .map(|t| t.timestamp()),
+            Some(first.timestamp())
+        );
+        // Independent of the checkout: nothing there to commit. A later
+        // interruption keeps the latest feedback time, and one without
+        // feedback (a continuation) doesn't lose it.
+        let later = first + chrono::Duration::minutes(5);
+        mark_response_pending(&wt_ctx, Some(later));
+        mark_response_pending(&wt_ctx, None);
+        mark_response_pending(&wt_ctx, Some(first));
         assert!(response_pending(&wt_ctx));
+        assert_eq!(
+            read_pending_response(&wt_ctx)
+                .feedback_through
+                .map(|t| t.timestamp()),
+            Some(later.timestamp())
+        );
         clear_response_pending(&wt_ctx);
         assert!(!response_pending(&wt_ctx));
         // Clearing when absent is fine.

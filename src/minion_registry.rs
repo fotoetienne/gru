@@ -400,9 +400,9 @@ fn persist_quota_extensions(registry: &mut MinionRegistry) -> Result<()> {
             (end > recorded).then_some((id, end))
         })
         .collect();
-    for (id, end) in extended {
-        registry.update(&id, |info| info.quota_paused_until = Some(end))?;
-    }
+    // One write for all of them: each `update` would rewrite the whole
+    // registry while holding its lock.
+    registry.extend_quota_pauses(&extended)?;
     Ok(())
 }
 
@@ -1441,6 +1441,37 @@ impl MinionRegistry {
         if count > 0 {
             self.save()
                 .context("Failed to save registry after archiving")?;
+        }
+        Ok(count)
+    }
+
+    /// Moves each listed Minion's recorded quota pause out to the given time,
+    /// if it has one and the new time is later, in a single save operation.
+    ///
+    /// Returns the number of Minions changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the registry cannot be saved to disk.
+    pub(crate) fn extend_quota_pauses(
+        &mut self,
+        extensions: &[(String, DateTime<Utc>)],
+    ) -> Result<usize> {
+        let mut count = 0;
+        for (id, end) in extensions {
+            if let Some(info) = self.data.minions.get_mut(id) {
+                if info
+                    .quota_paused_until
+                    .is_some_and(|recorded| *end > recorded)
+                {
+                    info.quota_paused_until = Some(*end);
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            self.save()
+                .context("Failed to save registry after extending quota pauses")?;
         }
         Ok(count)
     }
@@ -2578,6 +2609,50 @@ mod tests {
         assert_eq!(recorded.timestamp(), extended.timestamp());
         // Minions that weren't paused stay unpaused.
         assert_eq!(registry.get("M002").unwrap().quota_paused_until, None);
+    }
+
+    #[test]
+    fn test_extend_quota_pauses_only_extends_recorded_pauses() {
+        let temp_dir = tempdir().unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let now = Utc::now();
+        for id in ["M001", "M002", "M003"] {
+            let mut info = test_minion_info();
+            if id != "M003" {
+                info.quota_paused_until = Some(now + chrono::Duration::hours(1));
+            }
+            registry.register(id.to_string(), info).unwrap();
+        }
+        let later = now + chrono::Duration::days(2);
+        let earlier = now + chrono::Duration::minutes(5);
+        let changed = registry
+            .extend_quota_pauses(&[
+                ("M001".to_string(), later),
+                // Never shortens a pause.
+                ("M002".to_string(), earlier),
+                // Not paused, so nothing to extend.
+                ("M003".to_string(), later),
+                ("M999".to_string(), later),
+            ])
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(
+            registry.get("M001").unwrap().quota_paused_until,
+            Some(later)
+        );
+        assert_eq!(
+            registry.get("M002").unwrap().quota_paused_until,
+            Some(now + chrono::Duration::hours(1))
+        );
+        assert_eq!(registry.get("M003").unwrap().quota_paused_until, None);
+        // Persisted by the single save. The registry holds the file lock
+        // while it lives.
+        drop(registry);
+        let reloaded = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        assert_eq!(
+            reloaded.get("M001").unwrap().quota_paused_until,
+            Some(later)
+        );
     }
 
     #[test]

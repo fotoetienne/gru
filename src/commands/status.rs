@@ -446,6 +446,9 @@ pub(crate) async fn handle_status(
             .map(|(minion_id, info)| {
                 let is_stale = !info.worktree.exists();
                 let (agent_name, agent_detail) = agent_columns(&info);
+                // Includes a peer's extension of the shared backend pause,
+                // which this Minion's own record may not have caught up with.
+                let quota_paused_until = info.quota_pause_end();
                 BasicMinionData {
                     minion_id,
                     repo: info.repo,
@@ -464,7 +467,7 @@ pub(crate) async fn handle_status(
                     agent_detail,
                     is_stale,
                     archived_at: info.archived_at,
-                    quota_paused_until: info.quota_paused_until,
+                    quota_paused_until,
                 }
             })
             .collect();
