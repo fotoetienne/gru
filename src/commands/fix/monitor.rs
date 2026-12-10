@@ -1107,6 +1107,9 @@ async fn handle_ready_to_merge(
         // the PR on its own (auto-merge enabled after startup) in the
         // meantime. Once per pause end, like the Minion-backend hold.
         cancel_native_merge_for_quota_hold(state, ctx, pause.until).await;
+        // Keep policy-file protection and unapproved-merge cancellation
+        // running, since repeated ReadyToMerge events skip the quiet timeout.
+        quiet_reconcile(state, ctx).await;
         return LoopAction::Continue;
     }
 

@@ -4588,6 +4588,21 @@ async fn sweep_policy_allows_merge(
             return None;
         }
     };
+    // A quota-paused backend can't produce a verdict, and invoking it would
+    // count failures toward escalation. Wait for the reset, keeping any
+    // unjudged GitHub merge cancelled.
+    if let Some(pause) = crate::agent_quota::paused_until(backend.config_key()) {
+        log::info!(
+            "⏸️  Auto-merge sweep: agent '{}' quota paused until {}; deferring merge judge for PR #{} in {}/{}",
+            backend.config_key(),
+            crate::agent_quota::format_until(pause.until),
+            pr_number,
+            owner,
+            repo
+        );
+        sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+        return None;
+    }
     let workdir = match judge_workdir().await {
         Ok(d) => d,
         Err(e) => {
