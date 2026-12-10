@@ -3655,9 +3655,14 @@ pub(crate) async fn monitor_ci_after_fix(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::agent::{AgentBackend, AgentEvent};
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
     #[test]
     fn review_command_passes_agent_flag() {
-        let cmd = super::review_command(
+        let cmd = review_command(
             Path::new("/bin/gru"),
             "42",
             Path::new("/tmp"),
@@ -3673,7 +3678,7 @@ mod tests {
 
     #[test]
     fn review_command_omits_agent_flag_when_none() {
-        let cmd = super::review_command(Path::new("/bin/gru"), "42", Path::new("/tmp"), None);
+        let cmd = review_command(Path::new("/bin/gru"), "42", Path::new("/tmp"), None);
         let args: Vec<_> = cmd
             .as_std()
             .get_args()
@@ -3681,11 +3686,6 @@ mod tests {
             .collect();
         assert_eq!(args, ["review", "42"]);
     }
-
-    use super::*;
-    use crate::agent::{AgentBackend, AgentEvent};
-    use std::path::PathBuf;
-    use uuid::Uuid;
 
     #[test]
     fn test_checkpoint_wake_interval_stops_at_reset() {
