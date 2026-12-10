@@ -10,7 +10,7 @@ mod worktree;
 
 // Re-export public API used by other modules (e.g., resume.rs)
 pub(crate) use adopt::{handle_adopt, run_adopted_pipeline, AdoptOptions, ADOPT_COMMAND};
-pub(crate) use agent::PROMPT_FILENAME;
+pub(crate) use agent::{EXTRA_CONTEXT_FILENAME, PROMPT_FILENAME};
 pub(crate) use helpers::update_orchestration_phase;
 pub(crate) use resolve::fetch_issue_details;
 use resolve::{check_existing_minions, claim_issue, resolve_issue};
@@ -26,6 +26,7 @@ use worktree::setup_worktree;
 use crate::agent_registry;
 use crate::agent_runner::{
     is_stuck_or_timeout_error, parse_timeout, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
+    EXIT_QUOTA_EXHAUSTED,
 };
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{with_registry, MinionMode, OrchestrationPhase};
@@ -74,13 +75,19 @@ async fn spawn_worker(
     if opts.force_new {
         cmd.arg("--force-new");
     }
-    // Always forward the resolved agent name explicitly — the worker must not
-    // re-derive it from config, since `opts.agent_name` may already reflect an
+    // Always forward the resolved agent name explicitly; callers must fill in
+    // `opts.agent` before spawning, and a missing value is an error rather
+    // than a silently dropped flag. The worker must not re-derive it from
+    // config, since `opts.agent` may already reflect an
     // explicit `--agent` override or a config-resolved default that happens to
     // equal the compile-time DEFAULT_AGENT, and the worker's own config lookup
     // isn't guaranteed to agree (e.g. it re-reads ~/.gru/config.toml, which can
     // have changed, or differ from a `gru lab --config <path>` the parent used).
-    cmd.arg("--agent").arg(&opts.agent_name);
+    let agent = opts
+        .agent
+        .as_deref()
+        .context("spawn_worker requires a resolved agent name in opts.agent")?;
+    cmd.arg("--agent").arg(agent);
     if opts.no_watch {
         cmd.arg("--no-watch");
     }
@@ -173,7 +180,7 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
         review_timeout: review_timeout_opt,
         monitor_timeout: monitor_timeout_opt,
         quiet,
-        agent_name,
+        agent,
         no_watch,
         auto_merge,
         ..
@@ -221,8 +228,24 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
         session_established: info.session_established,
     };
 
-    // Resolve backend and issue context
-    let backend = agent_registry::resolve_backend(&agent_name)?;
+    // Resolve backend from the Minion's recorded identity, not `--agent`:
+    // on a fresh start the registry was just written from `--agent`, and on
+    // an auto-resume the recorded profile/backend must win so a Minion never
+    // switches agents mid-flight (see `resolve_recorded_agent`).
+    if let Some(requested) = agent.as_deref().filter(|a| *a != info.agent_display_name()) {
+        log::debug!(
+            "Worker for {} using recorded agent '{}' (requested '{}')",
+            minion_id,
+            info.agent_display_name(),
+            requested
+        );
+    }
+    // `handle_fix` already checked this before spawning the worker, so an
+    // error here means the config changed in between.
+    let backend =
+        agent_registry::resolve_recorded_agent(&info.agent_name, info.agent_profile.as_deref())
+            .with_context(|| format!("Minion {}: failed to resolve its recorded agent", minion_id))?
+            .backend;
 
     // Fetch fresh issue details for the worker
     let host_registry = crate::config::load_host_registry();
@@ -276,8 +299,23 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
 
     // Check agent result — non-zero exit means failure
     if let Some(ref result) = agent_result {
+        if result.quota.is_some() {
+            // Paused on quota: release ownership so a later resume can claim
+            // the Minion. The phase stays RunningAgent (see run_agent_phase).
+            let mid = wt_ctx.minion_id.clone();
+            let _ = with_registry(move |reg| {
+                reg.update(&mid, |info| {
+                    info.clear_pid();
+                    info.mode = MinionMode::Stopped;
+                })
+            })
+            .await;
+            return Ok(EXIT_QUOTA_EXHAUSTED);
+        }
         if !result.status.success() {
-            return Ok(result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED));
+            return Ok(crate::agent_runner::non_reserved_exit_code(
+                result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED),
+            ));
         }
     }
 
@@ -426,21 +464,20 @@ fn read_discuss_input() -> Result<DiscussAction> {
 ///
 /// If a previous session for the same issue was interrupted, it will
 /// automatically resume from the last completed phase.
-pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
+pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32> {
     // Worker mode: run phases 3-5 directly (background process)
     if let Some(ref minion_id) = opts.worker {
         let mid = minion_id.clone();
         return run_worker(&mid, issue, opts).await;
     }
 
+    // Fail fast on an unknown explicit `--agent`, before any GitHub calls.
+    agent_registry::validate_explicit_agent(opts.agent.as_deref())?;
+
     let quiet = opts.quiet;
     let force_new = opts.force_new;
     let detach = opts.detach;
     let discuss = opts.discuss;
-    let agent_name = &opts.agent_name;
-
-    // Validate agent name early (fail fast on unknown agents)
-    let backend = agent_registry::resolve_backend(agent_name)?;
 
     // --discuss requires an interactive terminal
     if discuss {
@@ -455,6 +492,21 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
     // Phase 1: Resolve issue
     let host_registry = crate::config::load_host_registry();
     let issue_ctx = resolve_issue(issue, &host_registry).await?;
+
+    // Precedence for new Minions: --agent > [repos."<spec>"] agent >
+    // [agent] default. Resumed Minions keep their recorded agent (below).
+    // Config is only consulted when `--agent` wasn't given.
+    let repo_target = (
+        issue_ctx.host.as_str(),
+        issue_ctx.owner.as_str(),
+        issue_ctx.repo.as_str(),
+    );
+    let explicit_agent = opts.agent.is_some();
+    let agent_name =
+        agent_registry::agent_name_for_target(opts.agent.as_deref(), Some(repo_target));
+    // The worker receives the resolved name via `--agent`.
+    opts.agent = Some(agent_name.clone());
+    let agent_name = &agent_name;
 
     // Check for unresolved blockers (unless --ignore-deps)
     if !ignore_deps {
@@ -496,28 +548,67 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
 
     // Phase 2: Determine whether to resume or start fresh
     let (wt_ctx, is_fresh) = if force_new {
-        (
-            setup_worktree(&issue_ctx, &*backend, agent_name, &opts).await?,
-            true,
-        )
+        let agent = agent_registry::resolve_agent(agent_name)?;
+        (setup_worktree(&issue_ctx, &agent, &opts).await?, true)
     } else {
         match check_existing_minions(&issue_ctx.owner, &issue_ctx.repo, issue_ctx.issue_num).await?
         {
-            ExistingMinionCheck::None => (
-                setup_worktree(&issue_ctx, &*backend, agent_name, &opts).await?,
-                true,
-            ),
+            // The requested agent is resolved only for fresh starts: an
+            // auto-resume uses the Minion's recorded agent, so an
+            // unresolvable request (e.g. a deleted profile still named by
+            // `[agent] default`) must not block it. Resolution still happens
+            // before `setup_worktree`, i.e. before any side effects.
+            ExistingMinionCheck::None => {
+                let agent = agent_registry::resolve_agent(agent_name)?;
+                (setup_worktree(&issue_ctx, &agent, &opts).await?, true)
+            }
             ExistingMinionCheck::Resumable(minion_id, info) => {
                 let phase = info.orchestration_phase.clone();
                 println!(
                     "🔄 Resuming interrupted session {} (phase: {:?})",
                     minion_id, phase
                 );
-                // Increment attempt_count for this auto-resume
+                // The recorded agent always wins on resume (the worker
+                // re-resolves it from the registry); flag a mismatch so the
+                // user knows `--agent` / the config default was not applied.
+                if let Some(msg) = resume_agent_mismatch_warning(&minion_id, &info, agent_name) {
+                    log::warn!("{}", msg);
+                    // Only echo to the terminal when the requested agent isn't
+                    // just the config default (e.g. `gru lab` forwarding its
+                    // default), so routine resumes of non-default Minions
+                    // aren't noisy.
+                    if should_echo_resume_mismatch(explicit_agent, agent_name, || {
+                        agent_registry::resolve_default_agent_name_for_repo(Some(repo_target))
+                    }) {
+                        println!("⚠️  {}", msg);
+                    }
+                }
+                // Check the recorded agent here, before spawning the worker.
+                // If the worker hit the error instead, it would exit early, the
+                // tail would end normally and `gru do` would exit 0. Failing
+                // here returns non-zero and leaves the Minion's phase as it
+                // was, so it can still be resumed once config.toml is fixed.
+                agent_registry::resolve_recorded_agent(
+                    &info.agent_name,
+                    info.agent_profile.as_deref(),
+                )
+                .with_context(|| {
+                    format!(
+                        "Cannot resume Minion {}: failed to resolve its recorded agent '{}'",
+                        minion_id,
+                        info.agent_display_name()
+                    )
+                })?;
+                // Count this auto-resume (refunded if it stops on quota) and
+                // drop the pause from the previous run. Otherwise a worker
+                // that fails before its agent phase clears it would leave
+                // RunningAgent + a pause behind, and `worker_outcome` would
+                // report an ordinary failure as a quota pause (exit 4).
                 let mid = minion_id.clone();
                 with_registry(move |reg| {
                     reg.update(&mid, |info| {
-                        info.attempt_count = info.attempt_count.saturating_add(1);
+                        info.record_resume_attempt();
+                        info.quota_paused_until = None;
                     })
                 })
                 .await
@@ -637,9 +728,92 @@ pub(crate) async fn handle_fix(issue: &str, opts: FixOptions) -> Result<i32> {
     let issue_str = issue_ctx
         .issue_num
         .map_or("?".to_string(), |n| n.to_string());
-    crate::log_viewer::tail_events(events_path, &wt_ctx.minion_id, &issue_str, quiet).await?;
+    let tail_end =
+        crate::log_viewer::tail_events(events_path, &wt_ctx.minion_id, &issue_str, quiet).await?;
+    if matches!(tail_end, crate::log_viewer::TailEnd::Detached) {
+        return Ok(0);
+    }
 
-    Ok(0)
+    // Report a recorded worker failure without leaking the backend's exit
+    // code into the Lab's reserved gru do exit codes.
+    let minion_id = wt_ctx.minion_id;
+    let lookup_id = minion_id.clone();
+    let outcome = with_registry(move |registry| {
+        Ok(registry
+            .get(&lookup_id)
+            .map(|info| worker_outcome(&info.orchestration_phase, info.quota_paused_until)))
+    })
+    .await?
+    .unwrap_or(WorkerOutcome::Done);
+    match outcome {
+        WorkerOutcome::Done => Ok(0),
+        WorkerOutcome::Failed => Ok(1),
+        WorkerOutcome::QuotaPaused(until) => {
+            println!(
+                "⏸️  Minion {} paused until {}: the agent's usage quota is exhausted. \
+                 The issue was not marked failed; run `gru resume {}` after the reset.",
+                minion_id,
+                crate::agent_quota::format_until(until),
+                minion_id
+            );
+            Ok(EXIT_QUOTA_EXHAUSTED)
+        }
+    }
+}
+
+/// How a `gru do` worker ended, as recorded in the registry.
+#[derive(Debug, PartialEq)]
+enum WorkerOutcome {
+    Done,
+    Failed,
+    /// Agent stopped on an exhausted quota; resumable after the given time.
+    QuotaPaused(chrono::DateTime<Utc>),
+}
+
+fn worker_outcome(
+    phase: &OrchestrationPhase,
+    quota_paused_until: Option<chrono::DateTime<Utc>>,
+) -> WorkerOutcome {
+    match (phase, quota_paused_until) {
+        (OrchestrationPhase::Failed, _) => WorkerOutcome::Failed,
+        // Phase is RunningAgent while paused; any later phase means the
+        // agent got past the pause and the field is stale.
+        (OrchestrationPhase::RunningAgent, Some(until)) => WorkerOutcome::QuotaPaused(until),
+        _ => WorkerOutcome::Done,
+    }
+}
+
+/// Whether to echo a resume agent mismatch to the terminal: only when the
+/// requested agent was passed explicitly and differs from the repo's
+/// configured default (`gru lab` always forwards the repo default via
+/// `--agent`, so routine Lab resumes of non-default Minions stay quiet).
+/// `repo_default` is only called for explicit requests.
+fn should_echo_resume_mismatch(
+    explicit: bool,
+    requested: &str,
+    repo_default: impl FnOnce() -> String,
+) -> bool {
+    explicit && requested != repo_default()
+}
+
+/// Returns a warning when `gru do` auto-resumes a Minion recorded with a
+/// different agent than the one requested (via `--agent` or the config
+/// default). The recorded agent is used regardless; `--force-new` starts a
+/// fresh Minion with the requested agent instead.
+fn resume_agent_mismatch_warning(
+    minion_id: &str,
+    info: &crate::minion_registry::MinionInfo,
+    requested: &str,
+) -> Option<String> {
+    let recorded = info.agent_display_name();
+    if recorded == requested {
+        return None;
+    }
+    Some(format!(
+        "Minion {} was started with agent '{}'; resuming with it instead of '{}'. \
+         Use --force-new to start a fresh Minion with '{}'.",
+        minion_id, recorded, requested, requested
+    ))
 }
 
 #[cfg(test)]
@@ -647,6 +821,70 @@ mod tests {
     use super::*;
     use crate::agent_runner::AgentRunnerError;
     use types::IssueDetails;
+
+    #[test]
+    fn test_worker_outcome() {
+        let until = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::RunningAgent, Some(until)),
+            WorkerOutcome::QuotaPaused(until)
+        );
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::Failed, Some(until)),
+            WorkerOutcome::Failed
+        );
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::Failed, None),
+            WorkerOutcome::Failed
+        );
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::MonitoringPr, Some(until)),
+            WorkerOutcome::Done
+        );
+        assert_eq!(
+            worker_outcome(&OrchestrationPhase::Completed, None),
+            WorkerOutcome::Done
+        );
+    }
+
+    #[test]
+    fn test_should_echo_resume_mismatch() {
+        // Implicit (config-resolved) requests never echo and never re-read config.
+        assert!(!should_echo_resume_mismatch(
+            false,
+            "codex",
+            || unreachable!()
+        ));
+        // Explicit request equal to the repo default (e.g. forwarded by gru lab).
+        assert!(!should_echo_resume_mismatch(true, "agy-high", || {
+            "agy-high".into()
+        }));
+        // Explicit request that differs from the repo default.
+        assert!(should_echo_resume_mismatch(true, "codex", || "agy-high".into()));
+    }
+
+    #[test]
+    fn test_resume_agent_mismatch_warning() {
+        let recorded = crate::minion_registry::MinionInfo {
+            agent_name: "antigravity".to_string(),
+            agent_profile: Some("agy-high".to_string()),
+            ..crate::minion_registry::test_support::minion_info()
+        };
+        // Same profile requested: no warning.
+        assert!(resume_agent_mismatch_warning("M001", &recorded, "agy-high").is_none());
+        // Backend name alone differs from the recorded profile.
+        let msg = resume_agent_mismatch_warning("M001", &recorded, "antigravity").unwrap();
+        assert!(msg.contains("'agy-high'"), "{msg}");
+        assert!(msg.contains("--force-new"), "{msg}");
+
+        let plain = crate::minion_registry::test_support::minion_info();
+        assert!(resume_agent_mismatch_warning("M002", &plain, "claude").is_none());
+        let msg = resume_agent_mismatch_warning("M002", &plain, "claude-sonnet").unwrap();
+        assert!(
+            msg.contains("resuming with it instead of 'claude-sonnet'"),
+            "{msg}"
+        );
+    }
 
     /// Creates a test `WorktreeContext` with separate minion_dir and checkout_path.
     fn test_wt_ctx(path: &std::path::Path) -> WorktreeContext {

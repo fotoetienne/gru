@@ -9,7 +9,7 @@ Gru uses a pluggable agent architecture. Each backend implements the `AgentBacke
 | Claude Code | `claude` | `--agent claude` | Default |
 | OpenAI Codex | `codex` | `--agent codex` | Supported |
 | Pi | `pi` | `--agent pi` | Supported |
-| Antigravity | `agy` | `--agent antigravity` | Single-turn only (see below) |
+| Antigravity | `agy` | `--agent antigravity` | Supported |
 
 ## Claude Code (default)
 
@@ -191,13 +191,10 @@ There is no `--dangerously-skip-permissions` equivalent for Pi; `bash` and `edit
 [Antigravity](https://antigravity.google/docs/install) ships a coding agent CLI, `agy`, backed by
 Gemini models.
 
-> **Status: single-turn only.** Fresh, non-resuming runs work with `--agent antigravity`:
-> `gru do --no-watch` (initial implementation and PR creation), `gru review`, and
-> `gru prompt`. The backend can also build CI-fix and merge-judge commands, but Gru only
-> runs those while watching a PR, which isn't recommended yet (see below). Session resume
-> is not wired up yet, so watched `gru do` (PR review responses, including the automated
-> self-review), `gru lab` review/interruption resumes, `gru resume`, and `gru attach` land
-> in a follow-up PR. Until then, use `gru do <issue> --agent antigravity --no-watch`.
+Antigravity supports the full Minion lifecycle: `gru do` (including PR monitoring, CI
+auto-fix, and review responses), `gru lab`, `gru review`, `gru prompt`, `gru resume`, and
+`gru attach` / `gru attach --yolo`. Only the fresh interactive sessions (`gru chat`,
+`gru pm`, `gru tpm`) are unsupported; see [Sessions](#sessions).
 
 ### Install
 
@@ -247,9 +244,37 @@ Key flags:
 One-shot calls (such as the merge judge) use `--output-format text`; when the prompt comes
 from stdin, Gru passes `--input-format text` instead of `--print`.
 
-`agy` assigns its own `conversation_id`; Gru's pre-generated session ID is not passed.
+### Sessions
 
-Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) are not supported: `agy` has no
+`agy` assigns its own `conversation_id` and reports it in its first (`init`) event; Gru's
+pre-generated session ID is never passed. Gru records the reported ID in the Minion registry
+and marks the session established. Resumes (`gru resume`, review responses, Lab
+interruption/review wake-ups) continue that conversation:
+
+```bash
+agy --conversation <uuid> --output-format stream-json --dangerously-skip-permissions \
+  --disable-slash-commands --settings '{"enableTerminalSandbox":false}' \
+  [--model <m>] [--effort <e>] --print=<prompt>
+```
+
+`gru attach` opens `agy`'s TUI on the same conversation, with `--dangerously-skip-permissions`
+appended under `--yolo`. The headless-only flags are left off, so the TUI uses your own
+`agy` settings (including `enableTerminalSandbox`):
+
+```bash
+agy --conversation <uuid> [--model <m>] [--effort <e>]
+```
+
+The first time you attach to a Minion, `agy`'s TUI asks whether you trust the worktree folder,
+even under `--yolo`. Answer yes to continue the conversation. Headless runs never show this
+prompt.
+
+If `agy` exits before emitting `init` (for example, an auth failure), there is no conversation
+to continue, so Gru never passes a placeholder ID: `gru resume` restarts a `gru do` run
+interrupted during the agent phase from scratch, while review responses, review-Minion
+resumes, and `gru attach` fail with an error. Minions started before session capture existed are treated the same way.
+
+Fresh interactive sessions (`gru chat`, `gru pm`, `gru tpm`) are not supported: `agy` has no
 system-prompt flag or setting.
 
 ### Caveats
@@ -257,13 +282,15 @@ system-prompt flag or setting.
 - **5-minute per-step silence.** Gru treats 5 minutes without a stdout line as a stuck stream
   (`STREAM_TIMEOUT_SECS`). `agy` emits one line when a tool step starts and another when it
   finishes, with nothing in between, so a single shell command or `--effort xhigh`/`max`
-  reasoning step that runs longer than 5 minutes will trip the timeout.
+  reasoning step that runs longer than 5 minutes will trip the timeout. This applies to every
+  headless run: initial `gru do`, review responses, CI auto-fix, and `gru lab` resumes.
 - `ps` shows the process as `antigravity` (the Homebrew `agy` is a symlink), so `gru stop`
   matches both `agy` and `antigravity`, plus the basename of any `[agent.antigravity] binary`.
 - On Linux, the Antigravity IDE binary is usually also named `antigravity`. `gru stop`'s
   fallback scan (used when no PID is recorded) skips any `antigravity` process that lacks the
   flags Gru passes to `agy` (`--output-format` or `--conversation`), so an IDE with a Minion's
-  worktree open is left alone.
+  worktree open is left alone. A `gru attach` TUI carries `--conversation`, so the fallback scan
+  does match it; that is intended, since it is the Minion's own agent process.
 - Concurrent `agy` processes (e.g. `gru lab` with `max_slots > 1`) share
   `~/.gemini/antigravity-cli/`.
 
@@ -277,7 +304,7 @@ Use the `--agent` flag on any command that spawns an agent:
 gru do 42 --agent codex
 gru review 42 --agent codex
 gru prompt my-prompt --agent codex
-gru do 42 --agent antigravity --no-watch
+gru do 42 --agent antigravity
 gru chat --agent pi
 gru pm --agent pi "write a PRD for hooks"
 gru tpm --agent pi
@@ -285,7 +312,7 @@ gru tpm --agent pi
 
 ### As default
 
-`gru lab` has no `--agent` flag. Each Minion it spawns for a newly claimed issue uses the default backend. Minions it resumes or wakes up keep the backend they started with, so changing the default doesn't affect them. Set the default in `~/.gru/config.toml`:
+`gru lab` has no `--agent` flag. Each Minion it spawns for a newly claimed issue uses the repo's agent (see [Per repository](#per-repository)), else the default backend. Minions it resumes or wakes up keep the backend they started with, so changing the default doesn't affect them. Set the default in `~/.gru/config.toml`:
 
 ```toml
 [agent]
@@ -294,20 +321,82 @@ default = "codex"
 
 The `--agent` flag always overrides the config default.
 
-Avoid `default = "antigravity"` for `gru lab` until Antigravity session resume lands: Lab
-Minions watch their PRs, and Antigravity can't yet resume a session to respond to reviews.
+### Per repository
+
+To use a different agent in one repository, add a `[repos."<spec>"]` table. The value can be a built-in backend or a profile (see [Named profiles](#named-profiles)):
+
+```toml
+[daemon]
+repos = ["fotoetienne/gru", "fotoetienne/barehand"]
+
+[agent]
+default = "claude"
+
+[repos."fotoetienne/barehand"]
+agent = "agy-high"
+```
+
+For new Minions and one-off commands the order is: `--agent` flag, then `[repos."<spec>"] agent`, then `[agent] default`, then `claude`. Resumed Minions keep their recorded agent.
+
+- Keys use the same formats as `daemon.repos`: `"owner/repo"` (github.com), `"name:owner/repo"` (a `[github_hosts.<name>]` host), or `"host/owner/repo"`. Matching ignores case and any `:port`, and a `web_url` hostname matches its API host. Two keys that name the same repository are a config error.
+- A `[repos.*]` entry doesn't add the repo to `gru lab` polling, so you can set an agent for a repo you only use with `gru do`. It does register its host, so a GHES repo listed only here still resolves its host. That host hint applies to that exact repo only, never to the owner's other repos.
+- For GHES repos, use the `"name:owner/repo"` or `"host/owner/repo"` form. A bare `"owner/repo"` key means github.com: it won't match the GHES repo's agent lookup, and if the checkout has a remote for that same repo on another host, Gru follows the remote and logs a warning rather than pointing `gh` at github.com. A remote for a different repo never overrides a `[repos.*]` key.
+- The repo is found from the command's target: the issue for `gru do`, the PR for `gru adopt` and `gru review`, `--issue`/`--pr`, the `--worktree` checkout, or the current checkout's GitHub remote for `gru prompt`, and `--repo` or the current checkout for `gru chat`, `gru pm`, and `gru tpm`. When the repo or its host can't be determined, `[agent] default` applies.
+- Automated self-reviews (the `gru review` a Minion runs on its own PR) follow the same rule, so they use the repo's `[repos.*]` agent, not the agent the Minion was started with. A Minion started with `gru do --agent codex` in a repo set to `agy-high` is reviewed by `agy-high`.
+- To review with a different agent than the one that implements, set `review_agent` (a built-in backend or profile) under `[agent]` or `[repos."<spec>"]`. The repo value wins, then the global one. It applies to automated self-reviews (Gru passes `--agent <review_agent>` to `gru review`) and to the merge-readiness judge. Without it, the self-review uses the rule above (the repo's `[repos.*]` agent, else `[agent] default`), while the merge judge in a live Minion uses that Minion's own agent. The auto-merge sweep for orphaned PRs also honors `review_agent`, and otherwise uses the repo's agent. Review responses, where the Minion addresses comments, stay on the Minion's own agent because they continue its session. An explicit `gru review --agent` still wins. An unknown `review_agent` is a config error.
+- `gru review` uses the repo the PR targets (the base repo, not a fork's head repo). `gru review <minion-id>` looks the PR up in the Minion's own repo, wherever you run it from, and uses that repo's agent rather than the one that wrote the PR, so one agent can review another's work.
+- If two `[repos.*]` keys name the same `owner/repo` on different hosts, each still applies to its own host, but neither is used to guess the host for `gru chat`, `gru pm`, or `gru tpm`; the checkout's remote decides.
+- `gru lab` prints each repo's agent at startup (`• fotoetienne/barehand (agent: agy-high)`) and warns when a `[repos.*]` key matches a `daemon.repos` entry's owner/repo on a different host (for example `[repos."corp/svc"]` next to `"corp:corp/svc"`). The Lab reads `config.toml` once, so restart it after editing.
+- An explicit `--agent` is checked before any GitHub calls. If a `[repos.*]` entry is invalid (unknown host name, malformed key, unknown agent), commands print a warning (even with `--quiet`) and fall back to `[agent] default`; `gru lab` refuses to start.
+
+### Named profiles
+
+To keep several presets for the same backend (for example Antigravity at `high` vs `low` effort, or Claude with Opus vs Sonnet), define named profiles under `[agent.profiles.<name>]`:
+
+```toml
+[agent]
+default = "claude"
+
+[agent.antigravity]
+binary = "/opt/homebrew/bin/agy"
+
+[agent.profiles.agy-high]
+backend = "antigravity"
+model = "gemini-4-neon-high"
+effort = "high"
+
+[agent.profiles.claude-sonnet]
+backend = "claude"
+model = "sonnet"
+```
+
+A profile name works anywhere a backend name does: `[agent] default = "agy-high"`, `[repos."<spec>"] agent = "agy-high"`, or `--agent claude-sonnet` on `gru do`, `gru adopt`, `gru review`, `gru prompt`, `gru chat`, `gru pm`, and `gru tpm`. The built-in names (`antigravity`, `claude`, `codex`, `pi`) always stay valid.
+
+Rules:
+
+- `backend` is required and must be a built-in backend.
+- Optional fields are `binary` and `model` (any backend), `effort` (`antigravity` only), `thinking` (`pi` only), and `ci_fix_max_turns` (`claude` only, `>= 1`). A field the backend doesn't use is a config error.
+- Unset fields inherit from `[agent.<backend>]` (`profile.field.or(base.field)`), so shared settings like `binary` live in one place. A profile can override a base field but can't unset it.
+- For Pi profiles, the effective `model` and `thinking` (after inheritance) are checked together, so an inherited `model = "...:high"` can't conflict with a profile's `thinking`.
+- Names must be non-empty, contain no whitespace, not start with `-`, and not match a built-in backend name. If a future Gru release adds a built-in backend whose name matches one of your profiles, you'll need to rename the profile.
+
+Minions record both their backend and their profile. `gru resume`, `gru attach`, and `gru do` auto-resuming an interrupted Minion always use the recorded profile, even if you pass a different `--agent` or change the default (`gru do` prints a warning and suggests `--force-new`). If the recorded profile has since been deleted or now points at a different backend, Gru logs a warning and resumes with the recorded backend's base `[agent.<backend>]` settings. If the `[agent]` section of `config.toml` fails to parse or validate (for example, a typo in any profile), commands that run an agent stop with that error instead of quietly running with default settings; `gru stop` still works. Mistakes in other sections (`[daemon]`, `[merge]`, `[github_hosts.*]`) don't block agent commands, but the file must still be valid TOML. `gru status` shows the profile name in the `AGENT` column (`--verbose` shows `profile (backend)`), and the MCP `gru_status` tool keeps `agent` as the backend name and adds a `profile` field.
+
+When a watched PR needs a rebase with conflicts, Gru resolves them with the Minion's own backend. Codex Minions are the exception and use Claude for that run, because Codex resumes the newest session in the checkout and a rebase session would replace the Minion's own.
+
+The legacy `gru attach` fallback for Minions with no recorded session ID still uses the base `[agent.claude]` binary and model and ignores profiles.
 
 ## Feature Comparison
 
 | Feature | Claude Code | Codex | Pi | Antigravity |
 |---------|-------------|-------|----|-------------|
-| Autonomous work (`gru do`) | Yes | Yes | Yes | `--no-watch` only (pending) |
-| PR review responses (watched `gru do`, `gru lab`) | Yes | Yes | Yes | No (pending) |
+| Autonomous work (`gru do`) | Yes | Yes | Yes | Yes |
+| PR review responses (watched `gru do`, `gru lab`) | Yes | Yes | Yes | Yes |
 | PR review (`gru review`) | Yes | Yes | Yes | Yes |
 | Custom prompts (`gru prompt`) | Yes | Yes | Yes | Yes |
-| CI auto-fix | Yes | Yes | Yes | Watched mode only (not recommended yet) |
-| Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes | No (pending) |
-| Interactive attach (`gru attach`) | Yes | No | Yes | No (pending) |
+| CI auto-fix | Yes | Yes | Yes | Yes |
+| Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes | Yes |
+| Interactive attach (`gru attach`) | Yes | No | Yes | Yes |
 | Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) | Yes | No | Yes | No |
 | Token usage tracking | Yes | Yes | Yes | Yes |
 | Stream monitoring | Yes | Yes | Yes | Yes |

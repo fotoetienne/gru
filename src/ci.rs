@@ -964,6 +964,8 @@ pub(crate) async fn invoke_ci_fix(
     prompt.push_str(&crate::pr_monitor::format_push_safety_note(branch));
     let cmd = backend.build_ci_fix_command(worktree_path, &prompt, github_host);
     let timeout_str = format!("{}s", CI_FIX_TIMEOUT_SECS);
+    // Only clean up after a quota stop if the edits left behind are the run's own.
+    let was_clean = is_checkout_clean(worktree_path).await;
 
     // Collect the last few significant events so we can print them on failure
     // without requiring the caller to open events.jsonl.
@@ -1002,6 +1004,19 @@ pub(crate) async fn invoke_ci_fix(
     };
 
     match result {
+        Ok(run_result) if run_result.quota.is_some() => {
+            // The fix is retried from scratch after the reset, and that retry
+            // syncs the branch first, which refuses a dirty checkout.
+            if was_clean {
+                if let Err(e) = discard_uncommitted_changes(worktree_path).await {
+                    log::warn!(
+                        "⚠️  Could not discard the interrupted CI fix's edits: {:#}",
+                        e
+                    );
+                }
+            }
+            Err(CiQuotaPaused.into())
+        }
         Ok(run_result) => {
             let code = run_result.status.code().unwrap_or(128);
             if code != 0 {
@@ -1019,6 +1034,178 @@ pub(crate) async fn invoke_ci_fix(
             Err(e)
         }
     }
+}
+
+/// Whether `worktree` is a git checkout with nothing uncommitted (tracked
+/// changes or untracked files, ignored files aside) and no rebase in
+/// progress. `false` if git can't tell. Only then is everything
+/// [`discard_uncommitted_changes`] would drop the work of the run that
+/// followed: an untracked file that run staged would otherwise be deleted.
+pub(crate) async fn is_checkout_clean(worktree: &Path) -> bool {
+    if crate::commands::rebase::is_rebase_in_progress(worktree) {
+        return false;
+    }
+    // `--untracked-files=all` overrides `status.showUntrackedFiles=no`: a
+    // clean result here authorizes `git clean`, so untracked files must
+    // always be listed.
+    match git_in(
+        worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )
+    .await
+    {
+        Ok(out) => out.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Drops edits a run left uncommitted when its quota ran out: aborts any
+/// rebase it started, resets tracked files to HEAD and removes untracked
+/// files (ignored ones are kept). Commits it made are kept.
+///
+/// Only call this when [`is_checkout_clean`] held before the run, so every
+/// untracked file is the run's own. Leaving them would make the retry's
+/// clean-checkout check (branch sync, auto-rebase) refuse.
+pub(crate) async fn discard_uncommitted_changes(worktree: &Path) -> Result<()> {
+    if crate::commands::rebase::is_rebase_in_progress(worktree) {
+        crate::commands::rebase::abort_rebase(worktree).await?;
+    }
+    git_in(worktree, &["reset", "--hard", "HEAD"]).await?;
+    git_in(worktree, &["clean", "-fd"]).await?;
+    Ok(())
+}
+
+/// What a [`checkpoint_tracked_changes`] call did: the paths it committed,
+/// and the untracked files the run created that it left alone. A commit is
+/// made only when there are tracked edits to keep; the caller records that
+/// the response is unfinished separately.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Checkpoint {
+    pub committed: Vec<String>,
+    pub untracked: Vec<String>,
+}
+
+impl Checkpoint {
+    /// Whether there was nothing to checkpoint or report.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.committed.is_empty() && self.untracked.is_empty()
+    }
+}
+
+/// The worktree before a run: tracked files clean, plus the untracked files
+/// that already existed. Taken by [`pre_run_state`], so a checkpoint after a
+/// quota interruption can tell the run's own changes from earlier ones.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PreRunState {
+    untracked: std::collections::HashSet<String>,
+}
+
+/// Snapshot for [`checkpoint_tracked_changes`]. `None` if there's a rebase in
+/// progress, uncommitted changes to tracked files, or git can't tell; a
+/// checkpoint then isn't safe, since it would mix in earlier work.
+pub(crate) async fn pre_run_state(worktree: &Path) -> Option<PreRunState> {
+    if crate::commands::rebase::is_rebase_in_progress(worktree) {
+        return None;
+    }
+    let tracked = git_in(worktree, &["status", "--porcelain", "--untracked-files=no"])
+        .await
+        .ok()?;
+    if !tracked.trim().is_empty() {
+        return None;
+    }
+    let untracked = untracked_files(worktree).await.ok()?;
+    Some(PreRunState {
+        untracked: untracked.into_iter().collect(),
+    })
+}
+
+/// Untracked, non-ignored files in `worktree`.
+async fn untracked_files(worktree: &Path) -> Result<Vec<String>> {
+    Ok(split_nul(
+        git_in(
+            worktree,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )
+        .await?,
+    ))
+}
+
+fn split_nul(out: String) -> Vec<String> {
+    out.split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Commits the uncommitted changes to tracked files in `worktree` with
+/// `message`, after aborting any rebase in progress. Untracked files are
+/// neither staged nor removed: there's no telling a new source file from a
+/// scratch file, so they stay in the worktree for the agent (or a human) to
+/// commit or delete. The ones the run created (not in `before`) are
+/// returned so they can be reported; with no tracked edits, nothing is
+/// committed.
+///
+/// For a quota-interrupted run, with `before` taken by [`pre_run_state`]
+/// just before it, so every tracked change is the run's own. Skips commit
+/// hooks: this checkpoints partial work so it isn't lost, and the repo's
+/// hooks may well reject it; CI still checks the pushed commit.
+pub(crate) async fn checkpoint_tracked_changes(
+    worktree: &Path,
+    message: &str,
+    before: &PreRunState,
+) -> Result<Checkpoint> {
+    if crate::commands::rebase::is_rebase_in_progress(worktree) {
+        crate::commands::rebase::abort_rebase(worktree).await?;
+    }
+    let untracked: Vec<String> = untracked_files(worktree)
+        .await?
+        .into_iter()
+        .filter(|path| !before.untracked.contains(path))
+        .collect();
+    // Start from an empty index: a file that was untracked before the run
+    // may have been staged by it, and must not ride along in the commit.
+    // `add --update` then stages only changes to tracked files.
+    git_in(worktree, &["reset", "-q"]).await?;
+    git_in(worktree, &["add", "--update"]).await?;
+    let committed = split_nul(git_in(worktree, &["diff", "--cached", "--name-only", "-z"]).await?);
+    let checkpoint = Checkpoint {
+        committed,
+        untracked,
+    };
+    if !checkpoint.committed.is_empty() {
+        git_in(worktree, &["commit", "--no-verify", "-q", "-m", message]).await?;
+    }
+    Ok(checkpoint)
+}
+
+/// Resets `worktree` to `rev` and removes untracked files (ignored ones are
+/// kept). For cleanup after a quota-interrupted run that started from a
+/// clean checkout.
+pub(crate) async fn reset_hard_and_clean(worktree: &Path, rev: &str) -> Result<()> {
+    git_in(worktree, &["reset", "--hard", rev]).await?;
+    git_in(worktree, &["clean", "-fd"]).await?;
+    Ok(())
+}
+
+/// Runs `git -C <worktree> <args>` and returns its stdout.
+async fn git_in(worktree: &Path, args: &[&str]) -> Result<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .await
+        .with_context(|| format!("Failed to run git {}", args.join(" ")))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Returns a one-line summary of diagnostically useful CI fix events,
@@ -1202,6 +1389,34 @@ pub(crate) async fn monitor_and_fix_ci(
         // refused push. Otherwise CI would be awaited on a SHA GitHub has
         // never seen, find no checks, and report success while the fix
         // isn't on the PR.
+        // Leftover commits that add a policy file mustn't reach a PR GitHub
+        // would auto-merge. If that can't be ruled out, retry on a later poll.
+        if !crate::merge_judge::guard_policy_push(
+            host,
+            owner,
+            repo,
+            &pr_number.to_string(),
+            worktree_path,
+            branch,
+        )
+        .await
+        {
+            // Stop like a refused push: monitoring on could let the judge
+            // merge the remote PR while these commits stay local.
+            let reason = format!(
+                "Local commits on `{}` change a merge policy file, and GitHub's auto-merge \
+                 or merge-queue entry for this PR couldn't be cancelled, so they weren't \
+                 pushed and no CI fix was attempted (attempt {}/{}). Check that GitHub is \
+                 reachable (or disable auto-merge yourself), then run `gru resume {}`.",
+                branch, attempt, MAX_CI_FIX_ATTEMPTS, minion_id
+            );
+            post_exhaustion_escalation_comment(
+                host, owner, repo, pr_number, &reason, attempt, minion_id,
+            )
+            .await
+            .unwrap_or_else(|e| eprintln!("⚠️  Failed to post escalation: {}", e));
+            return Err(CiPushRefused.into());
+        }
         let synced = crate::git::sync_and_push(worktree_path, branch).await;
         if let Ok(crate::git::SyncedPush::Pushed) = synced {
             eprintln!("📤 Pushed local commits that weren't on the PR yet");
@@ -1370,6 +1585,26 @@ impl fmt::Display for CiPushRefused {
 }
 
 impl std::error::Error for CiPushRefused {}
+
+/// The CI fix agent stopped because its usage quota is exhausted. Not a
+/// failed fix attempt: the monitor retries on a later cycle instead of
+/// escalating.
+#[derive(Debug)]
+pub(crate) struct CiQuotaPaused;
+
+impl fmt::Display for CiQuotaPaused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CI fix agent's usage quota is exhausted")
+    }
+}
+
+impl std::error::Error for CiQuotaPaused {}
+
+/// Whether `err` (anywhere in its chain) is a [`CiQuotaPaused`].
+pub(crate) fn is_ci_quota_paused(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<CiQuotaPaused>().is_some())
+}
 
 /// Whether `err` (anywhere in its chain) is a [`CiPushRefused`].
 pub(crate) fn is_ci_push_refused(err: &anyhow::Error) -> bool {
@@ -1668,6 +1903,7 @@ async fn run_ci_fix_attempt(
                 );
             }
         }
+        Err(e) if is_ci_quota_paused(&e) => return Err(e),
         Err(e) => {
             eprintln!("⚠️  Agent CI fix failed: {}", e);
             match decide_after_no_commits(attempt, MAX_CI_FIX_ATTEMPTS) {
@@ -1724,13 +1960,34 @@ async fn run_ci_fix_attempt(
     // integrated. If that fails (conflict, or the author rewound the branch
     // under our fix) nothing is pushed and the attempt escalates.
     eprintln!("📤 Pushing CI fix...");
-    let pushed = match crate::git::sync_and_push(worktree_path, branch).await {
-        Ok(crate::git::SyncedPush::RemoteBranchMissing) => Err(anyhow::anyhow!(
-            "origin/{} no longer exists (deleted, e.g. after merge); not recreating it",
-            branch
-        )),
-        Ok(_) => Ok(()),
+    // A fix that touches a policy file mustn't reach a PR GitHub would
+    // auto-merge: cancel that first, or don't push (the attempt escalates).
+    let guarded = crate::merge_judge::guard_policy_push(
+        host,
+        owner,
+        repo,
+        &pr_number.to_string(),
+        worktree_path,
+        branch,
+    )
+    .await;
+    let pushed = if !guarded {
+        Err(anyhow::anyhow!(
+            "the fix changes a merge policy file and GitHub's merge couldn't be cancelled"
+        ))
+    } else {
+        Ok(())
+    };
+    let pushed = match pushed {
         Err(e) => Err(e),
+        Ok(()) => match crate::git::sync_and_push(worktree_path, branch).await {
+            Ok(crate::git::SyncedPush::RemoteBranchMissing) => Err(anyhow::anyhow!(
+                "origin/{} no longer exists (deleted, e.g. after merge); not recreating it",
+                branch
+            )),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        },
     };
     if let Err(e) = pushed {
         let msg = format!("{:#}", e);
@@ -2721,5 +2978,236 @@ mod tests {
         let line = "error: failed to push some refs";
         let out = redact_url_userinfo(line);
         assert_eq!(out, line);
+    }
+
+    #[tokio::test]
+    async fn test_invoke_ci_fix_reports_quota_as_ci_quota_paused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let backend = crate::agent::test_support::ScriptBackend::new(
+            "echo 'You have hit your usage limit. Try again in 3 hours.' >&2; exit 1",
+            false,
+        );
+        let events = tempfile::tempdir().unwrap();
+        let err = invoke_ci_fix(
+            &backend,
+            events.path(),
+            events.path(),
+            "github.com",
+            "minion/issue-1-M001",
+            &[],
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_ci_quota_paused(&err), "{err:#}");
+        assert!(crate::agent_quota::paused_until("script").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_quota_interrupted_ci_fix_leaves_clean_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().join("gru")).unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        git(&["add", "f"]);
+        git(&["commit", "-qm", "base"]);
+
+        // The agent edits a tracked file and creates an untracked one, then
+        // runs out of quota. Both are dropped so the retry's sync can run.
+        let script = format!(
+            "echo edit >> '{}'; echo new > '{}'; echo 'usage limit reached' >&2; exit 1",
+            repo.join("f").display(),
+            repo.join("scratch.rs").display()
+        );
+        let backend = crate::agent::test_support::ScriptBackend::new(&script, false);
+        let err = invoke_ci_fix(
+            &backend,
+            &repo,
+            &tmp.path().join("events"),
+            "github.com",
+            "minion/issue-1-M001",
+            &[],
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_ci_quota_paused(&err), "{err:#}");
+        assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "base\n");
+        assert!(!repo.join("scratch.rs").exists());
+
+        // An untracked file from before the run makes the checkout not
+        // clean: if the run stages it and stops, nothing is reset.
+        std::fs::write(repo.join("draft.rs"), "keep me\n").unwrap();
+        let script = format!(
+            // Unset hook env (pre-commit sets GIT_INDEX_FILE) so `-C` picks the test repo.
+            "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; git -C '{}' add draft.rs; \
+             echo edit >> '{}'; echo 'usage limit reached' >&2; exit 1",
+            repo.display(),
+            repo.join("f").display()
+        );
+        let backend = crate::agent::test_support::ScriptBackend::new(&script, false);
+        let err = invoke_ci_fix(
+            &backend,
+            &repo,
+            &tmp.path().join("events"),
+            "github.com",
+            "minion/issue-1-M001",
+            &[],
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_ci_quota_paused(&err), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("draft.rs")).unwrap(),
+            "keep me\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clean_checks_see_untracked_files_despite_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        git(&["add", "f"]);
+        git(&["commit", "-qm", "base"]);
+        git(&["config", "status.showUntrackedFiles", "no"]);
+        assert!(is_checkout_clean(repo).await);
+        assert!(crate::commands::rebase::check_clean_worktree(repo)
+            .await
+            .is_ok());
+
+        // Hidden from a plain `git status` by the config, but not from the
+        // checks that authorize `git clean`.
+        std::fs::create_dir(repo.join("notes")).unwrap();
+        std::fs::write(repo.join("notes/draft.md"), "keep\n").unwrap();
+        assert!(!is_checkout_clean(repo).await);
+        assert!(crate::commands::rebase::check_clean_worktree(repo)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_tracked_changes_commits_edits_and_keeps_new_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        git(&["add", "f"]);
+        git(&["commit", "-qm", "base"]);
+        std::fs::write(repo.join("old.txt"), "existed before the run\n").unwrap();
+
+        // Nothing to commit: a file from before the run doesn't count.
+        let before = pre_run_state(repo).await.expect("tracked files clean");
+        assert_eq!(
+            checkpoint_tracked_changes(repo, "wip", &before)
+                .await
+                .unwrap(),
+            Checkpoint::default()
+        );
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "base");
+
+        // A failing pre-commit hook doesn't block the checkpoint.
+        let hook = repo.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+
+        // Only new untracked files: reported, but nothing to commit.
+        std::fs::write(repo.join("new.rs"), "added\n").unwrap();
+        assert_eq!(
+            checkpoint_tracked_changes(repo, "wip: new files only", &before)
+                .await
+                .unwrap(),
+            Checkpoint {
+                committed: vec![],
+                untracked: vec!["new.rs".to_string()],
+            }
+        );
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "base");
+
+        // Tracked edits are committed; untracked files stay out, even a
+        // pre-existing one the run staged.
+        std::fs::write(repo.join("f"), "fixed\n").unwrap();
+        git(&["add", "old.txt"]);
+        assert!(pre_run_state(repo).await.is_none(), "tracked edit pending");
+        assert_eq!(
+            checkpoint_tracked_changes(repo, "wip: interrupted", &before)
+                .await
+                .unwrap(),
+            Checkpoint {
+                committed: vec!["f".to_string()],
+                untracked: vec!["new.rs".to_string()],
+            }
+        );
+        assert_eq!(
+            git(&["status", "--porcelain", "--untracked-files=all"]),
+            "?? new.rs\n?? old.txt"
+        );
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "wip: interrupted");
+        assert_eq!(git(&["show", "--name-only", "--format=", "HEAD"]), "f");
+        assert_eq!(git(&["show", "HEAD:f"]), "fixed");
     }
 }

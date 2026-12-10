@@ -21,7 +21,10 @@ struct EnhancedMinionInfo {
     session_id: String,
     pid: Option<u32>,
     worktree_path: String,
+    /// `AGENT` column: profile name when one was used, else backend name.
     agent_name: String,
+    /// Verbose `AGENT` column: `profile (backend)` when a profile was used.
+    agent_detail: String,
     is_stale: bool,
     is_archived: bool,
 }
@@ -43,8 +46,22 @@ struct BasicMinionData {
     session_id: String,
     token_usage: Option<TokenUsage>,
     agent_name: String,
+    agent_detail: String,
     is_stale: bool,
     archived_at: Option<DateTime<Utc>>,
+    quota_paused_until: Option<DateTime<Utc>>,
+}
+
+/// Returns the `(compact, verbose)` `AGENT` column values for a Minion:
+/// `gru status` shows the profile name when one was used (else the backend),
+/// and `--verbose` shows both as `profile (backend)`.
+fn agent_columns(info: &crate::minion_registry::MinionInfo) -> (String, String) {
+    let compact = info.agent_display_name().to_string();
+    let verbose = match &info.agent_profile {
+        Some(profile) => format!("{} ({})", profile, info.agent_name),
+        None => info.agent_name.clone(),
+    };
+    (compact, verbose)
 }
 
 /// Calculates uptime from a timestamp
@@ -153,6 +170,37 @@ fn format_mode_display(
         }
         _ => (false, "stopped".to_string()),
     }
+}
+
+/// Mode text for a stopped Minion whose agent hit its usage quota, e.g.
+/// `paused (quota, until 14:05)`. `None` once the pause is over or while a
+/// process is running.
+fn quota_pause_display(
+    is_running: bool,
+    quota_paused_until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let until = quota_paused_until.filter(|u| !is_running && *u > now)?;
+    Some(format!(
+        "paused (quota, until {})",
+        until.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+    ))
+}
+
+/// Lists agents whose usage quota is exhausted, if any.
+fn print_paused_agents(pauses: &[(String, crate::agent_quota::QuotaPause)]) {
+    if pauses.is_empty() {
+        return;
+    }
+    println!("⏸️  Paused agents (usage quota exhausted):");
+    for (agent, pause) in pauses {
+        println!(
+            "   {} until {}",
+            agent,
+            crate::agent_quota::format_until(pause.until)
+        );
+    }
+    println!();
 }
 
 /// Maximum column width before truncation with ellipsis.
@@ -282,7 +330,7 @@ fn print_verbose_table(minions: &[EnhancedMinionInfo]) {
     let w_issue = col_width("ISSUE", issue_displays.iter().map(|s| s.chars().count()), 5);
     let w_agent = col_width(
         "AGENT",
-        minions.iter().map(|m| m.agent_name.chars().count()),
+        minions.iter().map(|m| m.agent_detail.chars().count()),
         5,
     );
     let w_mode = col_width(
@@ -309,7 +357,7 @@ fn print_verbose_table(minions: &[EnhancedMinionInfo]) {
             "{:<w_id$} {:<w_issue$} {:<w_agent$} {:<w_mode$} {:<w_session$} {:<w_pid$} {}",
             truncate(&minion.minion_id, w_id),
             truncate(&issue_displays[i], w_issue),
-            truncate(&minion.agent_name, w_agent),
+            truncate(&minion.agent_detail, w_agent),
             truncate(&minion.mode_display, w_mode),
             truncate(&minion.session_id, w_session),
             truncate(&pid_displays[i], w_pid),
@@ -397,6 +445,10 @@ pub(crate) async fn handle_status(
             .into_iter()
             .map(|(minion_id, info)| {
                 let is_stale = !info.worktree.exists();
+                let (agent_name, agent_detail) = agent_columns(&info);
+                // Includes a peer's extension of the shared backend pause,
+                // which this Minion's own record may not have caught up with.
+                let quota_paused_until = info.quota_pause_end();
                 BasicMinionData {
                     minion_id,
                     repo: info.repo,
@@ -411,9 +463,11 @@ pub(crate) async fn handle_status(
                     mode: info.mode,
                     session_id: info.session_id,
                     token_usage: info.token_usage,
-                    agent_name: info.agent_name,
+                    agent_name,
+                    agent_detail,
                     is_stale,
                     archived_at: info.archived_at,
+                    quota_paused_until,
                 }
             })
             .collect();
@@ -452,6 +506,7 @@ pub(crate) async fn handle_status(
                         pid: None,
                         worktree_path: basic.worktree.display().to_string(),
                         agent_name: basic.agent_name,
+                        agent_detail: basic.agent_detail,
                         is_stale: true,
                         is_archived,
                     }
@@ -463,6 +518,10 @@ pub(crate) async fn handle_status(
                     let is_archived = basic.archived_at.is_some() && !is_running;
                     let mode_display = if is_archived {
                         "archived".to_string()
+                    } else if let Some(paused) =
+                        quota_pause_display(is_running, basic.quota_paused_until, Utc::now())
+                    {
+                        paused
                     } else {
                         mode_display
                     };
@@ -487,6 +546,7 @@ pub(crate) async fn handle_status(
                         pid: basic.pid,
                         worktree_path,
                         agent_name: basic.agent_name,
+                        agent_detail: basic.agent_detail,
                         is_stale: false,
                         is_archived,
                     }
@@ -536,6 +596,8 @@ pub(crate) async fn handle_status(
     if !show_all {
         minions.retain(|m| !m.is_archived);
     }
+
+    print_paused_agents(&crate::agent_quota::list_pauses());
 
     if minions.is_empty() {
         if archived_count > 0 {
@@ -607,7 +669,39 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    #[test]
+    fn test_agent_columns_shows_profile_and_backend() {
+        let info = crate::minion_registry::MinionInfo {
+            agent_name: "antigravity".to_string(),
+            agent_profile: Some("agy-high".to_string()),
+            ..crate::minion_registry::test_support::minion_info()
+        };
+        assert_eq!(
+            agent_columns(&info),
+            ("agy-high".to_string(), "agy-high (antigravity)".to_string())
+        );
+
+        let plain = crate::minion_registry::test_support::minion_info();
+        assert_eq!(
+            agent_columns(&plain),
+            ("claude".to_string(), "claude".to_string())
+        );
+    }
+
     // --- calculate_uptime tests ---
+
+    #[test]
+    fn test_quota_pause_display() {
+        let now = Utc::now();
+        let later = now + chrono::Duration::hours(2);
+        let shown = quota_pause_display(false, Some(later), now).unwrap();
+        assert!(shown.starts_with("paused (quota, until "), "{shown}");
+        assert!(quota_pause_display(true, Some(later), now).is_none());
+        assert!(
+            quota_pause_display(false, Some(now - chrono::Duration::minutes(1)), now).is_none()
+        );
+        assert!(quota_pause_display(false, None, now).is_none());
+    }
 
     #[test]
     fn test_calculate_uptime_seconds() {

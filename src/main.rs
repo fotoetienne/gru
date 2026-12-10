@@ -1,4 +1,5 @@
 mod agent;
+mod agent_quota;
 mod agent_registry;
 mod agent_runner;
 mod antigravity_backend;
@@ -15,6 +16,7 @@ mod gh_host;
 mod git;
 mod github;
 mod graphql;
+mod lab_log;
 mod labels;
 mod log_viewer;
 mod mcp;
@@ -90,7 +92,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, pi). Overrides config.toml default. Only claude and pi support interactive sessions."
+            help = "Agent backend (claude, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml. Only claude and pi (and profiles using them) support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -104,7 +106,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, pi). Overrides config.toml default. Only claude and pi support interactive sessions."
+            help = "Agent backend (claude, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml. Only claude and pi (and profiles using them) support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -118,7 +120,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (claude, pi). Overrides config.toml default. Only claude and pi support interactive sessions."
+            help = "Agent backend (claude, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml. Only claude and pi (and profiles using them) support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -157,7 +159,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml agent.default (falls back to claude if unset)."
+            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent, then [agent] default, in config.toml (falls back to claude if unset). Ignored when resuming an existing Minion, which keeps its recorded agent."
         )]
         agent: Option<String>,
 
@@ -232,7 +234,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml agent.default (falls back to claude if unset)."
+            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent, then [agent] default, in config.toml (falls back to claude if unset). Ignored when resuming an existing Minion, which keeps its recorded agent."
         )]
         agent: Option<String>,
 
@@ -312,7 +314,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml default."
+            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml."
         )]
         agent: Option<String>,
     },
@@ -469,7 +471,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend to use (antigravity, claude, codex, pi). Overrides config.toml default."
+            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml."
         )]
         agent: Option<String>,
     },
@@ -538,9 +540,15 @@ async fn main() {
 
     // Initialize logger based on quiet flag
     let log_filter = if cli.quiet { "error" } else { "warn" };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_filter))
-        .format_timestamp(None)
-        .init();
+    // TeeLogger prints exactly what env_logger would, and also copies records
+    // into ~/.gru/state/logs/lab.log once `gru lab` turns that file on (#986).
+    let terminal_logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_filter))
+            .format_timestamp(None)
+            .build();
+    lab_log::TeeLogger::new(terminal_logger)
+        .install()
+        .expect("logger already initialized");
 
     // A worker spawned by `gru do` / `gru lab` starts with its parent's
     // learned GitHub endpoints (issue #938).
@@ -554,26 +562,17 @@ async fn main() {
             repo,
             agent,
             verbose,
-        } => {
-            let agent_name = agent.unwrap_or_else(agent_registry::resolve_default_agent_name);
-            chat::handle_chat(repo, &agent_name, verbose).await
-        }
+        } => chat::handle_chat(repo, agent, verbose).await,
         Commands::Pm {
             prompt,
             agent,
             verbose,
-        } => {
-            let agent_name = agent.unwrap_or_else(agent_registry::resolve_default_agent_name);
-            pm::handle_pm(prompt, &agent_name, verbose).await
-        }
+        } => pm::handle_pm(prompt, agent, verbose).await,
         Commands::Tpm {
             prompt,
             agent,
             verbose,
-        } => {
-            let agent_name = agent.unwrap_or_else(agent_registry::resolve_default_agent_name);
-            pm::handle_tpm(prompt, &agent_name, verbose).await
-        }
+        } => pm::handle_tpm(prompt, agent, verbose).await,
         Commands::Do {
             issue,
             timeout,
@@ -588,7 +587,6 @@ async fn main() {
             ignore_deps,
             worker,
         } => {
-            let agent_name = agent.unwrap_or_else(agent_registry::resolve_default_agent_name);
             fix::handle_fix(
                 &issue,
                 fix::FixOptions {
@@ -597,7 +595,7 @@ async fn main() {
                     monitor_timeout,
                     quiet: cli.quiet,
                     force_new,
-                    agent_name,
+                    agent,
                     no_watch,
                     auto_merge,
                     detach,
@@ -618,7 +616,6 @@ async fn main() {
             detach,
             any_author,
         } => {
-            let agent_name = agent.unwrap_or_else(agent_registry::resolve_default_agent_name);
             fix::handle_adopt(
                 &pr,
                 fix::AdoptOptions {
@@ -626,7 +623,7 @@ async fn main() {
                     review_timeout,
                     monitor_timeout,
                     quiet: cli.quiet,
-                    agent_name,
+                    agent,
                     auto_merge,
                     detach,
                     any_author,
@@ -647,10 +644,7 @@ async fn main() {
             raw,
             lines,
         } => tail::handle_tail(id, no_follow, raw, lines, cli.quiet).await,
-        Commands::Review { pr, agent } => {
-            let agent_name = agent.unwrap_or_else(agent_registry::resolve_default_agent_name);
-            review::handle_review(pr, &agent_name).await
-        }
+        Commands::Review { pr, agent } => review::handle_review(pr, agent).await,
         Commands::Rebase {
             target,
             push,
@@ -689,7 +683,6 @@ async fn main() {
             if info {
                 prompt::handle_prompt_info(&prompt).await
             } else {
-                let agent_name = agent.unwrap_or_else(agent_registry::resolve_default_agent_name);
                 prompt::handle_prompt(
                     &prompt,
                     prompt::PromptOptions {
@@ -700,7 +693,7 @@ async fn main() {
                         params,
                         timeout,
                         quiet: cli.quiet,
-                        agent_name,
+                        agent,
                     },
                 )
                 .await

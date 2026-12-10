@@ -30,7 +30,8 @@ impl std::fmt::Display for SessionClaimError {
             SessionClaimError::LockContention { minion_id } => {
                 write!(
                     f,
-                    "Minion {} already has a live owner (advisory lock held). \
+                    "Minion {} already has a live owner (advisory lock held \
+                     by a running minion or by `gru clean` removing it). \
                      Stop it first with: gru stop {}",
                     minion_id, minion_id
                 )
@@ -233,39 +234,11 @@ mod tests {
         get_process_start_time, is_process_alive_with_start_time, MinionRegistry,
         OrchestrationPhase,
     };
-    use std::path::PathBuf;
     use tempfile::tempdir;
 
     /// Creates a test MinionInfo with sensible defaults (mode: Stopped, no PID).
     fn test_minion_info() -> MinionInfo {
-        let now = Utc::now();
-        MinionInfo {
-            repo: "fotoetienne/gru".to_string(),
-            issue: Some(42),
-            command: "do".to_string(),
-            prompt: "Do issue #42".to_string(),
-            started_at: now,
-            branch: "minion/issue-42-M001".to_string(),
-            worktree: PathBuf::from("/tmp/test"),
-            status: "active".to_string(),
-            pr: None,
-            session_id: uuid::Uuid::new_v4().to_string(),
-            pid: None,
-            pid_start_time: None,
-            mode: MinionMode::Stopped,
-            last_activity: now,
-            orchestration_phase: OrchestrationPhase::Setup,
-            token_usage: None,
-            agent_name: "claude".to_string(),
-            timeout_deadline: None,
-            attempt_count: 0,
-            no_watch: false,
-            last_review_check_time: None,
-            wake_reason: None,
-            archived_at: None,
-            pending_review_sha: None,
-            session_established: None,
-        }
+        crate::minion_registry::test_support::minion_info()
     }
 
     // --- Display / downcast tests (pre-existing) ---

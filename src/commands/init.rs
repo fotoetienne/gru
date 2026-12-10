@@ -161,7 +161,22 @@ fn check_prerequisites() -> Result<i32> {
     if has_antigravity {
         println!("  ✓ {} (Antigravity CLI)", antigravity_binary);
     }
-    if !has_claude && !has_codex && !has_pi && !has_antigravity {
+    // `binary` overrides on [agent.profiles.*] entries (including a profile
+    // used as [agent] default) can point at a CLI that isn't on $PATH under
+    // its standard name, so check those too.
+    let mut has_profile_binary = false;
+    for (profile, backend, binary) in crate::agent_registry::configured_profile_binaries(None) {
+        if check_binary(&binary) {
+            println!("  ✓ {} ({} profile '{}')", binary, backend, profile);
+            has_profile_binary = true;
+        } else {
+            println!(
+                "  ⚠ {} ({} profile '{}') — not found",
+                binary, backend, profile
+            );
+        }
+    }
+    if !has_claude && !has_codex && !has_pi && !has_antigravity && !has_profile_binary {
         println!("  ⚠ No agent backend found (claude, codex, pi, or agy)");
         println!(
             "    Install Claude Code: https://docs.anthropic.com/en/docs/claude-code/overview"

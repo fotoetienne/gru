@@ -94,6 +94,21 @@
 # Sliding window in hours within which repeated resets are counted.
 # window_hours = 2
 
+# Log files in ~/.gru/state/logs/. The Lab copies its terminal output to
+# lab.log there; each Minion worker writes its own log in the same directory.
+#
+# [daemon.logs]
+# Rotate lab.log when it reaches this size, in megabytes.
+# lab_log_max_size_mb = 10
+#
+# Number of lab log files to keep, counting lab.log itself
+# (lab.log, lab.log.1, ... lab.log.4).
+# lab_log_max_files = 5
+#
+# On Lab startup, delete Minion worker logs not modified in this many days.
+# Logs of running Minions are never deleted. Set to 0 to keep all logs.
+# minion_log_retention_days = 30
+
 # ─────────────────────────────────────────────────────────────────────
 # Agent backend
 # ─────────────────────────────────────────────────────────────────────
@@ -101,11 +116,47 @@
 
 # [agent]
 # Which backend to use by default. Options: "claude", "codex", "pi",
-# "antigravity" (single-turn only for now: it cannot resume sessions, so it can't
-# respond to PR reviews in watched `gru do` or `gru lab`; prefer `gru do --no-watch`)
+# "antigravity", or the name of an [agent.profiles.<name>] profile below.
 # Can be overridden per-run with `gru do 42 --agent codex`.
 # For codex setup details, see docs/AGENTS.md.
 # default = "claude"
+#
+# When an agent reports that its usage quota is exhausted (e.g. agy's
+# "Individual quota reached ... Resets in 4h18m13s"), Gru pauses that
+# backend until the reset time instead of failing the issue. `gru lab`
+# stops claiming new work for it and requeues the issue for the reset
+# without counting a retry attempt; `gru status` lists paused agents.
+# Pauses are per backend, not per profile: profiles on the same backend
+# pause together even if their `env` points them at different accounts.
+# Any Gru run can record a pause, including `gru review` and `gru prompt`.
+# While a Minion's agent is paused, its PR monitor holds review and comment
+# feedback and skips auto-merge until the reset, even for an approved PR.
+#
+# Reset times that name a clock time ("resets 3pm", "resets at 15:00") are
+# read in the machine's local time zone, and any zone the CLI prints after
+# them is ignored. If `gru lab` runs in a different zone than the CLI's
+# account (e.g. UTC on a server), such a pause can end hours early or late.
+# An early guess only costs one more quota hit; relative times ("Resets in
+# 4h18m") are not affected.
+#
+# Agent (built-in or profile) to switch to while another agent is paused.
+# Lab claims new issues with it, and auto-rebase / CI-fix runs for paused
+# Minions use it. A Minion's own session always stays on its own agent, so
+# review responses wait for the reset. When unset, Lab waits for the reset
+# and those runs use "claude"; if no other agent is usable, they wait too.
+# quota_fallback = "claude"
+#
+# Pause length in minutes when the quota message gives no reset time
+# (1 to 11520). Read once per process: a running `gru lab` picks up a
+# change after it restarts.
+# quota_default_pause_mins = 60
+#
+# Agent for automated self-reviews (the `gru review` a Minion runs on its
+# own PR) and the merge-readiness judge. Optional: a built-in backend or the
+# name of a profile (see below). Unset means they use the usual agent
+# resolution. A repo's review_agent (see the per-repo section) overrides this.
+# Review responses (addressing review comments) stay on the Minion's agent.
+# review_agent = "claude-opus"
 
 # [agent.claude]
 # Override the Claude Code CLI binary path. Useful if claude is
@@ -163,6 +214,56 @@
 # xhigh, max. When unset (the default), agy uses its own default.
 # effort = "high"
 
+# Named agent profiles. Each [agent.profiles.<name>] picks a built-in
+# `backend` and overrides some of that backend's [agent.<backend>] fields.
+# Use the profile name anywhere a backend name is accepted:
+# `[agent] default = "agy-high"` or `gru do 42 --agent claude-sonnet`.
+#
+# - `backend` is required: "antigravity", "claude", "codex", or "pi".
+# - Optional fields: binary, model (any backend); effort (antigravity
+#   only); thinking (pi only); ci_fix_max_turns (claude only). Setting a
+#   field the backend doesn't use is a config error.
+# - Unset fields inherit from [agent.<backend>]. A profile can override a
+#   base field but cannot unset it.
+# - Names must be non-empty, contain no whitespace, not start with "-",
+#   and not be a built-in backend name. (If a future Gru release adds a
+#   built-in backend with the same name as your profile, rename the profile.)
+# - Minions remember the profile they started with; `gru resume`,
+#   `gru attach`, and `gru do` auto-resume keep using it.
+#
+# [agent.profiles.agy-high]
+# backend = "antigravity"
+# model = "gemini-4-neon-high"
+# effort = "high"
+#
+# [agent.profiles.claude-sonnet]
+# backend = "claude"
+# model = "sonnet"
+
+# ─────────────────────────────────────────────────────────────────────
+# Per-repository settings
+# ─────────────────────────────────────────────────────────────────────
+# A [repos."<spec>"] table overrides settings for one repository. Keys
+# use the same formats as daemon.repos: "owner/repo", "name:owner/repo"
+# (a named host from github_hosts), or "host/owner/repo". Listing a repo
+# here does not add it to `gru lab` polling; use daemon.repos for that.
+#
+# `agent` picks the backend or [agent.profiles.<name>] profile for new
+# Minions and one-off commands (`gru do`, `gru adopt`, `gru review`,
+# `gru prompt`, `gru chat`, `gru pm`, `gru tpm`) in that repo.
+# Precedence: --agent flag > [repos."<spec>"] agent > [agent] default.
+# Resumed Minions keep the agent they started with.
+#
+# Matching ignores case and any :port. Two keys naming the same repo
+# (e.g. "Owner/Repo" and "github.com/owner/repo") are a config error.
+#
+# `review_agent` does the same for automated self-reviews and the merge
+# judge, overriding [agent] review_agent.
+#
+# [repos."owner/repo"]
+# agent = "agy-high"
+# review_agent = "claude-opus"
+
 # ─────────────────────────────────────────────────────────────────────
 # Merge readiness
 # ─────────────────────────────────────────────────────────────────────
@@ -173,6 +274,31 @@
 # Higher = more conservative. The judge must score >= this value
 # before Gru will merge a PR.
 # confidence_threshold = 8
+#
+# Repos can add merge rules in prose in a MERGE_POLICY.md file, read from the
+# default branch (.github/, then the root, then docs/). This setting controls
+# how the judge applies that policy:
+#   "enforce" (default) - merge or escalate according to the verdict
+#   "observe"           - post the verdict the judge would have reached (once
+#                         per head SHA) without merging or labeling.
+#                         Observe mode turns off Gru's auto-merge in repos
+#                         with a policy: merge those PRs by hand. A Minion's
+#                         judge failures, including a policy file Gru can't
+#                         read, are reported in a comment instead of
+#                         labeling PRs. The Lab's sweep skips such PRs and
+#                         retries on the next sweep without commenting.
+# policy_mode applies to every repo the Lab watches; there is no per-repo
+# override yet.
+#
+# Repos without a MERGE_POLICY.md keep their merge behavior, with these
+# differences, all erring toward not merging:
+#   - Gru lists each ready PR's changed files (one extra API call per PR per
+#     check or sweep). If that listing fails, Gru cancels any GitHub
+#     auto-merge. A Minion counts it as a judge failure, so repeated failures
+#     escalate the PR with gru:needs-human-review; the Lab's sweep skips the
+#     PR and retries on the next sweep.
+#   - A PR that adds a MERGE_POLICY.md is always escalated for human review.
+# policy_mode = "enforce"
 
 # ─────────────────────────────────────────────────────────────────────
 # Full GHES example
@@ -193,6 +319,9 @@
 # max_slots = 4
 # max_resume_attempts = 5
 # archive_ttl_hours = 48
+#
+# [daemon.logs]
+# minion_log_retention_days = 14
 #
 # [agent]
 # default = "claude"

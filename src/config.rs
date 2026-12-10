@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,6 +29,31 @@ pub(crate) struct LabConfig {
 
     #[serde(default)]
     pub(crate) merge: MergeConfig,
+
+    /// Per-repository settings (`[repos."<spec>"]` in TOML). Keys use the same
+    /// formats as `daemon.repos`. An entry here never enrolls a repo into
+    /// `gru lab` polling; it only overrides settings for that repo.
+    #[serde(default)]
+    pub(crate) repos: HashMap<String, RepoConfig>,
+}
+
+/// Per-repository overrides (`[repos."<spec>"]`).
+///
+/// Every field is optional and an empty table is valid on purpose: the key
+/// alone still registers the repo's host (an exact-repo host hint) and takes
+/// part in duplicate-key checks, and more per-repo fields can be added later
+/// without a schema change.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RepoConfig {
+    /// Agent (built-in backend or `[agent.profiles.<name>]` profile) used for
+    /// this repo when `--agent` isn't passed. Overrides `[agent] default`.
+    pub(crate) agent: Option<String>,
+
+    /// Agent used for this repo's automated self-reviews and merge-readiness
+    /// judge. Overrides `[agent] review_agent`.
+    #[serde(default)]
+    pub(crate) review_agent: Option<String>,
 }
 
 /// Merge judge configuration
@@ -38,14 +63,32 @@ pub(crate) struct MergeConfig {
     /// Only merge when the judge's confidence >= this value.
     #[serde(default = "default_confidence_threshold")]
     pub(crate) confidence_threshold: u8,
+
+    /// How the judge acts on a repo's `MERGE_POLICY.md`. `enforce` (default)
+    /// merges or escalates per the verdict; `observe` posts the hypothetical
+    /// verdict once per head SHA and takes no merge or label action.
+    #[serde(default)]
+    pub(crate) policy_mode: PolicyMode,
 }
 
 impl Default for MergeConfig {
     fn default() -> Self {
         Self {
             confidence_threshold: default_confidence_threshold(),
+            policy_mode: PolicyMode::default(),
         }
     }
+}
+
+/// Merge policy mode (`[merge] policy_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PolicyMode {
+    /// Act on the judge's verdict (merge or escalate).
+    #[default]
+    Enforce,
+    /// Report the verdict the judge would have reached without acting on it.
+    Observe,
 }
 
 fn default_confidence_threshold() -> u8 {
@@ -74,6 +117,83 @@ pub(crate) struct AgentConfig {
     /// Antigravity-specific configuration ([agent.antigravity] in TOML)
     #[serde(default)]
     pub(crate) antigravity: AntigravityAgentConfig,
+
+    /// Named agent profiles (`[agent.profiles.<name>]` in TOML).
+    ///
+    /// Each profile selects a built-in `backend` and overrides a subset of
+    /// that backend's `[agent.<backend>]` fields. Profile names can be used
+    /// anywhere a built-in agent name is accepted (`[agent] default`,
+    /// `--agent`). A `BTreeMap` keeps iteration (and therefore error
+    /// messages and `gru stop` patterns) deterministic.
+    #[serde(default)]
+    pub(crate) profiles: BTreeMap<String, AgentProfileConfig>,
+
+    /// Agent (built-in backend or profile) to use while another agent's
+    /// usage quota is exhausted. `gru lab` claims new issues with it, and
+    /// auxiliary runs for paused Minions (auto-rebase conflict resolution,
+    /// CI fixes) use it. When unset, Lab waits for the quota to reset and
+    /// auxiliary runs fall back to `claude`.
+    #[serde(default)]
+    pub(crate) quota_fallback: Option<String>,
+
+    /// How long to pause an agent whose quota message gives no reset time.
+    #[serde(default = "default_quota_pause_mins")]
+    pub(crate) quota_default_pause_mins: u64,
+
+    /// Agent (built-in backend or profile) for automated self-reviews and the
+    /// merge-readiness judge. Unset means they use the usual agent resolution.
+    #[serde(default)]
+    pub(crate) review_agent: Option<String>,
+}
+
+fn default_quota_pause_mins() -> u64 {
+    crate::agent_quota::DEFAULT_QUOTA_PAUSE_MINS
+}
+
+impl AgentConfig {
+    /// Every name accepted by `--agent` / `[agent] default`: the built-in
+    /// backends followed by configured profile names (sorted).
+    pub(crate) fn available_agent_names(&self) -> Vec<String> {
+        crate::agent_registry::AVAILABLE_AGENTS
+            .iter()
+            .map(|s| s.to_string())
+            .chain(self.profiles.keys().cloned())
+            .collect()
+    }
+}
+
+/// A named agent preset (`[agent.profiles.<name>]`).
+///
+/// Unset fields inherit from the base `[agent.<backend>]` table via
+/// `profile.field.or(base.field)`, so a profile can override a base field
+/// but cannot unset one. Backend-specific fields (`effort`, `thinking`,
+/// `ci_fix_max_turns`) are rejected on profiles whose `backend` doesn't use
+/// them — see [`LabConfig::validate_agent`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentProfileConfig {
+    /// Built-in backend this profile runs on (one of `AVAILABLE_AGENTS`).
+    pub(crate) backend: String,
+
+    /// Override the backend's CLI binary path.
+    #[serde(default)]
+    pub(crate) binary: Option<String>,
+
+    /// Model to pass to the backend CLI.
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+
+    /// Reasoning effort (`antigravity` only; one of `ANTIGRAVITY_EFFORT_LEVELS`).
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
+
+    /// Thinking level (`pi` only; one of `PI_THINKING_LEVELS`).
+    #[serde(default)]
+    pub(crate) thinking: Option<String>,
+
+    /// Maximum agent turns for CI fix invocations (`claude` only; `>= 1`).
+    #[serde(default)]
+    pub(crate) ci_fix_max_turns: Option<u32>,
 }
 
 impl Default for AgentConfig {
@@ -84,6 +204,10 @@ impl Default for AgentConfig {
             pi: PiAgentConfig::default(),
             codex: CodexAgentConfig::default(),
             antigravity: AntigravityAgentConfig::default(),
+            profiles: BTreeMap::new(),
+            quota_fallback: None,
+            quota_default_pause_mins: default_quota_pause_mins(),
+            review_agent: None,
         }
     }
 }
@@ -135,6 +259,15 @@ pub(crate) struct PiAgentConfig {
     /// Thinking effort to pass via `--thinking`. One of `PI_THINKING_LEVELS`.
     #[serde(default)]
     pub(crate) thinking: Option<String>,
+}
+
+/// Returns the `:<thinking>` suffix of a Pi model string when it names one of
+/// `PI_THINKING_LEVELS` (e.g. `"anthropic/claude-sonnet-5:high"` → `"high"`).
+fn pi_model_thinking_suffix(model: &str) -> Option<&str> {
+    model
+        .rsplit_once(':')
+        .map(|(_, suffix)| suffix)
+        .filter(|suffix| PI_THINKING_LEVELS.contains(suffix))
 }
 
 /// Codex-specific agent configuration.
@@ -234,6 +367,51 @@ pub(crate) struct DaemonConfig {
     /// to gru:blocked when an issue loops too many times.
     #[serde(default)]
     pub(crate) auto_recovery: AutoRecoveryConfig,
+
+    /// Lab log file rotation and worker log retention.
+    #[serde(default)]
+    pub(crate) logs: LabLogsConfig,
+}
+
+/// Configuration for `~/.gru/state/logs/` (issue #986).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LabLogsConfig {
+    /// Rotate `lab.log` when it reaches this size in megabytes. Default: 10.
+    #[serde(default = "default_lab_log_max_size_mb")]
+    pub(crate) lab_log_max_size_mb: u64,
+
+    /// Number of lab log files to keep, counting `lab.log` itself
+    /// (`lab.log`, `lab.log.1`, ...). Default: 5.
+    #[serde(default = "default_lab_log_max_files")]
+    pub(crate) lab_log_max_files: usize,
+
+    /// On lab startup, delete per-Minion worker logs not modified in this many
+    /// days. Logs of running Minions are never deleted. 0 disables pruning.
+    /// Default: 30.
+    #[serde(default = "default_minion_log_retention_days")]
+    pub(crate) minion_log_retention_days: u64,
+}
+
+impl Default for LabLogsConfig {
+    fn default() -> Self {
+        Self {
+            lab_log_max_size_mb: default_lab_log_max_size_mb(),
+            lab_log_max_files: default_lab_log_max_files(),
+            minion_log_retention_days: default_minion_log_retention_days(),
+        }
+    }
+}
+
+fn default_lab_log_max_size_mb() -> u64 {
+    10
+}
+
+fn default_lab_log_max_files() -> usize {
+    5
+}
+
+fn default_minion_log_retention_days() -> u64 {
+    30
 }
 
 /// Configuration for auto-recovery escalation.
@@ -268,6 +446,7 @@ impl Default for DaemonConfig {
             archive_ttl_hours: default_archive_ttl_hours(),
             recovery_threshold_mins: default_recovery_threshold_mins(),
             auto_recovery: AutoRecoveryConfig::default(),
+            logs: LabLogsConfig::default(),
         }
     }
 }
@@ -323,9 +502,13 @@ impl Drop for TestConfigGuard {
 /// - The config file doesn't exist — returns `None` silently (normal for
 ///   users who never ran `gru init`).
 /// - The config file exists but fails to parse or validate — logs a
-///   `warn!` with the error and returns `None`. Callers that fall back to
-///   defaults (like [`load_host_registry`]) won't exit, but the user sees
-///   why their configured `[github_hosts.*]` entries were ignored.
+///   `warn!` with the error and returns `None`. Callers fall back to
+///   defaults rather than exiting, but the user sees why their configured
+///   `[agent.*]` settings were ignored.
+///
+/// Host lookups go through [`load_host_registry`] / [`try_load_host_config`]
+/// instead, which skip `[agent.*]` validation so a bad agent profile can't
+/// silently drop `[github_hosts.*]` entries.
 ///
 /// In test builds, checks for a thread-local path override set via
 /// [`set_test_config_path`] before falling back to the default path.
@@ -335,16 +518,143 @@ impl Drop for TestConfigGuard {
 /// process spawned by `gru lab --config <path>` resolves agent settings
 /// from the same config file lab used, instead of `~/.gru/config.toml`.
 pub(crate) fn try_load_config() -> Option<LabConfig> {
+    let path = current_config_path()?;
+    load_or_warn(&path)
+}
+
+/// `[merge]` settings from the current config file, read independently of
+/// every other section (see [`LabConfig::load_merge_config`]), so a mistake
+/// elsewhere (e.g. an `[agent] default` naming a deleted profile) can't
+/// discard a configured `policy_mode`. `Ok(None)` means no config file.
+pub(crate) fn try_load_merge_config() -> Result<Option<MergeConfig>> {
+    let Some(path) = current_config_path() else {
+        return Ok(None);
+    };
+    // try_exists, not exists: a file whose metadata can't be read (e.g. a
+    // parent directory without search permission) is an error, not "no
+    // config", so the caller's observe fallback applies.
+    if !path
+        .try_exists()
+        .with_context(|| format!("Failed to check config file {}", path.display()))?
+    {
+        return Ok(None);
+    }
+    LabConfig::load_merge_config(&path).map(Some)
+}
+
+/// Raw `[agent] default` from the current config file, read without
+/// validation (see [`LabConfig::raw_agent_default`]).
+pub(crate) fn try_raw_agent_default() -> Option<String> {
+    LabConfig::raw_agent_default(&current_config_path()?)
+}
+
+/// Like [`try_load_config`], but returns the load error instead of logging
+/// it.
+///
+/// `Ok(None)` means no config file exists. Used to read `[agent] default`;
+/// resolving a specific agent name uses [`try_load_agent_config`].
+pub(crate) fn try_load_config_strict() -> Result<Option<LabConfig>> {
+    let Some(path) = current_config_path() else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    LabConfig::load_partial(&path).map(Some)
+}
+
+/// Loads config for resolving a specific agent name (explicit `--agent` or a
+/// Minion's recorded agent), returning load errors like
+/// [`try_load_config_strict`].
+///
+/// Unlike the strict loader, an `[agent] default` that names an unknown
+/// agent (e.g. a deleted profile) is not an error here: it doesn't affect
+/// resolving some other name, so it must not block resuming or attaching to
+/// existing Minions. Every other `[agent.*]` rule is still enforced.
+pub(crate) fn try_load_agent_config() -> Result<Option<LabConfig>> {
+    let Some(path) = current_config_path() else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    LabConfig::load_for_agent_resolution(&path).map(Some)
+}
+
+/// Returns `true` if a config-load warning was already logged by this
+/// process, marking it shown otherwise.
+///
+/// One flag is shared by every lenient loader: a single command runs many
+/// config lookups, and one broken file should produce one warning, not one
+/// per loader.
+fn config_warning_already_shown() -> bool {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Lenient form of [`try_load_agent_config`]: logs a load error (once per
+/// process) and returns `None`.
+///
+/// Used by helpers that read per-backend settings directly (configured
+/// binaries for `gru stop` / `gru init`, the legacy `gru attach` fallback) so
+/// a stale `[agent] default` doesn't make them ignore `[agent.<backend>]`
+/// and profile binaries.
+pub(crate) fn try_load_agent_config_lenient() -> Option<LabConfig> {
+    match try_load_agent_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            if !config_warning_already_shown() {
+                log::warn!(
+                    "Failed to load config file: {:#}. Falling back to default \
+                     [agent.*] settings until this is fixed.",
+                    err
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Loads config for host/repo lookups, validating only `[github_hosts.*]`.
+///
+/// Skips `[agent.*]` validation so an invalid agent profile never causes
+/// GHES users' `[github_hosts.*]` entries (or `daemon.repos` host hints) to
+/// be dropped. Returns `None` (with a `warn!`) when the file is missing,
+/// unparseable, or has invalid host entries.
+pub(crate) fn try_load_host_config() -> Option<LabConfig> {
+    let path = current_config_path()?;
+    if !path.exists() {
+        return None;
+    }
+    match LabConfig::load_hosts_only(&path) {
+        Ok(cfg) => Some(cfg),
+        Err(err) => {
+            if config_warning_already_shown() {
+                return None;
+            }
+            log::warn!(
+                "Failed to load config file {}: {:#}. Falling back to defaults; \
+                 configured [github_hosts.*] entries will be ignored until this is fixed.",
+                path.display(),
+                err
+            );
+            None
+        }
+    }
+}
+
+/// The config path every loader should read: the test override (test
+/// builds only), then `GRU_CONFIG_PATH`, then `~/.gru/config.toml`.
+fn current_config_path() -> Option<PathBuf> {
     #[cfg(test)]
     {
         let override_path = TEST_CONFIG_PATH_OVERRIDE.with(|cell| cell.borrow().clone());
-        if let Some(path) = override_path {
-            return load_or_warn(&path);
+        if override_path.is_some() {
+            return override_path;
         }
     }
     let env_override = std::env::var_os(crate::labels::GRU_CONFIG_PATH_ENV);
-    let path = resolve_config_path(env_override)?;
-    load_or_warn(&path)
+    resolve_config_path(env_override)
 }
 
 /// Picks the config path `try_load_config` should read: `env_override` (the
@@ -374,9 +684,13 @@ fn load_or_warn(path: &Path) -> Option<LabConfig> {
     match LabConfig::load_partial(path) {
         Ok(cfg) => Some(cfg),
         Err(err) => {
+            if config_warning_already_shown() {
+                return None;
+            }
             log::warn!(
                 "Failed to load config file {}: {:#}. Falling back to defaults; \
-                 configured [github_hosts.*] entries will be ignored until this is fixed.",
+                 configured [agent.*], [github_hosts.*] and [repos.*] settings may be \
+                 ignored until this is fixed.",
                 path.display(),
                 err
             );
@@ -389,11 +703,12 @@ fn load_or_warn(path: &Path) -> Option<LabConfig> {
 ///
 /// Returns a registry with just `github.com` if the config can't be loaded.
 /// This is a convenience for callers that need host info but don't require
-/// full daemon config validation.
+/// full daemon config validation. Uses [`try_load_host_config`], so an
+/// invalid `[agent.*]` section doesn't drop `[github_hosts.*]` entries.
 ///
 /// Respects the test config path override set via [`set_test_config_path`].
 pub(crate) fn load_host_registry() -> HostRegistry {
-    match try_load_config() {
+    match try_load_host_config() {
         Some(cfg) => HostRegistry::from_config(&cfg),
         None => HostRegistry::from_config(&LabConfig::default()),
     }
@@ -551,14 +866,23 @@ pub(crate) fn parse_repo_entry_with_hosts(
 /// somewhere else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostMatch {
-    /// An entry naming this exact `owner/repo`.
+    /// A `daemon.repos` entry naming this exact `owner/repo`.
     Exact,
+    /// A `[repos."<spec>"]` key naming this exact `owner/repo`. Weaker than
+    /// [`HostMatch::Exact`]: those tables exist to pick an agent, so a
+    /// mis-keyed one (`"acme/svc"` instead of `"corp:acme/svc"`) must not
+    /// override the host of the checkout's own remote.
+    ExactRepoOverride,
     /// An entry naming this owner, but a different (or unspecified) repo.
     OwnerOnly,
 }
 
 /// Looks up the host configured for `owner` (optionally narrowed to `repo`)
-/// in `daemon.repos`, along with how specifically the entry matched.
+/// in `daemon.repos` and `[repos.*]` keys, along with how specifically the
+/// entry matched. `daemon.repos` entries are checked first, so on a tie they
+/// win. `[repos.*]` keys only count on an exact `owner/repo` match, reported
+/// as [`HostMatch::ExactRepoOverride`]; they never produce
+/// [`HostMatch::OwnerOnly`].
 ///
 /// An exact `owner/repo` match wins over an owner-only match, so a config that
 /// lists both `acme/widgets` (github.com) and `ghe.example.com/acme/tools`
@@ -575,26 +899,116 @@ pub(crate) fn configured_host_for_repo(
     owner: &str,
     repo: Option<&str>,
 ) -> Option<(String, HostMatch)> {
-    let mut owner_match: Option<String> = None;
-    for entry in &config.daemon.repos {
-        let Some((entry_host, entry_owner, entry_repo)) =
-            parse_repo_entry_with_hosts(entry, &config.github_hosts)
-        else {
-            continue;
-        };
+    let registry = HostRegistry::from_config(config);
+    let parse = |entry: &String| {
+        let (host, entry_owner, entry_repo) =
+            parse_repo_entry_with_hosts(entry, &config.github_hosts)?;
         if !entry_owner.eq_ignore_ascii_case(owner) {
-            continue;
+            return None;
         }
-        if let Some(repo) = repo {
-            if entry_repo.eq_ignore_ascii_case(repo) {
-                return Some((entry_host.to_ascii_lowercase(), HostMatch::Exact));
-            }
+        // Report the API host even when a spec used a `web_url` hostname —
+        // including one a legacy `daemon.repos` entry registered as a host of
+        // its own — since the result becomes `GH_HOST`.
+        let host = registry
+            .api_host_for_web_alias(&host)
+            .or_else(|| registry.canonical_host(&host))
+            .unwrap_or(host);
+        let exact = repo.is_some_and(|r| entry_repo.eq_ignore_ascii_case(r));
+        Some((host.to_ascii_lowercase(), exact))
+    };
+
+    let mut owner_match: Option<String> = None;
+    for (host, exact) in config.daemon.repos.iter().filter_map(parse) {
+        if exact {
+            return Some((host, HostMatch::Exact));
         }
-        if owner_match.is_none() {
-            owner_match = Some(entry_host.to_ascii_lowercase());
+        owner_match.get_or_insert(host);
+    }
+
+    // `[repos.*]` keys only give exact-repo host hints (they exist to pick an
+    // agent, not to describe where an owner's other repos live), and only
+    // when they agree: two keys naming the same owner/repo on different hosts
+    // (e.g. github.com and a GHES instance) can't say which one is meant
+    // here, so leave it to the remote.
+    let mut exact_hosts: Vec<String> = Vec::new();
+    for (host, exact) in sorted_repo_keys(config).filter_map(parse) {
+        if exact && !exact_hosts.contains(&host) {
+            exact_hosts.push(host);
         }
     }
+    if let [host] = exact_hosts.as_slice() {
+        return Some((host.clone(), HostMatch::ExactRepoOverride));
+    }
     owner_match.map(|host| (host, HostMatch::OwnerOnly))
+}
+
+/// Why a parsed `[repos.*]` key can't name a real GitHub repository, if it
+/// can't: owners allow letters, digits, `-` and `_` (Enterprise Managed
+/// User logins); repos allow letters, digits,
+/// `-`, `_` and `.` (but not `.`/`..` or a `.git` suffix); hosts allow
+/// letters, digits, `-` and `.`.
+fn repo_key_problem(host: &str, owner: &str, repo: &str) -> Option<String> {
+    let host_ok = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if !host_ok {
+        return Some(format!("host '{host}' is not a valid hostname"));
+    }
+    // `_` appears in Enterprise Managed User logins (e.g. `alice_acme`).
+    if !owner
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Some(format!(
+            "owner '{owner}' may only contain letters, digits, '-' and '_'"
+        ));
+    }
+    if !repo
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || repo == "."
+        || repo == ".."
+    {
+        return Some(format!(
+            "repo '{repo}' may only contain letters, digits, '-', '_' and '.'"
+        ));
+    }
+    if repo.to_ascii_lowercase().ends_with(".git") {
+        return Some(format!(
+            "repo '{repo}' ends in '.git'; use the repository name without it"
+        ));
+    }
+    None
+}
+
+/// `[repos.*]` keys in sorted order, so lookups that scan them are
+/// deterministic regardless of `HashMap` iteration order.
+fn sorted_repo_keys(config: &LabConfig) -> impl Iterator<Item = &String> {
+    let mut keys: Vec<&String> = config.repos.keys().collect();
+    keys.sort();
+    keys.into_iter()
+}
+
+/// Canonical `(host, owner, repo)` identity for repo matching: the host has
+/// any `:port` stripped, a configured `web_url` hostname is mapped to its API
+/// host, and other hosts go through [`HostRegistry::canonical_host`], falling
+/// back to the lowercased host when unknown; owner and
+/// repo are lowercased (GitHub treats them case-insensitively).
+fn canonical_repo_key(
+    registry: &HostRegistry,
+    host: &str,
+    owner: &str,
+    repo: &str,
+) -> (String, String, String) {
+    let host = strip_host_port(host.trim());
+    // Resolve `web_url` aliases first: a legacy `daemon.repos` entry like
+    // `github.corp.com/org/svc` registers the web hostname as a host of its
+    // own, so `canonical_host` alone would leave it unmapped.
+    let host = registry
+        .api_host_for_web_alias(host)
+        .or_else(|| registry.canonical_host(host))
+        .unwrap_or_else(|| host.to_ascii_lowercase());
+    (host, owner.to_ascii_lowercase(), repo.to_ascii_lowercase())
 }
 
 /// Registry of known GitHub hosts, built from config.
@@ -611,7 +1025,7 @@ impl HostRegistry {
     /// Build a `HostRegistry` from a `LabConfig`.
     ///
     /// Includes hosts from `[github_hosts.*]` sections and legacy
-    /// `host/owner/repo` entries in `daemon.repos`.
+    /// `host/owner/repo` entries in `daemon.repos` and `[repos.*]` keys.
     pub(crate) fn from_config(config: &LabConfig) -> Self {
         let mut hosts: HashMap<String, Option<String>> = HashMap::new();
 
@@ -633,13 +1047,31 @@ impl HostRegistry {
         hosts.entry("github.com".to_string()).or_insert(None);
 
         // Add hosts from legacy daemon.repos entries (host/owner/repo format)
+        // and from `[repos.*]` keys, so a GHES repo configured only for agent
+        // selection still resolves its host on `gru do` / `gru review`.
+        // A `[repos.*]` key written with a configured `web_url` hostname names
+        // that entry's API host, so it isn't registered as a host of its own
+        // (which would make `canonical_host` return it unchanged).
+        // Only `[repos.*]` keys get this treatment; `daemon.repos` entries
+        // keep their long-standing behavior of registering as-is.
+        let mut registry = Self { hosts };
         for repo in &config.daemon.repos {
             if let Some((host, _, _)) = parse_repo_entry_with_hosts(repo, &config.github_hosts) {
-                hosts.entry(host.to_ascii_lowercase()).or_insert(None);
+                registry
+                    .hosts
+                    .entry(host.to_ascii_lowercase())
+                    .or_insert(None);
+            }
+        }
+        for repo in config.repos.keys() {
+            if let Some((host, _, _)) = parse_repo_entry_with_hosts(repo, &config.github_hosts) {
+                if registry.canonical_host(&host).is_none() {
+                    registry.hosts.insert(host.to_ascii_lowercase(), None);
+                }
             }
         }
 
-        Self { hosts }
+        registry
     }
 
     /// All hostnames recognized when matching a GitHub URL: every API host plus
@@ -666,6 +1098,17 @@ impl HostRegistry {
     /// Every configured `web_url` value, verbatim.
     pub(crate) fn web_urls(&self) -> impl Iterator<Item = &str> {
         self.hosts.values().flatten().map(String::as_str)
+    }
+
+    /// The API host whose configured `web_url` uses `host` as its hostname,
+    /// when that differs from `host` itself. Unlike [`Self::canonical_host`],
+    /// this applies even when `host` is also registered as a host of its own.
+    pub(crate) fn api_host_for_web_alias(&self, host: &str) -> Option<String> {
+        self.hosts.iter().find_map(|(api_host, web_url)| {
+            let web_host = web_url_to_host(web_url.as_deref()?)?;
+            (web_host.eq_ignore_ascii_case(host) && !api_host.eq_ignore_ascii_case(host))
+                .then(|| api_host.clone())
+        })
     }
 
     /// Maps any recognized hostname back to its canonical API host.
@@ -783,9 +1226,28 @@ impl LabConfig {
 # # Sliding window in hours within which resets are counted (default: 2).
 # window_hours = 2
 
+# [daemon.logs]
+# # Rotate ~/.gru/state/logs/lab.log at this size in MB (default: 10)
+# lab_log_max_size_mb = 10
+#
+# # Lab log files to keep, counting lab.log itself (default: 5)
+# lab_log_max_files = 5
+#
+# # Delete Minion worker logs older than this many days on lab startup;
+# # running Minions' logs are kept. 0 = never delete (default: 30)
+# minion_log_retention_days = 30
+
 # [agent]
-# # Which agent backend to use (default: "claude")
+# # Which agent backend or profile to use (default: "claude")
 # default = "claude"
+#
+# # Agent to switch to while another agent's usage quota is exhausted: Lab
+# # claims new issues with it, and auto-rebase / CI-fix runs for paused
+# # Minions use it. Unset: Lab waits for the reset, those runs use "claude".
+# quota_fallback = "claude"
+#
+# # Pause length when a quota message gives no reset time (default: 60)
+# quota_default_pause_mins = 60
 
 # [agent.claude]
 # # Override the Claude Code CLI binary path
@@ -822,9 +1284,30 @@ impl LabConfig {
 # # Reasoning effort to pass via --effort: low, medium, high, xhigh, max
 # effort = "high"
 
+# # Named agent profiles: pick a `backend` and override some of its
+# # [agent.<backend>] fields; unset fields inherit. Use the profile name in
+# # [agent] default or `--agent`. effort is antigravity-only, thinking is
+# # pi-only, ci_fix_max_turns is claude-only.
+# [agent.profiles.agy-high]
+# backend = "antigravity"
+# model = "gemini-4-neon-high"
+# effort = "high"
+
+# # Per-repository agent. Keys use the daemon.repos formats; listing a repo
+# # here doesn't add it to `gru lab` polling.
+# # Precedence: --agent > [repos."<spec>"] agent > [agent] default.
+# [repos."owner/repo"]
+# agent = "agy-high"
+
 # [merge]
 # # Confidence threshold (1-10) for the merge-readiness judge (default: 8)
 # confidence_threshold = 8
+#
+# # How to apply a repo's MERGE_POLICY.md: "enforce" (default) or "observe"
+# # (post the would-be verdict once per head SHA, never merge or label).
+# # Observe mode turns off Gru's auto-merge in repos with a policy: merge
+# # those PRs by hand.
+# policy_mode = "enforce"
 "#
     }
 
@@ -961,8 +1444,96 @@ impl LabConfig {
 
         config.validate_github_hosts()?;
         config.validate_agent()?;
+        config.validate_repo_overrides()?;
 
         Ok(config)
+    }
+
+    /// Like [`Self::load_partial`], but doesn't require `[agent] default` to
+    /// name a known agent.
+    ///
+    /// Only the `[agent]` table is deserialized and validated; every other
+    /// section is left at its default. A mistake in `[daemon]`, `[merge]`, or
+    /// `[github_hosts.*]` doesn't change agent settings, so it must not block
+    /// `gru do --agent claude` and friends (the file must still be valid TOML).
+    pub(crate) fn load_for_agent_resolution(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+
+        let mut table: toml::Table = toml::from_str(&contents)
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        let mut agent_only = toml::Table::new();
+        if let Some(agent) = table.remove("agent") {
+            agent_only.insert("agent".to_string(), agent);
+        }
+        let config: LabConfig = toml::Value::Table(agent_only)
+            .try_into()
+            .with_context(|| format!("Failed to parse [agent] in {}", path.display()))?;
+
+        config.validate_agent_settings()?;
+
+        Ok(config)
+    }
+
+    /// Parse only the `[merge]` table (defaults when it's absent). Errors if
+    /// the file isn't valid TOML or `[merge]` itself is invalid.
+    pub(crate) fn load_merge_config(path: &Path) -> Result<MergeConfig> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+        Self::parse_merge_config(&contents)
+            .with_context(|| format!("Failed to read [merge] in {}", path.display()))
+    }
+
+    fn parse_merge_config(contents: &str) -> Result<MergeConfig> {
+        let mut table: toml::Table = toml::from_str(contents).context("Invalid TOML")?;
+        match table.remove("merge") {
+            None => Ok(MergeConfig::default()),
+            Some(merge) => merge.try_into().context("Invalid [merge] settings"),
+        }
+    }
+
+    /// Parse config for host/repo lookups, ignoring the `[agent]` table.
+    ///
+    /// The `[agent]` table is dropped before typed deserialization, so any
+    /// agent mistake — a semantic one (`backend = "nope"`) or a parse-level
+    /// one (missing `backend`, unknown profile field, wrong value type) —
+    /// can't drop GHES `[github_hosts.*]` entries. The returned config
+    /// therefore always has default agent settings; use [`Self::load_partial`]
+    /// when agent settings matter.
+    pub(crate) fn load_hosts_only(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+
+        let mut table: toml::Table = toml::from_str(&contents)
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        table.remove("agent");
+        // Keep `[repos.*]` keys (they register hosts) but drop their values:
+        // an agent typo there must not drop `[github_hosts.*]` entries either.
+        if let Some(toml::Value::Table(repos)) = table.get_mut("repos") {
+            for (_, value) in repos.iter_mut() {
+                *value = toml::Value::Table(toml::Table::new());
+            }
+        }
+        let config: LabConfig = toml::Value::Table(table)
+            .try_into()
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+
+        config.validate_github_hosts()?;
+
+        Ok(config)
+    }
+
+    /// Reads the raw `[agent] default` string from `path` without typed
+    /// deserialization or validation. Lets callers recover the user's
+    /// intended default agent when the rest of the config is invalid.
+    pub(crate) fn raw_agent_default(path: &Path) -> Option<String> {
+        let contents = fs::read_to_string(path).ok()?;
+        let table: toml::Table = toml::from_str(&contents).ok()?;
+        table
+            .get("agent")?
+            .get("default")?
+            .as_str()
+            .map(str::to_string)
     }
 
     /// Get default config file path (~/.gru/config.toml)
@@ -981,6 +1552,14 @@ impl LabConfig {
 
         if self.daemon.max_slots == 0 {
             anyhow::bail!("max_slots must be at least 1");
+        }
+
+        if self.daemon.logs.lab_log_max_size_mb == 0 {
+            anyhow::bail!("daemon.logs.lab_log_max_size_mb must be at least 1");
+        }
+
+        if self.daemon.logs.lab_log_max_files == 0 {
+            anyhow::bail!("daemon.logs.lab_log_max_files must be at least 1");
         }
 
         if self.daemon.poll_interval_secs == 0 {
@@ -1009,6 +1588,7 @@ impl LabConfig {
 
         self.validate_github_hosts()?;
         self.validate_agent()?;
+        self.validate_repo_overrides()?;
 
         // Validate repo format and host name references
         for repo in &self.daemon.repos {
@@ -1050,11 +1630,66 @@ impl LabConfig {
     /// Runs in both `load()` and `load_partial()` because agent settings are
     /// used by all commands, not just the daemon.
     fn validate_agent(&self) -> Result<()> {
-        if !crate::agent_registry::AVAILABLE_AGENTS.contains(&self.agent.default.as_str()) {
+        // Validate profiles first so `default` naming a broken profile reports
+        // the profile's own error rather than a generic "unknown" message.
+        self.validate_agent_settings()?;
+
+        if !crate::agent_registry::AVAILABLE_AGENTS.contains(&self.agent.default.as_str())
+            && !self.agent.profiles.contains_key(&self.agent.default)
+        {
             anyhow::bail!(
                 "Unknown agent.default '{}'. Available: {}",
                 self.agent.default,
-                crate::agent_registry::AVAILABLE_AGENTS.join(", ")
+                self.agent.available_agent_names().join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// `[agent] review_agent` must name a built-in backend or a profile.
+    fn validate_review_agent(&self) -> Result<()> {
+        if let Some(name) = &self.agent.review_agent {
+            if !crate::agent_registry::AVAILABLE_AGENTS.contains(&name.as_str())
+                && !self.agent.profiles.contains_key(name)
+            {
+                anyhow::bail!(
+                    "Unknown agent.review_agent '{}'. Available: {}",
+                    name,
+                    self.agent.available_agent_names().join(", ")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate every `[agent.*]` setting except `[agent] default`.
+    ///
+    /// Split out so agent resolution for an explicit or recorded name (see
+    /// [`try_load_agent_config`]) still works when the only problem is a
+    /// default that names a since-deleted profile.
+    fn validate_agent_settings(&self) -> Result<()> {
+        self.validate_agent_profiles()?;
+        self.validate_review_agent()?;
+
+        if let Some(fallback) = &self.agent.quota_fallback {
+            if !crate::agent_registry::AVAILABLE_AGENTS.contains(&fallback.as_str())
+                && !self.agent.profiles.contains_key(fallback)
+            {
+                anyhow::bail!(
+                    "Unknown agent.quota_fallback '{}'. Available: {}",
+                    fallback,
+                    self.agent.available_agent_names().join(", ")
+                );
+            }
+        }
+        let pause = self.agent.quota_default_pause_mins;
+        if pause == 0 || pause > crate::agent_quota::MAX_QUOTA_PAUSE_MINS {
+            anyhow::bail!(
+                "agent.quota_default_pause_mins must be between 1 and {} (got {}). \
+                 Remove the field to use the default ({} minutes).",
+                crate::agent_quota::MAX_QUOTA_PAUSE_MINS,
+                pause,
+                crate::agent_quota::DEFAULT_QUOTA_PAUSE_MINS
             );
         }
 
@@ -1138,8 +1773,8 @@ impl LabConfig {
         // `--thinking Y` to Pi with no defined precedence between them —
         // reject the ambiguity instead of leaving it to Pi to guess.
         if let (Some(model), Some(thinking)) = (&self.agent.pi.model, &self.agent.pi.thinking) {
-            if let Some((_, model_suffix)) = model.rsplit_once(':') {
-                if PI_THINKING_LEVELS.contains(&model_suffix) && model_suffix != thinking {
+            if let Some(model_suffix) = pi_model_thinking_suffix(model) {
+                if model_suffix != thinking {
                     anyhow::bail!(
                         "agent.pi.model's \":<thinking>\" suffix ('{}') conflicts with \
                          agent.pi.thinking ('{}'). Set only one, or make them match.",
@@ -1177,6 +1812,158 @@ impl LabConfig {
                     ANTIGRAVITY_EFFORT_LEVELS.join(", "),
                     effort
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate every `[agent.profiles.<name>]` entry.
+    ///
+    /// Profile names share a namespace with built-in backends, so a name that
+    /// collides with `AVAILABLE_AGENTS` is rejected (adding a future built-in
+    /// with the same name as a user's profile would require renaming it).
+    fn validate_agent_profiles(&self) -> Result<()> {
+        use crate::agent_registry::AVAILABLE_AGENTS;
+
+        for (name, profile) in &self.agent.profiles {
+            if name.is_empty() {
+                anyhow::bail!("agent.profiles: profile names must not be empty.");
+            }
+            if name.chars().any(char::is_whitespace) {
+                anyhow::bail!(
+                    "agent.profiles.\"{}\": profile names must not contain whitespace.",
+                    name
+                );
+            }
+            if name.starts_with('-') {
+                anyhow::bail!(
+                    "agent.profiles.{}: profile names must not start with '-' \
+                     (it would be parsed as a flag by --agent).",
+                    name
+                );
+            }
+            if AVAILABLE_AGENTS.contains(&name.as_str()) {
+                anyhow::bail!(
+                    "agent.profiles.{name}: profile name collides with the built-in \
+                     agent '{name}'. Configure the built-in via [agent.{name}] or \
+                     rename the profile."
+                );
+            }
+
+            let backend = profile.backend.as_str();
+            if !AVAILABLE_AGENTS.contains(&backend) {
+                anyhow::bail!(
+                    "agent.profiles.{}.backend '{}' is not a known backend. Available: {}",
+                    name,
+                    profile.backend,
+                    AVAILABLE_AGENTS.join(", ")
+                );
+            }
+
+            if let Some(binary) = &profile.binary {
+                if binary.trim().is_empty() {
+                    anyhow::bail!(
+                        "agent.profiles.{}.binary must not be empty. Remove the field to \
+                         inherit [agent.{}] binary.",
+                        name,
+                        backend
+                    );
+                }
+            }
+            if let Some(model) = &profile.model {
+                if model.trim().is_empty() {
+                    anyhow::bail!(
+                        "agent.profiles.{}.model must not be empty. Remove the field to \
+                         inherit [agent.{}] model.",
+                        name,
+                        backend
+                    );
+                }
+            }
+
+            if let Some(effort) = &profile.effort {
+                if backend != "antigravity" {
+                    anyhow::bail!(
+                        "agent.profiles.{}.effort is only supported for backend \
+                         \"antigravity\" (this profile uses \"{}\").",
+                        name,
+                        backend
+                    );
+                }
+                if !ANTIGRAVITY_EFFORT_LEVELS.contains(&effort.as_str()) {
+                    anyhow::bail!(
+                        "agent.profiles.{}.effort must be one of: {}. Got '{}'.",
+                        name,
+                        ANTIGRAVITY_EFFORT_LEVELS.join(", "),
+                        effort
+                    );
+                }
+            }
+
+            if let Some(thinking) = &profile.thinking {
+                if backend != "pi" {
+                    anyhow::bail!(
+                        "agent.profiles.{}.thinking is only supported for backend \
+                         \"pi\" (this profile uses \"{}\").",
+                        name,
+                        backend
+                    );
+                }
+                if !PI_THINKING_LEVELS.contains(&thinking.as_str()) {
+                    anyhow::bail!(
+                        "agent.profiles.{}.thinking must be one of: {}. Got '{}'.",
+                        name,
+                        PI_THINKING_LEVELS.join(", "),
+                        thinking
+                    );
+                }
+            }
+
+            if let Some(turns) = profile.ci_fix_max_turns {
+                if backend != "claude" {
+                    anyhow::bail!(
+                        "agent.profiles.{}.ci_fix_max_turns is only supported for backend \
+                         \"claude\" (this profile uses \"{}\").",
+                        name,
+                        backend
+                    );
+                }
+                if turns == 0 {
+                    anyhow::bail!(
+                        "agent.profiles.{}.ci_fix_max_turns must be a positive integer \
+                         (got 0). Remove the field to inherit [agent.claude] \
+                         ci_fix_max_turns.",
+                        name
+                    );
+                }
+            }
+
+            // Pi: check the merged (model, thinking) pair after inheritance, so
+            // an inherited `model = "...:high"` can't silently conflict with a
+            // profile's `thinking = "low"` (or vice versa).
+            if backend == "pi" {
+                let model = profile.model.as_ref().or(self.agent.pi.model.as_ref());
+                let thinking = profile
+                    .thinking
+                    .as_ref()
+                    .or(self.agent.pi.thinking.as_ref());
+                if let (Some(model), Some(thinking)) = (model, thinking) {
+                    if let Some(suffix) = pi_model_thinking_suffix(model) {
+                        if suffix != thinking {
+                            anyhow::bail!(
+                                "agent.profiles.{}: effective Pi model '{}' has a \
+                                 \":<thinking>\" suffix ('{}') that conflicts with the \
+                                 effective thinking level ('{}'). Values not set on the \
+                                 profile are inherited from [agent.pi]; set only one, or \
+                                 make them match.",
+                                name,
+                                model,
+                                suffix,
+                                thinking
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1296,6 +2083,202 @@ impl LabConfig {
         }
 
         Ok(())
+    }
+
+    /// Validate every `[repos."<spec>"]` entry.
+    ///
+    /// Keys must parse with [`parse_repo_entry_with_hosts`] (named hosts must
+    /// exist in `[github_hosts]`), no two keys may name the same canonical
+    /// `(host, owner, repo)`, and `agent`, when set, must name a built-in
+    /// backend or an `[agent.profiles.<name>]` profile.
+    fn validate_repo_overrides(&self) -> Result<()> {
+        let registry = HostRegistry::from_config(self);
+        let mut seen: HashMap<(String, String, String), &str> = HashMap::new();
+        for spec in sorted_repo_keys(self) {
+            if let Some((name, _)) = spec.split_once(':') {
+                if !name.is_empty()
+                    && !name.contains('.')
+                    && !name.contains('/')
+                    && !self.github_hosts.contains_key(name)
+                {
+                    anyhow::bail!(
+                        "[repos.\"{}\"]: unknown host name '{}'. Add a [github_hosts.{}] \
+                         section to config.toml, or use the 'host/owner/repo' form (a \
+                         'name:' prefix must be a [github_hosts] name; a hostname, with or \
+                         without a port, goes before the first '/')",
+                        spec,
+                        name,
+                        name
+                    );
+                }
+            }
+            let Some((host, owner, repo)) = parse_repo_entry_with_hosts(spec, &self.github_hosts)
+            else {
+                anyhow::bail!(
+                    "[repos.\"{}\"]: invalid repo spec. Expected 'owner/repo', \
+                     'host/owner/repo', or 'name:owner/repo'",
+                    spec
+                );
+            };
+            // `parse_repo_entry_with_hosts` is lenient (it's shared with remote
+            // parsing), so keys like "git@github.com:o/r", "o/r.git" or
+            // " o/r" would parse but never match a real repo, silently leaving
+            // the override unused. Reject them here.
+            if let Some(problem) = repo_key_problem(&host, &owner, &repo) {
+                anyhow::bail!(
+                    "[repos.\"{}\"]: {}. Expected 'owner/repo', 'host/owner/repo', or \
+                     'name:owner/repo'",
+                    spec,
+                    problem
+                );
+            }
+            let key = canonical_repo_key(&registry, &host, &owner, &repo);
+            if let Some(other) = seen.get(&key) {
+                anyhow::bail!(
+                    "[repos.\"{}\"]: names the same repository as [repos.\"{}\"] ({}/{}/{})",
+                    spec,
+                    other,
+                    key.0,
+                    key.1,
+                    key.2
+                );
+            }
+            seen.insert(key, spec);
+
+            if let Some(agent) = &self.repos[spec].agent {
+                if !crate::agent_registry::AVAILABLE_AGENTS.contains(&agent.as_str())
+                    && !self.agent.profiles.contains_key(agent)
+                {
+                    anyhow::bail!(
+                        "[repos.\"{}\"]: unknown agent '{}'. Available: {}",
+                        spec,
+                        agent,
+                        self.agent.available_agent_names().join(", ")
+                    );
+                }
+            }
+            if let Some(agent) = &self.repos[spec].review_agent {
+                if !crate::agent_registry::AVAILABLE_AGENTS.contains(&agent.as_str())
+                    && !self.agent.profiles.contains_key(agent)
+                {
+                    anyhow::bail!(
+                        "[repos.\"{}\"]: unknown review_agent '{}'. Available: {}",
+                        spec,
+                        agent,
+                        self.agent.available_agent_names().join(", ")
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The `[repos."<spec>"] agent` configured for `(host, owner, repo)`, if
+    /// any.
+    ///
+    /// Both the config keys and the inputs are normalized by
+    /// `canonical_repo_key` before comparing: `:port` is stripped, a
+    /// configured `web_url` hostname is mapped to its API host
+    /// ([`HostRegistry::api_host_for_web_alias`], then
+    /// [`HostRegistry::canonical_host`]), and everything is compared
+    /// case-insensitively.
+    pub(crate) fn agent_for_repo(&self, host: &str, owner: &str, repo: &str) -> Option<&str> {
+        self.repo_setting(host, owner, repo, |r| r.agent.as_deref())
+    }
+
+    /// The agent for automated self-reviews and the merge judge in `(host,
+    /// owner, repo)`: `[repos."<spec>"] review_agent`, then `[agent]
+    /// review_agent`. `None` means neither is set, so the usual agent
+    /// resolution applies.
+    pub(crate) fn review_agent_for_repo(
+        &self,
+        host: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Option<&str> {
+        self.repo_setting(host, owner, repo, |r| r.review_agent.as_deref())
+            .or(self.agent.review_agent.as_deref())
+    }
+
+    /// Looks up a field of the `[repos.*]` entry matching `(host, owner,
+    /// repo)` using the same host/key canonicalization as `agent_for_repo`.
+    fn repo_setting<'a>(
+        &'a self,
+        host: &str,
+        owner: &str,
+        repo: &str,
+        get: impl Fn(&'a RepoConfig) -> Option<&'a str>,
+    ) -> Option<&'a str> {
+        if self.repos.is_empty() {
+            return None;
+        }
+        let registry = HostRegistry::from_config(self);
+        let wanted = canonical_repo_key(&registry, host, owner, repo);
+        sorted_repo_keys(self).find_map(|spec| {
+            let (h, o, r) = parse_repo_entry_with_hosts(spec, &self.github_hosts)?;
+            if canonical_repo_key(&registry, &h, &o, &r) == wanted {
+                get(&self.repos[spec])
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The agent for a new Minion or stateless command in `(host, owner,
+    /// repo)` when `--agent` wasn't passed: `[repos."<spec>"] agent`, then
+    /// `[agent] default`.
+    pub(crate) fn default_agent_for_repo(&self, host: &str, owner: &str, repo: &str) -> &str {
+        self.agent_for_repo(host, owner, repo)
+            .unwrap_or(&self.agent.default)
+    }
+
+    /// The built-in backend an agent name runs on: the name itself for a
+    /// built-in, the profile's `backend` for a profile. This is the key
+    /// quota pauses are recorded under (see `agent_quota`). Unknown names
+    /// map to themselves.
+    pub(crate) fn agent_backend_key<'a>(&'a self, agent: &'a str) -> &'a str {
+        self.agent
+            .profiles
+            .get(agent)
+            .filter(|_| !crate::agent_registry::AVAILABLE_AGENTS.contains(&agent))
+            .map_or(agent, |p| p.backend.as_str())
+    }
+
+    /// `[repos.*]` entries that share `(owner, repo)` with a `daemon.repos`
+    /// entry on a different host, as `(repos_key, daemon_entry)` pairs.
+    ///
+    /// Usually means a GHES user wrote `[repos."corp/svc"]` (github.com)
+    /// instead of `[repos."corp:corp/svc"]`. `[repos.*]` entries with no
+    /// `daemon.repos` counterpart are intentional non-Lab overrides and are
+    /// not reported.
+    pub(crate) fn repo_override_host_mismatches(&self) -> Vec<(String, String)> {
+        let registry = HostRegistry::from_config(self);
+        let mut out = Vec::new();
+        for spec in sorted_repo_keys(self) {
+            let Some((h, o, r)) = parse_repo_entry_with_hosts(spec, &self.github_hosts) else {
+                continue;
+            };
+            let key = canonical_repo_key(&registry, &h, &o, &r);
+            let mut exact = false;
+            let mut mismatch: Option<&String> = None;
+            for entry in &self.daemon.repos {
+                let Some((dh, downer, drepo)) =
+                    parse_repo_entry_with_hosts(entry, &self.github_hosts)
+                else {
+                    continue;
+                };
+                let dkey = canonical_repo_key(&registry, &dh, &downer, &drepo);
+                if dkey == key {
+                    exact = true;
+                } else if dkey.1 == key.1 && dkey.2 == key.2 && mismatch.is_none() {
+                    mismatch = Some(entry);
+                }
+            }
+            if let (false, Some(entry)) = (exact, mismatch) {
+                out.push((spec.clone(), entry.clone()));
+            }
+        }
+        out
     }
 
     /// Get poll interval as Duration
@@ -1542,6 +2525,36 @@ archive_ttl_hours = 48
         config.daemon.repos = vec!["owner/repo".to_string()];
         config.daemon.max_slots = 0;
 
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_daemon_logs_defaults_and_overrides() {
+        let config: LabConfig = toml::from_str("[daemon]\nrepos = [\"o/r\"]\n").unwrap();
+        assert_eq!(config.daemon.logs.lab_log_max_size_mb, 10);
+        assert_eq!(config.daemon.logs.lab_log_max_files, 5);
+        assert_eq!(config.daemon.logs.minion_log_retention_days, 30);
+
+        let config: LabConfig = toml::from_str(
+            "[daemon]\nrepos = [\"o/r\"]\n[daemon.logs]\nlab_log_max_size_mb = 2\n\
+             lab_log_max_files = 3\nminion_log_retention_days = 0\n",
+        )
+        .unwrap();
+        assert_eq!(config.daemon.logs.lab_log_max_size_mb, 2);
+        assert_eq!(config.daemon.logs.lab_log_max_files, 3);
+        assert_eq!(config.daemon.logs.minion_log_retention_days, 0);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_zero_lab_log_limits() {
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["owner/repo".to_string()];
+        config.daemon.logs.lab_log_max_size_mb = 0;
+        assert!(config.validate().is_err());
+
+        config.daemon.logs.lab_log_max_size_mb = 10;
+        config.daemon.logs.lab_log_max_files = 0;
         assert!(config.validate().is_err());
     }
 
@@ -2108,6 +3121,7 @@ repos = ["owner/repo"]
 
         let config = LabConfig::load(temp_file.path()).unwrap();
         assert_eq!(config.merge.confidence_threshold, 8);
+        assert_eq!(config.merge.policy_mode, PolicyMode::Enforce);
     }
 
     #[test]
@@ -2191,6 +3205,7 @@ repos = ["owner/repo"]
 
 [merge]
 confidence_threshold = 6
+policy_mode = "observe"
 "#;
         let mut temp_file = NamedTempFile::new().unwrap();
         temp_file.write_all(config_toml.as_bytes()).unwrap();
@@ -2198,6 +3213,7 @@ confidence_threshold = 6
 
         let config = LabConfig::load(temp_file.path()).unwrap();
         assert_eq!(config.merge.confidence_threshold, 6);
+        assert_eq!(config.merge.policy_mode, PolicyMode::Observe);
     }
 
     #[test]
@@ -3196,5 +4212,948 @@ repos = ["owner/repo"]
         );
         let reloaded: LabConfig = toml::from_str(&contents).unwrap();
         assert_eq!(reloaded.daemon.repos, vec!["owner/repo"]);
+    }
+
+    // ── Agent profiles ([agent.profiles.<name>]) ──────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn test_try_load_merge_config_unreadable_metadata_is_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("locked");
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join("config.toml");
+        std::fs::write(&path, "[merge]\npolicy_mode = \"observe\"\n").unwrap();
+        let _guard = set_test_config_path(path.clone());
+        assert_eq!(
+            try_load_merge_config().unwrap().unwrap().policy_mode,
+            PolicyMode::Observe
+        );
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = try_load_merge_config();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root can read through a 000 directory, so the check only means
+        // something for a normal user.
+        if !running_as_root() {
+            assert!(result.is_err(), "{result:?}");
+        }
+        // A genuinely missing file is still "no config".
+        let _guard = set_test_config_path(dir.path().join("missing.toml"));
+        assert!(try_load_merge_config().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        // SAFETY: geteuid has no preconditions and can't fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn test_parse_merge_config_ignores_other_sections() {
+        // An [agent] default naming a missing profile fails full loading but
+        // must not discard the merge settings.
+        let toml_str =
+            "[agent]\ndefault = \"deleted-profile\"\n\n[merge]\npolicy_mode = \"observe\"\n";
+        assert!(load_partial_str(toml_str).is_err());
+        let merge = LabConfig::parse_merge_config(toml_str).unwrap();
+        assert_eq!(merge.policy_mode, PolicyMode::Observe);
+        // Absent [merge]: defaults.
+        let merge = LabConfig::parse_merge_config("[daemon]\n").unwrap();
+        assert_eq!(merge.policy_mode, PolicyMode::Enforce);
+        // An invalid [merge] or file is an error, not a silent default.
+        assert!(LabConfig::parse_merge_config("[merge]\npolicy_mode = \"maybe\"\n").is_err());
+        assert!(LabConfig::parse_merge_config("not toml [").is_err());
+    }
+
+    fn load_partial_str(toml_str: &str) -> Result<LabConfig> {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(toml_str.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+        LabConfig::load_partial(temp_file.path())
+    }
+
+    fn profile_err(toml_str: &str) -> String {
+        format!(
+            "{:#}",
+            load_partial_str(toml_str).expect_err("config should be rejected")
+        )
+    }
+
+    #[test]
+    fn test_agent_profiles_parse_all_fields() {
+        let cfg = load_partial_str(
+            r#"
+[agent]
+default = "agy-high"
+
+[agent.profiles.agy-high]
+backend = "antigravity"
+binary = "/opt/agy"
+model = "gemini-4-neon-high"
+effort = "high"
+
+[agent.profiles.pi-low]
+backend = "pi"
+thinking = "low"
+
+[agent.profiles.claude-sonnet]
+backend = "claude"
+model = "sonnet"
+ci_fix_max_turns = 40
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.default, "agy-high");
+        let agy = &cfg.agent.profiles["agy-high"];
+        assert_eq!(agy.backend, "antigravity");
+        assert_eq!(agy.binary.as_deref(), Some("/opt/agy"));
+        assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(agy.effort.as_deref(), Some("high"));
+        assert_eq!(
+            cfg.agent.profiles["pi-low"].thinking.as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            cfg.agent.profiles["claude-sonnet"].ci_fix_max_turns,
+            Some(40)
+        );
+        assert_eq!(
+            cfg.agent.available_agent_names(),
+            vec![
+                "antigravity",
+                "claude",
+                "codex",
+                "pi",
+                "agy-high",
+                "claude-sonnet",
+                "pi-low"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_agent_profiles_absent_is_empty() {
+        let cfg = load_partial_str("[agent]\ndefault = \"claude\"\n").unwrap();
+        assert!(cfg.agent.profiles.is_empty());
+    }
+
+    #[test]
+    fn test_agent_profile_missing_backend_rejected() {
+        let msg = profile_err("[agent.profiles.p]\nmodel = \"x\"\n");
+        assert!(msg.contains("backend"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_unknown_field_rejected() {
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"claude\"\nmodle = \"x\"\n");
+        assert!(msg.contains("modle"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_unknown_backend_rejected() {
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"gpt\"\n");
+        assert!(msg.contains("agent.profiles.p.backend 'gpt'"), "{msg}");
+        assert!(msg.contains("antigravity, claude, codex, pi"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_name_rules() {
+        let empty = profile_err("[agent.profiles.\"\"]\nbackend = \"claude\"\n");
+        assert!(empty.contains("must not be empty"), "{empty}");
+
+        let ws = profile_err("[agent.profiles.\"my profile\"]\nbackend = \"claude\"\n");
+        assert!(ws.contains("whitespace"), "{ws}");
+
+        let dash = profile_err("[agent.profiles.-fast]\nbackend = \"claude\"\n");
+        assert!(dash.contains("must not start with '-'"), "{dash}");
+
+        for builtin in crate::agent_registry::AVAILABLE_AGENTS {
+            let msg = profile_err(&format!(
+                "[agent.profiles.{builtin}]\nbackend = \"claude\"\n"
+            ));
+            assert!(msg.contains("collides with the built-in"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn test_agent_profile_blank_binary_and_model_rejected() {
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"codex\"\nbinary = \"  \"\n");
+        assert!(msg.contains("agent.profiles.p.binary"), "{msg}");
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"codex\"\nmodel = \"\"\n");
+        assert!(msg.contains("agent.profiles.p.model"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_effort_only_for_antigravity() {
+        for backend in ["claude", "codex", "pi"] {
+            let msg = profile_err(&format!(
+                "[agent.profiles.p]\nbackend = \"{backend}\"\neffort = \"high\"\n"
+            ));
+            assert!(msg.contains("effort is only supported"), "{msg}");
+        }
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"antigravity\"\neffort = \"huge\"\n");
+        assert!(msg.contains("effort must be one of"), "{msg}");
+        for level in ANTIGRAVITY_EFFORT_LEVELS {
+            load_partial_str(&format!(
+                "[agent.profiles.p]\nbackend = \"antigravity\"\neffort = \"{level}\"\n"
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_agent_profile_thinking_only_for_pi() {
+        for backend in ["antigravity", "claude", "codex"] {
+            let msg = profile_err(&format!(
+                "[agent.profiles.p]\nbackend = \"{backend}\"\nthinking = \"high\"\n"
+            ));
+            assert!(msg.contains("thinking is only supported"), "{msg}");
+        }
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"pi\"\nthinking = \"lots\"\n");
+        assert!(msg.contains("thinking must be one of"), "{msg}");
+        for level in PI_THINKING_LEVELS {
+            load_partial_str(&format!(
+                "[agent.profiles.p]\nbackend = \"pi\"\nthinking = \"{level}\"\n"
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_agent_profile_ci_fix_max_turns_only_for_claude() {
+        for backend in ["antigravity", "codex", "pi"] {
+            let msg = profile_err(&format!(
+                "[agent.profiles.p]\nbackend = \"{backend}\"\nci_fix_max_turns = 5\n"
+            ));
+            assert!(msg.contains("ci_fix_max_turns is only supported"), "{msg}");
+        }
+        let msg = profile_err("[agent.profiles.p]\nbackend = \"claude\"\nci_fix_max_turns = 0\n");
+        assert!(msg.contains("positive integer"), "{msg}");
+        load_partial_str("[agent.profiles.p]\nbackend = \"claude\"\nci_fix_max_turns = 1\n")
+            .unwrap();
+    }
+
+    #[test]
+    fn test_agent_profile_pi_inherited_model_suffix_conflicts_with_profile_thinking() {
+        let msg = profile_err(
+            "[agent.pi]\nmodel = \"anthropic/claude-sonnet-5:high\"\n\n\
+             [agent.profiles.p]\nbackend = \"pi\"\nthinking = \"low\"\n",
+        );
+        assert!(msg.contains("agent.profiles.p"), "{msg}");
+        assert!(msg.contains("conflicts"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_pi_model_suffix_conflicts_with_inherited_thinking() {
+        let msg = profile_err(
+            "[agent.pi]\nthinking = \"low\"\n\n\
+             [agent.profiles.p]\nbackend = \"pi\"\nmodel = \"anthropic/claude-sonnet-5:high\"\n",
+        );
+        assert!(msg.contains("conflicts"), "{msg}");
+    }
+
+    #[test]
+    fn test_agent_profile_pi_override_resolves_base_conflict() {
+        // The profile's own model (no suffix) replaces the base model, so the
+        // effective pair has no conflict.
+        load_partial_str(
+            "[agent.pi]\nmodel = \"anthropic/claude-sonnet-5:high\"\n\n\
+             [agent.profiles.p]\nbackend = \"pi\"\nmodel = \"openai/gpt-6\"\nthinking = \"low\"\n",
+        )
+        .unwrap();
+        load_partial_str(
+            "[agent.pi]\nmodel = \"anthropic/claude-sonnet-5:low\"\n\n\
+             [agent.profiles.p]\nbackend = \"pi\"\nthinking = \"low\"\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_agent_default_accepts_profile_name() {
+        load_partial_str(
+            "[agent]\ndefault = \"fast\"\n\n[agent.profiles.fast]\nbackend = \"codex\"\n",
+        )
+        .unwrap();
+        let msg = profile_err(
+            "[agent]\ndefault = \"slow\"\n\n[agent.profiles.fast]\nbackend = \"codex\"\n",
+        );
+        assert!(msg.contains("Unknown agent.default 'slow'"), "{msg}");
+        assert!(msg.contains("fast"), "{msg}");
+    }
+
+    #[test]
+    fn test_invalid_profile_does_not_drop_github_hosts() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(
+                br#"
+[github_hosts.corp]
+host = "ghe.corp.com"
+
+[agent.profiles.bad]
+backend = "nope"
+"#,
+            )
+            .unwrap();
+        temp_file.flush().unwrap();
+
+        let _guard = super::set_test_config_path(temp_file.path().to_path_buf());
+        // Agent-level loading rejects the file...
+        assert!(super::try_load_config().is_none());
+        let strict = super::try_load_config_strict().expect_err("strict load should fail");
+        assert!(
+            format!("{strict:#}").contains("agent.profiles.bad"),
+            "{strict:#}"
+        );
+        // ...but host lookups still see the GHES host.
+        let mut hosts = super::load_host_registry().all_url_hosts();
+        hosts.sort();
+        assert!(hosts.contains(&"ghe.corp.com".to_string()), "{hosts:?}");
+        assert!(super::try_load_host_config().is_some());
+    }
+
+    #[test]
+    fn test_parse_level_profile_errors_do_not_drop_github_hosts() {
+        for bad_profile in [
+            "[agent.profiles.p]\nmodel = \"x\"\n", // missing backend
+            "[agent.profiles.p]\nbackend = \"claude\"\nmodle = \"x\"\n", // unknown field
+            "[agent.profiles.p]\nbackend = \"claude\"\nci_fix_max_turns = \"5\"\n", // wrong type
+        ] {
+            let mut temp_file = NamedTempFile::new().unwrap();
+            let contents = format!(
+                "[github_hosts.corp]\nhost = \"ghe.corp.com\"\n\n\
+                 [daemon]\nrepos = [\"corp:org/repo\"]\n\n{bad_profile}"
+            );
+            temp_file.write_all(contents.as_bytes()).unwrap();
+            temp_file.flush().unwrap();
+
+            let _guard = super::set_test_config_path(temp_file.path().to_path_buf());
+            assert!(super::try_load_config().is_none(), "{bad_profile}");
+            let hosts = super::load_host_registry().all_url_hosts();
+            assert!(
+                hosts.contains(&"ghe.corp.com".to_string()),
+                "{bad_profile}: {hosts:?}"
+            );
+            let host_cfg = super::try_load_host_config().expect("host config loads");
+            assert_eq!(host_cfg.daemon.repos, vec!["corp:org/repo"]);
+        }
+    }
+
+    #[test]
+    fn test_raw_agent_default_reads_unvalidated_value() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(b"[agent]\ndefault = \"agy-high\"\n\n[agent.profiles.agy-high]\nbogus = 1\n")
+            .unwrap();
+        temp_file.flush().unwrap();
+        assert_eq!(
+            LabConfig::raw_agent_default(temp_file.path()).as_deref(),
+            Some("agy-high")
+        );
+    }
+
+    #[test]
+    fn test_agent_resolution_ignores_errors_outside_agent_table() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(
+                br#"
+[merge]
+confidence_threshold = "high"
+
+[github_hosts.bad]
+host = ""
+
+[agent.claude]
+binary = "/opt/claude"
+"#,
+            )
+            .unwrap();
+        temp_file.flush().unwrap();
+        let cfg = LabConfig::load_for_agent_resolution(temp_file.path()).unwrap();
+        assert_eq!(cfg.agent.claude.binary.as_deref(), Some("/opt/claude"));
+
+        // Errors inside [agent] are still reported.
+        let mut bad_agent = NamedTempFile::new().unwrap();
+        bad_agent
+            .write_all(
+                b"[merge]\nconfidence_threshold = \"high\"\n\n[agent.claude]\nbinary = \"\"\n",
+            )
+            .unwrap();
+        bad_agent.flush().unwrap();
+        let msg = format!(
+            "{:#}",
+            LabConfig::load_for_agent_resolution(bad_agent.path()).unwrap_err()
+        );
+        assert!(msg.contains("agent.claude.binary"), "{msg}");
+    }
+
+    #[test]
+    fn test_load_for_agent_resolution_validates_quota_settings() {
+        // `gru do` and its workers load config this way; the quota fields
+        // must be checked here too, not only by the full Lab load.
+        for (toml, field) in [
+            (
+                "[agent]\nquota_default_pause_mins = 0\n",
+                "quota_default_pause_mins",
+            ),
+            (
+                "[agent]\nquota_default_pause_mins = 999999\n",
+                "quota_default_pause_mins",
+            ),
+            ("[agent]\nquota_fallback = \"nope\"\n", "quota_fallback"),
+        ] {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(toml.as_bytes()).unwrap();
+            file.flush().unwrap();
+            let msg = format!(
+                "{:#}",
+                LabConfig::load_for_agent_resolution(file.path()).unwrap_err()
+            );
+            assert!(msg.contains(field), "{toml}: {msg}");
+        }
+    }
+
+    #[test]
+    fn test_try_load_config_strict_missing_file_is_ok_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = super::set_test_config_path(dir.path().join("never-created.toml"));
+        assert!(super::try_load_config_strict().unwrap().is_none());
+    }
+
+    // ── Per-repo settings ([repos."<spec>"]) ─────────────────────────
+
+    const REPOS_BASE: &str = r#"
+[github_hosts.corp]
+host = "ghe.corp.com"
+web_url = "https://github.corp.com"
+
+[agent]
+default = "claude"
+
+[agent.profiles.agy-high]
+backend = "antigravity"
+effort = "high"
+"#;
+
+    fn repos_cfg(extra: &str) -> Result<LabConfig> {
+        load_partial_str(&format!("{REPOS_BASE}\n{extra}"))
+    }
+
+    #[test]
+    fn test_repos_parse_all_spec_formats() {
+        let cfg = repos_cfg(
+            r#"
+[repos."fotoetienne/barehand"]
+agent = "agy-high"
+
+[repos."corp:org/svc"]
+agent = "codex"
+
+[repos."ghe.other.com/team/tool"]
+agent = "pi"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.agent_for_repo("github.com", "fotoetienne", "barehand"),
+            Some("agy-high")
+        );
+        assert_eq!(
+            cfg.agent_for_repo("ghe.corp.com", "org", "svc"),
+            Some("codex")
+        );
+        assert_eq!(
+            cfg.agent_for_repo("ghe.other.com", "team", "tool"),
+            Some("pi")
+        );
+        assert_eq!(cfg.agent_for_repo("github.com", "fotoetienne", "gru"), None);
+        // Same owner/repo on another host doesn't match.
+        assert_eq!(
+            cfg.agent_for_repo("ghe.corp.com", "fotoetienne", "barehand"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_repos_absent_is_empty() {
+        let cfg = repos_cfg("").unwrap();
+        assert!(cfg.repos.is_empty());
+        assert_eq!(cfg.agent_for_repo("github.com", "a", "b"), None);
+        assert_eq!(cfg.default_agent_for_repo("github.com", "a", "b"), "claude");
+    }
+
+    #[test]
+    fn test_repos_entry_without_agent_falls_back_to_default() {
+        let cfg = repos_cfg("[repos.\"a/b\"]\n").unwrap();
+        assert_eq!(cfg.agent_for_repo("github.com", "a", "b"), None);
+        assert_eq!(cfg.default_agent_for_repo("github.com", "a", "b"), "claude");
+    }
+
+    #[test]
+    fn test_agent_for_repo_canonical_matching() {
+        let cfg = repos_cfg(
+            r#"
+[repos."Corp:Org/Svc"]
+agent = "agy-high"
+
+[repos."Owner/Repo"]
+agent = "codex"
+"#,
+        );
+        // "Corp" isn't a defined host name (names are case-sensitive keys).
+        assert!(cfg.is_err());
+
+        let cfg = repos_cfg(
+            r#"
+[repos."corp:Org/Svc"]
+agent = "agy-high"
+
+[repos."Owner/Repo"]
+agent = "codex"
+"#,
+        )
+        .unwrap();
+        // Case-insensitive host/owner/repo.
+        assert_eq!(
+            cfg.agent_for_repo("GHE.Corp.COM", "org", "SVC"),
+            Some("agy-high")
+        );
+        // `:port` is stripped from the lookup host.
+        assert_eq!(
+            cfg.agent_for_repo("ghe.corp.com:8443", "org", "svc"),
+            Some("agy-high")
+        );
+        // A web_url hostname maps to its API host.
+        assert_eq!(
+            cfg.agent_for_repo("github.corp.com", "org", "svc"),
+            Some("agy-high")
+        );
+        assert_eq!(
+            cfg.agent_for_repo("GitHub.com", "owner", "repo"),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn test_agent_for_repo_ported_key_matches() {
+        let cfg = repos_cfg("[repos.\"ghe.corp.com:8443/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        assert_eq!(cfg.agent_for_repo("ghe.corp.com", "org", "svc"), Some("pi"));
+        assert_eq!(
+            cfg.agent_for_repo("github.corp.com:443", "org", "svc"),
+            Some("pi")
+        );
+    }
+
+    #[test]
+    fn test_repos_rejects_duplicate_canonical_keys() {
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"Owner/Repo\"]\nagent = \"pi\"\n\
+             [repos.\"github.com/owner/repo\"]\nagent = \"codex\"\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
+
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"corp:org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"ghe.corp.com/org/svc\"]\nagent = \"codex\"\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
+
+        // web_url hostname form collides with the API host form too.
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"corp:org/svc\"]\nagent = \"codex\"\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_rejects_unknown_host_name() {
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"nope:org/svc\"]\nagent = \"pi\"\n"
+        ));
+        assert!(msg.contains("unknown host name 'nope'"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_rejects_malformed_specs() {
+        for spec in [
+            "just-a-name",
+            "a/b/c/d",
+            "/repo",
+            "owner/",
+            "nodot/owner/repo",
+            ":o/r",
+        ] {
+            let msg = profile_err(&format!(
+                "{REPOS_BASE}\n[repos.\"{spec}\"]\nagent = \"pi\"\n"
+            ));
+            assert!(msg.contains("invalid repo spec"), "{spec}: {msg}");
+        }
+    }
+
+    #[test]
+    fn test_repos_rejects_unknown_agent() {
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"a/b\"]\nagent = \"agy-low\"\n"
+        ));
+        assert!(msg.contains("unknown agent 'agy-low'"), "{msg}");
+        assert!(msg.contains("agy-high"), "lists profiles: {msg}");
+    }
+
+    const REVIEW_BASE: &str = r#"
+[agent]
+default = "claude"
+review_agent = "claude-opus"
+
+[agent.profiles.claude-opus]
+backend = "claude"
+model = "claude-opus-5-5"
+
+[repos."fotoetienne/verso"]
+agent = "claude"
+review_agent = "pi"
+
+[repos."fotoetienne/plain"]
+agent = "claude"
+"#;
+
+    #[test]
+    fn test_review_agent_parses_at_both_levels() {
+        let cfg = load_partial_str(REVIEW_BASE).unwrap();
+        assert_eq!(cfg.agent.review_agent.as_deref(), Some("claude-opus"));
+        assert_eq!(
+            cfg.repos["fotoetienne/verso"].review_agent.as_deref(),
+            Some("pi")
+        );
+        assert!(cfg.repos["fotoetienne/plain"].review_agent.is_none());
+    }
+
+    #[test]
+    fn test_review_agent_resolution_order() {
+        let cfg = load_partial_str(REVIEW_BASE).unwrap();
+        // Repo over global.
+        assert_eq!(
+            cfg.review_agent_for_repo("github.com", "fotoetienne", "verso"),
+            Some("pi")
+        );
+        // Repo without review_agent falls back to global.
+        assert_eq!(
+            cfg.review_agent_for_repo("github.com", "fotoetienne", "plain"),
+            Some("claude-opus")
+        );
+        // Unlisted repo falls back to global.
+        assert_eq!(
+            cfg.review_agent_for_repo("github.com", "other", "repo"),
+            Some("claude-opus")
+        );
+        // Nothing set: None, so existing agent resolution applies.
+        let none = load_partial_str("[agent]\ndefault = \"claude\"\n").unwrap();
+        assert_eq!(
+            none.review_agent_for_repo("github.com", "fotoetienne", "verso"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_review_agent_rejects_unknown_global() {
+        let msg = profile_err("[agent]\ndefault = \"claude\"\nreview_agent = \"nope\"\n");
+        assert!(msg.contains("Unknown agent.review_agent 'nope'"), "{msg}");
+    }
+
+    #[test]
+    fn test_review_agent_validated_by_agent_resolution_loader() {
+        let mut f = NamedTempFile::new().unwrap();
+        write!(f, "[agent]\nreview_agent = \"nope\"\n").unwrap();
+        f.flush().unwrap();
+        let err = LabConfig::load_for_agent_resolution(f.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Unknown agent.review_agent 'nope'"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn test_review_agent_rejects_unknown_repo() {
+        let msg = profile_err(
+            "[agent]\ndefault = \"claude\"\n\n[repos.\"a/b\"]\nreview_agent = \"nope\"\n",
+        );
+        assert!(msg.contains("unknown review_agent 'nope'"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_rejects_unknown_field() {
+        let msg = profile_err(&format!("{REPOS_BASE}\n[repos.\"a/b\"]\nagnet = \"pi\"\n"));
+        assert!(msg.contains("agnet"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_validated_by_full_load() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "[daemon]\nrepos = [\"a/b\"]\n\n[repos.\"a/b\"]\nagent = \"nope\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        let err = LabConfig::load(temp_file.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown agent 'nope'"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn test_repos_bad_agent_does_not_drop_github_hosts() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "{REPOS_BASE}\n[repos.\"ghe.solo.com/org/svc\"]\nagnet = \"typo\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        let cfg = LabConfig::load_hosts_only(temp_file.path()).unwrap();
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("ghe.corp.com").as_deref(),
+            Some("ghe.corp.com")
+        );
+        assert_eq!(
+            registry.canonical_host("ghe.solo.com").as_deref(),
+            Some("ghe.solo.com")
+        );
+    }
+
+    #[test]
+    fn test_repos_register_hosts_and_configured_host() {
+        let cfg = repos_cfg("[repos.\"ghe.solo.com/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("GHE.solo.com").as_deref(),
+            Some("ghe.solo.com")
+        );
+        assert_eq!(
+            configured_host_for_repo(&cfg, "Org", Some("SVC")),
+            Some(("ghe.solo.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        // [repos.*] keys are not owner-level host hints for sibling repos.
+        assert_eq!(configured_host_for_repo(&cfg, "org", Some("other")), None);
+        assert_eq!(configured_host_for_repo(&cfg, "org", None), None);
+    }
+
+    #[test]
+    fn test_configured_host_daemon_exact_beats_repos_owner_only() {
+        let mut cfg = repos_cfg("[repos.\"ghe.solo.com/org/other\"]\n").unwrap();
+        cfg.daemon.repos = vec!["org/svc".to_string()];
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("github.com".to_string(), HostMatch::Exact))
+        );
+    }
+
+    #[test]
+    fn test_repos_do_not_enroll_lab_polling() {
+        let cfg = repos_cfg("[repos.\"a/b\"]\nagent = \"pi\"\n").unwrap();
+        assert!(cfg.daemon.repos.is_empty());
+    }
+
+    #[test]
+    fn test_repo_override_host_mismatches() {
+        let mut cfg = repos_cfg(
+            r#"
+[repos."org/svc"]
+agent = "pi"
+
+[repos."corp:org/ok"]
+agent = "pi"
+
+[repos."solo/thing"]
+agent = "pi"
+"#,
+        )
+        .unwrap();
+        cfg.daemon.repos = vec![
+            "corp:org/svc".to_string(),
+            "ghe.corp.com/org/ok".to_string(),
+        ];
+        assert_eq!(
+            cfg.repo_override_host_mismatches(),
+            vec![("org/svc".to_string(), "corp:org/svc".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_repo_override_no_mismatch_when_exact_entry_also_exists() {
+        let mut cfg = repos_cfg("[repos.\"org/svc\"]\nagent = \"pi\"\n").unwrap();
+        cfg.daemon.repos = vec!["org/svc".to_string(), "corp:org/svc".to_string()];
+        assert!(cfg.repo_override_host_mismatches().is_empty());
+    }
+
+    #[test]
+    fn test_repos_rejects_empty_agent() {
+        let msg = profile_err(&format!("{REPOS_BASE}\n[repos.\"a/b\"]\nagent = \"\"\n"));
+        assert!(msg.contains("unknown agent ''"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_rejects_ported_duplicate() {
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"ghe.corp.com:8443/org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"ghe.corp.com/org/svc\"]\nagent = \"codex\"\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
+    }
+
+    #[test]
+    fn test_repos_web_url_key_resolves_to_api_host() {
+        let cfg = repos_cfg("[repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("ghe.corp.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        assert_eq!(cfg.agent_for_repo("ghe.corp.com", "org", "svc"), Some("pi"));
+    }
+
+    #[test]
+    fn test_daemon_repos_web_url_host_still_registered_as_is() {
+        let mut cfg = repos_cfg("").unwrap();
+        cfg.daemon.repos = vec!["github.corp.com/org/svc".to_string()];
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("github.corp.com").as_deref(),
+            Some("github.corp.com")
+        );
+    }
+
+    #[test]
+    fn test_agent_resolution_loader_ignores_broken_repos() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "{REPOS_BASE}\n[repos.\"nope:o/r\"]\nagent = \"zzz\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        assert!(LabConfig::load_partial(temp_file.path()).is_err());
+        let cfg = LabConfig::load_for_agent_resolution(temp_file.path()).unwrap();
+        assert!(cfg.agent.profiles.contains_key("agy-high"));
+    }
+
+    #[test]
+    fn test_conflicting_repos_hosts_are_ambiguous() {
+        let cfg = repos_cfg(
+            "[repos.\"org/svc\"]\nagent = \"pi\"\n[repos.\"ghe.corp.com/org/svc\"]\nagent = \"codex\"\n",
+        )
+        .unwrap();
+        assert_eq!(configured_host_for_repo(&cfg, "org", Some("svc")), None);
+        assert_eq!(configured_host_for_repo(&cfg, "org", Some("other")), None);
+        // The agent lookup still picks by the actual host.
+        assert_eq!(cfg.agent_for_repo("github.com", "org", "svc"), Some("pi"));
+        assert_eq!(
+            cfg.agent_for_repo("ghe.corp.com", "org", "svc"),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn test_daemon_web_alias_entry_matches_named_repos_key() {
+        let mut cfg = repos_cfg("[repos.\"corp:org/svc\"]\nagent = \"pi\"\n").unwrap();
+        cfg.daemon.repos = vec!["github.corp.com/org/svc".to_string()];
+        // Lab dispatch passes the raw daemon.repos host.
+        assert_eq!(
+            cfg.agent_for_repo("github.corp.com", "org", "svc"),
+            Some("pi")
+        );
+        assert!(cfg.repo_override_host_mismatches().is_empty());
+        // Legacy registry behavior is unchanged.
+        let registry = HostRegistry::from_config(&cfg);
+        assert_eq!(
+            registry.canonical_host("github.corp.com").as_deref(),
+            Some("github.corp.com")
+        );
+    }
+
+    #[test]
+    fn test_web_alias_duplicates_rejected_with_legacy_daemon_entry() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            "{REPOS_BASE}\n[daemon]\nrepos = [\"github.corp.com/org/svc\"]\n\n\
+             [repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n\
+             [repos.\"corp:org/svc\"]\nagent = \"codex\"\n"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+        let err = LabConfig::load(temp_file.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("names the same repository"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn test_configured_host_maps_web_alias_even_when_registered_by_daemon_repos() {
+        // A legacy web-form daemon.repos entry registers github.corp.com as a
+        // host of its own; GH_HOST must still be the API host.
+        let mut cfg = repos_cfg("[repos.\"github.corp.com/org/svc\"]\nagent = \"pi\"\n").unwrap();
+        cfg.daemon.repos = vec!["github.corp.com/org/other".to_string()];
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("ghe.corp.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("other")),
+            Some(("ghe.corp.com".to_string(), HostMatch::Exact))
+        );
+    }
+
+    #[test]
+    fn test_repos_rejects_keys_that_parse_but_cannot_match() {
+        for (spec, needle) in [
+            ("git@github.com:o/r", "owner 'git@github.com:o'"),
+            ("o/r.git", "ends in '.git'"),
+            (" o/r", "owner ' o'"),
+            ("o/r ", "repo 'r '"),
+            ("o/r#1", "repo 'r#1'"),
+            ("ghe_corp.com/o/r", "host 'ghe_corp.com'"),
+            ("o/..", "repo '..'"),
+        ] {
+            let msg = profile_err(&format!(
+                "{REPOS_BASE}\n[repos.\"{spec}\"]\nagent = \"pi\"\n"
+            ));
+            assert!(msg.contains(needle), "{spec}: {msg}");
+        }
+        // Valid names with dots, underscores and dashes are fine, including
+        // Enterprise Managed User owners like `alice_acme`.
+        let cfg = repos_cfg(
+            "[repos.\"my-org/my_repo.rs\"]\nagent = \"pi\"\n\
+             [repos.\"alice_acme/project\"]\nagent = \"codex\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.agent_for_repo("github.com", "my-org", "my_repo.rs"),
+            Some("pi")
+        );
+        assert_eq!(
+            cfg.agent_for_repo("github.com", "Alice_Acme", "project"),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn test_empty_repos_table_is_valid_host_hint() {
+        // Intentional: an empty table is allowed (future per-repo fields) and
+        // still acts as an exact-repo host hint and a duplicate-check key.
+        let cfg = repos_cfg("[repos.\"ghe.solo.com/org/svc\"]\n").unwrap();
+        assert_eq!(cfg.agent_for_repo("ghe.solo.com", "org", "svc"), None);
+        assert_eq!(
+            configured_host_for_repo(&cfg, "org", Some("svc")),
+            Some(("ghe.solo.com".to_string(), HostMatch::ExactRepoOverride))
+        );
+        let msg = profile_err(&format!(
+            "{REPOS_BASE}\n[repos.\"org/svc\"]\n[repos.\"github.com/org/svc\"]\n"
+        ));
+        assert!(msg.contains("names the same repository"), "{msg}");
     }
 }

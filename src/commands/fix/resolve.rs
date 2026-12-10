@@ -257,14 +257,17 @@ mod tests {
             orchestration_phase: phase,
             token_usage: None,
             agent_name: "claude".to_string(),
+            agent_profile: None,
             timeout_deadline: None,
             attempt_count: 1,
             no_watch: false,
             last_review_check_time: None,
             wake_reason: None,
+            quota_paused_until: None,
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            run_dir: None,
         }
     }
 

@@ -418,10 +418,13 @@ pub(crate) struct PromptOptions {
     pub(crate) params: Vec<String>,
     pub(crate) timeout: Option<String>,
     pub(crate) quiet: bool,
-    pub(crate) agent_name: String,
+    /// Explicit `--agent` value; `None` resolves from config for the target
+    /// repo (from `--issue` / `--pr`, else the CWD's GitHub remote).
+    pub(crate) agent: Option<String>,
 }
 
 /// Contextual information gathered from --issue and --pr flags
+#[cfg_attr(test, derive(Default))]
 struct FetchedContext {
     context: PromptContext,
     issue_number: Option<u64>,
@@ -641,7 +644,7 @@ async fn setup_prompt_workspace(
         })
     } else {
         let wt_path = workspace
-            .work_dir("ad-hoc", minion_id)
+            .work_dir(AD_HOC_REPO_DIR, minion_id)
             .context("Failed to compute workspace path")?;
         tokio::fs::create_dir_all(&wt_path)
             .await
@@ -654,6 +657,11 @@ async fn setup_prompt_workspace(
         })
     }
 }
+
+/// Repo-level dir under `~/.gru/work/` holding ad-hoc prompt workspaces
+/// (`work/ad-hoc/<minion_id>`). Unlike `work/<owner>/<repo>/`, it is one
+/// component deep.
+pub(crate) const AD_HOC_REPO_DIR: &str = "ad-hoc";
 
 /// Session identifiers and run-time options for agent execution.
 struct AgentRunConfig<'a> {
@@ -670,8 +678,9 @@ fn build_minion_registry_info(
     cfg: &AgentRunConfig<'_>,
     fetched: &FetchedContext,
     ws: &WorkspaceSetup,
-    session_established: Option<bool>,
+    agent: &agent_registry::ResolvedAgent,
 ) -> RegistryMinionInfo {
+    let session_established = initial_session_established(&*agent.backend);
     let repo_display = if let (Some(ref owner), Some(ref repo)) = (&fetched.owner, &fetched.repo) {
         github::repo_slug(owner, repo)
     } else {
@@ -695,15 +704,18 @@ fn build_minion_registry_info(
         last_activity: now,
         orchestration_phase: OrchestrationPhase::RunningAgent,
         token_usage: None,
-        agent_name: cfg.agent_name.to_string(),
+        agent_name: agent.backend_name.clone(),
+        agent_profile: agent.profile_name.clone(),
         timeout_deadline: None,
         attempt_count: 0,
         no_watch: false,
         last_review_check_time: None,
         wake_reason: None,
+        quota_paused_until: None,
         archived_at: None,
         pending_review_sha: None,
         session_established,
+        run_dir: Some(ws.run_dir.clone()).filter(|d| *d != ws.workspace_path),
     }
 }
 
@@ -777,10 +789,9 @@ async fn register_and_run_agent(
     fetched: &FetchedContext,
     ws: &WorkspaceSetup,
 ) -> Result<i32> {
-    let backend = agent_registry::resolve_backend(cfg.agent_name)?;
-
-    let registry_info =
-        build_minion_registry_info(cfg, fetched, ws, initial_session_established(&*backend));
+    let agent = agent_registry::resolve_agent(cfg.agent_name)?;
+    let registry_info = build_minion_registry_info(cfg, fetched, ws, &agent);
+    let backend = agent.backend;
     let minion_id_owned = cfg.minion_id.to_string();
     with_registry(move |registry| registry.register(minion_id_owned, registry_info)).await?;
 
@@ -881,6 +892,40 @@ async fn render_and_save_prompt(
     Ok(rendered)
 }
 
+/// The `--issue` repo, else the `--pr` repo, from already-fetched context.
+fn fetched_target_repo(fetched: &FetchedContext) -> Option<(String, String, String)> {
+    if let (Some(host), Some(owner), Some(repo)) = (&fetched.host, &fetched.owner, &fetched.repo) {
+        return Some((host.clone(), owner.clone(), repo.clone()));
+    }
+    if let (Some(host), Some(owner), Some(repo)) =
+        (&fetched.pr_host, &fetched.pr_owner, &fetched.pr_repo)
+    {
+        return Some((host.clone(), owner.clone(), repo.clone()));
+    }
+    None
+}
+
+/// The `(host, owner, repo)` a prompt targets for `[repos.*]` agent lookup:
+/// the `--issue` repo, else the `--pr` repo, else the `--worktree` checkout's
+/// `origin`, else the CWD's GitHub remote. `None` outside a recognized
+/// GitHub repo.
+async fn prompt_target_repo(
+    fetched: &FetchedContext,
+    worktree: Option<&str>,
+) -> Option<(String, String, String)> {
+    if let Some(target) = fetched_target_repo(fetched) {
+        return Some(target);
+    }
+    let host_registry = crate::config::load_host_registry();
+    let remote_url = match worktree {
+        Some(path) => crate::git::origin_url_in(std::path::Path::new(path))
+            .await
+            .ok()?,
+        None => crate::git::get_github_remote(&host_registry).await.ok()?,
+    };
+    crate::git::parse_github_remote(&remote_url, &host_registry).ok()
+}
+
 /// Handles the prompt command by launching an agent with an ad-hoc prompt.
 /// Returns the exit code from the agent process.
 ///
@@ -894,7 +939,7 @@ async fn render_and_save_prompt(
 pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i32> {
     // Phase 1: Validate input and agent backend
     validate_prompt_input(prompt, &opts.worktree)?;
-    agent_registry::resolve_backend(&opts.agent_name)?;
+    agent_registry::validate_explicit_agent(opts.agent.as_deref())?;
 
     // Phase 2: Resolve prompt text
     let custom_params = parse_params(&opts.params)?;
@@ -908,6 +953,20 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
 
     // Phase 3: Build context from --issue / --pr
     let mut fetched = build_prompt_context(&opts.issue, &opts.pr, custom_params).await?;
+
+    // Precedence: --agent > [repos."<spec>"] agent > [agent] default.
+    let agent_name = match &opts.agent {
+        Some(name) => name.clone(),
+        None => {
+            let target = prompt_target_repo(&fetched, opts.worktree.as_deref()).await;
+            agent_registry::resolve_default_agent_name_for_repo(
+                target
+                    .as_ref()
+                    .map(|(h, o, r)| (h.as_str(), o.as_str(), r.as_str())),
+            )
+        }
+    };
+    agent_registry::resolve_backend(&agent_name)?;
 
     // Phase 4: Set up workspace
     let minion_id = minion::generate_minion_id().context("Failed to generate Minion ID")?;
@@ -923,7 +982,7 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
     let run_cfg = AgentRunConfig {
         minion_id: &minion_id,
         session_id: &session_id,
-        agent_name: &opts.agent_name,
+        agent_name: &agent_name,
         rendered_prompt: &rendered_prompt,
         timeout_opt: opts.timeout.as_deref(),
         quiet: opts.quiet,
@@ -934,6 +993,28 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fetched_target_repo_prefers_issue_then_pr() {
+        let mut fetched = FetchedContext::default();
+        assert_eq!(fetched_target_repo(&fetched), None);
+
+        fetched.pr_host = Some("ghe.corp.com".into());
+        fetched.pr_owner = Some("org".into());
+        fetched.pr_repo = Some("svc".into());
+        assert_eq!(
+            fetched_target_repo(&fetched),
+            Some(("ghe.corp.com".into(), "org".into(), "svc".into()))
+        );
+
+        fetched.host = Some("github.com".into());
+        fetched.owner = Some("acme".into());
+        fetched.repo = Some("widgets".into());
+        assert_eq!(
+            fetched_target_repo(&fetched),
+            Some(("github.com".into(), "acme".into(), "widgets".into()))
+        );
+    }
 
     #[tokio::test]
     async fn test_handle_prompt_rejects_flag_like_input() {

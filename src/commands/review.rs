@@ -27,31 +27,45 @@ use uuid::Uuid;
 
 /// Handles the review command by setting up workspace and spawning autonomous Claude agent with stream parsing
 /// Returns the exit code from the claude process
-pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> Result<i32> {
-    // Validate agent name early, before any side effects (registry, worktree)
-    let backend = agent_registry::resolve_backend(agent_name)?;
+///
+/// `agent` is the explicit `--agent` value. When `None`, the agent comes from
+/// the PR's repo (`[repos."<spec>"] agent`, then `[agent] default`) — for
+/// `gru review <minion-id>` too, so a Minion can be reviewed by a different
+/// agent than the one that wrote it.
+pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>) -> Result<i32> {
+    // Validate an explicit agent early, before any GitHub calls or side
+    // effects (registry, worktree)
+    agent_registry::validate_explicit_agent(agent.as_deref())?;
 
     // Resolve PR information from various input formats
-    let PrInfo {
-        owner,
-        repo,
-        number: pr_num,
-        url: pr_url,
-        head_owner,
-        head_repo,
-        branch,
-        host,
-    } = match pr_arg {
+    let pr_info = match pr_arg {
         None => resolve_pr_from_current_worktree().await?,
         Some(arg) => resolve_pr_from_arg(&arg).await?,
     };
+
+    // `[repos.*]` is keyed by the repo the PR targets, not a fork's head repo.
+    let agent_name = agent_registry::agent_name_for_target(
+        agent.as_deref(),
+        Some((&pr_info.host, &pr_info.base_owner, &pr_info.base_repo)),
+    );
+    let PrInfo {
+        owner: head_owner,
+        repo: head_repo,
+        pr_num,
+        branch,
+        host,
+        base_owner,
+        base_repo,
+        url: pr_url,
+    } = pr_info;
+    let agent = agent_registry::resolve_agent(&agent_name)?;
 
     // Rename tmux window for the review
     let _tmux_guard = TmuxGuard::new(&format!("gru:review:#{}", pr_num));
 
     println!(
         "🔍 Setting up workspace for {}/{}#{} (branch: {})",
-        owner, repo, pr_num, branch
+        base_owner, base_repo, pr_num, branch
     );
 
     // Initialize workspace
@@ -134,7 +148,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
     let pr_num_u64: u64 = pr_num
         .parse()
         .with_context(|| format!("Invalid PR number: '{}'", pr_num))?;
-    let pr_details = match fetch_pr_details(&owner, &repo, &host, pr_num_u64).await {
+    let pr_details = match fetch_pr_details(&base_owner, &base_repo, &host, pr_num_u64).await {
         Ok(details) => Some(details),
         Err(e) => {
             log::warn!("Failed to fetch PR details: {e:#}. Using fallback prompt.");
@@ -143,7 +157,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
     };
 
     // Fetch the issue number linked to this PR (if any)
-    let linked_issue = find_issue_for_pr(&owner, &repo, &host, &pr_num)
+    let linked_issue = find_issue_for_pr(&base_owner, &base_repo, &host, &pr_num)
         .await
         .unwrap_or_else(|e| {
             log::warn!(
@@ -159,8 +173,8 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
 
     // Build the review prompt using the template system
     let review_prompt = build_review_prompt(
-        &owner,
-        &repo,
+        &base_owner,
+        &base_repo,
         &pr_num,
         &pr_url,
         pr_details.as_ref(),
@@ -171,7 +185,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
     // Register minion in registry (worktree field stores the minion_dir)
     let now = Utc::now();
     let registry_info = RegistryMinionInfo {
-        repo: github::repo_slug(&owner, &repo),
+        repo: github::repo_slug(&base_owner, &base_repo),
         issue: linked_issue,
         command: "review".to_string(),
         prompt: review_prompt.chars().take(200).collect(),
@@ -187,15 +201,18 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
         last_activity: now,
         orchestration_phase: OrchestrationPhase::RunningAgent,
         token_usage: None,
-        agent_name: agent_name.to_string(),
+        agent_name: agent.backend_name.clone(),
+        agent_profile: agent.profile_name.clone(),
         timeout_deadline: None,
         attempt_count: 0,
         no_watch: false,
         last_review_check_time: None,
         wake_reason: None,
+        quota_paused_until: None,
         archived_at: None,
         pending_review_sha: None,
-        session_established: initial_session_established(&*backend),
+        session_established: initial_session_established(&*agent.backend),
+        run_dir: None,
     };
 
     // Register the Minion (spawn_blocking to avoid holding lock during review)
@@ -208,7 +225,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
     // fires for explicit runs. HEAD is the local checkout, which may lag the
     // PR's remote head for a reused worktree; that matches what the agent reviews.
     let head_sha = ci::get_head_sha(&checkout_path).await;
-    let (host_ref, owner_ref, repo_ref, pr_ref) = (&host, &owner, &repo, &pr_num);
+    let (host_ref, owner_ref, repo_ref, pr_ref) = (&host, &base_owner, &base_repo, &pr_num);
     if let Some(notice) = existing_review_notice(head_sha, |sha| async move {
         // The notice is informational, so lookup failures are logged at debug
         // level rather than surfaced as warnings.
@@ -238,6 +255,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent_name: &str) -> R
     let progress = std::sync::Arc::new(ProgressDisplay::new(config));
 
     // Build the command with flags for autonomous stream-json output
+    let backend = agent.backend;
     let cmd = backend.build_command(&checkout_path, &session_id, &review_prompt, &host);
 
     // Record child PID on spawn; mode is already set to Autonomous at registration.
@@ -390,8 +408,34 @@ async fn resolve_pr_from_minion_id(minion_id: &str) -> Result<PrInfo> {
             minion_id
         ))?;
 
-    // Get PR info from the PR number
-    get_pr_info_from_number(&pr_state.pr_number).await
+    // Resolve the PR against the Minion's own repo (its checkout's origin),
+    // not whatever repo the caller happens to be in.
+    let host_registry = crate::config::load_host_registry();
+    let remote_url = git::origin_url_in(&minion.checkout_path())
+        .await
+        .with_context(|| format!("Failed to read the git remote of Minion {}", minion_id))?;
+    let (host, owner, repo) = git::parse_github_remote(&remote_url, &host_registry)
+        .with_context(|| format!("Minion {} remote is not a GitHub URL", minion_id))?;
+    github::record_gh_endpoint_from_remote(&remote_url, &host_registry);
+    let pr_url = minion_pr_url(
+        &github::gh_endpoint(&host),
+        &owner,
+        &repo,
+        &pr_state.pr_number,
+    )?;
+    parse_pr_info(&pr_url, &host_registry).await
+}
+
+/// PR web URL for a Minion's repo, so `parse_pr_info` targets that repo
+/// (`--repo owner/repo` on that host) regardless of the caller's CWD.
+fn minion_pr_url(endpoint: &str, owner: &str, repo: &str, pr_num: &str) -> Result<String> {
+    pr_num
+        .parse::<u64>()
+        .with_context(|| format!("Invalid PR number format: '{}'", pr_num))?;
+    Ok(format!(
+        "https://{}/{}/{}/pull/{}",
+        endpoint, owner, repo, pr_num
+    ))
 }
 
 /// Fetches PR information given a PR number
@@ -612,6 +656,46 @@ fn build_review_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_minion_pr_url_targets_minion_repo() {
+        assert_eq!(
+            minion_pr_url("ghe.corp.com:8443", "org", "svc", "12").unwrap(),
+            "https://ghe.corp.com:8443/org/svc/pull/12"
+        );
+        // A ported GHES endpoint round-trips to the canonical host and repo.
+        let mut config = crate::config::LabConfig::default();
+        config.github_hosts.insert(
+            "corp".to_string(),
+            crate::config::GhHostConfig {
+                host: "ghe.corp.com".to_string(),
+                web_url: None,
+            },
+        );
+        let ghe = crate::config::HostRegistry::from_config(&config);
+        let parsed = crate::url_utils::parse_github_url(
+            &minion_pr_url("ghe.corp.com:8443", "org", "svc", "12").unwrap(),
+            &ghe,
+        )
+        .unwrap();
+        assert_eq!(parsed.host, "ghe.corp.com");
+        assert_eq!(
+            (parsed.owner.as_str(), parsed.repo.as_str(), parsed.number),
+            ("org", "svc", 12)
+        );
+        // The URL form makes parse_pr_info pass `--repo org/svc` to gh.
+        let hosts = crate::config::HostRegistry::from_config(&crate::config::LabConfig::default());
+        let parsed = crate::url_utils::parse_github_url(
+            &minion_pr_url("github.com", "o", "r", "5").unwrap(),
+            &hosts,
+        )
+        .unwrap();
+        assert_eq!(
+            (parsed.owner.as_str(), parsed.repo.as_str(), parsed.number),
+            ("o", "r", 5)
+        );
+        assert!(minion_pr_url("github.com", "o", "r", "abc").is_err());
+    }
 
     #[test]
     fn test_build_review_prompt_with_details() {

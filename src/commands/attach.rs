@@ -1,7 +1,9 @@
+use crate::agent::AgentBackend;
 use crate::agent_registry;
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{
-    is_process_alive_with_start_time, revert_to_stopped, with_registry, MinionMode,
+    is_process_alive_with_start_time, is_session_established, revert_to_stopped, with_registry,
+    MinionMode, MinionRegistry,
 };
 use crate::minion_resolver;
 use crate::session_claim::{self, SessionClaimError};
@@ -15,8 +17,8 @@ use uuid::Uuid;
 /// Handles the attach command to interactively attach to a Minion's agent session.
 /// Returns 0 on success, 1 on error.
 ///
-/// Reads the `agent_name` from the minion registry and resolves the correct
-/// backend via `agent_registry::resolve_backend`. The backend's
+/// Reads the `agent_name` / `agent_profile` from the minion registry and
+/// resolves the correct backend via `agent_registry::resolve_recorded_agent`. The backend's
 /// `build_interactive_resume_command` method builds the CLI invocation.
 /// Backends that don't support interactive mode (e.g. Codex) return `None`,
 /// producing a clear error suggesting `gru resume` for autonomous mode.
@@ -61,6 +63,17 @@ pub(crate) async fn handle_attach(
     }
 
     let checkout_path = minion.checkout_path();
+
+    // Refuse before claiming (or auto-stopping a running worker) when the
+    // backend never reported its own session ID — e.g. an Antigravity run that
+    // crashed before `init`. Best-effort: an unreadable registry falls through
+    // to the claim, and the post-claim check below still applies.
+    let mid = minion.minion_id.clone();
+    if let Ok(Some(msg)) =
+        with_registry(move |reg| Ok(unestablished_session_message(reg, &mid))).await
+    {
+        anyhow::bail!(msg);
+    }
 
     // Atomically check registry state, get session_id + agent_name, and claim as Interactive.
     // This prevents TOCTOU races where two `gru attach` calls could both see
@@ -145,22 +158,49 @@ pub(crate) async fn handle_attach(
     };
 
     // Extract session_id, agent_name, and repo; default to "claude" when not in registry
-    let (session_id, agent_name, repo_str) = match registry_data {
-        Some(info) => (Some(info.session_id), info.agent_name, Some(info.repo)),
-        None => (None, agent_registry::DEFAULT_AGENT.to_string(), None),
+    let (session_id, session_established, agent_name, agent_profile, repo_str) = match registry_data
+    {
+        Some(info) => (
+            Some(info.session_id),
+            info.session_established,
+            info.agent_name,
+            info.agent_profile,
+            Some(info.repo),
+        ),
+        None => (
+            None,
+            None,
+            agent_registry::DEFAULT_AGENT.to_string(),
+            None,
+            None,
+        ),
     };
 
-    // Resolve the agent backend from the stored agent name
-    let backend = match agent_registry::resolve_backend(&agent_name) {
-        Ok(b) => b,
-        Err(e) => {
-            revert_if_claimed().await;
-            return Err(e).context(format!(
-                "Failed to resolve agent backend '{}' for attach",
-                agent_name
-            ));
-        }
-    };
+    // Resolve the agent backend from the stored backend/profile (recorded
+    // identity wins over current config defaults).
+    let backend =
+        match agent_registry::resolve_recorded_agent(&agent_name, agent_profile.as_deref()) {
+            Ok(r) => r.backend,
+            Err(e) => {
+                revert_if_claimed().await;
+                return Err(e).context(format!(
+                    "Failed to resolve agent backend '{}' for attach",
+                    agent_name
+                ));
+            }
+        };
+
+    // Re-checked on the claimed entry: the pre-claim read above is best-effort.
+    if !is_session_established(&*backend, session_established) {
+        revert_if_claimed().await;
+        // Any worker was stopped by the claim, so it can no longer report an ID.
+        anyhow::bail!(unestablished_session_text(
+            &*backend,
+            &minion.minion_id,
+            session_established,
+            false
+        ));
+    }
 
     // Rename tmux window for the attach session
     let _tmux_guard = TmuxGuard::new(&format!("gru:{}", minion.minion_id));
@@ -211,6 +251,8 @@ pub(crate) async fn handle_attach(
         None => {
             // No session_id — legacy fallback only makes sense for Claude.
             // For any other backend we cannot safely guess at the session.
+            // This path predates agent profiles and intentionally uses only
+            // the base [agent.claude] binary/model, ignoring any profile.
             if agent_name != agent_registry::DEFAULT_AGENT {
                 anyhow::bail!(
                     "Cannot attach to Minion with agent '{}': no session ID in registry",
@@ -326,8 +368,58 @@ pub(crate) async fn handle_attach(
     Ok(if status.success() { 0 } else { 1 })
 }
 
+/// Returns an error message when `minion_id`'s registry entry uses a backend
+/// that assigns its own session ID but never reported one, so there is no
+/// conversation to attach to. `None` when attach may proceed (including when
+/// the minion or its backend is unknown — later steps report those).
+fn unestablished_session_message(reg: &MinionRegistry, minion_id: &str) -> Option<String> {
+    let info = reg.get(minion_id)?;
+    // Session-ID handling is a backend property, so the profile (which only
+    // changes binary/model/effort settings) doesn't matter here.
+    let backend = agent_registry::resolve_backend(&info.agent_name).ok()?;
+    if is_session_established(&*backend, info.session_established) {
+        return None;
+    }
+    let running = info
+        .pid
+        .is_some_and(|pid| is_process_alive_with_start_time(pid, info.pid_start_time));
+    Some(unestablished_session_text(
+        &*backend,
+        minion_id,
+        info.session_established,
+        running,
+    ))
+}
+
+/// Explains why there is no session to attach to. `None` means the entry
+/// predates session capture; `Some(false)` means the agent hasn't reported
+/// its ID — still starting if `running`, otherwise it exited first.
+fn unestablished_session_text(
+    backend: &dyn AgentBackend,
+    minion_id: &str,
+    session_established: Option<bool>,
+    running: bool,
+) -> String {
+    let agent = backend.name();
+    let reason = match (session_established, running) {
+        (None, _) => format!(
+            "it was started before Gru recorded {agent} session IDs, so there is no \
+             conversation to attach to. Start a new Minion."
+        ),
+        (_, true) => format!(
+            "its {agent} agent is still starting and hasn't reported its session ID. \
+             Retry in a moment."
+        ),
+        (_, false) => format!(
+            "its {agent} agent exited before reporting its session ID, so there is no \
+             conversation to attach to. Check 'gru logs {minion_id}' or start a new Minion."
+        ),
+    };
+    format!("Cannot attach to Minion {minion_id}: {reason}")
+}
+
 /// Returns an error message when `agent_name`'s backend has no interactive
-/// resume entry point (e.g. Codex, Antigravity), or `None` when attach is
+/// resume entry point (e.g. Codex), or `None` when attach is
 /// supported. Unknown agent names also return an error message, since attach
 /// would fail on them anyway.
 ///
@@ -456,6 +548,7 @@ async fn prompt_auto_resume() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::minion_registry::MinionInfo;
 
     #[tokio::test]
     async fn test_handle_attach_with_invalid_id() {
@@ -491,19 +584,17 @@ mod tests {
     }
 
     #[test]
-    fn test_unsupported_attach_message_for_backends_without_interactive_resume() {
-        for agent in ["antigravity", "codex"] {
-            let msg = unsupported_attach_message(agent, "M001")
-                .unwrap_or_else(|| panic!("{agent} should be rejected"));
-            assert!(msg.contains(agent), "{msg}");
-            assert!(msg.contains("left running"), "{msg}");
-        }
+    fn test_unsupported_attach_message_for_backend_without_interactive_resume() {
+        let msg = unsupported_attach_message("codex", "M001").expect("codex should be rejected");
+        assert!(msg.contains("codex"), "{msg}");
+        assert!(msg.contains("left running"), "{msg}");
     }
 
     #[test]
     fn test_unsupported_attach_message_allows_interactive_backends() {
         assert!(unsupported_attach_message("claude", "M001").is_none());
         assert!(unsupported_attach_message("pi", "M001").is_none());
+        assert!(unsupported_attach_message("antigravity", "M001").is_none());
     }
 
     #[test]
@@ -512,6 +603,67 @@ mod tests {
             .expect("unknown agents should be rejected before auto-stop");
         assert!(msg.contains("unknown-agent"), "{msg}");
         assert!(msg.contains("left running"), "{msg}");
+    }
+
+    fn registry_entry(agent_name: &str, session_established: Option<bool>) -> MinionInfo {
+        MinionInfo {
+            agent_name: agent_name.to_string(),
+            session_established,
+            ..crate::minion_registry::test_support::minion_info()
+        }
+    }
+
+    /// An Antigravity Minion that crashed before `init` (or predates session
+    /// capture) is refused by the pre-claim check. It takes `&MinionRegistry`,
+    /// so it cannot claim the Minion as Interactive; `handle_attach` runs it
+    /// before `check_and_claim_session`.
+    #[test]
+    fn test_unestablished_backend_assigned_session_refused_without_claim() {
+        for established in [Some(false), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut reg = MinionRegistry::load(Some(dir.path())).unwrap();
+            reg.register(
+                "M001".to_string(),
+                registry_entry("antigravity", established),
+            )
+            .unwrap();
+
+            let msg = unestablished_session_message(&reg, "M001")
+                .unwrap_or_else(|| panic!("{established:?} should be refused"));
+            assert!(msg.contains("M001"), "{msg}");
+            assert!(msg.contains("antigravity"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn test_unestablished_session_text_matches_cause() {
+        let b = agent_registry::resolve_backend("antigravity").unwrap();
+        let legacy = unestablished_session_text(&*b, "M001", None, true);
+        assert!(legacy.contains("started before"), "{legacy}");
+        let starting = unestablished_session_text(&*b, "M001", Some(false), true);
+        assert!(starting.contains("Retry in a moment"), "{starting}");
+        let exited = unestablished_session_text(&*b, "M001", Some(false), false);
+        assert!(exited.contains("exited before"), "{exited}");
+        assert!(exited.contains("gru logs M001"), "{exited}");
+        assert!(!exited.contains("Retry"), "{exited}");
+    }
+
+    #[test]
+    fn test_established_or_preassigned_sessions_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = MinionRegistry::load(Some(dir.path())).unwrap();
+        reg.register(
+            "M001".to_string(),
+            registry_entry("antigravity", Some(true)),
+        )
+        .unwrap();
+        reg.register("M002".to_string(), registry_entry("claude", None))
+            .unwrap();
+        reg.register("M003".to_string(), registry_entry("unknown-agent", None))
+            .unwrap();
+        for id in ["M001", "M002", "M003", "M404"] {
+            assert_eq!(unestablished_session_message(&reg, id), None, "{id}");
+        }
     }
 
     #[tokio::test]

@@ -383,6 +383,43 @@ struct TtlArchiveCandidate {
     repo: String,
     issue: Option<u64>,
     last_activity: DateTime<Utc>,
+    quota_paused_until: Option<DateTime<Utc>>,
+}
+
+/// Records on each paused Minion any extension of its backend's shared
+/// pause, so the extended deadline is kept after the Minion's own recorded
+/// reset passes (when [`MinionInfo::quota_pause_end`] stops merging in the
+/// shared pause). Runs on every archive scan, i.e. each Lab poll.
+fn persist_quota_extensions(registry: &mut MinionRegistry) -> Result<()> {
+    let extended: Vec<(String, DateTime<Utc>)> = registry
+        .list()
+        .into_iter()
+        .filter_map(|(id, info)| {
+            let recorded = info.quota_paused_until?;
+            let end = info.quota_pause_end()?;
+            (end > recorded).then_some((id, end))
+        })
+        .collect();
+    // One write for all of them: each `update` would rewrite the whole
+    // registry while holding its lock.
+    registry.extend_quota_pauses(&extended)?;
+    Ok(())
+}
+
+/// Whether a stopped Minion has been idle past the archive TTL.
+///
+/// A quota-paused Minion is waiting, not abandoned: its TTL clock starts at
+/// the pause's end (including a peer's extension of the shared backend pause,
+/// see [`MinionInfo::quota_pause_end`]), so multi-day pauses don't archive it
+/// before it resumes.
+fn ttl_expired(
+    last_activity: DateTime<Utc>,
+    quota_paused_until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    ttl: chrono::Duration,
+) -> bool {
+    let idle_since = quota_paused_until.map_or(last_activity, |until| until.max(last_activity));
+    now.signed_duration_since(idle_since) >= ttl
 }
 
 /// Auto-archive stopped Minions once there is no remaining actionable signal on GitHub.
@@ -412,6 +449,7 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
 
     // Phase 1: Collect candidates — stopped, non-archived, no PR (sync, lock held briefly)
     let candidates: Vec<TtlArchiveCandidate> = with_registry(|registry| {
+        persist_quota_extensions(registry)?;
         let minions = registry.list();
         let candidates = minions
             .iter()
@@ -423,6 +461,7 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
                 repo: info.repo.clone(),
                 issue: info.issue,
                 last_activity: info.last_activity,
+                quota_paused_until: info.quota_pause_end(),
             })
             .collect();
         Ok(candidates)
@@ -435,7 +474,8 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
 
     // Phase 2: Determine which candidates should be archived (async, no lock)
     let now = Utc::now();
-    let mut to_archive = Vec::new();
+    // (id, selected by TTL rather than the issue-closed fast path)
+    let mut to_archive: Vec<(String, bool)> = Vec::new();
     for candidate in &candidates {
         // For candidates with an issue, check if the issue is closed
         if let Some(issue_num) = candidate.issue {
@@ -446,7 +486,7 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
                 match is_issue_closed_via_cli(owner, repo_name, &host, issue_num).await {
                     Ok(true) => {
                         // Issue is closed — archive immediately (definitive signal)
-                        to_archive.push(candidate.id.clone());
+                        to_archive.push((candidate.id.clone(), false));
                         continue;
                     }
                     Ok(false) => {
@@ -472,9 +512,13 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
         }
 
         // TTL check: archive if stopped longer than the configured TTL
-        let age = now.signed_duration_since(candidate.last_activity);
-        if age >= ttl {
-            to_archive.push(candidate.id.clone());
+        if ttl_expired(
+            candidate.last_activity,
+            candidate.quota_paused_until,
+            now,
+            ttl,
+        ) {
+            to_archive.push((candidate.id.clone(), true));
         }
     }
 
@@ -483,12 +527,25 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
     }
 
     // Phase 3: Stamp archived_at on qualifying entries (sync, lock held briefly).
-    // Re-filter: a minion may have gained a PR between Phase 1 and now.
+    // Re-filter: a minion may have gained a PR, or resumed or been paused
+    // for quota (moving its TTL clock), between Phase 1 and now.
     let archive_now = Utc::now();
     let count = with_registry(move |registry| {
         let still_eligible: Vec<String> = to_archive
             .into_iter()
-            .filter(|id| registry.get(id).is_some_and(|info| info.pr.is_none()))
+            .filter(|(id, by_ttl)| {
+                registry.get(id).is_some_and(|info| {
+                    info.pr.is_none()
+                        && (!by_ttl
+                            || ttl_expired(
+                                info.last_activity,
+                                info.quota_pause_end(),
+                                archive_now,
+                                ttl,
+                            ))
+                })
+            })
+            .map(|(id, _)| id)
             .collect();
         registry.archive_batch(&still_eligible, archive_now)
     })
@@ -635,9 +692,17 @@ pub(crate) struct MinionInfo {
     /// Accumulated token usage for this minion's session
     #[serde(default)]
     pub(crate) token_usage: Option<TokenUsage>,
-    /// Name of the agent backend used by this minion (e.g., "claude", "codex")
+    /// Canonical name of the agent backend used by this minion (one of
+    /// `AVAILABLE_AGENTS`, e.g. "claude", "codex") — never a profile name
+    /// (that goes in `agent_profile`). Quota pause lookups use it directly
+    /// as the backend key.
     #[serde(default = "default_agent_name")]
     pub(crate) agent_name: String,
+    /// Named `[agent.profiles.<name>]` preset this minion was started with,
+    /// if any. Resume/attach re-resolve this profile (falling back to
+    /// `agent_name` if it was deleted or repointed to another backend).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_profile: Option<String>,
     /// Absolute deadline after which the minion should be timed out
     #[serde(default)]
     pub(crate) timeout_deadline: Option<DateTime<Utc>>,
@@ -664,6 +729,12 @@ pub(crate) struct MinionInfo {
     /// would take effect for any non-MonitoringPr resume that happens to have wake_reason set.
     #[serde(default)]
     pub(crate) wake_reason: Option<String>,
+    /// Set when the Minion's agent stopped because its usage quota is
+    /// exhausted: the time the quota resets (or the default pause end). The
+    /// Minion stays resumable rather than `Failed`. Cleared when its agent
+    /// next starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quota_paused_until: Option<DateTime<Utc>>,
     /// Timestamp when this minion was auto-archived (PR merged, issue closed, or TTL expired).
     /// Archived minions are hidden from `gru status` by default; use `--all` to show them.
     #[serde(default)]
@@ -691,6 +762,14 @@ pub(crate) struct MinionInfo {
     /// [`AgentBackend::assigns_session_id`]: crate::agent::AgentBackend::assigns_session_id
     #[serde(default)]
     pub(crate) session_established: Option<bool>,
+    /// Directory the agent actually runs in, when it differs from `worktree`.
+    ///
+    /// A default `gru prompt` registers an ad-hoc workspace as `worktree` but
+    /// runs the agent in the caller's current directory (possibly another
+    /// minion's checkout). `gru clean` treats this path as owned too, so it
+    /// never deletes files a running prompt is working in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) run_dir: Option<PathBuf>,
 }
 
 /// Initial `session_established` value for a newly registered minion.
@@ -776,6 +855,12 @@ where
 }
 
 impl MinionInfo {
+    /// The agent name to show users: the profile name when one was used,
+    /// otherwise the canonical backend name.
+    pub(crate) fn agent_display_name(&self) -> &str {
+        self.agent_profile.as_deref().unwrap_or(&self.agent_name)
+    }
+
     /// Returns the checkout path where the git worktree lives.
     ///
     /// New-style minions store the git worktree in `worktree/checkout/`.
@@ -783,6 +868,47 @@ impl MinionInfo {
     /// This method detects the layout at runtime and returns the correct path.
     pub(crate) fn checkout_path(&self) -> PathBuf {
         crate::workspace::resolve_checkout_path(&self.worktree)
+    }
+
+    /// Counts a resume toward `attempt_count` (which `gru lab` caps with
+    /// `max_resume_attempts`). If the run then stops on a usage quota,
+    /// [`record_quota_exit`](Self::record_quota_exit) gives the attempt back.
+    pub(crate) fn record_resume_attempt(&mut self) {
+        self.attempt_count = self.attempt_count.saturating_add(1);
+    }
+
+    /// Records that the agent run stopped on an exhausted usage quota: pauses
+    /// the Minion until `until` and undoes the attempt this run's resume
+    /// counted. Hitting a quota says nothing about whether the task can
+    /// succeed, so it must not move the Minion toward being marked exhausted,
+    /// even when the resume that hit it was already at the cap.
+    ///
+    /// Every agent run of an existing Minion goes through a resume that
+    /// counted itself; a brand-new Minion's first run is at zero, so the
+    /// refund saturates there.
+    /// When this Minion's quota pause ends: its recorded pause, or the shared
+    /// backend pause if a peer has extended it since (the retry waits for
+    /// that). Once the recorded pause has passed it is returned as is: a
+    /// later, unrelated pause on the same backend isn't this Minion's.
+    /// `None` if the Minion was never paused on quota.
+    pub(crate) fn quota_pause_end(&self) -> Option<DateTime<Utc>> {
+        self.quota_pause_end_with(|key| crate::agent_quota::paused_until(key).map(|p| p.until))
+    }
+
+    fn quota_pause_end_with(
+        &self,
+        shared: impl Fn(&str) -> Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        let recorded = self.quota_paused_until?;
+        if recorded <= Utc::now() {
+            return Some(recorded);
+        }
+        Some(shared(&self.agent_name).map_or(recorded, |until| until.max(recorded)))
+    }
+
+    pub(crate) fn record_quota_exit(&mut self, until: DateTime<Utc>) {
+        self.quota_paused_until = Some(until);
+        self.attempt_count = self.attempt_count.saturating_sub(1);
     }
 
     /// Clears the PID and its associated start time.
@@ -1319,6 +1445,37 @@ impl MinionRegistry {
         Ok(count)
     }
 
+    /// Moves each listed Minion's recorded quota pause out to the given time,
+    /// if it has one and the new time is later, in a single save operation.
+    ///
+    /// Returns the number of Minions changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the registry cannot be saved to disk.
+    pub(crate) fn extend_quota_pauses(
+        &mut self,
+        extensions: &[(String, DateTime<Utc>)],
+    ) -> Result<usize> {
+        let mut count = 0;
+        for (id, end) in extensions {
+            if let Some(info) = self.data.minions.get_mut(id) {
+                if info
+                    .quota_paused_until
+                    .is_some_and(|recorded| *end > recorded)
+                {
+                    info.quota_paused_until = Some(*end);
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            self.save()
+                .context("Failed to save registry after extending quota pauses")?;
+        }
+        Ok(count)
+    }
+
     /// Removes multiple Minions from the registry in a single save operation.
     ///
     /// Returns the number of minions actually removed (i.e., that existed in the registry).
@@ -1341,13 +1498,13 @@ impl MinionRegistry {
     }
 }
 
+/// Test fixtures shared by modules that build registry entries.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
-    use tempfile::tempdir;
 
-    /// Creates a test MinionInfo with sensible defaults
-    fn test_minion_info() -> MinionInfo {
+    /// A Stopped `claude` Minion for issue #42 with sensible defaults.
+    pub(crate) fn minion_info() -> MinionInfo {
         let now = Utc::now();
         MinionInfo {
             repo: "fotoetienne/gru".to_string(),
@@ -1362,20 +1519,67 @@ mod tests {
             session_id: uuid::Uuid::new_v4().to_string(),
             pid: None,
             pid_start_time: None,
-            mode: MinionMode::Autonomous,
+            mode: MinionMode::Stopped,
             last_activity: now,
             orchestration_phase: OrchestrationPhase::Setup,
             token_usage: None,
             agent_name: "claude".to_string(),
+            agent_profile: None,
             timeout_deadline: None,
             attempt_count: 0,
             no_watch: false,
             last_review_check_time: None,
             wake_reason: None,
+            quota_paused_until: None,
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            run_dir: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// Registry tests default to a running (Autonomous) Minion.
+    fn test_minion_info() -> MinionInfo {
+        MinionInfo {
+            mode: MinionMode::Autonomous,
+            ..test_support::minion_info()
+        }
+    }
+
+    #[test]
+    fn test_quota_exit_refunds_the_resume_attempt() {
+        let until = Utc::now() + chrono::Duration::hours(1);
+        let mut info = test_minion_info();
+        // A fresh Minion's first run hits the quota: nothing to refund.
+        info.record_quota_exit(until);
+        assert_eq!(info.attempt_count, 0);
+        assert_eq!(info.quota_paused_until, Some(until));
+
+        // One genuine failed resume, then many resumes that hit the quota.
+        info.record_resume_attempt();
+        for _ in 0..5 {
+            info.record_resume_attempt();
+            info.record_quota_exit(until);
+        }
+        assert_eq!(info.attempt_count, 1);
+
+        // A resume at the cap that hits the quota leaves it at the cap, so
+        // Lab still resumes it after the reset.
+        info.attempt_count = 3;
+        info.record_resume_attempt();
+        info.record_quota_exit(until);
+        assert_eq!(info.attempt_count, 3);
+
+        // A resume after the reset that runs normally counts.
+        info.quota_paused_until = None;
+        info.record_resume_attempt();
+        assert_eq!(info.attempt_count, 4);
     }
 
     #[test]
@@ -1699,6 +1903,61 @@ mod tests {
         let registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
         let info = registry.get("M001").unwrap();
         assert_eq!(info.issue, None, "issue: null should deserialize as None");
+    }
+
+    #[test]
+    fn test_agent_profile_persists_and_defaults_to_none() {
+        let temp_dir = tempdir().unwrap();
+        {
+            let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+            let info = MinionInfo {
+                agent_name: "antigravity".to_string(),
+                agent_profile: Some("agy-high".to_string()),
+                ..test_minion_info()
+            };
+            registry.register("M001".to_string(), info).unwrap();
+            registry
+                .register("M002".to_string(), test_minion_info())
+                .unwrap();
+        }
+
+        let raw = fs::read_to_string(temp_dir.path().join("minions.json")).unwrap();
+        assert!(raw.contains("\"agent_profile\": \"agy-high\""), "{raw}");
+
+        let registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let with_profile = registry.get("M001").unwrap();
+        assert_eq!(with_profile.agent_name, "antigravity");
+        assert_eq!(with_profile.agent_profile.as_deref(), Some("agy-high"));
+        assert_eq!(with_profile.agent_display_name(), "agy-high");
+
+        let plain = registry.get("M002").unwrap();
+        assert_eq!(plain.agent_profile, None);
+        assert_eq!(plain.agent_display_name(), "claude");
+    }
+
+    #[test]
+    fn test_legacy_entry_without_agent_profile_deserializes() {
+        let temp_dir = tempdir().unwrap();
+        let json = r#"{
+            "minions": {
+                "M001": {
+                    "repo": "fotoetienne/gru",
+                    "command": "do",
+                    "prompt": "/do 1",
+                    "started_at": "2024-01-01T00:00:00Z",
+                    "branch": "minion/issue-1-M001",
+                    "worktree": "/tmp/test",
+                    "status": "active",
+                    "pr": null,
+                    "agent_name": "codex"
+                }
+            }
+        }"#;
+        fs::write(temp_dir.path().join("minions.json"), json).unwrap();
+        let registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let info = registry.get("M001").unwrap();
+        assert_eq!(info.agent_profile, None);
+        assert_eq!(info.agent_display_name(), "codex");
     }
 
     #[test]
@@ -2265,6 +2524,135 @@ mod tests {
         let info = registry.get("M001").unwrap();
         // pending_review_sha should default to None for old entries
         assert_eq!(info.pending_review_sha, None);
+    }
+
+    #[test]
+    fn test_quota_pause_end_follows_shared_extension() {
+        let now = Utc::now();
+        let mut info = test_minion_info();
+        let extended = now + chrono::Duration::days(4);
+        // Not paused: a shared pause on its backend doesn't matter.
+        assert_eq!(info.quota_pause_end_with(|_| Some(extended)), None);
+
+        info.quota_paused_until = Some(now + chrono::Duration::hours(1));
+        // A peer extended the backend's pause to four days.
+        assert_eq!(
+            info.quota_pause_end_with(|_| Some(extended)),
+            Some(extended)
+        );
+        // The shared pause expired or is shorter: the recorded one stands.
+        assert_eq!(info.quota_pause_end_with(|_| None), info.quota_paused_until);
+        // A recorded pause that already ended ignores a newer shared pause.
+        let ended = now - chrono::Duration::hours(3);
+        let mut old = info.clone();
+        old.quota_paused_until = Some(ended);
+        assert_eq!(old.quota_pause_end_with(|_| Some(extended)), Some(ended));
+        // The TTL runs from the extended reset.
+        let stale = now - chrono::Duration::hours(30);
+        assert!(!ttl_expired(
+            stale,
+            info.quota_pause_end_with(|_| Some(extended)),
+            now + chrono::Duration::days(2),
+            chrono::Duration::hours(24)
+        ));
+    }
+
+    #[test]
+    fn test_ttl_expired_waits_for_quota_pause_to_end() {
+        let ttl = chrono::Duration::hours(24);
+        let now = Utc::now();
+        let stale = now - chrono::Duration::hours(30);
+        assert!(ttl_expired(stale, None, now, ttl));
+        // Paused for a weekly limit that resets in two days.
+        assert!(!ttl_expired(
+            stale,
+            Some(now + chrono::Duration::days(2)),
+            now,
+            ttl
+        ));
+        // Just after the reset, the Minion still gets a full TTL to resume.
+        assert!(!ttl_expired(
+            stale,
+            Some(now - chrono::Duration::hours(1)),
+            now,
+            ttl
+        ));
+        // A pause that ended long ago no longer protects it.
+        assert!(ttl_expired(
+            stale - chrono::Duration::days(3),
+            Some(now - chrono::Duration::hours(25)),
+            now,
+            ttl
+        ));
+    }
+
+    #[test]
+    fn test_persist_quota_extensions_keeps_extended_deadline() {
+        let temp_dir = tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(temp_dir.path().join("gru")).unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let now = Utc::now();
+        let mut paused = test_minion_info();
+        paused.quota_paused_until = Some(now + chrono::Duration::hours(1));
+        let agent = paused.agent_name.clone();
+        registry.register("M001".to_string(), paused).unwrap();
+        registry
+            .register("M002".to_string(), test_minion_info())
+            .unwrap();
+
+        // A peer extends the backend's pause to four days.
+        let extended = now + chrono::Duration::days(4);
+        crate::agent_quota::record_pause(&agent, extended, "weekly limit");
+        persist_quota_extensions(&mut registry).unwrap();
+
+        let recorded = registry.get("M001").unwrap().quota_paused_until.unwrap();
+        assert_eq!(recorded.timestamp(), extended.timestamp());
+        // Minions that weren't paused stay unpaused.
+        assert_eq!(registry.get("M002").unwrap().quota_paused_until, None);
+    }
+
+    #[test]
+    fn test_extend_quota_pauses_only_extends_recorded_pauses() {
+        let temp_dir = tempdir().unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let now = Utc::now();
+        for id in ["M001", "M002", "M003"] {
+            let mut info = test_minion_info();
+            if id != "M003" {
+                info.quota_paused_until = Some(now + chrono::Duration::hours(1));
+            }
+            registry.register(id.to_string(), info).unwrap();
+        }
+        let later = now + chrono::Duration::days(2);
+        let earlier = now + chrono::Duration::minutes(5);
+        let changed = registry
+            .extend_quota_pauses(&[
+                ("M001".to_string(), later),
+                // Never shortens a pause.
+                ("M002".to_string(), earlier),
+                // Not paused, so nothing to extend.
+                ("M003".to_string(), later),
+                ("M999".to_string(), later),
+            ])
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(
+            registry.get("M001").unwrap().quota_paused_until,
+            Some(later)
+        );
+        assert_eq!(
+            registry.get("M002").unwrap().quota_paused_until,
+            Some(now + chrono::Duration::hours(1))
+        );
+        assert_eq!(registry.get("M003").unwrap().quota_paused_until, None);
+        // Persisted by the single save. The registry holds the file lock
+        // while it lives.
+        drop(registry);
+        let reloaded = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        assert_eq!(
+            reloaded.get("M001").unwrap().quota_paused_until,
+            Some(later)
+        );
     }
 
     #[test]

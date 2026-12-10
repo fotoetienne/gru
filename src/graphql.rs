@@ -144,31 +144,27 @@ pub(crate) async fn fetch_pr_merge_data(
     owner: &str,
     repo: &str,
     pr_number: u64,
+    cache: bool,
 ) -> Result<FetchOutcome> {
     let number_arg = format!("number={pr_number}");
     let owner_arg = format!("owner={owner}");
     let repo_arg = format!("repo={repo}");
     let query_arg = format!("query={QUERY}");
 
-    let output = github::gh_api_with_retry(
-        host,
-        &[
-            "api",
-            "graphql",
-            "--cache",
-            "20s",
-            "-f",
-            &query_arg,
-            "-F",
-            &owner_arg,
-            "-F",
-            &repo_arg,
-            "-F",
-            &number_arg,
-        ],
-        DEFAULT_MAX_RETRIES,
-    )
-    .await?;
+    let mut args = vec![
+        "api",
+        "graphql",
+        "-f",
+        query_arg.as_str(),
+        "-F",
+        owner_arg.as_str(),
+        "-F",
+        repo_arg.as_str(),
+        "-F",
+        number_arg.as_str(),
+    ];
+    args.extend(crate::merge_readiness::cache_flags(cache));
+    let output = github::gh_api_with_retry(host, &args, DEFAULT_MAX_RETRIES).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

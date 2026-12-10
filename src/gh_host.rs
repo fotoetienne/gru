@@ -43,6 +43,13 @@ pub(crate) struct ResolvedHost {
 ///    that remote identifies the host. Remotes for *other* owners are not
 ///    consulted at this step — an unrelated checkout must not decide the host
 ///    for a `--repo` the user named explicitly.
+///
+///    A **`[repos."<spec>"]` key naming this exact `owner/repo`** is checked
+///    before this step, and only a remote for that same repo outranks it.
+///    Those tables exist to pick an agent, so a mis-keyed GHES entry
+///    (`"acme/svc"` instead of `"corp:acme/svc"`) must not override the
+///    repo's own remote; when they disagree, the remote wins and a warning is
+///    logged. A sibling repo's remote (`acme/other`) doesn't override the key.
 /// 3. **A `daemon.repos` entry naming only this owner.** Weaker than the
 ///    repo's own remote: an entry for `acme/widgets` says nothing definite
 ///    about where `acme/tools` lives, and a multi-repo owner can legitimately
@@ -79,8 +86,35 @@ pub(crate) fn resolve_gh_host(
             });
         }
 
+        // 1b. A `[repos.*]` key naming this exact repo. Only a remote
+        //     for this same repo may override it (a mis-keyed GHES entry);
+        //     a sibling repo's remote says nothing about where this one lives.
+        if let Some((host, HostMatch::ExactRepoOverride)) = &configured {
+            if let Some(resolved) = owner_remote_host(host_registry, owner, repo, remotes) {
+                let remote_host = config::strip_host_port(&resolved.host);
+                if !remote_host.eq_ignore_ascii_case(host) {
+                    log::warn!(
+                        "[repos.*] entry for {}/{} names host '{}', but this checkout's \
+                         remote is on '{}'; using the remote. For GHES repos, key the \
+                         entry as \"name:owner/repo\" or \"host/owner/repo\".",
+                        owner,
+                        repo.unwrap_or_default(),
+                        host,
+                        remote_host
+                    );
+                }
+                return Some(resolved);
+            }
+            let host = configured_host_with_port(host_registry, owner, host, remotes)
+                .unwrap_or_else(|| host.clone());
+            return Some(ResolvedHost {
+                host,
+                source: HostSource::Config,
+            });
+        }
+
         // 2. A remote for this same owner.
-        if let Some(resolved) = owner_remote_host(host_registry, owner, remotes) {
+        if let Some(resolved) = owner_remote_host(host_registry, owner, None, remotes) {
             return Some(resolved);
         }
 
@@ -165,16 +199,29 @@ fn configured_host_with_port(
 fn owner_remote_host(
     host_registry: &HostRegistry,
     owner: &str,
+    repo: Option<&str>,
     remotes: &[String],
 ) -> Option<ResolvedHost> {
     for url in remotes {
-        let Ok((_host, remote_owner, _repo)) = git::parse_github_remote(url, host_registry) else {
+        let Ok((_host, remote_owner, remote_repo)) = git::parse_github_remote(url, host_registry)
+        else {
             continue;
         };
         if !remote_owner.eq_ignore_ascii_case(owner) {
             continue;
         }
+        // With `repo` given, only a remote for that exact repo counts.
+        if repo.is_some_and(|r| !remote_repo.eq_ignore_ascii_case(r)) {
+            continue;
+        }
         if let Some(host) = git::remote_gh_host(url, host_registry) {
+            // A legacy web-form `daemon.repos` entry registers the `web_url`
+            // hostname as a host of its own, so `remote_gh_host` can hand it
+            // back unmapped. `GH_HOST` must be the API host; any port on a
+            // web-UI URL belongs to the web UI, so it's dropped.
+            let host = host_registry
+                .api_host_for_web_alias(config::strip_host_port(&host))
+                .unwrap_or(host);
             return Some(ResolvedHost {
                 host,
                 source: HostSource::Remote,
@@ -196,7 +243,7 @@ pub(crate) async fn resolve_interactive_gh_host(
     owner: Option<&str>,
     repo: Option<&str>,
 ) -> Option<String> {
-    let config = config::try_load_config().unwrap_or_default();
+    let config = config::try_load_host_config().unwrap_or_default();
     let host_registry = HostRegistry::from_config(&config);
 
     let all_remotes = git::list_remotes().await.unwrap_or_default();
@@ -282,6 +329,199 @@ mod tests {
             },
         );
         config
+    }
+
+    #[test]
+    fn mis_keyed_repos_entry_does_not_override_owner_remote() {
+        let mut config = ghe_config();
+        // Should have been "ghe:acme/svc"; resolves to github.com.
+        config
+            .repos
+            .insert("acme/svc".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        let resolved = resolve_gh_host(
+            &config,
+            &registry,
+            Some("acme"),
+            Some("svc"),
+            &["https://ghe.example.com/acme/svc.git".to_string()],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(resolved.host, "ghe.example.com");
+        assert_eq!(resolved.source, HostSource::Remote);
+    }
+
+    #[test]
+    fn sibling_repo_remote_does_not_override_repos_entry() {
+        let mut config = ghe_config();
+        config
+            .repos
+            .insert("ghe:acme/service".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        // `gru chat --repo acme/service` from a checkout of github.com/acme/other.
+        let resolved = resolve_gh_host(
+            &config,
+            &registry,
+            Some("acme"),
+            Some("service"),
+            &["https://github.com/acme/other.git".to_string()],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(resolved.host, "ghe.example.com");
+        assert_eq!(resolved.source, HostSource::Config);
+    }
+
+    fn web_alias_config() -> LabConfig {
+        let mut config = LabConfig::default();
+        config.github_hosts.insert(
+            "corp".to_string(),
+            GhHostConfig {
+                host: "ghe.corp.com".to_string(),
+                web_url: Some("https://github.corp.com".to_string()),
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn web_alias_repos_key_resolves_to_api_host() {
+        let mut config = web_alias_config();
+        config
+            .repos
+            .insert("github.corp.com/org/svc".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        // Outside a checkout: the key's web hostname maps to the API host.
+        let outside =
+            resolve_gh_host(&config, &registry, Some("org"), Some("svc"), &[], None).unwrap();
+        assert_eq!(outside.host, "ghe.corp.com");
+
+        // Inside a checkout cloned via the web hostname: still the API host.
+        let inside = resolve_gh_host(
+            &config,
+            &registry,
+            Some("org"),
+            Some("svc"),
+            &["https://github.corp.com/org/svc.git".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(inside.host, "ghe.corp.com");
+    }
+
+    #[test]
+    fn web_alias_with_legacy_daemon_entry_resolves_to_api_host() {
+        let mut config = web_alias_config();
+        // Legacy web-form entry registers github.corp.com as a host of its own.
+        config.daemon.repos = vec!["github.corp.com/org/other".to_string()];
+        config
+            .repos
+            .insert("corp:org/svc".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        // Inside a checkout cloned via the web hostname, the remote step
+        // must also report the API host.
+        let inside = resolve_gh_host(
+            &config,
+            &registry,
+            Some("org"),
+            Some("svc"),
+            &["https://github.corp.com/org/svc.git".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(inside.host, "ghe.corp.com");
+        let sibling = resolve_gh_host(
+            &config,
+            &registry,
+            Some("org"),
+            Some("third"),
+            &["https://github.corp.com/org/third.git".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(sibling.host, "ghe.corp.com");
+
+        for (repo, expected) in [("svc", "ghe.corp.com"), ("other", "ghe.corp.com")] {
+            let resolved =
+                resolve_gh_host(&config, &registry, Some("org"), Some(repo), &[], None).unwrap();
+            assert_eq!(resolved.host, expected, "org/{repo}");
+        }
+    }
+
+    #[test]
+    fn repos_entry_is_not_an_owner_hint_for_sibling_repos() {
+        let mut config = ghe_config();
+        config
+            .repos
+            .insert("acme/svc".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        // `gru chat --repo acme/tools` outside a checkout keeps GH_HOST.
+        let resolved = resolve_gh_host(
+            &config,
+            &registry,
+            Some("acme"),
+            Some("tools"),
+            &[],
+            Some("ghe.example.com"),
+        )
+        .unwrap();
+
+        assert_eq!(resolved.host, "ghe.example.com");
+        assert_eq!(resolved.source, HostSource::Inherited);
+    }
+
+    #[test]
+    fn repos_entry_supplies_host_without_owner_remote() {
+        let mut config = ghe_config();
+        config
+            .repos
+            .insert("ghe:acme/svc".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        // Outside any checkout, the [repos.*] key beats an inherited GH_HOST.
+        let resolved = resolve_gh_host(
+            &config,
+            &registry,
+            Some("acme"),
+            Some("svc"),
+            &[],
+            Some("github.com"),
+        )
+        .unwrap();
+
+        assert_eq!(resolved.host, "ghe.example.com");
+        assert_eq!(resolved.source, HostSource::Config);
+    }
+
+    #[test]
+    fn daemon_exact_entry_still_beats_repos_entry_and_remote() {
+        let mut config = ghe_config();
+        config.daemon.repos = vec!["acme/svc".to_string()];
+        config
+            .repos
+            .insert("ghe:acme/svc".to_string(), Default::default());
+        let registry = HostRegistry::from_config(&config);
+
+        let resolved = resolve_gh_host(
+            &config,
+            &registry,
+            Some("acme"),
+            Some("svc"),
+            &["https://ghe.example.com/acme/svc.git".to_string()],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(resolved.host, "github.com");
+        assert_eq!(resolved.source, HostSource::Config);
     }
 
     #[test]

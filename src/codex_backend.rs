@@ -114,6 +114,12 @@ impl AgentBackend for CodexBackend {
         None
     }
 
+    fn resumes_latest_session(&self) -> bool {
+        // `build_resume_command` uses `codex exec resume --last`, which picks
+        // the newest recorded session rather than the Minion's own.
+        true
+    }
+
     fn install_url(&self) -> Option<&'static str> {
         Some("https://github.com/openai/codex")
     }
@@ -702,6 +708,11 @@ mod tests {
     }
 
     #[test]
+    fn test_resumes_latest_session() {
+        assert!(backend().resumes_latest_session());
+    }
+
+    #[test]
     fn test_interactive_resume_not_supported() {
         let b = backend();
         let path = std::path::PathBuf::from("/tmp");
@@ -1233,5 +1244,16 @@ mod tests {
     #[test]
     fn test_extract_message_text_none() {
         assert_eq!(extract_message_text(&None), None);
+    }
+
+    #[test]
+    fn test_usage_limit_error_is_detected() {
+        let b = backend();
+        let line = r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Upgrade to Pro or try again in 2 hours 13 minutes."}}"#;
+        let AgentEvent::Error { message } = single(b.parse_events(line)) else {
+            panic!("expected error event");
+        };
+        let hit = crate::agent_quota::detect_quota_text(&message).expect("quota");
+        assert!(hit.reset_at.is_some());
     }
 }

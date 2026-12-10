@@ -48,7 +48,8 @@ pub struct AdoptOptions {
     pub review_timeout: Option<String>,
     pub monitor_timeout: Option<String>,
     pub quiet: bool,
-    pub agent_name: String,
+    /// Explicit `--agent` value; `None` resolves from config for the PR's repo.
+    pub agent: Option<String>,
     pub auto_merge: bool,
     pub detach: bool,
     /// Allow adopting a PR authored by someone other than the current `gh` user.
@@ -354,8 +355,9 @@ fn orientation_resume_prompt(pr: &str) -> String {
 /// Validates the PR, creates a worktree on its head branch, registers the
 /// Minion at the PR monitoring stage, and spawns a background worker.
 pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32> {
-    // Fail fast on unknown agents and bad durations, before any side effects.
-    let backend = agent_registry::resolve_backend(&opts.agent_name)?;
+    // Fail fast on an unknown explicit agent and bad durations, before any
+    // GitHub calls or side effects.
+    agent_registry::validate_explicit_agent(opts.agent.as_deref())?;
     for (flag, value) in [
         ("--timeout", &opts.timeout),
         ("--review-timeout", &opts.review_timeout),
@@ -374,6 +376,11 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
     let host_registry = crate::config::load_host_registry();
     let (host, owner, repo, pr) = resolve_pr_target(pr_arg, &host_registry).await?;
     let repo_name = github::repo_slug(&owner, &repo);
+
+    // Precedence: --agent > [repos."<spec>"] agent > [agent] default.
+    let agent_name =
+        agent_registry::agent_name_for_target(opts.agent.as_deref(), Some((&host, &owner, &repo)));
+    let agent = agent_registry::resolve_agent(&agent_name)?;
 
     println!("🔍 Checking PR {}#{}...", repo_name, pr);
     let meta = fetch_pr_meta(&host, &owner, &repo, pr).await?;
@@ -509,15 +516,18 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         last_activity: now,
         orchestration_phase: OrchestrationPhase::Setup,
         token_usage: None,
-        agent_name: opts.agent_name.clone(),
+        agent_name: agent.backend_name.clone(),
+        agent_profile: agent.profile_name.clone(),
         timeout_deadline,
         attempt_count: 1,
         no_watch: false,
         last_review_check_time: initial_review_baseline(&meta),
         wake_reason: None,
+        quota_paused_until: None,
         archived_at: None,
         pending_review_sha: None,
-        session_established: initial_session_established(&*backend),
+        session_established: initial_session_established(&*agent.backend),
+        run_dir: None,
     };
     let mid = minion_id.clone();
     let repo_for_register = repo_name.clone();
@@ -582,7 +592,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         monitor_timeout: opts.monitor_timeout,
         quiet: opts.quiet,
         force_new: false,
-        agent_name: opts.agent_name,
+        agent: Some(agent_name),
         no_watch: false,
         auto_merge: false, // label already applied above
         detach: opts.detach,
@@ -978,14 +988,17 @@ mod tests {
             orchestration_phase: phase,
             token_usage: None,
             agent_name: "claude".to_string(),
+            agent_profile: None,
             timeout_deadline: None,
             attempt_count: 1,
             no_watch: false,
             last_review_check_time: None,
             wake_reason: None,
+            quota_paused_until: None,
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            run_dir: None,
         }
     }
 
@@ -1076,6 +1089,7 @@ mod tests {
         super::super::types::AgentResult {
             status: std::process::ExitStatus::from_raw((code & 0xff) << 8),
             captured_session_id: captured,
+            quota: None,
         }
     }
 

@@ -115,8 +115,16 @@ pub(crate) async fn handle_rebase(
             // the CLI path we derive it from the worktree path so the rebase
             // session's events land next to the main agent's events.
             let events_dir = derive_events_dir(&worktree_path);
-            let exit_code =
-                run_agent_rebase(&worktree_path, &events_dir, &base_branch, timeout, None).await?;
+            let exit_code = run_agent_rebase(
+                &worktree_path,
+                &events_dir,
+                &base_branch,
+                timeout,
+                None,
+                None,
+            )
+            .await?
+            .exit_code;
 
             if exit_code == 0 {
                 // Agent succeeded: enforce branch recovery (any failure is a real error).
@@ -217,7 +225,13 @@ pub(crate) async fn check_clean_worktree(worktree_path: &Path) -> Result<()> {
     let output = Command::new("git")
         .arg("-C")
         .arg(worktree_path)
-        .args(["status", "--porcelain"])
+        // Always list untracked files, whatever `status.showUntrackedFiles`
+        // says: a clean result authorizes quota cleanup (`git clean`) of an
+        // interrupted conflict-resolution run.
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
         .await
         .context("Failed to check working tree status")?;
@@ -692,6 +706,10 @@ pub(crate) async fn abort_rebase(worktree_path: &Path) -> Result<()> {
         .arg("-C")
         .arg(worktree_path)
         .args(["rebase", "--abort"])
+        // `-C` must pick the repo even when run from a git hook.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
         .await
         .context("Failed to abort rebase")?;
@@ -817,6 +835,14 @@ pub(crate) fn derive_events_dir(checkout_path: &Path) -> PathBuf {
     checkout_path.to_path_buf()
 }
 
+/// Result of a conflict-resolution agent run.
+pub(crate) struct AgentRebaseOutcome {
+    /// The agent's exit code.
+    pub(crate) exit_code: i32,
+    /// Whether the run failed because the agent's usage quota is exhausted.
+    pub(crate) quota_exhausted: bool,
+}
+
 /// Spawns the agent with inlined rebase instructions to resolve conflicts.
 ///
 /// `checkout_path` is the git worktree where the agent runs (its `cwd`).
@@ -825,15 +851,25 @@ pub(crate) fn derive_events_dir(checkout_path: &Path) -> PathBuf {
 /// so the rebase session's events sit alongside the main agent's events.
 ///
 /// Uses a 30-minute default timeout if none is provided.
-/// Returns the agent's exit code.
+/// Returns the agent's exit code and whether it hit its usage quota.
 pub(crate) async fn run_agent_rebase(
     checkout_path: &Path,
     events_dir: &Path,
     base_branch: &str,
     timeout: Option<&str>,
     extra_instructions: Option<&str>,
-) -> Result<i32> {
-    let backend = agent_registry::resolve_backend(agent_registry::DEFAULT_AGENT)?;
+    backend: Option<&dyn crate::agent::AgentBackend>,
+) -> Result<AgentRebaseOutcome> {
+    // PR monitoring passes the Minion's own backend; manual `gru rebase` has
+    // no Minion agent context and uses the default Claude backend.
+    let default_backend;
+    let backend: &dyn crate::agent::AgentBackend = match backend {
+        Some(b) => b,
+        None => {
+            default_backend = agent_registry::resolve_backend(agent_registry::DEFAULT_AGENT)?;
+            &*default_backend
+        }
+    };
     let session_id = Uuid::new_v4();
     let github_host = super::resume::resolve_host_from_worktree(checkout_path, "").await;
 
@@ -846,7 +882,7 @@ pub(crate) async fn run_agent_rebase(
     let effective_timeout = Some(timeout.unwrap_or(DEFAULT_CONFLICT_TIMEOUT));
     let result = run_agent_with_stream_monitoring(
         cmd,
-        &*backend,
+        backend,
         events_dir,
         effective_timeout,
         None::<fn(&AgentEvent)>, // no output callback
@@ -856,7 +892,10 @@ pub(crate) async fn run_agent_rebase(
     .await
     .context("Failed to run agent for rebase")?;
 
-    Ok(result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED))
+    Ok(AgentRebaseOutcome {
+        exit_code: result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED),
+        quota_exhausted: result.quota.is_some(),
+    })
 }
 
 #[cfg(test)]

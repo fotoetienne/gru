@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Agent quota pauses (#1005). When an agent reports its usage quota is exhausted, Gru pauses that backend until the reset instead of failing the issue. `gru lab` requeues the work for the reset without counting a retry attempt, Minions wait out the pause, and `gru status` lists paused agents. See `quota_fallback` and `quota_default_pause_mins` in `docs/config.example.toml`.
+
 ### Changed
+- `gru do` and `gru resume` now exit with 1 when the agent exits with 3 or 4, which Gru reserves for "already running" and "quota exhausted" signals to `gru lab`. Scripts that matched those agent exit codes should check for 1 instead.
 - An explicit `gru review` now posts a review even when the current HEAD already has one from this account, and prints a notice first. The built-in review prompt no longer tells the agent to skip in that case. Repos that override `.gru/prompts/review.md` with a copy of the old built-in prompt should remove its "cross-session guard" step. Automated self-reviews are still deduplicated before `gru review` is spawned (#942).
 
 ## [0.1.0] - 2026-03-19

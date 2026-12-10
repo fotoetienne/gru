@@ -1,9 +1,9 @@
 use super::super::rebase::{fetch_base_branch, is_up_to_date};
-use super::agent::invoke_agent_for_reviews;
+use super::agent::{invoke_agent_for_reviews, ResponseQuotaPaused};
 use super::types::{IssueContext, WorktreeContext, MAX_REBASE_ATTEMPTS, MAX_REVIEW_ROUNDS};
 use crate::agent::AgentBackend;
 use crate::ci;
-use crate::config::LabConfig;
+use crate::config::PolicyMode;
 use crate::github;
 use crate::merge_judge::{self, JudgeAction, JudgeResponse, JudgeState};
 use crate::minion_registry;
@@ -120,6 +120,77 @@ enum AutoRebaseResult {
     RebasedAndPushed,
     /// Conflicts could not be resolved automatically.
     ConflictUnresolved,
+    /// Conflicts need an agent, but every candidate agent is paused on
+    /// quota. Not a failed attempt; retried on a later poll.
+    DeferredForQuota,
+}
+
+/// Appended to the conflict-resolution prompt during auto-rebase: Gru does
+/// the push itself so it can refuse when someone else pushed meanwhile.
+const AUTO_REBASE_NO_PUSH_NOTE: &str = "\n\n## Do not push\n\
+Skip the force-push step. Gru pushes the rebased branch itself, after checking that nobody \
+else pushed to it while you were working. Do not run `git push` at all.\n";
+
+/// Picks the backend for auto-rebase conflict resolution: the Minion's own,
+/// unless its resume command continues the latest session in the worktree
+/// (Codex `resume --last`), or its quota is paused and a fallback agent is
+/// available (`quota_fallback`). A rebase session there would replace the
+/// implementation conversation as the resume target, so those Minions use
+/// Claude (`run_agent_rebase`'s fallback, `DEFAULT_AGENT`) for this
+/// auxiliary run instead (`None`) — the same agent auto-rebase always used
+/// before profiles existed.
+fn rebase_backend<'a>(
+    backend: &'a dyn AgentBackend,
+    quota_fallback: Option<&'a dyn AgentBackend>,
+) -> Option<&'a dyn AgentBackend> {
+    // While the Minion's backend is paused on quota, use the fallback agent
+    // (see `agent_quota::aux_fallback_backend`).
+    if let Some(fallback) = quota_fallback {
+        return Some(fallback);
+    }
+    if backend.resumes_latest_session() {
+        log::info!(
+            "Agent '{}' resumes its latest session, so auto-rebase conflict \
+             resolution uses Claude instead, keeping the Minion's own session \
+             as the resume target",
+            backend.name()
+        );
+        None
+    } else {
+        Some(backend)
+    }
+}
+
+/// Whether conflict resolution should wait for the reset: the Minion's own
+/// agent is paused and there is no usable fallback to run it on.
+fn own_backend_paused_without_fallback(own_paused: bool, fallback_available: bool) -> bool {
+    own_paused && !fallback_available
+}
+
+/// Before force-pushing a rebase: if it would publish a policy-file change,
+/// GitHub's merge must be cancelled first ([`merge_judge::guard_policy_push`]).
+async fn guard_rebase_push(
+    checkout_path: &Path,
+    branch: &str,
+    (issue_ctx, pr_number): (&IssueContext, &str),
+) -> Result<()> {
+    if merge_judge::guard_policy_push(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+        pr_number,
+        checkout_path,
+        branch,
+    )
+    .await
+    {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "Not force-pushing the rebase: it changes a merge policy file and GitHub's merge \
+             couldn't be cancelled"
+        )
+    }
 }
 
 /// Attempts to auto-rebase the worktree branch onto its base branch.
@@ -129,13 +200,37 @@ enum AutoRebaseResult {
 /// directory where `events.jsonl` is written — passing it explicitly keeps
 /// the rebase agent's stream events co-located with the main agent's
 /// events instead of landing inside the checkout.
-/// Appended to the conflict-resolution prompt during auto-rebase: Gru does
-/// the push itself so it can refuse when someone else pushed meanwhile.
-const AUTO_REBASE_NO_PUSH_NOTE: &str = "\n\n## Do not push\n\
-Skip the force-push step. Gru pushes the rebased branch itself, after checking that nobody \
-else pushed to it while you were working. Do not run `git push` at all.\n";
+///
+/// `backend` is the Minion's own agent backend, so conflict resolution runs
+/// on the same agent (and profile settings) the Minion was started with,
+/// except where [`rebase_backend`] says that would hijack its resume target.
+/// Undoes a conflict-resolution run cut short by the agent's quota: aborts
+/// any rebase still in progress, returns to `branch`, resets it to the
+/// commit it pointed at before rebasing, and removes untracked files. The run's partial work is unpushed
+/// and the next attempt starts over, so nothing of value is discarded.
+async fn discard_interrupted_rebase(
+    checkout_path: &Path,
+    branch: &str,
+    pre_rebase_head: &str,
+) -> Result<()> {
+    use super::super::rebase::{abort_rebase, ensure_on_branch, is_rebase_in_progress};
 
-async fn auto_rebase_pr(checkout_path: &Path, minion_dir: &Path) -> Result<AutoRebaseResult> {
+    if is_rebase_in_progress(checkout_path) {
+        abort_rebase(checkout_path).await?;
+    }
+    ensure_on_branch(checkout_path, branch).await?;
+    // auto_rebase_pr only starts from a clean checkout (check_clean_worktree
+    // counts untracked files), so untracked files are the run's own; left in
+    // place, they would make the deferred retry's clean check fail.
+    crate::ci::reset_hard_and_clean(checkout_path, pre_rebase_head).await
+}
+
+async fn auto_rebase_pr(
+    checkout_path: &Path,
+    minion_dir: &Path,
+    backend: &dyn AgentBackend,
+    merge_guard: (&IssueContext, &str),
+) -> Result<AutoRebaseResult> {
     use super::super::rebase::{
         abort_rebase, attempt_rebase, check_clean_worktree, detect_base_branch, ensure_on_branch,
         get_current_branch, is_rebase_in_progress, run_agent_rebase, RebaseOutcome,
@@ -216,6 +311,7 @@ async fn auto_rebase_pr(checkout_path: &Path, minion_dir: &Path) -> Result<AutoR
                 commit_count,
                 if commit_count == 1 { "" } else { "s" }
             );
+            guard_rebase_push(checkout_path, &pr_branch, merge_guard).await?;
             log::info!("Auto force-pushing rebased branch (autonomous mode, --force-with-lease)");
             crate::git::force_push_rebased(
                 checkout_path,
@@ -235,15 +331,65 @@ async fn auto_rebase_pr(checkout_path: &Path, minion_dir: &Path) -> Result<AutoR
             // recover if the agent leaves the worktree in detached HEAD state.
             let local_branch = get_current_branch(checkout_path).await?;
 
+            let quota_fallback = crate::agent_quota::aux_fallback_backend(backend);
+            // Checked before `rebase_backend`, which would pick Claude for a
+            // backend that resumes its latest session; Claude may not be
+            // installed, and the Minion's own agent is about to come back.
+            if own_backend_paused_without_fallback(
+                crate::agent_quota::paused_until(backend.config_key()).is_some(),
+                quota_fallback.is_some(),
+            ) {
+                println!(
+                    "⏸️  Agent '{}' quota exhausted and no usable fallback; deferring conflict \
+                     resolution",
+                    backend.config_key()
+                );
+                return Ok(AutoRebaseResult::DeferredForQuota);
+            }
+            let chosen = rebase_backend(backend, quota_fallback.as_deref());
+            // `None` makes run_agent_rebase use the default agent.
+            let chosen_key =
+                chosen.map_or(crate::agent_registry::DEFAULT_AGENT, |b| b.config_key());
+            if crate::agent_quota::paused_until(chosen_key).is_some() {
+                println!(
+                    "⏸️  Agent '{}' quota exhausted; deferring conflict resolution",
+                    chosen_key
+                );
+                return Ok(AutoRebaseResult::DeferredForQuota);
+            }
+
             // None uses the 30m default inside run_agent_rebase
-            let exit_code = run_agent_rebase(
+            let outcome = run_agent_rebase(
                 checkout_path,
                 minion_dir,
                 &base_branch,
                 None,
                 Some(AUTO_REBASE_NO_PUSH_NOTE),
+                chosen,
             )
             .await?;
+            let exit_code = outcome.exit_code;
+
+            // The run itself hit the quota, possibly stopped mid-rebase on
+            // conflicts (detached HEAD, unmerged index). Put the branch back
+            // where it was and try again after the reset instead of escalating.
+            if outcome.quota_exhausted {
+                if let Err(err) =
+                    discard_interrupted_rebase(checkout_path, &local_branch, &pre_rebase_head).await
+                {
+                    log::warn!(
+                        "Failed to clean up rebase interrupted by quota on '{}': {}",
+                        local_branch,
+                        err
+                    );
+                    return Ok(AutoRebaseResult::ConflictUnresolved);
+                }
+                println!(
+                    "⏸️  Agent '{}' quota exhausted during conflict resolution; will retry later",
+                    chosen_key
+                );
+                return Ok(AutoRebaseResult::DeferredForQuota);
+            }
 
             // Defensive check: agent may have checked out a remote tracking ref
             // (e.g. `origin/<branch>`) leaving the worktree in detached HEAD.
@@ -319,6 +465,7 @@ async fn auto_rebase_pr(checkout_path: &Path, minion_dir: &Path) -> Result<AutoR
                 }
                 // The rebase agent is told not to push; Gru pushes, after
                 // checking nobody else pushed to the branch during the rebase.
+                guard_rebase_push(checkout_path, &pr_branch, merge_guard).await?;
                 log::info!("Auto force-pushing after conflict resolution (autonomous mode, --force-with-lease)");
                 crate::git::force_push_rebased(
                     checkout_path,
@@ -467,6 +614,9 @@ async fn post_exit_notification_if_needed(
         .args([
             "pr", "comment", pr_number, "--repo", &repo_full, "--body", &body,
         ])
+        // Runs under EXIT_NOTIFICATION_TIMEOUT; if that cuts it off, kill
+        // `gh` so it can't post after we've logged the notification as skipped.
+        .kill_on_drop(true)
         .output()
         .await;
 
@@ -533,30 +683,69 @@ async fn post_escalation_comment(
     }
 }
 
+/// Builds the `gru review <pr> [--agent <agent>]` command.
+fn review_command(
+    gru_exe: &Path,
+    pr_number: &str,
+    worktree_path: &Path,
+    agent: Option<&str>,
+) -> TokioCommand {
+    let mut cmd = TokioCommand::new(gru_exe);
+    cmd.arg("review").arg(pr_number);
+    if let Some(agent) = agent {
+        cmd.arg("--agent").arg(agent);
+    }
+    cmd.current_dir(worktree_path);
+    cmd
+}
+
+/// Backend for the merge judge: the resolved `review_agent` when set and
+/// constructible, else `None` (callers fall back to the Minion's backend).
+fn resolve_judge_backend(review_agent: Option<&str>) -> Option<Box<dyn AgentBackend>> {
+    let name = review_agent?;
+    match crate::agent_registry::resolve_backend(name) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            log::warn!(
+                "⚠️  Failed to resolve review_agent '{}' for the merge judge: {:#}; \
+                 using the Minion's agent.",
+                name,
+                e
+            );
+            None
+        }
+    }
+}
+
 /// Trigger a PR review as a separate process.
+/// `agent` is passed as `--agent` so the review runs on the Minion's own agent.
 /// If `review_timeout` is `Some`, the review is killed after that duration.
 /// If `None`, the review runs without a timeout (Claude's built-in stuck detection applies).
 async fn trigger_pr_review(
     pr_number: &str,
     worktree_path: &Path,
     review_timeout: Option<Duration>,
+    agent: Option<&str>,
 ) -> Result<i32> {
     // Validate PR number format (defense in depth)
     pr_number
         .parse::<u64>()
         .with_context(|| format!("Invalid PR number format: '{}'", pr_number))?;
 
-    let mut child = TokioCommand::new("gru")
-        .arg("review")
-        .arg(pr_number)
-        .current_dir(worktree_path)
+    // Re-invoke this same binary rather than whatever `gru` is on $PATH, so
+    // the review runs with the version (and features, e.g. agent profiles)
+    // the monitoring process itself is running.
+    let gru_exe = std::env::current_exe().context("Failed to determine gru executable path")?;
+    let mut cmd = review_command(&gru_exe, pr_number, worktree_path, agent);
+    let mut child = cmd
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .spawn()
         .with_context(|| {
             format!(
-                "Failed to spawn gru review command for PR #{}. Is gru in your PATH?",
+                "Failed to spawn gru review command ({}) for PR #{}",
+                gru_exe.display(),
                 pr_number
             )
         })?;
@@ -625,6 +814,9 @@ enum LoopAction {
 /// Immutable context shared across all event handlers.
 struct MonitorContext<'a> {
     backend: &'a dyn AgentBackend,
+    /// Backend for the merge judge when a `review_agent` resolved. `None`
+    /// means the judge uses `backend`.
+    judge_backend: Option<Box<dyn AgentBackend>>,
     issue_ctx: &'a IssueContext,
     wt_ctx: &'a WorktreeContext,
     pr_number: &'a str,
@@ -646,6 +838,7 @@ struct MonitorLoopState {
     review_baseline: Option<DateTime<Utc>>,
     monitor_start: tokio::time::Instant,
     confidence_threshold: u8,
+    policy_mode: PolicyMode,
     /// Number of poll cycles to skip merge-conflict detection after a successful
     /// rebase + force-push. GitHub takes time to recompute the `mergeable` field,
     /// so stale `mergeable: false` would otherwise trigger redundant rebase cycles.
@@ -655,6 +848,12 @@ struct MonitorLoopState {
     /// old conversation and silently started a new one). Already persisted
     /// to the registry; used for all later rounds in this monitor loop.
     replacement_session_id: Option<Uuid>,
+    /// Continuation runs started for a quota checkpoint in this monitor loop
+    /// (see [`continue_quota_checkpoint`]).
+    checkpoint_continuations: u32,
+    /// The quota pause end for which GitHub's auto-merge was last cancelled
+    /// (see [`cancel_native_merge_for_quota_hold`]).
+    quota_hold_merge_cancelled: Option<DateTime<Utc>>,
 }
 
 /// How many poll cycles to suppress merge-conflict detection after a successful
@@ -674,7 +873,34 @@ const POST_CHECK_INTERVAL_SECS: u64 = 20;
 /// Sleep duration (seconds) when suppressing a stale MergeConflict during
 /// cooldown. Matches the pr_monitor poll interval so suppressed cycles don't
 /// spin hot and hammer the GitHub API.
-const REBASE_COOLDOWN_SLEEP_SECS: u64 = 30;
+const REBASE_COOLDOWN_SLEEP_SECS: u32 = 30;
+
+/// Sleep duration (seconds) after handling a ReadyToMerge that didn't end
+/// the loop. Matches the pr_monitor poll interval.
+const READY_TO_MERGE_SLEEP_SECS: u64 = 30;
+
+/// How often to check authorization for a pending or queued merge when the
+/// PR is otherwise quiet.
+const PENDING_MERGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often a quiet PR (no event, nothing pending) is checked for a
+/// policy-file change and for a GitHub merge no verdict backs (e.g. one a
+/// human enabled after startup). `monitor_pr` reports neither.
+const QUIET_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Attempts to cancel GitHub's merge before handling a not-ready event
+/// (backoff 10s, 20s between them, then 30s before deferring the event).
+const CANCEL_BEFORE_DISPATCH_ATTEMPTS: u32 = 3;
+
+/// Time unit for the pre-dispatch cancel waits and the post-rebase cooldown
+/// sleep; a millisecond in tests, which run against a real (fake) `gh`
+/// process and so can't pause tokio's clock (a paused clock would fire the
+/// `gh` timeout while the process runs).
+const MONITOR_SLEEP_UNIT: Duration = if cfg!(test) {
+    Duration::from_millis(1)
+} else {
+    Duration::from_secs(1)
+};
 
 /// 10 consecutive monitor_pr invocation failures before giving up.
 const MAX_CONSECUTIVE_ERRORS: u32 = 10;
@@ -685,7 +911,11 @@ const MAX_CONSECUTIVE_ERRORS: u32 = 10;
 const RATE_LIMIT_BACKOFF_SECS: u64 = 300;
 
 impl MonitorLoopState {
-    fn new(initial_baseline: DateTime<Utc>, confidence_threshold: u8) -> Self {
+    fn new(
+        initial_baseline: DateTime<Utc>,
+        confidence_threshold: u8,
+        policy_mode: PolicyMode,
+    ) -> Self {
         Self {
             review_round: 0,
             issue_comment_round: 0,
@@ -699,8 +929,11 @@ impl MonitorLoopState {
             review_baseline: Some(initial_baseline),
             monitor_start: tokio::time::Instant::now(),
             confidence_threshold,
+            policy_mode,
             rebase_cooldown_cycles: 0,
             replacement_session_id: None,
+            checkpoint_continuations: 0,
+            quota_hold_merge_cancelled: None,
         }
     }
 
@@ -753,6 +986,22 @@ async fn handle_ready_to_merge(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
 ) -> LoopAction {
+    // Hold while a response cut off by the agent's quota is unfinished: the
+    // PR may lack edits it still has to make. Merging waits for the
+    // continuation; deleting the marker file dismisses it.
+    //
+    // Returns `Continue`; the caller waits a poll interval before the next
+    // check, since `monitor_pr` reports ReadyToMerge again right away.
+    if response_pending(ctx.wt_ctx) {
+        println!(
+            "⏸️  PR #{} has a review response interrupted by the agent's quota — not merging \
+             until it finishes (to dismiss, delete {})",
+            ctx.pr_number,
+            quota_pending_path(ctx.wt_ctx).display()
+        );
+        return LoopAction::Continue;
+    }
+
     // All merge gates pass — remove gru:blocked if it was stale
     if state.issue_was_blocked {
         if let Ok(pr_num) = ctx.pr_number.parse::<u64>() {
@@ -786,6 +1035,18 @@ async fn handle_ready_to_merge(
         state.judge_label_ensured = true;
     }
 
+    // Finish an escalation whose label or comment failed earlier. Done
+    // before the label check below, which would otherwise skip the PR.
+    merge_judge::retry_pending_escalation(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        Some(&ctx.wt_ctx.minion_id),
+        &mut state.judge_state,
+    )
+    .await;
+
     // Check if gru:needs-human-review was previously applied and
     // not yet cleared — skip judge until human removes it.
     // On API failure, be conservative and skip (don't proceed).
@@ -802,6 +1063,20 @@ async fn handle_ready_to_merge(
                 "⏸️  PR #{} has gru:needs-human-review — waiting for human to remove it",
                 ctx.pr_number
             );
+            // Make sure GitHub can't merge it anyway (queue entry or
+            // auto-merge, including ones from before a restart), once per
+            // hold. A merge a human requests after the hold is left alone.
+            let policy_applies = state.judge_state.policy_applies();
+            merge_judge::reconcile_held_merge(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                state.policy_mode == PolicyMode::Observe,
+                policy_applies,
+                &mut state.judge_state,
+            )
+            .await;
             return LoopAction::Continue;
         }
         Ok(false) => {
@@ -821,33 +1096,24 @@ async fn handle_ready_to_merge(
         }
     }
 
-    // If a previous failure escalation failed to apply the label, retry now
-    // before invoking the judge (which would skip at the failure cap).
-    if state.judge_state.should_escalate_on_failure() && !state.judge_state.label_was_applied() {
-        log::info!("Retrying failed escalation label application...");
-        match merge_judge::add_needs_human_review_label(
-            &ctx.issue_ctx.host,
-            &ctx.issue_ctx.owner,
-            &ctx.issue_ctx.repo,
-            ctx.pr_number,
-        )
-        .await
-        {
-            Ok(()) => {
-                state.judge_state.mark_label_applied();
-                state.judge_state.mark_failure_escalated();
-                log::info!("Successfully applied needs-human-review label on retry");
-            }
-            Err(e) => {
-                log::warn!("Retry of needs-human-review label failed: {}", e);
-            }
-        }
+    // The judge may run on a different backend than the Minion (`review_agent`).
+    // While that backend is paused on quota, defer without invoking it so quota
+    // errors don't count toward the judge's failure cap and escalate a ready PR.
+    // The caller waits a poll interval before re-checking.
+    let judge_backend = ctx.judge_backend.as_deref().unwrap_or(ctx.backend);
+    if let Some(pause) = crate::agent_quota::paused_until(judge_backend.config_key()) {
+        announce_quota_deferral(judge_backend.config_key(), pause.until);
+        // No verdict can come while paused. `quiet_reconcile` keeps policy-file
+        // protection and cancellation of unapproved merges running (repeated
+        // ReadyToMerge events skip the quiet timeout), and is observe-aware:
+        // in observe mode GitHub merges are left alone.
+        quiet_reconcile(state, ctx).await;
         return LoopAction::Continue;
     }
 
     // Invoke the merge-readiness judge.
     match merge_judge::evaluate(
-        ctx.backend,
+        judge_backend,
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
         &ctx.issue_ctx.repo,
@@ -855,52 +1121,52 @@ async fn handle_ready_to_merge(
         &ctx.wt_ctx.checkout_path,
         &mut state.judge_state,
         state.confidence_threshold,
+        merge_judge::PolicyInputs {
+            observe: state.policy_mode == PolicyMode::Observe,
+            ..Default::default()
+        },
     )
     .await
     {
+        Ok(Some(response))
+            if response.policy_applied && state.policy_mode == PolicyMode::Observe =>
+        {
+            println!(
+                "👁️  Observe mode: merge policy applies to PR #{} — reporting verdict without acting",
+                ctx.pr_number
+            );
+            merge_judge::post_observe_verdict(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                &mut state.judge_state,
+                &response,
+                Some(&ctx.wt_ctx.minion_id),
+            )
+            .await;
+        }
         Ok(Some(response)) => match &response.action {
             JudgeAction::Merge => {
                 println!(
                     "🚀 Judge approved merge for PR #{} (confidence: {}/10)",
                     ctx.pr_number, response.confidence
                 );
-                let repo_full = github::repo_slug(&ctx.issue_ctx.owner, &ctx.issue_ctx.repo);
-                match crate::github::gh_cli_command(&ctx.issue_ctx.host)
-                    .args([
-                        "pr",
-                        "merge",
-                        ctx.pr_number,
-                        "--squash",
-                        "--auto",
-                        "-R",
-                        &repo_full,
-                    ])
-                    .output()
-                    .await
-                {
-                    Ok(output) if output.status.success() => {
-                        println!("✅ Auto-merge queued for PR #{}!", ctx.pr_number);
-                        println!(
-                            "🎉 Issue {} is complete!",
-                            ctx.issue_ctx
-                                .issue_num
-                                .map_or("?".to_string(), |n| n.to_string())
-                        );
-                        return LoopAction::Break;
-                    }
-                    Ok(output) => {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        log::warn!(
-                            "⚠️  Auto-merge failed for PR #{}: {}",
-                            ctx.pr_number,
-                            stderr.trim()
-                        );
-                        println!("🔄 Will retry on next poll cycle...");
-                    }
-                    Err(e) => {
-                        log::warn!("⚠️  Failed to run merge command: {}", e);
-                        println!("🔄 Will retry on next poll cycle...");
-                    }
+                let (Some(head_sha), Some(base_ref)) = (
+                    state.judge_state.last_head_sha().map(str::to_string),
+                    state.judge_state.last_base_ref().map(str::to_string),
+                ) else {
+                    return LoopAction::Continue;
+                };
+                // Policy-governed PRs merge directly, never via a pending
+                // auto-merge that would also take later, unjudged pushes.
+                let pending = merge_judge::PendingMerge {
+                    head_sha,
+                    base_ref,
+                    direct: response.policy_applied,
+                };
+                if try_judged_merge(state, ctx, pending).await {
+                    return LoopAction::Break;
                 }
             }
             JudgeAction::Wait(duration) => {
@@ -916,27 +1182,16 @@ async fn handle_ready_to_merge(
                     "🚨 Judge escalated PR #{} for human review (confidence: {}/10)",
                     ctx.pr_number, response.confidence
                 );
-                // Apply label and post comment on PR.
-                match merge_judge::add_needs_human_review_label(
-                    &ctx.issue_ctx.host,
-                    &ctx.issue_ctx.owner,
-                    &ctx.issue_ctx.repo,
-                    ctx.pr_number,
-                )
-                .await
-                {
-                    Ok(()) => state.judge_state.mark_label_applied(),
-                    Err(e) => {
-                        log::warn!("Failed to add needs-human-review label: {:#}", e);
-                    }
-                }
-                merge_judge::post_judge_escalation_comment(
+                // Apply label and post comment on PR; whatever fails is
+                // retried on later polls.
+                merge_judge::escalate_pr(
                     &ctx.issue_ctx.host,
                     &ctx.issue_ctx.owner,
                     &ctx.issue_ctx.repo,
                     ctx.pr_number,
                     &response,
-                    &ctx.wt_ctx.minion_id,
+                    Some(&ctx.wt_ctx.minion_id),
+                    &mut state.judge_state,
                 )
                 .await;
                 // Also post an explanatory comment on the issue.
@@ -959,10 +1214,80 @@ async fn handle_ready_to_merge(
         Ok(None) => {
             // Judge invocation skipped (same state, no timer expired).
             log::debug!("Judge invocation skipped — PR state unchanged");
+            // Retry an approved merge GitHub didn't accept yet. The PR is
+            // unchanged, so the approval still covers this head.
+            if let Some(pending) = state.judge_state.due_pending_merge().cloned() {
+                if try_judged_merge(state, ctx, pending).await {
+                    return LoopAction::Break;
+                }
+            }
+            // No approval stands (e.g. the last verdict was Wait), but a
+            // human may have enabled GitHub auto-merge or queued the PR
+            // since. Where a policy applies, that merge isn't backed by a
+            // Merge verdict: cancel it. An approved pending merge is kept,
+            // and observe mode takes no action (both inside the call).
+            if !state.judge_state.has_pending_merge()
+                && state.judge_state.policy_applies() != Some(false)
+            {
+                let policy_applies = state.judge_state.policy_applies();
+                merge_judge::cancel_unapproved_merge(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    state.policy_mode == PolicyMode::Observe,
+                    policy_applies,
+                    &mut state.judge_state,
+                )
+                .await;
+            }
+            // Deliver an observe verdict whose earlier post failed.
+            merge_judge::retry_pending_observe(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                &mut state.judge_state,
+                Some(&ctx.wt_ctx.minion_id),
+            )
+            .await;
         }
         Err(e) => {
             log::warn!("⚠️  Merge judge failed: {:#}", e);
-            if state.judge_state.should_escalate_on_failure() {
+            if state.judge_state.should_escalate_on_failure()
+                && state.policy_mode == PolicyMode::Observe
+                && state.judge_state.policy_may_apply()
+            {
+                // Observe mode is the trial mode: judge failures in a repo
+                // where a policy applies (or may) must not label PRs. Report
+                // in an observe comment instead; merging stays blocked.
+                println!(
+                    "👁️  Observe mode: merge judge failed for PR #{} — reporting without labeling",
+                    ctx.pr_number
+                );
+                let response = JudgeResponse {
+                    confidence: 0,
+                    action: JudgeAction::Escalate,
+                    reasoning: format!(
+                        "The merge judge failed {} consecutive times (last error: {e:#}). \
+                         In enforce mode this PR would be escalated for human review.",
+                        state.judge_state.consecutive_failures()
+                    ),
+                    policy_rule: None,
+                    policy_applied: true,
+                };
+                merge_judge::post_observe_verdict(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    &mut state.judge_state,
+                    &response,
+                    Some(&ctx.wt_ctx.minion_id),
+                )
+                .await;
+                state.judge_state.mark_failure_escalated();
+            } else if state.judge_state.should_escalate_on_failure() {
                 log::warn!(
                     "Judge failed {} consecutive times — escalating for human review",
                     state.judge_state.consecutive_failures()
@@ -971,45 +1296,35 @@ async fn handle_ready_to_merge(
                     "🚨 Judge failed {} times on same PR state — escalating for human review",
                     state.judge_state.consecutive_failures()
                 );
-                match merge_judge::add_needs_human_review_label(
+                let failure_response = JudgeResponse {
+                    confidence: 0,
+                    action: JudgeAction::Escalate,
+                    reasoning: format!(
+                        "Merge judge failed {} consecutive times. \
+                         Unable to evaluate merge readiness automatically.\n\n\
+                         Last error:\n\n{}",
+                        state.judge_state.consecutive_failures(),
+                        merge_judge::markdown_code_fence(&format!("{e:#}"))
+                    ),
+                    policy_rule: None,
+                    policy_applied: state.judge_state.policy_may_apply(),
+                };
+                // Cancels any GitHub auto-merge/queue entry, labels, and
+                // comments; whatever fails is retried on later polls.
+                merge_judge::escalate_pr(
                     &ctx.issue_ctx.host,
                     &ctx.issue_ctx.owner,
                     &ctx.issue_ctx.repo,
                     ctx.pr_number,
-                )
-                .await
-                {
-                    Ok(()) => state.judge_state.mark_label_applied(),
-                    Err(label_err) => {
-                        log::warn!("Failed to add needs-human-review label: {}", label_err);
-                    }
-                }
-                merge_judge::post_judge_escalation_comment(
-                    &ctx.issue_ctx.host,
-                    &ctx.issue_ctx.owner,
-                    &ctx.issue_ctx.repo,
-                    ctx.pr_number,
-                    &JudgeResponse {
-                        confidence: 0,
-                        action: JudgeAction::Escalate,
-                        reasoning: format!(
-                            "Merge judge failed {} consecutive times. \
-                             Unable to evaluate merge readiness automatically.\n\n\
-                             Last error:\n\n{}",
-                            state.judge_state.consecutive_failures(),
-                            merge_judge::markdown_code_fence(&format!("{e:#}"))
-                        ),
-                    },
-                    &ctx.wt_ctx.minion_id,
+                    &failure_response,
+                    Some(&ctx.wt_ctx.minion_id),
+                    &mut state.judge_state,
                 )
                 .await;
-                // Only mark escalation complete if the label was applied.
-                // If the label add failed, leave unmarked so we retry on
-                // the next cycle (should_invoke returns false at cap, but
-                // next fingerprint change or label retry will re-attempt).
-                if state.judge_state.label_was_applied() {
-                    state.judge_state.mark_failure_escalated();
-                }
+                // Handed off: escalate_pr keeps any failed step pending and
+                // retries it (head-checked) via retry_pending_escalation, so
+                // this failure cap must not escalate again.
+                state.judge_state.mark_failure_escalated();
             } else {
                 let backoff = state.judge_state.retry_backoff_minutes();
                 println!(
@@ -1022,6 +1337,96 @@ async fn handle_ready_to_merge(
         }
     }
     LoopAction::Continue
+}
+
+/// Merge a judge-approved PR. Returns true on success; on failure the merge
+/// is kept pending and retried on later polls while the PR is unchanged.
+async fn try_judged_merge(
+    state: &mut MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+    pending: merge_judge::PendingMerge,
+) -> bool {
+    // A judged (policy) merge must not take feedback the judge never saw: a
+    // comment or COMMENTED review added while it ran changes no pin. On a
+    // change, or if that can't be checked, withdraw the approval and any
+    // queue entry; the next poll re-judges.
+    if pending.direct {
+        let unchanged = merge_judge::comments_unchanged_since_verdict(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            &state.judge_state,
+        )
+        .await;
+        if !matches!(unchanged, Ok(true)) {
+            match unchanged {
+                Ok(_) => println!(
+                    "💬 PR #{} got new comments or reviews during judging; re-judging",
+                    ctx.pr_number
+                ),
+                Err(e) => log::warn!(
+                    "Could not re-check comments on PR #{} before merging: {e:#}",
+                    ctx.pr_number
+                ),
+            }
+            merge_judge::withdraw_approval(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                &mut state.judge_state,
+            )
+            .await;
+            return false;
+        }
+    }
+    // merge_pr re-checks head, base, the human-review hold, and readiness
+    // for the approved head right before merging. On any mismatch it fails
+    // and the approval stays pending (a real change triggers a new
+    // evaluation that replaces it).
+    match merge_judge::merge_pr(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        &pending,
+    )
+    .await
+    {
+        Ok(merge_judge::MergeOutcome::Queued) => {
+            // Not merged yet: GitHub may drop it from the queue. Keep the
+            // approval pending (with backoff) and keep monitoring; a retry
+            // re-queues it if dropped, and the merge itself ends the loop.
+            println!(
+                "📥 PR #{} is in the merge queue; monitoring until it merges",
+                ctx.pr_number
+            );
+            state.judge_state.set_queued_merge(pending);
+            false
+        }
+        Ok(outcome) => {
+            state.judge_state.clear_pending_merge();
+            if outcome == merge_judge::MergeOutcome::Merged {
+                println!("✅ Merged PR #{}!", ctx.pr_number);
+            } else {
+                println!("✅ Auto-merge queued for PR #{}!", ctx.pr_number);
+            }
+            println!(
+                "🎉 Issue {} is complete!",
+                ctx.issue_ctx
+                    .issue_num
+                    .map_or("?".to_string(), |n| n.to_string())
+            );
+            true
+        }
+        Err(e) => {
+            log::warn!("⚠️  Merge failed for PR #{}: {:#}", ctx.pr_number, e);
+            println!("🔄 Will retry on next poll cycle...");
+            state.judge_state.set_pending_merge(pending);
+            false
+        }
+    }
 }
 
 /// Apply the #867 idempotency filter to review feedback before invoking the
@@ -1108,12 +1513,81 @@ fn decide_post_filter_action(feedback: &pr_monitor::ReviewFeedback) -> PostFilte
     }
 }
 
+/// Longest sleep between re-checks while agent runs are deferred for quota.
+const QUOTA_DEFER_POLL: Duration = Duration::from_secs(300);
+
+/// How long to sleep before re-polling while deferred: until the pause ends,
+/// but at most [`QUOTA_DEFER_POLL`] and at least one second.
+fn quota_defer_wait(until: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    until
+        .signed_duration_since(now)
+        .to_std()
+        .unwrap_or_default()
+        .clamp(Duration::from_secs(1), QUOTA_DEFER_POLL)
+}
+
+/// Prints that agent runs are deferred, once per pause.
+fn announce_quota_deferral(key: &str, until: DateTime<Utc>) {
+    // Keyed by agent too, so two backends paused until the same moment
+    // each announce. A std mutex is fine here: the lock is never held across
+    // an `.await`, and the critical section is a compare and a print.
+    static ANNOUNCED: std::sync::Mutex<Option<(String, DateTime<Utc>)>> =
+        std::sync::Mutex::new(None);
+    let mut announced = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+    let current = (key.to_string(), until);
+    if announced.as_ref() != Some(&current) {
+        *announced = Some(current);
+        println!(
+            "⏸️  Agent '{}' quota exhausted; deferring review and comment responses until {}",
+            key,
+            crate::agent_quota::format_until(until)
+        );
+    }
+}
+
+/// Review and comment responses continue the Minion's own session, so they
+/// can't move to a fallback agent. While its backend is paused on quota,
+/// skip them without advancing the baseline; a poll after the reset picks
+/// the same feedback up again. CI fixes use this too when no fallback agent
+/// is usable.
+///
+/// Returns `None` when the backend isn't paused. Otherwise sleeps before
+/// returning the action: `monitor_pr` polls immediately on re-entry, so
+/// returning straight away would re-fetch the same feedback in a tight
+/// GitHub API loop for the whole pause.
+async fn defer_for_quota(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> Option<LoopAction> {
+    defer_for_quota_with(state, ctx, |key| {
+        crate::agent_quota::paused_until(key).map(|p| p.until)
+    })
+    .await
+}
+
+async fn defer_for_quota_with(
+    state: &MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+) -> Option<LoopAction> {
+    let key = ctx.backend.config_key();
+    let until = pause_end(key)?;
+    announce_quota_deferral(key, until);
+    let wait = quota_defer_wait(until, Utc::now());
+    Some(
+        sleep_with_timeout(wait, state, ctx)
+            .await
+            .unwrap_or(LoopAction::Continue),
+    )
+}
+
 async fn handle_new_reviews(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
     feedback: pr_monitor::ReviewFeedback,
     check_time: DateTime<Utc>,
 ) -> LoopAction {
+    if let Some(action) = defer_for_quota(state, ctx).await {
+        return action;
+    }
+
     let count = feedback.comments.len() + feedback.bodies.len();
     println!(
         "💬 Detected {} new review feedback item(s) on PR #{}",
@@ -1201,6 +1675,7 @@ async fn handle_new_reviews(
     // (which would be minutes to hours older).
     let session_start = Utc::now() - chrono::Duration::minutes(1);
 
+    let pre_run = crate::ci::pre_run_state(&ctx.wt_ctx.checkout_path).await;
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
@@ -1212,6 +1687,8 @@ async fn handle_new_reviews(
         &ctx.issue_ctx.host,
     )
     .await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
+        .await;
 
     // Post-hoc backstop for #805: even with the prompt-level constraint
     // added in #804, the agent may post duplicate inline replies. Run the
@@ -1264,6 +1741,13 @@ async fn handle_new_reviews(
             reset_attempt_count(&ctx.wt_ctx.minion_id).await;
             LoopAction::Continue
         }
+        Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some() => {
+            // Not a real round: refund it and keep the baseline so the same
+            // feedback is picked up after the reset (threads the agent already
+            // replied to are filtered out then).
+            state.review_round = state.review_round.saturating_sub(1);
+            handle_response_quota(state, ctx, &e, pushed, "review feedback").await
+        }
         Err(e) => {
             log::warn!("⚠️  Failed to address review comments: {:#}", e);
             log::warn!("   You can address them manually");
@@ -1274,6 +1758,418 @@ async fn handle_new_reviews(
             }
             LoopAction::Break
         }
+    }
+}
+
+/// Before pushing after a response that ran out of quota, commits the edits
+/// to tracked files it left uncommitted (if tracked files were clean before
+/// it ran), so the push's sync isn't refused over a dirty checkout and
+/// turned into `PushRefused`.
+///
+/// The edits are kept, not discarded: the run may already have posted its
+/// replies ("fixed in ...") before committing. Those threads then count as
+/// answered and won't be handed to the agent again, so discarding would lose
+/// the fix for good. The checkpoint commit is pushed with the run's other
+/// commits; the session that continues after the reset (and CI) sees it.
+/// Untracked files are never staged: they may be scratch files, so they stay
+/// in the worktree for the continuation to commit or delete, and the PR
+/// comment lists them. If the commit fails, the edits stay in the worktree.
+///
+/// Whatever the checkout holds, this records the response as unfinished
+/// ([`mark_response_pending`]) so it is continued after the reset.
+async fn checkpoint_quota_interrupted_edits(
+    ctx: &MonitorContext<'_>,
+    agent_result: &Result<Option<Uuid>>,
+    pre_run: Option<&crate::ci::PreRunState>,
+    feedback_through: Option<DateTime<Utc>>,
+) {
+    let stopped_on_quota =
+        matches!(agent_result, Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some());
+    if !stopped_on_quota {
+        return;
+    }
+    // Recorded first and whatever the checkout looks like: the run may have
+    // committed its edits and answered every thread already, so there can be
+    // nothing to checkpoint and no unanswered feedback left to bring it back.
+    mark_response_pending(ctx.wt_ctx, feedback_through);
+    let Some(pre_run) = pre_run else {
+        return;
+    };
+    let checkout = &ctx.wt_ctx.checkout_path;
+    match crate::ci::checkpoint_tracked_changes(checkout, QUOTA_CHECKPOINT_MESSAGE, pre_run).await {
+        Ok(checkpoint) if checkpoint.is_empty() => {}
+        Ok(checkpoint) => {
+            if !checkpoint.committed.is_empty() {
+                println!("💾 Committed the edits of the response interrupted by the agent's quota");
+            }
+            // Only a notice: continuing the work keys off the pending marker
+            // (see `continue_quota_checkpoint`), not this comment.
+            if let Ok(pr_num) = ctx.pr_number.parse::<u64>() {
+                let body = quota_checkpoint_comment(&ctx.wt_ctx.minion_id, &checkpoint);
+                if let Err(e) = crate::github::post_comment_via_cli(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    pr_num,
+                    &body,
+                )
+                .await
+                {
+                    log::warn!("⚠️  Could not post the quota checkpoint comment: {:#}", e);
+                }
+            }
+        }
+        // The edits stay in the worktree: the response may have replied
+        // to its threads already, so dropping them would lose the fix for
+        // good. The continuation after the reset sees and finishes them.
+        Err(e) => log::warn!(
+            "⚠️  Could not commit the interrupted response's edits: {:#}; leaving them in the \
+             worktree for the continuation",
+            e
+        ),
+    }
+}
+
+/// Name of the file in the Minion directory that records an unfinished
+/// quota-interrupted response.
+const QUOTA_PENDING_MARKER: &str = ".gru_quota_response_pending";
+
+fn quota_pending_path(wt_ctx: &WorktreeContext) -> std::path::PathBuf {
+    wt_ctx.minion_dir.join(QUOTA_PENDING_MARKER)
+}
+
+/// What the marker file holds.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct PendingResponse {
+    /// When the response was cut off.
+    #[serde(default)]
+    at: Option<DateTime<Utc>>,
+    /// The review baseline to move to once the response is finished: the poll
+    /// time of the feedback it was handling. General PR comments are filtered
+    /// only by time, so without this the finished response's comments would
+    /// be delivered (and answered) again.
+    #[serde(default)]
+    feedback_through: Option<DateTime<Utc>>,
+}
+
+fn read_pending_response(wt_ctx: &WorktreeContext) -> PendingResponse {
+    std::fs::read_to_string(quota_pending_path(wt_ctx))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Records that a review or comment response was cut off by the agent's
+/// quota and still has to be finished. Persisted in the Minion directory, so
+/// it survives restarts and is independent of the checkout's commits (a CI
+/// fix on top, or nothing to commit at all). Cleared only when a
+/// continuation completes, or by deleting the file to dismiss it.
+///
+/// `feedback_through` is the poll time of the feedback being handled (see
+/// [`PendingResponse`]); the latest one recorded is kept.
+fn mark_response_pending(wt_ctx: &WorktreeContext, feedback_through: Option<DateTime<Utc>>) {
+    let path = quota_pending_path(wt_ctx);
+    let previous = read_pending_response(wt_ctx);
+    let pending = PendingResponse {
+        at: Some(Utc::now()),
+        feedback_through: feedback_through.max(previous.feedback_through),
+    };
+    let written = serde_json::to_string(&pending)
+        .map_err(std::io::Error::from)
+        .and_then(|json| std::fs::write(&path, json));
+    if let Err(e) = written {
+        log::warn!(
+            "⚠️  Could not record the interrupted response at {}: {}",
+            path.display(),
+            e
+        );
+    }
+}
+
+fn clear_response_pending(wt_ctx: &WorktreeContext) {
+    let path = quota_pending_path(wt_ctx);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("⚠️  Could not clear {}: {}", path.display(), e);
+        }
+    }
+}
+
+fn response_pending(wt_ctx: &WorktreeContext) -> bool {
+    quota_pending_path(wt_ctx).exists()
+}
+
+/// Subject line of the commit [`checkpoint_quota_interrupted_edits`] makes.
+const QUOTA_CHECKPOINT_SUBJECT: &str =
+    "WIP: edits from a review response interrupted by the agent's usage quota";
+
+/// Commit message for [`checkpoint_quota_interrupted_edits`].
+const QUOTA_CHECKPOINT_MESSAGE: &str = concat!(
+    "WIP: edits from a review response interrupted by the agent's usage quota",
+    "\n\nThe response stopped before committing these changes. ",
+    "It continues after the quota resets."
+);
+
+/// PR comment listing what a quota checkpoint committed and the untracked
+/// files it left out, so a reviewer can check them before the work
+/// continues. Ends with the Minion signature, so comment polling skips it.
+fn quota_checkpoint_comment(minion_id: &str, checkpoint: &crate::ci::Checkpoint) -> String {
+    const MAX_LISTED: usize = 50;
+    fn push_list(body: &mut String, files: &[String]) {
+        for file in files.iter().take(MAX_LISTED) {
+            body.push_str(&format!("- `{}`\n", file.replace('`', "'")));
+        }
+        if files.len() > MAX_LISTED {
+            body.push_str(&format!("- …and {} more\n", files.len() - MAX_LISTED));
+        }
+    }
+    let mut body =
+        format!("💾 Minion {minion_id} ran out of agent quota partway through a review response. ");
+    if checkpoint.committed.is_empty() {
+        body.push_str("It hadn't changed any tracked files yet.\n");
+    } else {
+        body.push_str(
+            "Its uncommitted edits to tracked files were committed as a WIP checkpoint so \
+             they aren't lost:\n\n",
+        );
+        push_list(&mut body, &checkpoint.committed);
+    }
+    if !checkpoint.untracked.is_empty() {
+        body.push_str(
+            "\nThese untracked files were left out of the checkpoint and stay in the \
+             Minion's worktree:\n\n",
+        );
+        push_list(&mut body, &checkpoint.untracked);
+    }
+    body.push_str(
+        "\nThe response continues after the quota resets. \
+         Gru won't merge this PR until it has finished.",
+    );
+    body.push_str(&crate::progress_comments::minion_signature(minion_id));
+    body
+}
+
+/// While the Minion's agent is paused, review and comment feedback is held,
+/// but a GitHub auto-merge or merge-queue entry enabled earlier (and left in
+/// place on repos without a merge policy) would still merge the PR past that
+/// feedback once checks pass. Cancel it once per pause. Gru re-requests the
+/// merge itself when it judges the PR ready again. On failure, tries again
+/// on the next pass.
+async fn cancel_native_merge_for_quota_hold(
+    state: &mut MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+    until: DateTime<Utc>,
+) {
+    if state.quota_hold_merge_cancelled == Some(until) {
+        return;
+    }
+    match merge_judge::cancel_github_merge(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+    )
+    .await
+    {
+        Ok(()) => state.quota_hold_merge_cancelled = Some(until),
+        Err(e) => log::warn!(
+            "⚠️  Could not cancel GitHub's merge for PR #{} during the quota hold: {:#}",
+            ctx.pr_number,
+            e
+        ),
+    }
+}
+
+/// Continuation runs per monitor loop for an interrupted response. After
+/// that, the merge hold in [`handle_ready_to_merge`] stays until the marker
+/// file is deleted.
+const MAX_CHECKPOINT_CONTINUATIONS: u32 = 3;
+
+/// Finishes a review or comment response that a quota cut off.
+///
+/// [`checkpoint_quota_interrupted_edits`] commits the partial edits, and the
+/// interrupted run may already have replied to every thread. Those threads
+/// are then filtered out after the reset, so no feedback round would pick the
+/// work up again. [`mark_response_pending`] records the pending work on disk,
+/// so this works after a restart and when other commits land in between
+/// (e.g. a fallback agent's CI fix). Once the quota allows, this resumes the
+/// session with a continuation prompt; the marker is cleared when that run
+/// finishes and its commits are pushed.
+///
+/// Runs from the top of the monitor loop, so a quiet PR gets here too (the
+/// loop wakes at least every [`QUIET_RECONCILE_INTERVAL`], and at the reset
+/// while a checkpoint is pending). While the backend is still paused it
+/// returns `None` without waiting, so CI fixes and rebases, which can use a
+/// fallback agent, aren't held up.
+///
+/// Returns `None` when there's nothing to continue yet (or the continuation
+/// budget is spent), so the caller polls as usual.
+async fn continue_quota_checkpoint(
+    state: &mut MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+) -> Option<LoopAction> {
+    if !quota_checkpoint_pending(state, ctx) {
+        return None;
+    }
+    if crate::agent_quota::paused_until(ctx.backend.config_key()).is_some() {
+        return None;
+    }
+    let checkout = &ctx.wt_ctx.checkout_path;
+
+    state.checkpoint_continuations += 1;
+    println!(
+        "🔄 Continuing the response interrupted by the agent's quota ({}/{})...\n",
+        state.checkpoint_continuations, MAX_CHECKPOINT_CONTINUATIONS
+    );
+    let mut prompt = quota_checkpoint_continuation_prompt(ctx.pr_number);
+    prompt.push_str(&pr_monitor::format_push_safety_note(
+        &ctx.wt_ctx.branch_name,
+    ));
+    let session_start = Utc::now() - chrono::Duration::minutes(1);
+    let (session_id, session_established) = state.active_session(ctx.wt_ctx);
+    let pre_run = crate::ci::pre_run_state(checkout).await;
+    let agent_result = invoke_agent_for_reviews(
+        ctx.backend,
+        ctx.wt_ctx,
+        &session_id,
+        session_established,
+        &prompt,
+        ctx.timeout_opt,
+        &ctx.issue_ctx.host,
+    )
+    .await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), None).await;
+    match pr_monitor::dedup_minion_inline_replies(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        &ctx.wt_ctx.minion_id,
+        session_start,
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(n) => println!("🧹 Removed {} duplicate inline reply comment(s)", n),
+        Err(e) => log::warn!("⚠️  Duplicate inline reply sweep failed: {:#}", e),
+    }
+    let pushed = push_agent_commits(ctx).await;
+
+    Some(match agent_result {
+        Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some() => {
+            // Not a real attempt: the next one starts after the reset.
+            state.checkpoint_continuations = state.checkpoint_continuations.saturating_sub(1);
+            handle_response_quota(state, ctx, &e, pushed, "the interrupted response").await
+        }
+        result if !pushed => {
+            if let Ok(captured) = result {
+                state.record_session_id(ctx.wt_ctx, captured);
+            }
+            println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
+            state.terminal_result = Some(MonitorResult::PushRefused);
+            LoopAction::Break
+        }
+        Ok(captured) => {
+            state.record_session_id(ctx.wt_ctx, captured);
+            // The feedback it was handling is dealt with: move the baseline
+            // past it so the next poll doesn't deliver it again, without
+            // skipping anything newer than that poll.
+            let through = read_pending_response(ctx.wt_ctx).feedback_through;
+            clear_response_pending(ctx.wt_ctx);
+            if let Some(through) = through {
+                if state.review_baseline < Some(through) {
+                    state.review_baseline = Some(through);
+                    save_review_check_time(&ctx.wt_ctx.minion_id, through).await;
+                }
+            }
+            println!("✅ Finished the interrupted response");
+            LoopAction::Continue
+        }
+        Err(e) => {
+            log::warn!("⚠️  Continuing the interrupted response failed: {:#}", e);
+            // Don't retry the agent right away. Once the retry budget is
+            // spent, the merge hold in `handle_ready_to_merge` stays.
+            sleep_with_timeout(Duration::from_secs(READY_TO_MERGE_SLEEP_SECS), state, ctx)
+                .await
+                .unwrap_or(LoopAction::Continue)
+        }
+    })
+}
+
+/// Whether an interrupted response is waiting to be finished and
+/// [`continue_quota_checkpoint`] will still try. A local check only.
+fn quota_checkpoint_pending(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> bool {
+    state.checkpoint_continuations < MAX_CHECKPOINT_CONTINUATIONS && response_pending(ctx.wt_ctx)
+}
+
+/// How long the monitor loop may wait for an event while a quota checkpoint
+/// is pending: until the pause ends (at least a second), so the continuation
+/// starts at the reset rather than at the next quiet-PR wake-up.
+fn checkpoint_wake_interval(
+    interval: Duration,
+    pause_end: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Duration {
+    match pause_end {
+        Some(until) => interval.min(
+            until
+                .signed_duration_since(now)
+                .to_std()
+                .unwrap_or_default()
+                .max(Duration::from_secs(1)),
+        ),
+        None => interval,
+    }
+}
+
+/// Prompt for [`continue_quota_checkpoint`].
+fn quota_checkpoint_continuation_prompt(pr_number: &str) -> String {
+    format!(
+        "Your previous response to feedback on PR #{pr_number} stopped partway because the \
+         agent's usage quota ran out. The quota has reset, so finish that response now.\n\n\
+         - Run `git log` and `git status`. Gru may have committed your uncommitted edits to \
+         tracked files as a WIP checkpoint (\"{QUOTA_CHECKPOINT_SUBJECT}\"). If that commit \
+         failed, the edits are still uncommitted in the worktree. Other commits may have \
+         landed since.\n\
+         - Look at the PR's feedback and complete any change that is unfinished.\n\
+         - Untracked files the interrupted run created are not in the checkpoint: commit the \
+         ones that belong to the change and delete the rest.\n\
+         - Commit on top of what is there. Don't amend, squash or drop existing commits.\n\
+         - Don't reply again to threads you already answered. Reply only to feedback you \
+         hadn't answered yet."
+    )
+}
+
+/// Handles a review or comment response that ran out of quota partway: keeps
+/// the session ID it reported, leaves the baseline alone, and waits before
+/// the next poll. The caller refunds the response round.
+async fn handle_response_quota(
+    state: &mut MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+    err: &anyhow::Error,
+    pushed: bool,
+    what: &str,
+) -> LoopAction {
+    let captured = err
+        .downcast_ref::<ResponseQuotaPaused>()
+        .and_then(|q| q.captured);
+    state.record_session_id(ctx.wt_ctx, captured);
+    if !pushed {
+        println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
+        state.terminal_result = Some(MonitorResult::PushRefused);
+        return LoopAction::Break;
+    }
+    println!(
+        "⏸️  Agent '{}' quota exhausted while addressing {}; will retry after the reset",
+        ctx.backend.config_key(),
+        what
+    );
+    match defer_for_quota(state, ctx).await {
+        Some(action) => action,
+        // The pause couldn't be recorded; still don't retry right away.
+        None => sleep_with_timeout(QUOTA_DEFER_POLL, state, ctx)
+            .await
+            .unwrap_or(LoopAction::Continue),
     }
 }
 
@@ -1298,6 +2194,40 @@ async fn push_pending_commits(
     pr_number: &str,
     what: &str,
 ) -> bool {
+    // While a quota-interrupted response is unfinished, what's pushed may lack
+    // edits it still has to make. GitHub's own auto-merge or queue entry
+    // (which Gru deliberately leaves in place on repos without a merge policy)
+    // would take it as soon as checks pass, so cancel it first. Gru's own
+    // merge is held separately (see `handle_ready_to_merge`).
+    if response_pending(wt_ctx)
+        && !merge_judge::cancel_merge_with_retries(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            pr_number,
+            "an unfinished response",
+        )
+        .await
+    {
+        post_merge_cancel_failure(
+            issue_ctx,
+            wt_ctx,
+            pr_number,
+            &format!("The commits for {what} come from a response the agent's quota cut off."),
+        )
+        .await;
+        return false;
+    }
+    if !cancel_merge_before_policy_push(issue_ctx, wt_ctx, pr_number).await {
+        post_merge_cancel_failure(
+            issue_ctx,
+            wt_ctx,
+            pr_number,
+            &format!("The commits for {what} change a merge policy file."),
+        )
+        .await;
+        return false;
+    }
     let mut outage_waited = Duration::ZERO;
     let result = loop {
         let result = crate::git::sync_and_push(&wt_ctx.checkout_path, &wt_ctx.branch_name).await;
@@ -1369,6 +2299,15 @@ async fn push_pending_commits(
     }
 }
 
+/// Upper bound on the best-effort exit notification after PR monitoring
+/// ends. Normal runs take a few seconds; anything longer is a rate-limit wait.
+const EXIT_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Run `fut` for at most `limit`. Returns `false` if it was cut off.
+async fn run_bounded(limit: Duration, fut: impl std::future::Future<Output = ()>) -> bool {
+    timeout(limit, fut).await.is_ok()
+}
+
 /// How long `push_pending_commits` keeps retrying while origin is
 /// unreachable and commits are pending, before giving up and escalating.
 const PUSH_OUTAGE_RETRY_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -1393,6 +2332,10 @@ async fn handle_new_issue_comments(
     comments: Vec<pr_monitor::IssueComment>,
     check_time: DateTime<Utc>,
 ) -> LoopAction {
+    if let Some(action) = defer_for_quota(state, ctx).await {
+        return action;
+    }
+
     state.issue_comment_round += 1;
 
     if state.issue_comment_round > MAX_REVIEW_ROUNDS {
@@ -1432,6 +2375,7 @@ async fn handle_new_issue_comments(
 
     println!("🔄 Re-invoking to address PR comments...\n");
 
+    let pre_run = crate::ci::pre_run_state(&ctx.wt_ctx.checkout_path).await;
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
@@ -1443,6 +2387,8 @@ async fn handle_new_issue_comments(
         &ctx.issue_ctx.host,
     )
     .await;
+    checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
+        .await;
     // Push even if the agent run failed (e.g. timed out): its commits are
     // complete units it chose to make, and before Gru took over pushing the
     // agent would already have pushed them itself. Holding them back would
@@ -1466,6 +2412,10 @@ async fn handle_new_issue_comments(
             save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
             reset_attempt_count(&ctx.wt_ctx.minion_id).await;
             LoopAction::Continue
+        }
+        Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some() => {
+            state.issue_comment_round = state.issue_comment_round.saturating_sub(1);
+            handle_response_quota(state, ctx, &e, pushed, "PR comments").await
         }
         Err(e) => {
             log::warn!("⚠️  Failed to address PR comments: {:#}", e);
@@ -1508,8 +2458,17 @@ async fn handle_failed_checks(
         }
     };
 
+    // CI fixes are stateless one-shots, so they can run on the fallback
+    // agent while the Minion's own backend is paused on quota. With no
+    // usable fallback, wait for the reset rather than burn fix attempts.
+    let quota_fallback = crate::agent_quota::aux_fallback_backend(ctx.backend);
+    if quota_fallback.is_none() {
+        if let Some(action) = defer_for_quota(state, ctx).await {
+            return action;
+        }
+    }
     match ci::monitor_and_fix_ci(
-        ctx.backend,
+        quota_fallback.as_deref().unwrap_or(ctx.backend),
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
         &ctx.issue_ctx.repo,
@@ -1574,6 +2533,9 @@ async fn handle_failed_checks(
             state.terminal_result = Some(MonitorResult::PushRefused);
             return LoopAction::Break;
         }
+        Err(e) if ci::is_ci_quota_paused(&e) => {
+            println!("⏸️  CI fix agent quota exhausted; will retry after the reset\n");
+        }
         Err(e) => {
             println!("⚠️  CI auto-fix error: {:#}", e);
             println!(
@@ -1604,6 +2566,21 @@ async fn handle_merge_conflict(
     // behavior and avoid reprocessing reply-review artifacts.
     state.review_baseline = Some(check_time);
 
+    // The auto-rebase needs a clean worktree, and a pending quota checkpoint
+    // may have left untracked files for the continuation to commit or
+    // delete. Wait for it rather than spend rebase attempts on a refusal.
+    if quota_checkpoint_pending(state, ctx)
+        && !crate::ci::is_checkout_clean(&ctx.wt_ctx.checkout_path).await
+    {
+        println!(
+            "⏸️  Merge conflict on PR #{}: rebasing after the response interrupted by the \
+             agent's quota finishes",
+            ctx.pr_number
+        );
+        state.rebase_cooldown_cycles = REBASE_COOLDOWN_CYCLES;
+        return LoopAction::Continue;
+    }
+
     if state.rebase_attempts >= MAX_REBASE_ATTEMPTS {
         println!(
             "❌ Reached maximum rebase attempts ({}), escalating",
@@ -1627,7 +2604,14 @@ async fn handle_merge_conflict(
         ctx.pr_number, state.rebase_attempts, MAX_REBASE_ATTEMPTS
     );
 
-    match auto_rebase_pr(&ctx.wt_ctx.checkout_path, &ctx.wt_ctx.minion_dir).await {
+    match auto_rebase_pr(
+        &ctx.wt_ctx.checkout_path,
+        &ctx.wt_ctx.minion_dir,
+        ctx.backend,
+        (ctx.issue_ctx, ctx.pr_number),
+    )
+    .await
+    {
         Ok(AutoRebaseResult::RebasedAndPushed) => {
             // Reset counter on success — GitHub may still report
             // mergeable: false for a few poll cycles after force-push
@@ -1651,6 +2635,14 @@ async fn handle_merge_conflict(
             state.rebase_cooldown_cycles = REBASE_COOLDOWN_CYCLES;
             // review_baseline already set unconditionally at function entry.
             println!("✅ Branch already up-to-date, continuing to monitor PR...\n");
+            LoopAction::Continue
+        }
+        Ok(AutoRebaseResult::DeferredForQuota) => {
+            // Not a real attempt; give it back. The cooldown spaces out the
+            // fetch-and-rebase probes while the quota is paused.
+            state.rebase_attempts = state.rebase_attempts.saturating_sub(1);
+            state.rebase_cooldown_cycles = REBASE_COOLDOWN_CYCLES;
+            println!("🔄 Continuing to monitor PR...\n");
             LoopAction::Continue
         }
         Ok(AutoRebaseResult::ConflictUnresolved) => {
@@ -1739,6 +2731,45 @@ fn handle_interrupted(ctx: &MonitorContext<'_>) -> LoopAction {
 
 /// Sleep for `backoff` (capped at the remaining monitor timeout), aborting on
 /// Ctrl+C. Returns `Some(LoopAction::Break)` if interrupted, `None` otherwise.
+/// Checks `monitor_pr` doesn't do, for a PR with no event: escalate (or
+/// report) a policy-file change whatever the PR's readiness, and cancel a
+/// GitHub merge no verdict backs (one enabled after startup). An approved
+/// pending merge is left to `revoke_pending_merge_if_withdrawn`; observe
+/// mode and PRs without `gru:auto-merge` take no cancel (inside the call).
+async fn quiet_reconcile(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
+    let observe = state.policy_mode == PolicyMode::Observe;
+    merge_judge::protect_policy_change(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        observe,
+        Some(&ctx.wt_ctx.minion_id),
+        &mut state.judge_state,
+    )
+    .await;
+    if !state.judge_state.has_pending_merge() && state.judge_state.policy_applies() != Some(false) {
+        let policy_applies = state.judge_state.policy_applies();
+        merge_judge::cancel_unapproved_merge(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            observe,
+            policy_applies,
+            &mut state.judge_state,
+        )
+        .await;
+    }
+}
+
+/// True once the monitor's overall time budget is used up.
+fn monitor_deadline_passed(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> bool {
+    ctx.monitor_timeout
+        .checked_sub(state.monitor_start.elapsed())
+        .map_or(true, |r| r.is_zero())
+}
+
 async fn sleep_with_timeout(
     backoff: Duration,
     state: &MonitorLoopState,
@@ -1825,10 +2856,137 @@ async fn handle_pr_event(
         state.consecutive_errors = 0;
     }
 
+    // A queued merge keeps going on GitHub's side even if a human adds the
+    // review hold or removes the opt-in (and pr_monitor stops reporting
+    // ReadyToMerge without the opt-in). Check on every poll while one is
+    // pending, and pull it from the queue if authorization was withdrawn.
+    // Not on the way out: an interrupt or timeout exits promptly without
+    // more GitHub calls or a newly posted escalation.
+    if !matches!(
+        event,
+        Ok((MonitorResult::Merged, _))
+            | Ok((MonitorResult::Closed, _))
+            | Ok((MonitorResult::Interrupted, _))
+            | Ok((MonitorResult::Timeout, _))
+    ) {
+        merge_judge::revoke_pending_merge_if_withdrawn(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            &mut state.judge_state,
+        )
+        .await;
+        // Retry a failed escalation step on every event, not only on
+        // ReadyToMerge, which stops once the opt-in is removed.
+        merge_judge::retry_pending_escalation(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            Some(&ctx.wt_ctx.minion_id),
+            &mut state.judge_state,
+        )
+        .await;
+        // Likewise a failed cancel (e.g. after a policy-input failure).
+        merge_judge::retry_pending_cancel(
+            &ctx.issue_ctx.host,
+            &ctx.issue_ctx.owner,
+            &ctx.issue_ctx.repo,
+            ctx.pr_number,
+            &mut state.judge_state,
+        )
+        .await;
+    }
+
+    // The PR stopped being ready (CI failed, new feedback, conflicts), so
+    // no approval covers it any more. Make sure a queue entry or auto-merge
+    // (Gru's, or one left from before a restart) can't merge it anyway.
+    if matches!(
+        event,
+        Ok((MonitorResult::NewReviews(_), _))
+            | Ok((MonitorResult::NewIssueComments(_), _))
+            | Ok((MonitorResult::FailedChecks(_), _))
+            | Ok((MonitorResult::MergeConflict, _))
+    ) {
+        // Handling the event may push commits, which a still-active GitHub
+        // auto-merge would take unjudged. Retry a failed cancel a few times;
+        // if it still fails, defer the event (its baseline isn't advanced,
+        // so the next poll reports it again) rather than push.
+        let mut cancelled = false;
+        for attempt in 0..CANCEL_BEFORE_DISPATCH_ATTEMPTS {
+            if attempt > 0 {
+                if let Some(action) =
+                    sleep_with_timeout(MONITOR_SLEEP_UNIT * (5 << attempt), state, ctx).await
+                {
+                    return action;
+                }
+            }
+            // sleep_with_timeout returns None both after a full sleep and
+            // when the deadline has passed: stop retrying once the monitor
+            // budget is spent (or shutdown began). The loop's timeout guard
+            // then exits; the event was not handled, so nothing is pushed.
+            if monitor_deadline_passed(state, ctx) || crate::shutdown::global().is_triggered() {
+                return LoopAction::Continue;
+            }
+            let policy_applies = state.judge_state.policy_applies();
+            if merge_judge::cancel_unapproved_merge(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                state.policy_mode == PolicyMode::Observe,
+                policy_applies,
+                &mut state.judge_state,
+            )
+            .await
+            {
+                cancelled = true;
+                break;
+            }
+        }
+        if cancelled {
+            // A policy-file change needs a human whether or not the PR is
+            // ready yet (the judge only sees ready PRs): label or report it
+            // now. Its files are listed once per head.
+            merge_judge::protect_policy_change(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                state.policy_mode == PolicyMode::Observe,
+                Some(&ctx.wt_ctx.minion_id),
+                &mut state.judge_state,
+            )
+            .await;
+        }
+        if !cancelled {
+            log::warn!(
+                "Could not cancel GitHub merge for PR #{}; deferring the event so no unjudged \
+                 commit is pushed",
+                ctx.pr_number
+            );
+            if let Some(action) = sleep_with_timeout(MONITOR_SLEEP_UNIT * 30, state, ctx).await {
+                return action;
+            }
+            return LoopAction::Continue;
+        }
+    }
+
     match event {
         Ok((MonitorResult::Merged, _)) => handle_merged(state, ctx),
         Ok((MonitorResult::Closed, _)) => handle_closed(state, ctx),
-        Ok((MonitorResult::ReadyToMerge, _)) => handle_ready_to_merge(state, ctx).await,
+        Ok((MonitorResult::ReadyToMerge, _)) => match handle_ready_to_merge(state, ctx).await {
+            // monitor_pr reports ReadyToMerge right away on every call while
+            // the PR stays ready (held, observe mode, queued, judge wait or
+            // backoff), so wait a poll interval before checking again.
+            LoopAction::Continue => {
+                sleep_with_timeout(Duration::from_secs(READY_TO_MERGE_SLEEP_SECS), state, ctx)
+                    .await
+                    .unwrap_or(LoopAction::Continue)
+            }
+            LoopAction::Break => LoopAction::Break,
+        },
         Ok((MonitorResult::NewReviews(feedback), check_time)) => {
             handle_new_reviews(state, ctx, feedback, check_time).await
         }
@@ -1853,7 +3011,7 @@ async fn handle_pr_event(
                 // the GitHub API. monitor_pr returns MergeConflict immediately
                 // (no internal sleep), so without this the outer loop would
                 // burn through all cooldown cycles in seconds.
-                tokio::time::sleep(Duration::from_secs(REBASE_COOLDOWN_SLEEP_SECS)).await;
+                tokio::time::sleep(MONITOR_SLEEP_UNIT * REBASE_COOLDOWN_SLEEP_SECS).await;
                 LoopAction::Continue
             } else {
                 handle_merge_conflict(state, ctx, check_time).await
@@ -1873,6 +3031,97 @@ async fn handle_pr_event(
 /// Returns `Some(Merged)` or `Some(Closed)` when the PR reaches a terminal
 /// state. Returns `None` for all other exit paths (timeout, user interrupt,
 /// review-round cap, rebase failure, consecutive errors).
+/// See [`merge_judge::guard_policy_push`].
+async fn cancel_merge_before_policy_push(
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    pr_number: &str,
+) -> bool {
+    merge_judge::guard_policy_push(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+        pr_number,
+        &wt_ctx.checkout_path,
+        &wt_ctx.branch_name,
+    )
+    .await
+}
+
+/// Comment on the PR why the Minion stopped and how to continue, unless
+/// the process is shutting down (then nothing failed). Best effort.
+async fn post_merge_cancel_failure(
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    pr_number: &str,
+    reason: &str,
+) {
+    if crate::shutdown::global().is_triggered() {
+        return;
+    }
+    let Ok(pr_num) = pr_number.parse::<u64>() else {
+        return;
+    };
+    let body = format!(
+        "⚠️ **Minion {id} stopped.** {reason}\n\n\
+         Gru couldn't cancel GitHub's auto-merge or merge-queue entry for this PR, so it \
+         didn't push its local commits: they could have been merged without a merge-policy \
+         verdict. The commits are still in the Minion's worktree.\n\n\
+         **To continue:** check that GitHub is reachable (or disable auto-merge / remove the \
+         PR from the merge queue yourself), then run `gru resume {id}`.",
+        id = wt_ctx.minion_id,
+    );
+    super::helpers::try_post_issue_comment(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+        pr_num,
+        &body,
+    )
+    .await;
+}
+
+/// Attempts at reconciling GitHub's merge state when monitoring starts
+/// (backoff 10s, 20s, 40s between them).
+const STARTUP_RECONCILE_ATTEMPTS: u32 = 4;
+
+/// Cancel a GitHub auto-merge / queue entry not backed by a current verdict
+/// (see [`merge_judge::cancel_unapproved_merge`]: enforce mode only, where a
+/// policy may apply or the PR changes a policy file; merges a human requested
+/// after a hold are kept). Retries with backoff; false if it never succeeded
+/// or shutdown began.
+async fn reconcile_merge_at_startup(
+    issue_ctx: &IssueContext,
+    pr_number: &str,
+    observe: bool,
+) -> bool {
+    let mut scratch = merge_judge::JudgeState::default();
+    for attempt in 0..STARTUP_RECONCILE_ATTEMPTS {
+        if attempt > 0
+            && crate::shutdown::global()
+                .sleep(Duration::from_secs(5 << attempt))
+                .await
+                == crate::shutdown::SleepOutcome::Cancelled
+        {
+            return false;
+        }
+        if merge_judge::cancel_unapproved_merge(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            pr_number,
+            observe,
+            None,
+            &mut scratch,
+        )
+        .await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) async fn monitor_pr_lifecycle(
     backend: &dyn AgentBackend,
     issue_ctx: &IssueContext,
@@ -1905,7 +3154,64 @@ pub(crate) async fn monitor_pr_lifecycle(
         );
         true
     });
-    if pr_open && !push_pending_commits(issue_ctx, wt_ctx, pr_number, "local commits").await {
+    // Load merge judge settings from config (defaults with no config file).
+    // This honors GRU_CONFIG_PATH, so a worker spawned by
+    // `gru lab --config <path>` uses the same policy_mode as the Lab. Only
+    // `[merge]` is read, so an error elsewhere (e.g. a deleted agent
+    // profile) keeps it. If `[merge]` itself can't be read, fall back to
+    // observe: an unreadable setting must not turn on enforced merges.
+    let merge_config = match crate::config::try_load_merge_config() {
+        Ok(m) => m.unwrap_or_default(),
+        Err(e) => {
+            log::warn!(
+                "⚠️  Could not read merge settings ({e:#}); using policy_mode = \"observe\""
+            );
+            crate::config::MergeConfig {
+                policy_mode: PolicyMode::Observe,
+                ..Default::default()
+            }
+        }
+    };
+    let confidence_threshold = merge_config.confidence_threshold.clamp(1, 10);
+    let policy_mode = merge_config.policy_mode;
+
+    // After a restart Gru has no record of approvals, so a GitHub auto-merge
+    // or queue entry still active on a policy-governed PR isn't backed by a
+    // current verdict. Reconcile it before pushing anything or polling: a
+    // quiet PR may produce no event that would otherwise trigger the cancel.
+    let reconciled = !pr_open
+        || reconcile_merge_at_startup(issue_ctx, pr_number, policy_mode == PolicyMode::Observe)
+            .await;
+    if !reconciled {
+        // Pushing now could hand unjudged commits to that merge, and
+        // monitoring without them would judge (and maybe merge) a remote
+        // head missing them. With commits pending, stop for a human; with
+        // none, there's nothing stale, so keep monitoring (every later push
+        // goes through the pre-dispatch cancel gate).
+        match crate::git::has_unpushed_commits(&wt_ctx.checkout_path, &wt_ctx.branch_name).await
+        {
+            Ok(false) => log::warn!(
+                "⚠️  Could not cancel GitHub merge for PR #{}; no local commits pending, continuing",
+                pr_number
+            ),
+            _ => {
+                log::warn!(
+                    "⚠️  Could not cancel GitHub merge for PR #{} and local commits are unpushed; \
+                     stopping instead of judging a PR that is missing them",
+                    pr_number
+                );
+                post_merge_cancel_failure(
+                    issue_ctx,
+                    wt_ctx,
+                    pr_number,
+                    "Local commits from an earlier session aren't on the PR yet.",
+                )
+                .await;
+                return Some(MonitorResult::PushRefused);
+            }
+        }
+    } else if pr_open && !push_pending_commits(issue_ctx, wt_ctx, pr_number, "local commits").await
+    {
         return Some(MonitorResult::PushRefused);
     }
 
@@ -1920,6 +3226,14 @@ pub(crate) async fn monitor_pr_lifecycle(
             e
         );
     }
+
+    // `review_agent` (repo, then global) overrides the agent for the
+    // self-review and the judge. Review responses stay on `backend`.
+    let review_agent = crate::agent_registry::resolve_review_agent_name(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+    );
 
     // Capture timestamp before self-review so that any reviews submitted
     // during the review are not missed when the monitoring loop starts.
@@ -2022,7 +3336,41 @@ pub(crate) async fn monitor_pr_lifecycle(
         if let Some(ref sha) = head_sha {
             save_pending_review_sha(&wt_ctx.minion_id, sha).await;
         }
-        match trigger_pr_review(pr_number, &wt_ctx.checkout_path, review_timeout).await {
+        // Review on the Minion's own agent (profile if still valid, else backend).
+        let minion_agent = {
+            let mid = wt_ctx.minion_id.clone();
+            let recorded = minion_registry::with_registry(move |reg| {
+                Ok(reg
+                    .get(&mid)
+                    .map(|i| (i.agent_name.clone(), i.agent_profile.clone())))
+            })
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!("⚠️  Could not read Minion's recorded agent: {:#}", e);
+                None
+            });
+            if recorded.is_none() {
+                log::warn!("⚠️  No recorded agent for Minion; review will use the default agent");
+            }
+            recorded.map(|(name, profile)| {
+                let config = crate::config::try_load_agent_config_lenient();
+                crate::agent_registry::recorded_agent_cli_name(
+                    &name,
+                    profile.as_deref(),
+                    config.as_ref(),
+                )
+            })
+        };
+        // An explicit `review_agent` overrides the Minion's own agent.
+        let self_review_agent = review_agent.clone().or(minion_agent);
+        match trigger_pr_review(
+            pr_number,
+            &wt_ctx.checkout_path,
+            review_timeout,
+            self_review_agent.as_deref(),
+        )
+        .await
+        {
             Ok(review_exit_code) => {
                 if review_exit_code == 0 {
                     println!("✅ PR review completed successfully");
@@ -2045,21 +3393,6 @@ pub(crate) async fn monitor_pr_lifecycle(
     // Start monitoring the PR for review comments, CI failures, and merge/close events
     println!("\n👀 Monitoring PR for updates (polling every 30s)...");
     println!("   Press Ctrl+C to stop monitoring\n");
-
-    // Load merge confidence threshold from config (falls back to default).
-    // Uses load_partial to avoid requiring [daemon].repos for non-daemon commands.
-    let confidence_threshold = LabConfig::default_path()
-        .ok()
-        .and_then(|p| {
-            LabConfig::load_partial(&p)
-                .map_err(|e| {
-                    log::warn!("Failed to load config for merge threshold: {e}, using default");
-                    e
-                })
-                .ok()
-        })
-        .map(|c| c.merge.confidence_threshold.clamp(1, 10))
-        .unwrap_or(merge_judge::DEFAULT_CONFIDENCE_THRESHOLD);
 
     // Track review baseline across monitor_pr re-entries so reviews posted
     // before/during event handling (e.g. rebase) are not silently dropped.
@@ -2121,15 +3454,28 @@ pub(crate) async fn monitor_pr_lifecycle(
         fresh_baseline
     };
 
-    let mut state = MonitorLoopState::new(initial_baseline, confidence_threshold);
+    let mut state = MonitorLoopState::new(initial_baseline, confidence_threshold, policy_mode);
+    // A failed startup reconcile stays pending, so it's retried on the
+    // bounded periodic check even if the PR stays quiet.
+    if !reconciled {
+        // Retried with the same opt-in and policy checks as the startup
+        // reconcile, never as an unconditional cancel.
+        state.judge_state.note_unapproved_cancel_failed();
+    }
     let ctx = MonitorContext {
         backend,
+        judge_backend: resolve_judge_backend(review_agent.as_deref()),
         issue_ctx,
         wt_ctx,
         pr_number,
         timeout_opt,
         monitor_timeout,
     };
+    // A policy-file change on a PR that's quiet from the start would
+    // otherwise wait for the first event or quiet check.
+    if pr_open {
+        quiet_reconcile(&mut state, &ctx).await;
+    }
 
     loop {
         // Guard: check if the outer lifecycle budget is exhausted before starting
@@ -2148,7 +3494,28 @@ pub(crate) async fn monitor_pr_lifecycle(
             break;
         }
 
-        let event = pr_monitor::monitor_pr(
+        // Finish a review response a quota cut off. Its threads may all
+        // have replies already, so no feedback event would bring it back.
+        if let Some(action) = continue_quota_checkpoint(&mut state, &ctx).await {
+            match action {
+                LoopAction::Continue => continue,
+                LoopAction::Break => break,
+            }
+        }
+        let checkpoint_pending = quota_checkpoint_pending(&state, &ctx);
+
+        // While the Minion's own agent is paused on quota, review and
+        // comment responses can't run. Hold that feedback (without moving
+        // the baseline) so conflicts and failed CI, which can use a
+        // fallback agent, are still noticed.
+        let agent_key = ctx.backend.config_key();
+        let pause_end = crate::agent_quota::paused_until(agent_key).map(|p| p.until);
+        if let Some(until) = pause_end {
+            announce_quota_deferral(agent_key, until);
+            cancel_native_merge_for_quota_hold(&mut state, &ctx, until).await;
+        }
+        let hold_feedback = move || crate::agent_quota::paused_until(agent_key).is_some();
+        let monitor = pr_monitor::monitor_pr(
             &ctx.issue_ctx.host,
             &ctx.issue_ctx.owner,
             &ctx.issue_ctx.repo,
@@ -2156,8 +3523,63 @@ pub(crate) async fn monitor_pr_lifecycle(
             remaining,
             state.review_baseline,
             &ctx.wt_ctx.minion_id,
-        )
-        .await;
+            &hold_feedback,
+        );
+        // monitor_pr keeps polling internally until an event, so a quiet PR
+        // never reaches handle_pr_event. While a merge is pending or queued,
+        // bound the wait and check authorization (hold / opt-in) on a fixed
+        // cadence, so a withdrawn opt-in is acted on promptly.
+        // The same goes for an escalation step (e.g. cancelling GitHub's
+        // merge) that failed: retry it even if ReadyToMerge stops arriving
+        // (opt-in removed) or other events keep arriving.
+        // Otherwise a quiet PR is still checked every
+        // QUIET_RECONCILE_INTERVAL (see quiet_reconcile).
+        let interval = if state.judge_state.has_pending_merge()
+            || state.judge_state.has_pending_escalation()
+            || state.judge_state.has_pending_cancel()
+        {
+            PENDING_MERGE_CHECK_INTERVAL
+        } else {
+            QUIET_RECONCILE_INTERVAL
+        };
+        let interval = if checkpoint_pending {
+            checkpoint_wake_interval(interval, pause_end, Utc::now())
+        } else {
+            interval
+        };
+        let event = match tokio::time::timeout(interval, monitor).await {
+            Ok(event) => event,
+            Err(_) if crate::shutdown::global().is_triggered() => continue,
+            Err(_) => {
+                merge_judge::revoke_pending_merge_if_withdrawn(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    &mut state.judge_state,
+                )
+                .await;
+                merge_judge::retry_pending_escalation(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    Some(&ctx.wt_ctx.minion_id),
+                    &mut state.judge_state,
+                )
+                .await;
+                merge_judge::retry_pending_cancel(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    &mut state.judge_state,
+                )
+                .await;
+                quiet_reconcile(&mut state, &ctx).await;
+                continue;
+            }
+        };
 
         let action = handle_pr_event(event, &mut state, &ctx).await;
 
@@ -2167,21 +3589,57 @@ pub(crate) async fn monitor_pr_lifecycle(
         }
     }
 
+    // Monitoring ended (timeout, interrupt) while the agent is paused on
+    // quota, so held feedback may still be waiting. Record the pause on the
+    // Minion: Lab won't wake it before the reset (which would charge resume
+    // attempts for runs that can't respond), and wakes it normally after.
+    // Like an agent-phase quota stop, this gives back the resume attempt
+    // this run used, so a run on the last allowed attempt can still be
+    // woken after the reset.
+    if state.terminal_result.is_none() {
+        // Either the Minion's backend or the judge's review backend may be
+        // paused; record the later reset so Lab wakes the Minion after both.
+        let judge_key = ctx
+            .judge_backend
+            .as_deref()
+            .map(|b| b.config_key())
+            .filter(|k| *k != ctx.backend.config_key());
+        let latest = [Some(ctx.backend.config_key()), judge_key]
+            .into_iter()
+            .flatten()
+            .filter_map(crate::agent_quota::paused_until)
+            .map(|p| p.until)
+            .max();
+        if let Some(until) = latest {
+            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, until).await;
+        }
+    }
+
     // Persist the final review baseline on monitor exit so the lab wake-up
     // scan knows where to resume without re-processing already-seen reviews.
     // Also check if the PR is still open with unaddressed external reviews and
     // post a notification if so.
     if let Some(baseline) = state.review_baseline {
         save_review_check_time(&ctx.wt_ctx.minion_id, baseline).await;
-        post_exit_notification_if_needed(
+        // Best-effort: bound it so a rate-limit sleep (or the shared gate)
+        // inside its GitHub calls can't keep the Minion running for a full
+        // reset window after the monitor budget is spent. Dropping the
+        // calls kills `gh` and leaves any shared reset signal for peers.
+        let notify = post_exit_notification_if_needed(
             &ctx.issue_ctx.owner,
             &ctx.issue_ctx.repo,
             &ctx.issue_ctx.host,
             ctx.pr_number,
             &ctx.wt_ctx.minion_id,
             baseline,
-        )
-        .await;
+        );
+        if !run_bounded(EXIT_NOTIFICATION_TIMEOUT, notify).await {
+            log::warn!(
+                "⚠️  Skipped exit notification on PR #{}: GitHub calls exceeded {}s (likely rate limited)",
+                ctx.pr_number,
+                EXIT_NOTIFICATION_TIMEOUT.as_secs(),
+            );
+        }
     }
 
     state.terminal_result
@@ -2262,8 +3720,253 @@ mod tests {
     use std::path::PathBuf;
     use uuid::Uuid;
 
+    #[test]
+    fn review_command_passes_agent_flag() {
+        let cmd = review_command(
+            Path::new("/bin/gru"),
+            "42",
+            Path::new("/tmp"),
+            Some("agy-high"),
+        );
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["review", "42", "--agent", "agy-high"]);
+    }
+
+    #[test]
+    fn review_command_omits_agent_flag_when_none() {
+        let cmd = review_command(Path::new("/bin/gru"), "42", Path::new("/tmp"), None);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["review", "42"]);
+    }
+
+    #[test]
+    fn test_checkpoint_wake_interval_stops_at_reset() {
+        let now = Utc::now();
+        let quiet = Duration::from_secs(300);
+        assert_eq!(checkpoint_wake_interval(quiet, None, now), quiet);
+        assert_eq!(
+            checkpoint_wake_interval(quiet, Some(now + chrono::Duration::seconds(90)), now),
+            Duration::from_secs(90)
+        );
+        // A later reset doesn't stretch the usual wake-up.
+        assert_eq!(
+            checkpoint_wake_interval(quiet, Some(now + chrono::Duration::hours(2)), now),
+            quiet
+        );
+        // An already-passed reset wakes almost at once, not in a tight loop.
+        assert_eq!(
+            checkpoint_wake_interval(quiet, Some(now - chrono::Duration::seconds(5)), now),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn test_quota_checkpoint_continuation_prompt() {
+        let prompt = quota_checkpoint_continuation_prompt("1006");
+        assert!(prompt.contains("PR #1006"));
+        assert!(prompt.contains(QUOTA_CHECKPOINT_SUBJECT));
+        assert!(prompt.contains("Don't amend"));
+        assert!(prompt.contains("git status"));
+        assert!(prompt.contains("still uncommitted"));
+    }
+
+    #[test]
+    fn test_quota_checkpoint_comment_lists_files() {
+        use crate::ci::Checkpoint;
+        let checkpoint = Checkpoint {
+            committed: vec!["src/a.rs".to_string(), "notes`x`.md".to_string()],
+            untracked: vec!["scratch.txt".to_string()],
+        };
+        let body = quota_checkpoint_comment("M001", &checkpoint);
+        assert!(body.contains("- `src/a.rs`"));
+        assert!(body.contains("- `notes'x'.md`"));
+        assert!(body.contains("left out of the checkpoint"));
+        assert!(body.contains("- `scratch.txt`"));
+        assert!(body.contains("won't merge"));
+        // Signed, so comment polling doesn't treat it as new feedback.
+        assert!(crate::progress_comments::has_minion_signature_for(
+            &body, "M001"
+        ));
+
+        let without_untracked = quota_checkpoint_comment(
+            "M001",
+            &Checkpoint {
+                committed: vec!["src/a.rs".to_string()],
+                untracked: vec![],
+            },
+        );
+        assert!(!without_untracked.contains("left out"));
+
+        let only_untracked = quota_checkpoint_comment(
+            "M001",
+            &Checkpoint {
+                committed: vec![],
+                untracked: vec!["new.rs".to_string()],
+            },
+        );
+        assert!(only_untracked.contains("hadn't changed any tracked files"));
+        assert!(only_untracked.contains("- `new.rs`"));
+
+        let many = Checkpoint {
+            committed: (0..60).map(|i| format!("f{i}")).collect(),
+            untracked: vec![],
+        };
+        let body = quota_checkpoint_comment("M001", &many);
+        assert!(body.contains("- `f49`"));
+        assert!(!body.contains("- `f50`"));
+        assert!(body.contains("and 10 more"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_run_bounded_cuts_off_long_rate_limit_wait() {
+        let start = tokio::time::Instant::now();
+        let done = run_bounded(
+            EXIT_NOTIFICATION_TIMEOUT,
+            tokio::time::sleep(Duration::from_secs(1_671)),
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(start.elapsed(), EXIT_NOTIFICATION_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_run_bounded_completes_fast_future() {
+        assert!(run_bounded(EXIT_NOTIFICATION_TIMEOUT, async {}).await);
+    }
+
     /// Minimal AgentBackend stub for tests that never invoke the backend.
     struct DummyBackend;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn test_discard_interrupted_rebase_restores_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        std::fs::write(p.join("f"), "base\n").unwrap();
+        git(p, &["add", "f"]);
+        git(p, &["commit", "-qm", "base"]);
+        git(p, &["checkout", "-qb", "feature"]);
+        std::fs::write(p.join("f"), "feature\n").unwrap();
+        git(p, &["commit", "-qam", "feature"]);
+        let feature_head = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["checkout", "-q", "main"]);
+        std::fs::write(p.join("f"), "main\n").unwrap();
+        git(p, &["commit", "-qam", "main"]);
+        git(p, &["checkout", "-q", "feature"]);
+        // Stopped on conflicts, as an agent cut off by its quota would be,
+        // after creating a scratch file.
+        git(p, &["rebase", "main"]);
+        assert!(super::super::super::rebase::is_rebase_in_progress(p));
+        std::fs::write(p.join("scratch.txt"), "notes\n").unwrap();
+
+        discard_interrupted_rebase(p, "feature", &feature_head)
+            .await
+            .unwrap();
+
+        assert!(!super::super::super::rebase::is_rebase_in_progress(p));
+        assert_eq!(git(p, &["symbolic-ref", "--short", "HEAD"]), "feature");
+        assert_eq!(git(p, &["rev-parse", "HEAD"]), feature_head);
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn test_rebase_backend_uses_minion_backend_unless_it_resumes_latest() {
+        let own = DummyBackend;
+        assert!(rebase_backend(&own, None).is_some());
+        let codex = crate::codex_backend::CodexBackend::new(None, None);
+        assert!(rebase_backend(&codex, None).is_none());
+    }
+
+    #[test]
+    fn test_rebase_defers_when_own_backend_paused_without_fallback() {
+        assert!(own_backend_paused_without_fallback(true, false));
+        assert!(!own_backend_paused_without_fallback(true, true));
+        assert!(!own_backend_paused_without_fallback(false, false));
+        assert!(!own_backend_paused_without_fallback(false, true));
+    }
+
+    #[test]
+    fn test_response_pending_marker_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt_ctx = WorktreeContext {
+            minion_id: "M001".to_string(),
+            branch_name: "minion/issue-1-M001".to_string(),
+            minion_dir: dir.path().to_path_buf(),
+            checkout_path: dir.path().join("checkout"),
+            session_id: Uuid::new_v4(),
+            session_established: None,
+        };
+        assert!(!response_pending(&wt_ctx));
+        let first = Utc::now();
+        mark_response_pending(&wt_ctx, Some(first));
+        assert!(response_pending(&wt_ctx));
+        assert_eq!(
+            read_pending_response(&wt_ctx)
+                .feedback_through
+                .map(|t| t.timestamp()),
+            Some(first.timestamp())
+        );
+        // Independent of the checkout: nothing there to commit. A later
+        // interruption keeps the latest feedback time, and one without
+        // feedback (a continuation) doesn't lose it.
+        let later = first + chrono::Duration::minutes(5);
+        mark_response_pending(&wt_ctx, Some(later));
+        mark_response_pending(&wt_ctx, None);
+        mark_response_pending(&wt_ctx, Some(first));
+        assert!(response_pending(&wt_ctx));
+        assert_eq!(
+            read_pending_response(&wt_ctx)
+                .feedback_through
+                .map(|t| t.timestamp()),
+            Some(later.timestamp())
+        );
+        clear_response_pending(&wt_ctx);
+        assert!(!response_pending(&wt_ctx));
+        // Clearing when absent is fine.
+        clear_response_pending(&wt_ctx);
+    }
+
+    #[test]
+    fn test_rebase_backend_prefers_quota_fallback() {
+        let own = DummyBackend;
+        let fallback = crate::codex_backend::CodexBackend::new(None, None);
+        let chosen = rebase_backend(&own, Some(&fallback)).expect("fallback");
+        assert_eq!(chosen.name(), fallback.name());
+        // Even when the Minion's backend resumes its latest session.
+        let codex = crate::codex_backend::CodexBackend::new(None, None);
+        let claude = crate::claude_backend::ClaudeBackend::default();
+        let chosen = rebase_backend(&codex, Some(&claude)).expect("fallback");
+        assert_eq!(chosen.name(), claude.name());
+    }
 
     impl AgentBackend for DummyBackend {
         fn name(&self) -> &str {
@@ -2336,6 +4039,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn judge_backend_is_none_without_review_agent() {
+        assert!(resolve_judge_backend(None).is_none());
+    }
+
+    #[test]
+    fn judge_backend_resolves_for_builtin_name() {
+        assert!(resolve_judge_backend(Some("claude")).is_some());
+    }
+
+    #[test]
+    fn judge_backend_falls_back_to_none_for_unknown_agent() {
+        assert!(resolve_judge_backend(Some("no-such-agent-xyz")).is_none());
+    }
+
     /// Build test fixtures for handle_monitor_error tests.
     fn make_test_fixtures() -> (IssueContext, WorktreeContext) {
         let issue_ctx = IssueContext {
@@ -2356,10 +4074,28 @@ mod tests {
         (issue_ctx, wt_ctx)
     }
 
-    #[tokio::test]
-    async fn test_rate_limit_error_does_not_increment_consecutive_errors() {
-        tokio::time::pause();
+    #[test]
+    fn test_quota_defer_wait_is_bounded() {
+        let now = Utc::now();
+        assert_eq!(
+            quota_defer_wait(now + chrono::Duration::hours(4), now),
+            QUOTA_DEFER_POLL
+        );
+        assert_eq!(
+            quota_defer_wait(now + chrono::Duration::seconds(90), now),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            quota_defer_wait(now - chrono::Duration::seconds(5), now),
+            Duration::from_secs(1)
+        );
+    }
 
+    #[tokio::test]
+    async fn test_quota_deferral_sleeps_before_repolling() {
+        // Paused time auto-advances when the runtime is otherwise idle, so
+        // the deferral's sleep completes immediately in virtual time.
+        tokio::time::pause();
         let backend = DummyBackend;
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
@@ -2369,8 +4105,40 @@ mod tests {
             pr_number: "123",
             timeout_opt: None,
             monitor_timeout: Duration::from_secs(7200),
+            judge_backend: None,
         };
-        let mut state = MonitorLoopState::new(Utc::now(), 0);
+        let state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
+
+        // Not paused: no deferral, no sleep.
+        let before = tokio::time::Instant::now();
+        assert!(defer_for_quota_with(&state, &ctx, |_| None).await.is_none());
+        assert_eq!(before.elapsed(), Duration::ZERO);
+
+        // Paused for hours: each deferral waits a full re-check interval, so
+        // the monitor can't re-poll GitHub in a tight loop.
+        let until = Utc::now() + chrono::Duration::hours(4);
+        let before = tokio::time::Instant::now();
+        let action = defer_for_quota_with(&state, &ctx, |_| Some(until)).await;
+        assert!(matches!(action, Some(LoopAction::Continue)));
+        assert!(before.elapsed() >= QUOTA_DEFER_POLL);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_error_does_not_increment_consecutive_errors() {
+        tokio::time::pause();
+
+        let backend = DummyBackend;
+        let (issue_ctx, wt_ctx) = make_test_fixtures();
+        let ctx = MonitorContext {
+            backend: &backend,
+            judge_backend: None,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "123",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let mut state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
 
         // Simulate 15 consecutive rate-limit errors (more than MAX_CONSECUTIVE_ERRORS)
         for _ in 0..15 {
@@ -2398,13 +4166,14 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
             timeout_opt: None,
             monitor_timeout: Duration::from_secs(7200),
         };
-        let mut state = MonitorLoopState::new(Utc::now(), 0);
+        let mut state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
 
         let error = anyhow::anyhow!("Failed to fetch PR: connection refused");
         let action = handle_monitor_error(&mut state, &ctx, error).await;
@@ -2421,13 +4190,14 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
             timeout_opt: None,
             monitor_timeout: Duration::from_secs(7200),
         };
-        let mut state = MonitorLoopState::new(Utc::now(), 0);
+        let mut state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
 
         for i in 0..MAX_CONSECUTIVE_ERRORS {
             let error = anyhow::anyhow!("Failed to fetch PR: server error");
@@ -2467,7 +4237,7 @@ mod tests {
 
     #[test]
     fn test_rebase_cooldown_initial_state() {
-        let state = MonitorLoopState::new(Utc::now(), 80);
+        let state = MonitorLoopState::new(Utc::now(), 80, PolicyMode::Enforce);
         assert_eq!(state.rebase_cooldown_cycles, 0);
     }
 
@@ -2481,6 +4251,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -2490,7 +4261,7 @@ mod tests {
 
         let stale_baseline = Utc::now() - chrono::Duration::seconds(60);
         let check_time = Utc::now();
-        let mut state = MonitorLoopState::new(stale_baseline, 0);
+        let mut state = MonitorLoopState::new(stale_baseline, 0, PolicyMode::Enforce);
         state.review_baseline = Some(stale_baseline);
         state.rebase_attempts = MAX_REBASE_ATTEMPTS; // trigger early-exit path
 
@@ -2528,6 +4299,7 @@ mod tests {
         wt_ctx.checkout_path = missing_checkout_path;
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -2537,7 +4309,7 @@ mod tests {
 
         let stale_baseline = Utc::now() - chrono::Duration::seconds(60);
         let check_time = Utc::now();
-        let mut state = MonitorLoopState::new(stale_baseline, 0);
+        let mut state = MonitorLoopState::new(stale_baseline, 0, PolicyMode::Enforce);
         state.review_baseline = Some(stale_baseline);
         // rebase_attempts = 0 (< MAX) so we enter auto_rebase_pr and hit Err
 
@@ -2563,7 +4335,7 @@ mod tests {
     fn test_monitor_loop_state_stores_assigned_baseline() {
         let stale = Utc::now() - chrono::Duration::seconds(60);
         let check_time = Utc::now();
-        let mut state = MonitorLoopState::new(stale, 0);
+        let mut state = MonitorLoopState::new(stale, 0, PolicyMode::Enforce);
         assert_eq!(
             state.review_baseline,
             Some(stale),
@@ -2581,6 +4353,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_monitor_deadline_passed() {
+        let backend = DummyBackend;
+        let (issue_ctx, wt_ctx) = make_test_fixtures();
+        let mut ctx = MonitorContext {
+            backend: &backend,
+            judge_backend: None,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "123",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
+        assert!(!monitor_deadline_passed(&state, &ctx));
+        ctx.monitor_timeout = Duration::ZERO;
+        assert!(monitor_deadline_passed(&state, &ctx));
+    }
+
     /// Baseline must be advanced during cooldown cycles so a Minion that exits
     /// during cooldown persists a non-stale value.
     #[tokio::test]
@@ -2591,6 +4382,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -2600,7 +4392,9 @@ mod tests {
 
         let stale_baseline = Utc::now() - chrono::Duration::seconds(60);
         let check_time = Utc::now();
-        let mut state = MonitorLoopState::new(stale_baseline, 0);
+        // Observe mode: the pre-dispatch GitHub merge cancel is a no-op, so
+        // this test doesn't depend on (unreachable) GitHub calls.
+        let mut state = MonitorLoopState::new(stale_baseline, 0, PolicyMode::Observe);
         state.review_baseline = Some(stale_baseline);
         state.rebase_cooldown_cycles = 2; // active cooldown
 
@@ -2624,6 +4418,75 @@ mod tests {
             Some(check_time),
             "baseline must be advanced to check_time during cooldown"
         );
+    }
+
+    /// Run a stale MergeConflict (during post-rebase cooldown) through
+    /// `handle_pr_event` in enforce mode. Returns whether the event was
+    /// dispatched: its handler advances the baseline and the cooldown.
+    #[cfg(unix)]
+    async fn dispatch_cooldown_conflict_enforced() -> bool {
+        let backend = DummyBackend;
+        let (issue_ctx, wt_ctx) = make_test_fixtures();
+        let ctx = MonitorContext {
+            backend: &backend,
+            judge_backend: None,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "123",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let stale_baseline = Utc::now() - chrono::Duration::seconds(60);
+        let check_time = Utc::now();
+        let mut state = MonitorLoopState::new(stale_baseline, 0, PolicyMode::Enforce);
+        state.rebase_cooldown_cycles = 2;
+        let action = handle_pr_event(
+            Ok((MonitorResult::MergeConflict, check_time)),
+            &mut state,
+            &ctx,
+        )
+        .await;
+        assert!(matches!(action, LoopAction::Continue));
+        let dispatched = state.review_baseline == Some(check_time);
+        assert_eq!(state.rebase_cooldown_cycles == 1, dispatched);
+        if !dispatched {
+            assert_eq!(state.review_baseline, Some(stale_baseline));
+        }
+        dispatched
+    }
+
+    /// If GitHub's merge can't be cancelled, the event is deferred: its
+    /// handler (which may run the agent and push) doesn't run, and the
+    /// baseline isn't advanced, so the next poll reports it again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_handle_pr_event_defers_event_when_merge_cancel_fails() {
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            "commands::fix::monitor::tests::test_handle_pr_event_defers_event_when_merge_cancel_fails",
+            &[("FAKE_PR", "123"), ("FAKE_POLICY", "fail"), ("FAKE_CANCEL", "fail")],
+        ) {
+            let n = crate::github::fake_gh::count(&calls, "disablePullRequestAutoMerge");
+            assert_eq!(n, CANCEL_BEFORE_DISPATCH_ATTEMPTS as usize, "{calls:#?}");
+            // Nothing pushed or edited on the PR.
+            assert_eq!(crate::github::fake_gh::count(&calls, "pr edit"), 0);
+            return;
+        }
+        assert!(!dispatch_cooldown_conflict_enforced().await);
+    }
+
+    /// Once GitHub's merge is cancelled, the event is handled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_handle_pr_event_dispatches_after_merge_cancel() {
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            "commands::fix::monitor::tests::test_handle_pr_event_dispatches_after_merge_cancel",
+            &[("FAKE_PR", "123"), ("FAKE_POLICY", "fail")],
+        ) {
+            let n = crate::github::fake_gh::count(&calls, "disablePullRequestAutoMerge");
+            assert_eq!(n, 1, "{calls:#?}");
+            return;
+        }
+        assert!(dispatch_cooldown_conflict_enforced().await);
     }
 
     #[test]
@@ -2824,7 +4687,7 @@ mod tests {
         // Structural check: the two fields that the bypass resets must exist
         // on MonitorLoopState so any future rename is caught at compile time.
         let stale = Utc::now() - chrono::Duration::seconds(60);
-        let mut state = MonitorLoopState::new(stale, 0);
+        let mut state = MonitorLoopState::new(stale, 0, PolicyMode::Enforce);
         state.rebase_attempts = 1;
         state.rebase_cooldown_cycles = 0;
         // Replicate what the bypass does.
@@ -2838,7 +4701,7 @@ mod tests {
     fn test_monitor_state_adopts_replacement_session_id() {
         let (_issue_ctx, mut wt_ctx) = make_test_fixtures();
         wt_ctx.session_established = Some(false);
-        let mut state = MonitorLoopState::new(Utc::now(), 0);
+        let mut state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
 
         assert_eq!(
             state.active_session(&wt_ctx),

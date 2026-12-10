@@ -1,10 +1,11 @@
-use crate::agent_runner::EXIT_ALREADY_RUNNING;
-use crate::config::{parse_repo_entry_with_hosts, LabConfig};
+use crate::agent_runner::{EXIT_ALREADY_RUNNING, EXIT_QUOTA_EXHAUSTED};
+use crate::config::{parse_repo_entry_with_hosts, LabConfig, PolicyMode};
 use crate::github::{self, list_ready_issues_via_cli};
 use crate::labels;
+use crate::merge_judge::{self, JudgeAction, JudgeResponse, JudgeState};
 use crate::minion_registry::{with_registry, MinionInfo, MinionMode, OrchestrationPhase};
 use crate::pr_monitor;
-use crate::retry_queue::RetryQueue;
+use crate::retry_queue::{RetryKind, RetryQueue};
 use crate::tmux::TmuxGuard;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
@@ -18,12 +19,48 @@ use tokio::process::Child;
 use tokio::sync::Notify;
 use tokio::time::sleep;
 
-/// Prints a timestamped message to stdout in `[HH:MM:SS] <message>` format.
+/// Prints a timestamped message to stdout in `[HH:MM:SS] <message>` format
+/// and copies it (or a blank line) into the lab log file (see [`crate::lab_log`]).
 macro_rules! tprintln {
-    () => { println!() };
-    ($($arg:tt)*) => {
-        println!("[{}] {}", Local::now().format("%H:%M:%S"), format_args!($($arg)*))
-    };
+    () => {{
+        println!();
+        crate::lab_log::record_blank();
+    }};
+    ($($arg:tt)*) => {{
+        let message = format!($($arg)*);
+        println!("[{}] {}", Local::now().format("%H:%M:%S"), message);
+        crate::lab_log::record(&message);
+    }};
+}
+
+/// Quota waits in a row after which a quota exit counts as an ordinary
+/// failure, so a misdetected quota message can't requeue an issue forever.
+///
+/// The count lives in the retry queue, in memory, so it starts over when
+/// `gru lab` restarts. That's fine for the misdetection guard: each wait is
+/// at least [`MIN_QUOTA_WAIT_MINS`], so a loop would need the Lab restarted
+/// repeatedly to get past the cap. Persisting it on the Minion would also
+/// cover that case if it shows up.
+const MAX_CONSECUTIVE_QUOTA_WAITS: u32 = 10;
+
+/// Shortest quota wait, in minutes. Guards against reset times parsed too
+/// short (e.g. "try again in 30 seconds") turning into a respawn loop.
+const MIN_QUOTA_WAIT_MINS: i64 = 5;
+
+/// A run at least this long before its quota exit made real progress, so
+/// it restarts the [`MAX_CONSECUTIVE_QUOTA_WAITS`] count. Misdetection loops
+/// show up as quick exits right after spawn; a long task on a tight quota
+/// window shouldn't be treated as one.
+const QUOTA_WAIT_PROGRESS_THRESHOLD: Duration = Duration::from_secs(20 * 60);
+
+/// Quota waits to count before this exit: `previous`, or 0 if the run was
+/// long enough to count as progress.
+fn quota_waits_before(previous: u32, elapsed: Duration) -> u32 {
+    if elapsed >= QUOTA_WAIT_PROGRESS_THRESHOLD {
+        0
+    } else {
+        previous
+    }
 }
 
 /// How often the lab runs the periodic recovery scan for orphaned in-progress issues.
@@ -40,6 +77,19 @@ struct SpawnedChild {
     /// Set for newly claimed issues so we can restore labels on early exit.
     /// None for resumed minions (they were already in-progress).
     spawn_meta: Option<SpawnMeta>,
+    /// Set for `gru resume` children, so a quota exit can lift the
+    /// once-per-session resume guard for the Minion (or escalate it).
+    resumed_minion: Option<ResumedMinion>,
+}
+
+/// The Minion a `gru resume` child is working on.
+struct ResumedMinion {
+    minion_id: String,
+    /// GitHub host of the Minion's repo, for escalation comments.
+    host: String,
+    /// When the resume was spawned, to tell real progress from a quick
+    /// quota exit (see [`QUOTA_WAIT_PROGRESS_THRESHOLD`]).
+    spawned_at: Instant,
 }
 
 /// Metadata needed to restore labels when a spawned process exits early
@@ -54,6 +104,11 @@ struct SpawnMeta {
     /// Retry attempt counter — carried through from RetryEntry so the retry
     /// queue can track attempts without depending on the registry.
     retry_attempt: u32,
+    /// Backend key of the agent the child was started with, for quota
+    /// pauses (see `agent_quota`).
+    agent_key: String,
+    /// Consecutive quota waits so far — carried through from RetryEntry.
+    quota_waits: u32,
 }
 
 /// Tracks auto-recovery resets per issue to detect thrashing loops.
@@ -212,6 +267,16 @@ pub(crate) async fn handle_lab(
     // Spawn non-blocking version check in background
     let mut version_rx = crate::version_check::spawn_version_check();
 
+    // Persist lab output to ~/.gru/state/logs/lab.log (issue #986). Failure
+    // here only loses the file copy, so warn and keep going.
+    let lab_log_path = match open_lab_log(&config.daemon.logs) {
+        Ok(path) => Some(path),
+        Err(e) => {
+            log::warn!("⚠️  Failed to open lab log file: {:#}", e);
+            None
+        }
+    };
+
     tprintln!("🚀 Starting Gru Lab daemon");
     tprintln!(
         "📋 Monitoring {} repository(ies)",
@@ -220,10 +285,23 @@ pub(crate) async fn handle_lab(
     tprintln!("🔄 Poll interval: {}s", config.daemon.poll_interval_secs);
     tprintln!("🎰 Max concurrent slots: {}", config.daemon.max_slots);
     tprintln!("🏷️  Watching for label: {}", config.daemon.label);
+    if let Some(path) = &lab_log_path {
+        tprintln!("📝 Lab log: {}", path.display());
+    }
     tprintln!();
 
-    for repo in &config.daemon.repos {
-        tprintln!("  • {}", repo);
+    for line in monitored_repo_lines(&config) {
+        tprintln!("{}", line);
+    }
+    for (spec, entry) in config.repo_override_host_mismatches() {
+        log::warn!(
+            "⚠️  [repos.\"{}\"] names the same owner/repo as daemon.repos entry '{}' but on a \
+             different host, so it won't apply to that repo. Use the same host form as the \
+             daemon.repos entry (e.g. [repos.\"{}\"]).",
+            spec,
+            entry,
+            entry
+        );
     }
 
     // Print version notification if already available — never waits.
@@ -232,6 +310,8 @@ pub(crate) async fn handle_lab(
     tprintln!();
     tprintln!("Press Ctrl-C to stop...");
     tprintln!();
+
+    prune_old_minion_logs(config.daemon.logs.minion_log_retention_days).await;
 
     // One-time fixup: clear pid/pid_start_time on archived registry entries.
     // Pre-#857 lab versions stamped live PIDs onto archived entries, causing the
@@ -279,6 +359,12 @@ pub(crate) async fn handle_lab(
     //           registry before the first sweep runs.
     //   Some  → sweep when AUTO_MERGE_SWEEP_INTERVAL has elapsed, then reset.
     let mut last_auto_merge_sweep: Option<Instant> = None;
+    // Merge-judge state for orphaned PRs in repos with a MERGE_POLICY.md,
+    // kept across sweeps so the judge is only re-invoked on PR state changes.
+    // The sweep runs as a background task (it may wait on LLM judge runs),
+    // so the state is handed to the task and returned when it finishes.
+    let mut sweep_judge_states: Option<HashMap<String, JudgeState>> = Some(HashMap::new());
+    let mut sweep_task: Option<tokio::task::JoinHandle<HashMap<String, JudgeState>>> = None;
 
     if no_resume {
         tprintln!("⏭️  Auto-resume disabled (--no-resume)");
@@ -403,7 +489,7 @@ pub(crate) async fn handle_lab(
             }
             _ = sleep(current_interval) => {
                 // Clean up finished child processes and enqueue retries for failures
-                reap_children(&mut children, &mut retry_queue).await;
+                reap_children(&mut children, &mut retry_queue, &mut resumed_this_session).await;
 
                 match poll_and_spawn(
                     &config,
@@ -505,14 +591,50 @@ pub(crate) async fn handle_lab(
                         last_auto_merge_sweep = Some(Instant::now());
                     }
                     Some(t) if t.elapsed() >= AUTO_MERGE_SWEEP_INTERVAL => {
-                        last_auto_merge_sweep = Some(Instant::now());
-                        sweep_orphaned_auto_merge_prs(&config).await;
+                        // Run the sweep off the scheduling loop so a slow
+                        // judge can't stall dispatch, reaping, or shutdown.
+                        // Skip this round if the previous sweep is still busy.
+                        if sweep_task.as_ref().is_some_and(|t| t.is_finished()) {
+                            let task = sweep_task.take().expect("checked above");
+                            sweep_judge_states = Some(task.await.unwrap_or_else(|e| {
+                                // Loses pending merges and escalations (incl.
+                                // failed cancels); make that visible.
+                                log::error!(
+                                    "❌ Auto-merge sweep task failed; pending merge and escalation \
+                                     state was lost: {e}"
+                                );
+                                HashMap::new()
+                            }));
+                        }
+                        match sweep_judge_states.take() {
+                            Some(mut states) => {
+                                // Restart the interval only when a sweep
+                                // actually starts; while the previous one is
+                                // still busy, re-check on the next tick.
+                                last_auto_merge_sweep = Some(Instant::now());
+                                let sweep_config = config.clone();
+                                sweep_task = Some(tokio::spawn(async move {
+                                    sweep_orphaned_auto_merge_prs(&sweep_config, &mut states)
+                                        .await;
+                                    states
+                                }));
+                            }
+                            None => log::debug!(
+                                "Auto-merge sweep: previous sweep still running, skipping"
+                            ),
+                        }
                     }
                     Some(_) => {}
                 }
 
             }
         }
+    }
+
+    // Stop an in-flight auto-merge sweep. Aborting drops any running judge
+    // subprocess, which is spawned with kill_on_drop.
+    if let Some(task) = sweep_task.take() {
+        task.abort();
     }
 
     Ok(0)
@@ -523,12 +645,24 @@ pub(crate) async fn handle_lab(
 /// On success, clears any pending retry counter for the issue. On non-zero
 /// exits, routes through `handle_failed_exit`, which uses the retry queue as
 /// a circuit breaker before flagging `gru:blocked`.
-async fn reap_children(children: &mut Vec<SpawnedChild>, retry_queue: &mut RetryQueue) {
+async fn reap_children(
+    children: &mut Vec<SpawnedChild>,
+    retry_queue: &mut RetryQueue,
+    resumed_this_session: &mut HashSet<String>,
+) {
     let mut i = 0;
     while i < children.len() {
         match children[i].child.try_wait() {
             Ok(Some(status)) => {
                 log::info!("Minion process exited with status: {}", status);
+
+                if let Some(resumed) = &children[i].resumed_minion {
+                    if status.code() == Some(EXIT_QUOTA_EXHAUSTED) {
+                        handle_resumed_quota_exit(resumed, retry_queue, resumed_this_session).await;
+                    } else {
+                        retry_queue.clear_resume_quota_waits(&resumed.minion_id);
+                    }
+                }
 
                 if let Some(meta) = &children[i].spawn_meta {
                     if status.success() {
@@ -568,9 +702,10 @@ async fn reap_children(children: &mut Vec<SpawnedChild>, retry_queue: &mut Retry
 
 /// Handle a non-zero exit from a spawned `gru do` process.
 ///
-/// All non-success exits route through `RetryQueue::enqueue_failure`. When
-/// retries remain, the ready label is restored. When max attempts have been
-/// reached, the issue is marked `gru:blocked` instead of being respawned —
+/// Non-success exits without a no-retry label route through
+/// `RetryQueue::enqueue_failure`. When retries remain, the ready label is
+/// restored. When max attempts have been reached, the issue is marked
+/// `gru:blocked` instead of being respawned —
 /// this is the circuit breaker that prevents the respawn loop in #857.
 ///
 /// `EXIT_ALREADY_RUNNING` (3) short-circuits: if `gru do` detected a duplicate
@@ -603,14 +738,30 @@ async fn handle_failed_exit(
         return;
     }
 
-    // Check for terminal labels first — a long-running minion may have finished
-    // (gru:done or gru:failed) before the process actually exited.
+    if status.code() == Some(EXIT_QUOTA_EXHAUSTED) {
+        let quota_waits = quota_waits_before(meta.quota_waits, elapsed);
+        if quota_waits < MAX_CONSECUTIVE_QUOTA_WAITS {
+            handle_quota_exit(meta, quota_waits, elapsed, retry_queue).await;
+            return;
+        }
+        // Something keeps reporting a quota error right after every reset
+        // (or the detection is wrong). Fall through to the normal failure
+        // path so the circuit breaker can eventually flag a human.
+        log::warn!(
+            "⚠️  Issue #{} hit an agent quota {} times in a row — treating this exit as a failure",
+            meta.issue_number,
+            quota_waits + 1
+        );
+    }
+
+    // A worker may have finished or marked the issue as needing human
+    // intervention before the process exited. Do not retry those issues.
     let terminal_label = match github::has_any_label_via_cli(
         &meta.host,
         &meta.owner,
         &meta.repo,
         meta.issue_number,
-        &[labels::DONE, labels::FAILED],
+        labels::NO_RETRY,
     )
     .await
     {
@@ -701,6 +852,13 @@ async fn handle_failed_exit(
             "🚫 Issue #{} exceeded max retry attempts — flagging gru:blocked",
             meta.issue_number,
         );
+        // A quota-paused Minion stays in RunningAgent so it can resume; once
+        // the breaker trips it must not be resumed after the reset.
+        fail_quota_paused_minions(
+            &github::repo_slug(&meta.owner, &meta.repo),
+            meta.issue_number,
+        )
+        .await;
         if let Err(e) = github::edit_labels_via_cli(
             &meta.host,
             &meta.owner,
@@ -745,6 +903,264 @@ async fn handle_failed_exit(
                 e
             );
         }
+    }
+}
+
+/// Which agent `gru lab` should use for new work in a repo.
+#[derive(Debug, PartialEq)]
+enum LabAgentChoice<'a> {
+    /// Use this agent (the repo's own, or the quota fallback).
+    Use(&'a str),
+    /// The repo's agent is paused on quota and no usable fallback is set.
+    Paused {
+        agent_key: String,
+        until: DateTime<Utc>,
+    },
+}
+
+/// Picks the agent for new Lab work: `primary` unless its backend is paused
+/// on quota, then `[agent] quota_fallback` if that runs on a different,
+/// unpaused backend whose CLI is installed. `pause_end` returns a backend's
+/// pause end, if paused.
+fn choose_lab_agent<'a>(
+    config: &'a LabConfig,
+    primary: &'a str,
+    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+) -> LabAgentChoice<'a> {
+    choose_lab_agent_with(config, primary, pause_end, |name| {
+        crate::agent_quota::agent_executable_available(name, Some(config))
+    })
+}
+
+/// [`choose_lab_agent`] with an injected "is this agent's CLI installed"
+/// check, for tests.
+fn choose_lab_agent_with<'a>(
+    config: &'a LabConfig,
+    primary: &'a str,
+    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+    is_available: impl Fn(&str) -> bool,
+) -> LabAgentChoice<'a> {
+    let primary_key = config.agent_backend_key(primary);
+    let Some(until) = pause_end(primary_key) else {
+        return LabAgentChoice::Use(primary);
+    };
+    if let Some(fallback) = config.agent.quota_fallback.as_deref() {
+        let fallback_key = config.agent_backend_key(fallback);
+        if fallback_key != primary_key && pause_end(fallback_key).is_none() {
+            // Claiming with an uninstalled fallback would only fail to
+            // spawn and use up retry attempts; wait for the reset instead.
+            if is_available(fallback) {
+                return LabAgentChoice::Use(fallback);
+            }
+            log::warn!(
+                "Agent '{}' is paused (quota) but fallback agent '{}' isn't installed; \
+                 waiting for the reset",
+                primary,
+                fallback
+            );
+        }
+    }
+    LabAgentChoice::Paused {
+        agent_key: primary_key.to_string(),
+        until,
+    }
+}
+
+/// End of the shared quota pause for a backend key, if one is active.
+fn quota_pause_end(agent_key: &str) -> Option<DateTime<Utc>> {
+    crate::agent_quota::paused_until(agent_key).map(|p| p.until)
+}
+
+use crate::retry_queue::instant_for;
+
+/// Handles a resumed Minion (`gru resume`, no retry entry) that exited with
+/// `EXIT_QUOTA_EXHAUSTED`, with the same bounds as [`handle_quota_exit`]:
+/// it is held for at least [`MIN_QUOTA_WAIT_MINS`], and after
+/// [`MAX_CONSECUTIVE_QUOTA_WAITS`] quota exits in a row the Minion is marked
+/// Failed and the issue escalated, like the `gru do` path's circuit breaker.
+async fn handle_resumed_quota_exit(
+    resumed: &ResumedMinion,
+    retry_queue: &mut RetryQueue,
+    resumed_this_session: &mut HashSet<String>,
+) {
+    let minion_id = resumed.minion_id.as_str();
+    if resumed.spawned_at.elapsed() >= QUOTA_WAIT_PROGRESS_THRESHOLD {
+        // The run made progress before hitting the quota; start a new count.
+        retry_queue.clear_resume_quota_waits(minion_id);
+    }
+    let mid = minion_id.to_string();
+    let info = with_registry(move |registry| Ok(registry.get(&mid).cloned()))
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!("⚠️  Failed to read registry for quota exit: {:#}", e);
+            None
+        });
+    let recorded_until = info.as_ref().and_then(|i| i.quota_paused_until);
+    let shared_until = info.as_ref().and_then(|i| quota_pause_end(&i.agent_name));
+    let until = recorded_until
+        .max(shared_until)
+        .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause())
+        .max(Utc::now() + chrono::Duration::minutes(MIN_QUOTA_WAIT_MINS));
+
+    let waits = retry_queue.record_resume_quota_wait(minion_id, until);
+    if waits > MAX_CONSECUTIVE_QUOTA_WAITS {
+        // Something keeps reporting a quota error right after every reset
+        // (or the detection is wrong). Leaving the Minion paused would stall
+        // the issue silently: it still owns it (see find_quota_paused_owner).
+        tprintln!(
+            "⚠️  Resumed Minion {} hit an agent quota {} times in a row — marking it failed",
+            minion_id,
+            waits
+        );
+        retry_queue.clear_resume_quota_waits(minion_id);
+        match &info {
+            Some(info) => {
+                let reason = format!(
+                    "its agent reported an exhausted usage quota {} times in a row",
+                    waits
+                );
+                mark_exhausted_minion(minion_id, info, &resumed.host, &reason).await;
+            }
+            None => log::warn!(
+                "⚠️  Minion {} is no longer in the registry; cannot escalate it",
+                minion_id
+            ),
+        }
+        return;
+    }
+    tprintln!(
+        "⏸️  Resumed Minion {} paused: agent quota exhausted; resumes after {}",
+        minion_id,
+        crate::agent_quota::format_until(until)
+    );
+    resumed_this_session.remove(minion_id);
+}
+
+/// Marks every Minion on `issue` still parked on a quota pause as Failed, so
+/// `resume_interrupted_minions` won't pick it up again once the issue has
+/// been handed to a human.
+async fn fail_quota_paused_minions(repo_full: &str, issue: u64) {
+    let repo = repo_full.to_string();
+    let result = with_registry(move |registry| {
+        let ids = quota_paused_minion_ids(&registry.find_by_issue(&repo, issue));
+        for id in &ids {
+            registry.update(id, |info| {
+                info.orchestration_phase = OrchestrationPhase::Failed;
+            })?;
+        }
+        Ok(ids)
+    })
+    .await;
+    match result {
+        Ok(ids) if !ids.is_empty() => {
+            log::info!("Marked quota-paused Minion(s) {} as failed", ids.join(", "))
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!(
+            "⚠️  Failed to mark quota-paused Minions for issue #{} as failed: {:#}",
+            issue,
+            e
+        ),
+    }
+}
+
+/// Non-terminal Minions with a recorded quota pause.
+fn quota_paused_minion_ids(minions: &[(String, MinionInfo)]) -> Vec<String> {
+    minions
+        .iter()
+        .filter(|(_, info)| {
+            info.quota_paused_until.is_some() && !info.orchestration_phase.is_terminal()
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Handles a `gru do` child that exited with `EXIT_QUOTA_EXHAUSTED`.
+///
+/// Requeues the issue for the quota reset without counting a retry attempt
+/// (so it can never reach `gru:blocked` this way) and restores the ready
+/// label. The Minion stays resumable, so the requeued `gru do` picks up the
+/// same worktree and session.
+/// `quota_waits` is the count of consecutive waits before this one (already
+/// reset if the run made progress).
+async fn handle_quota_exit(
+    meta: &SpawnMeta,
+    quota_waits: u32,
+    elapsed: Duration,
+    retry_queue: &mut RetryQueue,
+) {
+    // Prefer what the worker recorded on the Minion: its own backend and
+    // pause end. Fall back to the shared pause for the agent lab spawned.
+    let repo_full = github::repo_slug(&meta.owner, &meta.repo);
+    let issue = meta.issue_number;
+    let recorded = with_registry(move |registry| {
+        Ok(registry
+            .find_by_issue(&repo_full, issue)
+            .into_iter()
+            .filter(|(_, info)| !info.orchestration_phase.is_terminal())
+            .filter_map(|(_, info)| {
+                info.quota_paused_until
+                    .map(|until| (until, info.agent_name))
+            })
+            .filter(|(until, _)| *until > Utc::now())
+            .max_by_key(|(until, _)| *until))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        log::warn!("⚠️  Failed to read registry for quota exit: {:#}", e);
+        None
+    });
+    let (agent_key, until) = match recorded {
+        Some((until, key)) => {
+            let until = quota_pause_end(&key).map_or(until, |shared| shared.max(until));
+            (key, until)
+        }
+        None => {
+            let until = quota_pause_end(&meta.agent_key)
+                .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause());
+            (meta.agent_key.clone(), until)
+        }
+    };
+    let until = until.max(Utc::now() + chrono::Duration::minutes(MIN_QUOTA_WAIT_MINS));
+
+    tprintln!(
+        "⏸️  Issue #{} paused after {:.0}s: agent '{}' quota exhausted; requeued for {} \
+         (retry attempts unchanged)",
+        meta.issue_number,
+        elapsed.as_secs_f64(),
+        agent_key,
+        crate::agent_quota::format_until(until)
+    );
+
+    retry_queue.enqueue_quota_wait(
+        &meta.host,
+        &meta.owner,
+        &meta.repo,
+        meta.issue_number,
+        meta.retry_attempt,
+        quota_waits,
+        until,
+        &agent_key,
+        &format!("agent '{}' quota exhausted", agent_key),
+        &meta.ready_label,
+    );
+
+    if let Err(e) = github::edit_labels_via_cli(
+        &meta.host,
+        &meta.owner,
+        &meta.repo,
+        meta.issue_number,
+        &[&meta.ready_label],
+        &[labels::IN_PROGRESS],
+    )
+    .await
+    {
+        log::warn!(
+            "⚠️  Failed to restore labels on issue #{}: {} \
+             — issue may need manual label fix",
+            meta.issue_number,
+            e
+        );
     }
 }
 
@@ -883,10 +1299,14 @@ const WAKE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// - Not exceed `max_attempts` (bounded autonomy)
 /// - Have a PR monitoring lifecycle (only "do"/"fix" commands; see `MinionInfo::has_pr_monitoring_lifecycle`)
 /// - Not be a `--no-watch` minion (fire-and-forget minions skip PR monitoring on resume)
+/// - Not be waiting on an agent quota pause (its monitor exited during the
+///   pause); waking it before the reset would charge an attempt for a run
+///   that can't respond to anything
 pub(crate) fn find_wake_candidates(
     minions: &[(String, MinionInfo)],
     max_attempts: u32,
 ) -> Vec<String> {
+    let now = Utc::now();
     minions
         .iter()
         .filter(|(_id, info)| {
@@ -895,9 +1315,16 @@ pub(crate) fn find_wake_candidates(
                 && info.attempt_count < max_attempts
                 && info.has_pr_monitoring_lifecycle()
                 && !info.no_watch
+                && !matches!(info.quota_pause_end(), Some(until) if until > now)
         })
         .map(|(id, _info)| id.clone())
         .collect()
+}
+
+/// Whether a Completed Minion's monitor exited during a quota pause that has
+/// since ended (`monitor_pr_phase` clears the field when monitoring restarts).
+fn quota_wait_over(info: &MinionInfo, now: DateTime<Utc>) -> bool {
+    matches!(info.quota_pause_end(), Some(until) if until <= now)
 }
 
 /// Returns true if a Completed minion should be woken up based on PR and review state.
@@ -1065,7 +1492,11 @@ async fn find_minions_needing_wake(
         let since = info.last_review_check_time.unwrap_or(info.started_at);
         let unaddressed = pr_monitor::count_unaddressed_reviews(&reviews, &minion_id, since);
 
-        if !should_wake_minion(pr_open, unaddressed, has_merge_conflict) {
+        // Its monitor exited during a quota pause that has now ended, so
+        // held feedback (comments, failed CI) may still need handling even
+        // when no formal review or conflict shows up here.
+        let quota_wait_over = quota_wait_over(&info, Utc::now());
+        if !should_wake_minion(pr_open, unaddressed, has_merge_conflict) && !quota_wait_over {
             log::debug!(
                 "No wake needed for {} (pr_open={}, unaddressed={}, conflict={})",
                 minion_id,
@@ -1119,8 +1550,18 @@ async fn find_minions_needing_wake(
                 format!("Rebase PR #{} to resolve merge conflicts", pr_number)
             }
             (false, false) => {
-                // should_wake_minion returned true, so at least one trigger must be set.
-                unreachable!("should_wake_minion returned true with no trigger");
+                // Only the ended quota pause triggered this wake.
+                tprintln!(
+                    "🔔 Waking up {} (issue #{}, {}): agent quota reset; resuming PR #{}",
+                    minion_id,
+                    issue_display,
+                    info.repo,
+                    pr_number
+                );
+                format!(
+                    "Resume monitoring PR #{} after the agent quota reset",
+                    pr_number
+                )
             }
         };
         let mid = minion_id.clone();
@@ -1450,11 +1891,27 @@ async fn should_resume_candidate(
     true
 }
 
+/// The issue to claim before resuming `candidate`: set only for a Minion
+/// whose agent run stopped on quota (phase `RunningAgent`), since that exit
+/// gave the issue back to the ready label. A Minion monitoring a PR can also
+/// carry a pause (its monitor exited during one), but its issue was never
+/// released, and the rollback after a failed spawn would wrongly free it.
+fn quota_reclaim_target(candidate: &ResumableMinion) -> Option<(&str, &str, u64)> {
+    candidate.info.quota_paused_until?;
+    if candidate.info.orchestration_phase != OrchestrationPhase::RunningAgent {
+        return None;
+    }
+    let issue = candidate.info.issue?;
+    let (owner, repo) = candidate.info.repo.split_once('/')?;
+    Some((owner, repo, issue))
+}
+
 /// Spawn a resume process for a candidate and write its PID to the registry.
 ///
 /// Returns `true` if the resume was successful and the child was added to `children`.
 async fn try_resume_candidate(
     candidate: &ResumableMinion,
+    host: &str,
     children: &mut Vec<SpawnedChild>,
 ) -> bool {
     match spawn_resume(&candidate.minion_id).await {
@@ -1482,6 +1939,11 @@ async fn try_resume_candidate(
             }
             children.push(SpawnedChild {
                 child,
+                resumed_minion: Some(ResumedMinion {
+                    minion_id: candidate.minion_id.clone(),
+                    host: host.to_string(),
+                    spawned_at: Instant::now(),
+                }),
                 spawn_meta: None, // Resumed minions don't need label restoration
             });
             true
@@ -1508,13 +1970,99 @@ async fn try_resume_candidate(
 /// session; re-entering them suggests a persistent failure the guard should contain.
 /// The `attempt_count > max_attempts` check in `should_resume_candidate` is the
 /// ultimate circuit breaker — `attempt_count` is incremented by `resume.rs` on every
-/// re-entry, so crash-looping MonitoringPr minions still get terminated.
+/// re-entry (refunded when the run stops on quota), so crash-looping MonitoringPr
+/// minions still get terminated.
 fn is_blocked_by_session_guard(
     minion_id: &str,
     phase: &OrchestrationPhase,
     resumed_this_session: &HashSet<String>,
 ) -> bool {
     resumed_this_session.contains(minion_id) && phase != &OrchestrationPhase::MonitoringPr
+}
+
+/// The quota-paused Minion that owns an issue, if any (see
+/// [`find_quota_paused_owner`]).
+async fn quota_paused_owner(repo_full: &str, issue: u64) -> Option<String> {
+    let repo = repo_full.to_string();
+    with_registry(move |registry| {
+        Ok(find_quota_paused_owner(
+            &registry.find_by_issue(&repo, issue),
+        ))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        log::warn!("⚠️  Failed to read registry for issue #{}: {:#}", issue, e);
+        None
+    })
+}
+
+/// Picks a non-terminal Minion with a recorded quota pause and an existing
+/// worktree: it will resume the issue itself, so Lab must not claim it.
+fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
+    minions
+        .iter()
+        .find(|(_, info)| {
+            info.quota_paused_until.is_some()
+                && info.orchestration_phase == OrchestrationPhase::RunningAgent
+                && info.worktree.exists()
+        })
+        .map(|(id, _)| id.clone())
+}
+
+/// Whether a resume candidate must wait because of an agent quota pause.
+///
+/// Holds Minions with a pending Lab retry (a quota wait owns the issue and
+/// resumes it through `gru do`), Minions whose last direct resume stopped on
+/// quota less than its minimum wait ago (see [`handle_resumed_quota_exit`]),
+/// and Minions still in the agent phase whose backend is paused. Minions monitoring a PR resume anyway: their review
+/// responses wait for the quota, but CI fixes and auto-rebase can run on
+/// the fallback agent meanwhile (the PR monitor holds review and comment
+/// feedback during the pause so conflicts and failed CI are still seen).
+fn held_for_quota(
+    config: &LabConfig,
+    candidate: &ResumableMinion,
+    retry_queue: &RetryQueue,
+    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+) -> bool {
+    if let (Some(issue), Some(host), Some((owner, repo))) = (
+        candidate.info.issue,
+        host_for_repo(config, &candidate.info.repo),
+        candidate.info.repo.split_once('/'),
+    ) {
+        if retry_queue.has_pending(&host, owner, repo, issue) {
+            log::debug!(
+                "Skipping resume of {}: a Lab retry is pending for issue #{}",
+                candidate.minion_id,
+                issue
+            );
+            return true;
+        }
+    }
+    if let Some(until) = retry_queue.resume_quota_hold(&candidate.minion_id, Utc::now()) {
+        log::debug!(
+            "Skipping resume of {}: its last resume stopped on quota (until {})",
+            candidate.minion_id,
+            crate::agent_quota::format_until(until)
+        );
+        return true;
+    }
+    if candidate.info.orchestration_phase != OrchestrationPhase::RunningAgent {
+        return false;
+    }
+    // `agent_name` is always the canonical backend key (see `MinionInfo`),
+    // as in every other pause lookup.
+    match pause_end(&candidate.info.agent_name) {
+        Some(until) => {
+            log::info!(
+                "⏸️  Not resuming {}: agent '{}' quota exhausted until {}",
+                candidate.minion_id,
+                candidate.info.agent_name,
+                crate::agent_quota::format_until(until)
+            );
+            true
+        }
+        None => false,
+    }
 }
 
 /// Resume interrupted minions, filling available slots before new issue claims.
@@ -1526,6 +2074,7 @@ async fn resume_interrupted_minions(
     available: &mut usize,
     max_attempts: u32,
     resumed_this_session: &mut HashSet<String>,
+    retry_queue: &RetryQueue,
 ) -> Result<usize> {
     if *available == 0 {
         return Ok(0);
@@ -1549,6 +2098,17 @@ async fn resume_interrupted_minions(
                 );
             }
             !blocked
+        })
+        .filter(|c| !held_for_quota(config, c, retry_queue, quota_pause_end))
+        // A retry dispatched this cycle owns the issue until its `gru do`
+        // registers itself; don't resume the old Minion alongside it.
+        .filter(|c| {
+            !children.iter().any(|child| {
+                child.spawn_meta.as_ref().is_some_and(|meta| {
+                    c.info.issue == Some(meta.issue_number)
+                        && c.info.repo == github::repo_slug(&meta.owner, &meta.repo)
+                })
+            })
         })
         .collect();
     if resumable.is_empty() {
@@ -1597,12 +2157,68 @@ async fn resume_interrupted_minions(
             candidate.info.orchestration_phase,
         );
 
+        // A quota exit restored the ready label for the requeue. If this
+        // Lab restarted since, that retry is gone and the issue still looks
+        // available: claim it again before the resume works on it.
+        let reclaim = quota_reclaim_target(candidate);
+        if let Some((owner, repo, issue)) = reclaim {
+            // A human may have stopped the work during the wait. The retry
+            // dispatcher drops those retries; the resume must too, or it
+            // would claim the issue right back.
+            match github::has_any_label_via_cli(&host, owner, repo, issue, labels::NO_RETRY).await {
+                Ok(Some(label)) => {
+                    log::info!(
+                        "⏭️  Issue #{} has {} — not resuming quota-paused {}",
+                        issue,
+                        label,
+                        candidate.minion_id
+                    );
+                    fail_quota_paused_minions(&candidate.info.repo, issue).await;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!(
+                        "⚠️  Failed to check labels on issue #{} before resuming {}: {} — will retry",
+                        issue,
+                        candidate.minion_id,
+                        e
+                    );
+                    continue;
+                }
+            }
+            if let Err(e) =
+                github::claim_issue_via_cli(&host, owner, repo, issue, &config.daemon.label).await
+            {
+                log::warn!(
+                    "⚠️  Failed to reclaim issue #{} before resuming {}: {} — will retry",
+                    issue,
+                    candidate.minion_id,
+                    e
+                );
+                continue;
+            }
+        }
+
         // Record this minion as attempted regardless of outcome
         resumed_this_session.insert(candidate.minion_id.clone());
 
-        if try_resume_candidate(candidate, children).await {
+        if try_resume_candidate(candidate, &host, children).await {
             resumed += 1;
             *available -= 1;
+        } else if let Some((owner, repo, issue)) = reclaim {
+            if let Err(e) = github::edit_labels_via_cli(
+                &host,
+                owner,
+                repo,
+                issue,
+                &[config.daemon.label.as_str()],
+                &[labels::IN_PROGRESS],
+            )
+            .await
+            {
+                log::warn!("⚠️  Failed to restore labels on issue #{}: {}", issue, e);
+            }
         }
     }
 
@@ -1661,6 +2277,7 @@ async fn try_spawn_for_issue(
     issue_number: u64,
     label: &str,
     agent_name: &str,
+    agent_key: &str,
     children: &mut Vec<SpawnedChild>,
 ) -> Result<bool> {
     // Remove any dead registry entries before claiming, so that stale entries
@@ -1724,6 +2341,7 @@ async fn try_spawn_for_issue(
             }
             children.push(SpawnedChild {
                 child,
+                resumed_minion: None,
                 spawn_meta: Some(SpawnMeta {
                     host: ctx.host.clone(),
                     owner: ctx.owner.clone(),
@@ -1733,6 +2351,8 @@ async fn try_spawn_for_issue(
                     ready_label: label.to_string(),
                     spawned_at: Instant::now(),
                     retry_attempt: 0, // first attempt, not a retry
+                    agent_key: agent_key.to_string(),
+                    quota_waits: 0,
                 }),
             });
             tprintln!("✨ Spawned Minion for {}/issues/{}", ctx.spec, issue_number);
@@ -1802,6 +2422,30 @@ async fn spawn_for_candidate_issues(
             spec: repo_spec,
         };
 
+        let primary = config.default_agent_for_repo(&ctx.host, &ctx.owner, &ctx.repo);
+        let agent_name = match choose_lab_agent(config, primary, quota_pause_end) {
+            LabAgentChoice::Use(agent) => {
+                if agent != primary {
+                    log::info!(
+                        "⏸️  Agent '{}' is paused (quota); claiming {} issues with fallback '{}'",
+                        primary,
+                        ctx.spec,
+                        agent
+                    );
+                }
+                agent
+            }
+            LabAgentChoice::Paused { agent_key, until } => {
+                log::info!(
+                    "⏸️  Not claiming issues in {}: agent '{}' quota exhausted until {}",
+                    ctx.spec,
+                    agent_key,
+                    crate::agent_quota::format_until(until)
+                );
+                continue;
+            }
+        };
+
         let mut candidates =
             match fetch_candidate_issues(&ctx.owner, &ctx.repo, &ctx.host, label, ctx.spec).await {
                 Some(c) => c,
@@ -1820,13 +2464,57 @@ async fn spawn_for_candidate_issues(
                 break;
             }
 
+            // The ready label is restored during backoff. An already-spawned
+            // retry may also still be setting up its registry entry.
+            if retry_queue.has_pending(&ctx.host, &ctx.owner, &ctx.repo, candidate.number)
+                || children.iter().any(|child| {
+                    child.spawn_meta.as_ref().is_some_and(|meta| {
+                        meta.host == ctx.host
+                            && meta.owner == ctx.owner
+                            && meta.repo == ctx.repo
+                            && meta.issue_number == candidate.number
+                    })
+                })
+            {
+                continue;
+            }
+
             // Prune dead entries first so a recycled PID doesn't cause
             // `is_issue_claimed` to skip this issue before the spawn-time prune runs.
             prune_dead_entries_for_issue(&ctx.full, candidate.number).await;
 
+            // A Minion paused on quota owns its issue even though the ready
+            // label was restored for the requeue. After a Lab restart (the
+            // in-memory quota wait is gone) resume_interrupted_minions picks
+            // it up once its backend is free; claiming here would start a
+            // second worker on the same issue.
+            if let Some(owner) = quota_paused_owner(&ctx.full, candidate.number).await {
+                log::debug!(
+                    "Skipping issue #{}: owned by quota-paused Minion {}",
+                    candidate.number,
+                    owner
+                );
+                continue;
+            }
+
             // Check if issue is already being worked on (by a live process)
             if is_issue_claimed(&ctx.full, Some(candidate.number)).await? {
                 continue;
+            }
+
+            // `gru do` auto-resumes an existing Minion on its own agent,
+            // whichever agent Lab passes, so don't claim the issue (even with
+            // the fallback) while that Minion's backend is paused.
+            if let Some(key) = resumable_minion_agent(&ctx.full, candidate.number).await {
+                if let Some(until) = quota_pause_end(&key) {
+                    log::debug!(
+                        "Skipping issue #{}: its resumable Minion's agent '{}' is paused until {}",
+                        candidate.number,
+                        key,
+                        crate::agent_quota::format_until(until)
+                    );
+                    continue;
+                }
             }
 
             // Check if issue has unresolved dependencies (body parsing + API verify)
@@ -1878,7 +2566,8 @@ async fn spawn_for_candidate_issues(
                 &ctx,
                 candidate.number,
                 label,
-                &config.agent.default,
+                agent_name,
+                config.agent_backend_key(agent_name),
                 children,
             )
             .await?
@@ -2009,6 +2698,7 @@ async fn poll_and_spawn(
             &mut available,
             max_attempts,
             resumed_this_session,
+            retry_queue,
         )
         .await?
     };
@@ -2063,6 +2753,54 @@ async fn poll_and_spawn(
 /// for #618 and are not yet enqueued or dispatched. When #618 lands, this function
 /// should branch on `entry.kind` and call `spawn_resume` for continuations.
 /// Returns the number of retries dispatched.
+/// Backend key of the Minion that `gru do` would auto-resume for this issue
+/// (the most recently active non-terminal one with a worktree, as in
+/// `check_existing_minions`), or `None` if it would start fresh.
+async fn resumable_minion_agent(repo_full: &str, issue: u64) -> Option<String> {
+    let repo = repo_full.to_string();
+    with_registry(move |registry| Ok(resume_target_agent(registry.find_by_issue(&repo, issue))))
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!("⚠️  Failed to read registry for retry dispatch: {:#}", e);
+            None
+        })
+}
+
+fn resume_target_agent(mut minions: Vec<(String, MinionInfo)>) -> Option<String> {
+    minions.sort_by_key(|(_, info)| std::cmp::Reverse(info.last_activity));
+    minions
+        .into_iter()
+        .find(|(_, info)| !info.orchestration_phase.is_terminal() && info.worktree.exists())
+        .map(|(_, info)| info.agent_name)
+}
+
+/// When a due retry must keep waiting for an agent quota, if at all.
+///
+/// An auto-resume (`resume_agent`) runs on its fixed backend, so it waits for
+/// that backend's pause and the quota backend's (`quota_agent`), whichever
+/// ends later. A fresh start runs on `choice` (possibly the quota fallback),
+/// so it waits when `choice` found no usable agent, and for a recorded quota
+/// backend's pause.
+fn retry_hold_until(
+    resume_agent: Option<&str>,
+    quota_agent: Option<&str>,
+    choice: &LabAgentChoice<'_>,
+    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let choice_pause = match choice {
+        LabAgentChoice::Paused { until, .. } => Some(*until),
+        LabAgentChoice::Use(_) => None,
+    };
+    match resume_agent {
+        // Auto-resume: the Minion keeps its own backend, so the repo's
+        // agent choice doesn't matter.
+        Some(agent) => pause_end(agent).max(quota_agent.and_then(&pause_end)),
+        // Fresh start (e.g. a quota wait whose worktree is gone): it runs
+        // on `choice`, so honor that pause as well as the quota backend's.
+        None => choice_pause.max(quota_agent.and_then(&pause_end)),
+    }
+}
+
 async fn dispatch_due_retries(
     config: &LabConfig,
     retry_queue: &mut RetryQueue,
@@ -2085,6 +2823,39 @@ async fn dispatch_due_retries(
         }
 
         let full_repo = format!("{}/{}", entry.owner, entry.repo);
+
+        // Hold the retry while the agent it needs is paused on quota. If
+        // `gru do` will auto-resume an existing Minion, that Minion keeps its
+        // own agent whatever Lab passes, so wait on its backend (and on the
+        // one that hit the quota). A fresh start waits only if neither the
+        // repo's agent nor the quota fallback is usable.
+        let resume_agent = resumable_minion_agent(&full_repo, entry.issue_number).await;
+        let primary = config.default_agent_for_repo(&entry.host, &entry.owner, &entry.repo);
+        let choice = choose_lab_agent(config, primary, quota_pause_end);
+        let held_until = retry_hold_until(
+            resume_agent.as_deref(),
+            entry.quota_agent.as_deref(),
+            &choice,
+            quota_pause_end,
+        );
+        if let Some(until) = held_until {
+            log::info!(
+                "⏸️  Holding retry for {}/{}#{} until {} (agent quota)",
+                entry.owner,
+                entry.repo,
+                entry.issue_number,
+                crate::agent_quota::format_until(until)
+            );
+            let mut entry = entry;
+            entry.due_at = instant_for(until);
+            entry.reset_at = Some(until);
+            retry_queue.reinsert(entry);
+            continue;
+        }
+        let agent_name = match choice {
+            LabAgentChoice::Use(agent) => agent,
+            LabAgentChoice::Paused { .. } => primary,
+        };
 
         // Prune dead entries before the liveness check so a recycled PID
         // doesn't cause the issue to be skipped before the spawn-time prune runs.
@@ -2126,6 +2897,31 @@ async fn dispatch_due_retries(
             continue;
         }
 
+        // Claim the issue again when `gru do` will auto-resume a Minion: the
+        // failed run restored the ready label, and an auto-resume doesn't
+        // claim. A fresh start claims the issue itself, so claiming here
+        // would only make it warn about a race. The spawn-failure path below
+        // restores the label.
+        if resume_agent.is_some() || entry.kind == RetryKind::QuotaWait {
+            if let Err(e) = github::claim_issue_via_cli(
+                &entry.host,
+                &entry.owner,
+                &entry.repo,
+                entry.issue_number,
+                &entry.ready_label,
+            )
+            .await
+            {
+                log::warn!(
+                    "⚠️  Failed to claim retry issue #{}: {} — re-enqueuing",
+                    entry.issue_number,
+                    e
+                );
+                retry_queue.reinsert(entry);
+                continue;
+            }
+        }
+
         tprintln!(
             "🔄 Retrying issue {}/{}#{} ({} retry, attempt {}): {}",
             entry.owner,
@@ -2136,17 +2932,11 @@ async fn dispatch_due_retries(
             entry.reason
         );
 
-        match spawn_minion(
-            &full_repo,
-            &entry.host,
-            entry.issue_number,
-            &config.agent.default,
-        )
-        .await
-        {
+        match spawn_minion(&full_repo, &entry.host, entry.issue_number, agent_name).await {
             Ok(child) => {
                 children.push(SpawnedChild {
                     child,
+                    resumed_minion: None,
                     spawn_meta: Some(SpawnMeta {
                         host: entry.host.clone(),
                         owner: entry.owner.clone(),
@@ -2156,6 +2946,8 @@ async fn dispatch_due_retries(
                         ready_label: entry.ready_label.clone(),
                         spawned_at: Instant::now(),
                         retry_attempt: entry.attempt, // carry through for next failure
+                        agent_key: config.agent_backend_key(agent_name).to_string(),
+                        quota_waits: entry.quota_waits,
                     }),
                 });
                 dispatched += 1;
@@ -2197,14 +2989,14 @@ async fn dispatch_due_retries(
 /// Log a summary of pending retry queue entries.
 fn log_retry_queue_status(retry_queue: &RetryQueue) {
     let entries = retry_queue.pending_entries();
-    let now = Instant::now();
+    let (now, wall_now) = (Instant::now(), Utc::now());
     tprintln!("🔄 Retry queue: {} pending", entries.len());
     for entry in entries {
-        let remaining = if entry.due_at > now {
-            let secs = (entry.due_at - now).as_secs();
-            format!("due in {}s", secs)
-        } else {
+        let left = entry.remaining(now, wall_now);
+        let remaining = if left.is_zero() {
             "due now".to_string()
+        } else {
+            format!("due in {}s", left.as_secs())
         };
         tprintln!(
             "   • {}/{}#{} ({} retry, attempt {}) — {}",
@@ -2342,26 +3134,82 @@ fn format_log_name(host: &str, repo: &str, issue_number: u64) -> String {
     format!("{}{}-issue-{}.log", safe_host, safe_repo, issue_number)
 }
 
+/// Open `~/.gru/state/logs/lab.log` as the lab's persistent log, returning its path.
+fn open_lab_log(cfg: &crate::config::LabLogsConfig) -> Result<PathBuf> {
+    let path = crate::lab_log::logs_dir()?.join(crate::lab_log::LAB_LOG_FILE_NAME);
+    let max_bytes = cfg.lab_log_max_size_mb.saturating_mul(1024 * 1024);
+    crate::lab_log::init(path.clone(), max_bytes, cfg.lab_log_max_files)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    Ok(path)
+}
+
+/// Delete per-Minion worker logs older than `retention_days`, skipping the
+/// logs of Minions whose process is still alive. Best-effort: errors are
+/// logged and never stop the lab.
+async fn prune_old_minion_logs(retention_days: u64) {
+    if retention_days == 0 {
+        return;
+    }
+    let minions = match with_registry(|reg| Ok(reg.list())).await {
+        Ok(m) => m,
+        Err(e) => {
+            // Without the registry we can't tell which Minions are running,
+            // so skip pruning rather than risk deleting a live log.
+            log::warn!("⚠️  Skipping old log cleanup: {:#}", e);
+            return;
+        }
+    };
+    let mut protected = crate::lab_log::ProtectedLogs::new();
+    for (id, info) in &minions {
+        if info.is_running() {
+            protected.add_minion(id, &info.repo, info.issue);
+        }
+    }
+
+    let result = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let dir = crate::lab_log::logs_dir()?;
+        let retention = Duration::from_secs(retention_days.saturating_mul(86_400));
+        Ok(crate::lab_log::prune_minion_logs(
+            &dir,
+            retention,
+            &protected,
+            std::time::SystemTime::now(),
+        )?)
+    })
+    .await;
+    match result {
+        Ok(Ok(0)) => {}
+        Ok(Ok(n)) => tprintln!(
+            "🧹 Removed {} Minion log(s) older than {} days",
+            n,
+            retention_days
+        ),
+        Ok(Err(e)) => log::warn!("⚠️  Failed to clean up old Minion logs: {:#}", e),
+        Err(e) => log::warn!("⚠️  Old log cleanup task panicked: {}", e),
+    }
+}
+
 /// Create the log directory and open a log file, returning cloned handles for
 /// stdout and stderr redirection.
 ///
 /// The returned `PathBuf` is the resolved log file path (for display purposes).
 async fn setup_log_file(log_name: &str) -> Result<(std::fs::File, std::fs::File, PathBuf)> {
-    let home = dirs::home_dir().context("Failed to determine home directory")?;
-    let log_dir = home.join(".gru").join("state").join("logs");
+    let log_dir = crate::lab_log::logs_dir().context("Failed to determine log directory")?;
     tokio::fs::create_dir_all(&log_dir)
         .await
         .with_context(|| format!("Failed to create log directory: {}", log_dir.display()))?;
 
     let log_path = log_dir.join(log_name);
-    let log_file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .await
-        .with_context(|| format!("Failed to open log file: {}", log_path.display()))?
-        .try_into_std()
-        .expect("no in-flight I/O immediately after open");
+    // Opens under the logs-dir lock and refreshes the mtime, so a concurrent
+    // startup prune (from this or another lab) can't unlink it (issue #986).
+    let log_file = {
+        let dir = log_dir.clone();
+        let name = log_name.to_string();
+        tokio::task::spawn_blocking(move || crate::lab_log::open_worker_log(&dir, &name))
+            .await
+            .context("Log open task panicked")?
+            .with_context(|| format!("Failed to open log file: {}", log_path.display()))?
+    };
     let stdout_file = log_file
         .try_clone()
         .context("Failed to clone log file handle")?;
@@ -2419,6 +3267,23 @@ async fn spawn_background_cmd(
     }
 
     Ok(child)
+}
+
+/// Startup lines listing each monitored repo with the agent new Minions in it
+/// will use (`[repos."<spec>"] agent`, else `[agent] default`).
+fn monitored_repo_lines(config: &LabConfig) -> Vec<String> {
+    config
+        .daemon
+        .repos
+        .iter()
+        .map(|spec| {
+            let agent = match parse_repo_entry_with_hosts(spec, &config.github_hosts) {
+                Some((host, owner, repo)) => config.default_agent_for_repo(&host, &owner, &repo),
+                None => config.agent.default.as_str(),
+            };
+            format!("  • {} (agent: {})", spec, agent)
+        })
+        .collect()
 }
 
 /// Builds the `gru do <issue_ref> --agent <agent_name>` command lab spawns for
@@ -2766,6 +3631,22 @@ async fn recover_stuck_in_progress_issues(
                 }
             }
 
+            // A Minion waiting out a quota pause owns the issue with no
+            // process running (a direct resume that stopped on quota keeps
+            // gru:in-progress). That's an intentional wait, not orphaned work:
+            // the resume scan picks it up after the reset, and repeated quota
+            // stops are bounded by MAX_CONSECUTIVE_QUOTA_WAITS. Counting it
+            // here would escalate to gru:blocked after a few long pauses.
+            if let Some(owner) = quota_paused_owner(&full_repo, issue.number).await {
+                log::debug!(
+                    "Recovery scan: skipping issue #{} in {} — owned by quota-paused Minion {}",
+                    issue.number,
+                    repo_spec,
+                    owner
+                );
+                continue;
+            }
+
             // The claim check above may have run during a cancelled retry;
             // don't reset or escalate labels once shutdown has begun.
             if shutting_down() {
@@ -2912,8 +3793,15 @@ async fn recover_stuck_in_progress_issues(
 /// This handles PRs that were labelled outside of `gru do` (e.g., by a human or
 /// a Minion that has since exited) and whose label therefore has no consumer.
 ///
+/// When the repo has a `MERGE_POLICY.md` (or the PR changes one), the PR is
+/// routed through the merge judge so the policy is honored; otherwise the
+/// deterministic checks alone decide, as before.
+///
 /// Per-repo and per-PR errors are logged as warnings and do not abort the scan.
-async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
+async fn sweep_orphaned_auto_merge_prs(
+    config: &LabConfig,
+    judge_states: &mut HashMap<String, JudgeState>,
+) {
     for repo_spec in &config.daemon.repos {
         if shutting_down() {
             log::info!("Auto-merge sweep: shutdown requested, stopping");
@@ -2942,11 +3830,70 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
             }
         };
 
+        // Don't skip an empty listing: removing the last gru:auto-merge label
+        // in a repo must still reconcile PRs Gru queued or escalated.
+        let full_repo = github::repo_slug(&owner, &repo);
+
+        // A PR missing from this list may have lost its gru:auto-merge opt-in,
+        // closed, or just fallen past the listing's 100-PR limit. For PRs Gru
+        // has a merge pending or queued for, check live state instead of
+        // assuming: cancel only if authorization was really withdrawn, and
+        // keep the state while the merge is still legitimately pending.
+        let repo_key_prefix = format!("{host}/{full_repo}#");
+        let listed_keys: HashSet<String> = prs
+            .iter()
+            .map(|pr| sweep_judge_key(&host, &full_repo, pr.number))
+            .collect();
+        let missing: Vec<String> = judge_states
+            .iter()
+            .filter(|(key, state)| {
+                key.starts_with(&repo_key_prefix)
+                    && (state.has_pending_merge()
+                        || state.has_pending_escalation()
+                        || state.has_pending_cancel())
+                    && !listed_keys.contains(key.as_str())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &missing {
+            let Some(pr_number) = key.rsplit('#').next().map(str::to_string) else {
+                continue;
+            };
+            if let Some(state) = judge_states.get_mut(key) {
+                merge_judge::revoke_pending_merge_if_withdrawn(
+                    &host, &owner, &repo, &pr_number, state,
+                )
+                .await;
+                // An escalation whose GitHub-merge cancel (or label/comment)
+                // failed must still be retried after the opt-in is removed:
+                // the PR could otherwise still merge on GitHub's side.
+                merge_judge::retry_pending_escalation(
+                    &host, &owner, &repo, &pr_number, None, state,
+                )
+                .await;
+                // A cancel that failed (e.g. after a failed policy lookup)
+                // must be retried even after the opt-in is removed.
+                merge_judge::retry_pending_cancel(&host, &owner, &repo, &pr_number, state).await;
+            }
+        }
+
+        // Drop judge state for PRs that are no longer open auto-merge PRs.
+        judge_states.retain(|key, state| {
+            // Still-pending merges (e.g. a queued PR past the listing limit,
+            // or a cancel that failed) keep their state.
+            state.has_pending_merge()
+                || state.has_pending_escalation()
+                || state.has_pending_cancel()
+                || !key.starts_with(&repo_key_prefix)
+                || listed_keys.contains(key.as_str())
+        });
+
         if prs.is_empty() {
             continue;
         }
 
-        let full_repo = github::repo_slug(&owner, &repo);
+        // Loaded lazily by the first ready PR that needs it, then reused.
+        let mut repo_policy: Option<Result<Option<merge_judge::MergePolicy>, String>> = None;
 
         for pr in &prs {
             if shutting_down() {
@@ -2961,15 +3908,110 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                     pr.number,
                     repo_spec,
                 );
+                // Finish cancel/escalation work left from before the Minion
+                // took over (e.g. a handoff whose cancel failed). A merge the
+                // sweep queued is withdrawn: the Minion judges the PR itself
+                // and the sweep's approval must not merge it meanwhile.
+                let key = sweep_judge_key(&host, &full_repo, pr.number);
+                let pr_num = pr.number.to_string();
+                if let Some(state) = judge_states.get_mut(&key) {
+                    if state.has_pending_merge() {
+                        merge_judge::withdraw_approval(&host, &owner, &repo, &pr_num, state).await;
+                    } else {
+                        merge_judge::retry_pending_cancel(&host, &owner, &repo, &pr_num, state)
+                            .await;
+                    }
+                    merge_judge::retry_pending_escalation(
+                        &host, &owner, &repo, &pr_num, None, state,
+                    )
+                    .await;
+                }
+                // A stopped Minion (e.g. one that queued GitHub auto-merge and
+                // completed before the repo gained a policy) has no monitor
+                // and, after a restart, no state here. Nothing would check a
+                // merge GitHub still has active, so reconcile it like an
+                // unjudged one: cancelled where a policy applies or the PR
+                // changes a policy file, left alone otherwise.
+                if !is_pr_minion_running(&full_repo, pr.number).await {
+                    let state = judge_states.entry(key).or_default();
+                    sweep_cancel_unready_merge(
+                        config,
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num,
+                        &mut repo_policy,
+                        state,
+                    )
+                    .await;
+                    // Nor is any monitor left to escalate (or report) a
+                    // policy-file change: do it here, ready or not.
+                    merge_judge::protect_policy_change_at(
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num,
+                        &pr.head_ref_oid,
+                        &pr.base_ref_name,
+                        config.merge.policy_mode == PolicyMode::Observe,
+                        merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                        state,
+                    )
+                    .await;
+                }
                 continue;
             }
 
+            let pr_num_str = pr.number.to_string();
+            let judge_key = sweep_judge_key(&host, &full_repo, pr.number);
+
+            // Finish an escalation whose label or comment failed on an
+            // earlier sweep, before the label check below skips the PR.
+            if let Some(state) = judge_states.get_mut(&judge_key) {
+                if state.has_pending_escalation() {
+                    merge_judge::retry_pending_escalation(
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num_str,
+                        merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                        state,
+                    )
+                    .await;
+                    // `pr.labels` predates the retry, which may just have
+                    // applied gru:needs-human-review. Don't act on stale
+                    // labels: the next sweep lists them fresh.
+                    continue;
+                }
+            }
+
             // Skip if gru:needs-human-review is present.
-            if pr
+            let has_hold = pr
                 .labels
                 .iter()
-                .any(|l| l.name == labels::NEEDS_HUMAN_REVIEW)
-            {
+                .any(|l| l.name == labels::NEEDS_HUMAN_REVIEW);
+            if has_hold {
+                // A human hold must also stop a merge GitHub would still run:
+                // one Gru queued, or one left from before a Lab restart (no
+                // local state). Observe mode takes no action.
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                // Use the per-sweep policy if already loaded; otherwise the
+                // reconcile looks it up only if GitHub has a merge to cancel.
+                let policy_applies = match &repo_policy {
+                    Some(Ok(p)) => Some(p.is_some()),
+                    Some(Err(_)) => Some(true),
+                    None => None,
+                };
+                merge_judge::reconcile_held_merge(
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    config.merge.policy_mode == PolicyMode::Observe,
+                    policy_applies,
+                    state,
+                )
+                .await;
                 log::debug!(
                     "Auto-merge sweep: skipping PR #{} in {} — has gru:needs-human-review",
                     pr.number,
@@ -2977,9 +4019,19 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                 );
                 continue;
             }
+            // The judge labeled this PR earlier and a human has since removed
+            // the hold: reset so the judge re-evaluates with a fresh budget.
+            if let Some(state) = judge_states.get_mut(&judge_key) {
+                if state.label_was_applied() {
+                    state.mark_escalation_cleared();
+                }
+            }
 
             // Check deterministic merge readiness.
-            let readiness = match crate::merge_readiness::check_merge_readiness(
+            let crate::merge_readiness::ReadinessAtHead {
+                readiness,
+                head_sha: readiness_head,
+            } = match crate::merge_readiness::check_merge_readiness_with_head(
                 &host, &owner, &repo, pr.number,
             )
             .await
@@ -2992,9 +4044,49 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                         repo_spec,
                         e
                     );
+                    // Unknown readiness: no verdict covers the PR, so don't
+                    // leave a GitHub merge (e.g. from before a restart) active.
+                    let state = judge_states.entry(judge_key.clone()).or_default();
+                    sweep_cancel_unready_merge(
+                        config,
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num_str,
+                        &mut repo_policy,
+                        state,
+                    )
+                    .await;
                     continue;
                 }
             };
+
+            // Readiness data can be briefly cached. Only trust it for the
+            // head listed at the start of this sweep, which is the head the
+            // judge and the merge are pinned to.
+            if readiness_head != pr.head_ref_oid {
+                log::info!(
+                    "Auto-merge sweep: PR #{} in {} readiness was for {}, head is {}; re-checking next sweep",
+                    pr.number,
+                    repo_spec,
+                    readiness_head,
+                    pr.head_ref_oid,
+                );
+                // The head moved and hasn't been checked or judged yet; an
+                // auto-merge left active would merge it unjudged.
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                sweep_cancel_unready_merge(
+                    config,
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &mut repo_policy,
+                    state,
+                )
+                .await;
+                continue;
+            }
 
             if !readiness.is_ready() {
                 log::debug!(
@@ -3003,8 +4095,88 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                     repo_spec,
                     readiness,
                 );
+                // Not ready because of CI, review, or draft status: no
+                // approval covers it, so a queue entry or auto-merge left
+                // from earlier (or from before a restart) must not merge it.
+                // Conflicts / "mergeable still computing" alone don't
+                // withdraw an approval Gru holds for this exact head and
+                // base: GitHub's queue rejects conflicts itself, and a
+                // transient unknown mustn't dequeue a healthy PR. Without
+                // such an approval (e.g. after a restart), nothing covers a
+                // GitHub merge that may be active, so reconcile it.
+                let withdraws_approval =
+                    !readiness.ci_passing || !readiness.review_approved || !readiness.not_draft;
+                let approved_here = judge_states
+                    .get(&judge_key)
+                    .is_some_and(|s| s.pending_merge_covers(&pr.head_ref_oid, &pr.base_ref_name));
+                if !withdraws_approval && approved_here {
+                    // The approval stands only if nothing else withdrew it
+                    // (hold, opt-in, feedback the judge hasn't seen).
+                    if let Some(state) = judge_states.get_mut(&judge_key) {
+                        merge_judge::revoke_pending_merge_if_withdrawn(
+                            &host,
+                            &owner,
+                            &repo,
+                            &pr_num_str,
+                            state,
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+                let state = judge_states.entry(judge_key.clone()).or_default();
+                sweep_cancel_unready_merge(
+                    config,
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &mut repo_policy,
+                    state,
+                )
+                .await;
+                // A policy-file change needs a human whether or not the PR
+                // is ready yet: label (or report) it now.
+                merge_judge::protect_policy_change_at(
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &pr.head_ref_oid,
+                    &pr.base_ref_name,
+                    config.merge.policy_mode == PolicyMode::Observe,
+                    merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                    state,
+                )
+                .await;
                 continue;
             }
+
+            // A judge run can take minutes. Take this PR's state out of the
+            // map so the other PRs' pending merges can be reconciled (hold
+            // added, opt-in removed, head moved) on a bounded cadence while
+            // it runs, instead of after the whole sweep.
+            let mut this_state = judge_states.remove(&judge_key).unwrap_or_default();
+            let verdict = with_pending_merge_reconcile(
+                sweep_policy_allows_merge(
+                    config,
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    &pr.head_ref_oid,
+                    &pr.base_ref_name,
+                    &mut repo_policy,
+                    merge_judge::minion_id_from_branch(&pr.head_ref_name),
+                    &mut this_state,
+                ),
+                judge_states,
+            )
+            .await;
+            let judge_state = judge_states.entry(judge_key.clone()).or_insert(this_state);
+            let Some(pending) = verdict else {
+                continue;
+            };
 
             // Readiness may have been judged from a cancelled call; don't queue
             // a merge once shutdown has begun.
@@ -3013,53 +4185,694 @@ async fn sweep_orphaned_auto_merge_prs(config: &LabConfig) {
                 return;
             }
 
+            // The registry was checked before a judge run that can take
+            // minutes. A Minion that adopted or resumed the PR meanwhile owns
+            // it now and may have fixes that aren't pushed yet (which the
+            // head-SHA pin can't see): leave the merge to its monitor.
+            if is_pr_monitored_by_live_minion(&full_repo, pr.number).await {
+                log::info!(
+                    "Auto-merge sweep: PR #{} in {} was adopted by a Minion during judging; not merging",
+                    pr.number,
+                    repo_spec,
+                );
+                // Hand off cleanly: the sweeper's approval (and any queue
+                // entry it made) must not merge while the Minion may have
+                // unpushed fixes. A failed cancel stays pending and is
+                // retried by the owned-PR branch above on later sweeps.
+                merge_judge::withdraw_approval(&host, &owner, &repo, &pr_num_str, judge_state)
+                    .await;
+                continue;
+            }
+
+            // A judged merge must not take feedback the judge never saw:
+            // comments or COMMENTED reviews added while it ran change no pin
+            // and don't clear an approval. Re-judge on the next sweep.
+            if pending.direct {
+                match merge_judge::comments_unchanged_since_verdict(
+                    &host,
+                    &owner,
+                    &repo,
+                    &pr_num_str,
+                    judge_state,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::info!(
+                            "Auto-merge sweep: PR #{} in {} got new comments or reviews during judging; re-judging next sweep",
+                            pr.number,
+                            repo_spec,
+                        );
+                        // This may be a retry of a PR already in the merge
+                        // queue: dequeue it, not just forget the approval.
+                        merge_judge::withdraw_approval(
+                            &host,
+                            &owner,
+                            &repo,
+                            &pr_num_str,
+                            judge_state,
+                        )
+                        .await;
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "⚠️  Auto-merge sweep: could not re-check comments on PR #{} in {}: {:#}",
+                            pr.number,
+                            repo_spec,
+                            e
+                        );
+                        merge_judge::withdraw_approval(
+                            &host,
+                            &owner,
+                            &repo,
+                            &pr_num_str,
+                            judge_state,
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+            }
+
             tprintln!(
-                "🔀 Auto-merge sweep: queueing merge for orphaned PR #{} in {}",
+                "🔀 Auto-merge sweep: {} orphaned PR #{} in {}",
+                if pending.direct {
+                    "merging"
+                } else {
+                    "queueing merge for"
+                },
                 pr.number,
                 repo_spec,
             );
 
-            let pr_num_str = pr.number.to_string();
-            match github::gh_cli_command(&host)
-                .args([
-                    "pr",
-                    "merge",
-                    &pr_num_str,
-                    "--squash",
-                    "--auto",
-                    "-R",
-                    &full_repo,
-                ])
-                .output()
-                .await
-            {
-                Ok(output) if output.status.success() => {
+            match merge_judge::merge_pr(&host, &owner, &repo, &pr_num_str, &pending).await {
+                Ok(merge_judge::MergeOutcome::Queued) => {
+                    // Keep the approval so a later sweep re-queues the PR
+                    // (same head and base) if GitHub drops it from the queue.
                     tprintln!(
-                        "✅ Auto-merge queued for orphaned PR #{} in {}",
+                        "📥 Orphaned PR #{} in {} is in the merge queue",
                         pr.number,
                         repo_spec,
                     );
+                    judge_state.set_queued_merge(pending);
                 }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    log::warn!(
-                        "⚠️  Auto-merge sweep: merge command failed for PR #{} in {}: {}",
+                Ok(outcome) => {
+                    judge_state.clear_pending_merge();
+                    // A cancel that failed before this approval is obsolete:
+                    // retrying it would undo the merge just authorized.
+                    judge_state.note_cancel_result(true);
+                    tprintln!(
+                        "✅ {} orphaned PR #{} in {}",
+                        if outcome == merge_judge::MergeOutcome::Merged {
+                            "Merged"
+                        } else {
+                            "Auto-merge queued for"
+                        },
                         pr.number,
                         repo_spec,
-                        stderr.trim(),
                     );
                 }
                 Err(e) => {
                     log::warn!(
-                        "⚠️  Auto-merge sweep: failed to run merge command for PR #{} in {}: {:#}",
+                        "⚠️  Auto-merge sweep: merge failed for PR #{} in {}: {:#}",
                         pr.number,
                         repo_spec,
                         e,
                     );
+                    if pending.direct {
+                        // Judge-approved: retry the merge on later sweeps
+                        // while the PR is unchanged, without re-judging.
+                        judge_state.set_pending_merge(pending);
+                    } else if !judge_state.has_pending_cancel()
+                        && !judge_state.has_pending_escalation()
+                    {
+                        judge_states.remove(&judge_key);
+                    }
                 }
             }
         }
     }
+}
+
+/// How often pending merges of other PRs are re-checked while the sweeper
+/// waits on a judge run.
+const SWEEP_PENDING_MERGE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Drive `fut` (a judge run) to completion, reconciling every pending merge
+/// in `states` each [`SWEEP_PENDING_MERGE_CHECK_INTERVAL`] meanwhile.
+async fn with_pending_merge_reconcile<F: std::future::Future>(
+    fut: F,
+    states: &mut HashMap<String, JudgeState>,
+) -> F::Output {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            out = &mut fut => return out,
+            _ = tokio::time::sleep(SWEEP_PENDING_MERGE_CHECK_INTERVAL) => {
+                reconcile_pending_merges(states).await;
+            }
+        }
+    }
+}
+
+/// Withdraw any pending merge whose authorization is gone (see
+/// [`merge_judge::revoke_pending_merge_if_withdrawn`]), and retry failed
+/// escalation steps and cancels.
+async fn reconcile_pending_merges(states: &mut HashMap<String, JudgeState>) {
+    for (key, state) in states.iter_mut() {
+        if !state.has_pending_merge()
+            && !state.has_pending_cancel()
+            && !state.has_pending_escalation()
+        {
+            continue;
+        }
+        let Some((host, owner, repo, pr)) = parse_sweep_judge_key(key) else {
+            continue;
+        };
+        merge_judge::revoke_pending_merge_if_withdrawn(host, owner, repo, pr, state).await;
+        merge_judge::retry_pending_escalation(host, owner, repo, pr, None, state).await;
+        merge_judge::retry_pending_cancel(host, owner, repo, pr, state).await;
+    }
+}
+
+/// Inverse of [`sweep_judge_key`]: `(host, owner, repo, pr_number)`.
+fn parse_sweep_judge_key(key: &str) -> Option<(&str, &str, &str, &str)> {
+    let (rest, pr) = key.rsplit_once('#')?;
+    let mut parts = rest.splitn(3, '/');
+    let host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if host.is_empty() || owner.is_empty() || repo.is_empty() || pr.is_empty() {
+        return None;
+    }
+    Some((host, owner, repo, pr))
+}
+
+/// Key for per-PR sweeper judge state. Includes the host because one Lab can
+/// watch the same `owner/repo` on several GitHub hosts.
+fn sweep_judge_key(host: &str, full_repo: &str, pr_number: u64) -> String {
+    format!("{host}/{full_repo}#{pr_number}")
+}
+
+/// No verdict covers this PR's current state this sweep (not ready, readiness
+/// unknown, or the head moved). In enforce mode, cancel any GitHub merge
+/// where a policy (may) apply or the PR changes a policy file; repos without
+/// a policy keep their auto-merge. Loads the repo policy into the per-sweep
+/// cache; a failed lookup counts as "applies". Observe mode does nothing.
+async fn sweep_cancel_unready_merge(
+    config: &LabConfig,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    repo_policy: &mut Option<Result<Option<merge_judge::MergePolicy>, String>>,
+    state: &mut JudgeState,
+) {
+    let observe = config.merge.policy_mode == PolicyMode::Observe;
+    if observe {
+        return;
+    }
+    if repo_policy.is_none() {
+        *repo_policy = Some(
+            merge_judge::load_merge_policy(host, owner, repo)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        );
+    }
+    let policy_applies = match repo_policy {
+        Some(Ok(p)) => Some(p.is_some()),
+        _ => Some(true),
+    };
+    merge_judge::cancel_unapproved_merge(
+        host,
+        owner,
+        repo,
+        pr_number,
+        observe,
+        policy_applies,
+        state,
+    )
+    .await;
+}
+
+/// A policy (may) apply but the judge can't run this sweep. A GitHub queue
+/// entry or auto-merge left from before (e.g. a restart) isn't backed by a
+/// current approval, so cancel it in enforce mode. `evaluate` does the same
+/// once it runs; this covers the paths that return before it. Best effort.
+async fn sweep_cancel_unjudged_merge(
+    config: &LabConfig,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    state: &mut JudgeState,
+) {
+    if config.merge.policy_mode == PolicyMode::Observe {
+        return;
+    }
+    // No verdict covers the PR now: an earlier approval must not survive
+    // (it would make `retry_pending_cancel` skip the retry).
+    if state.has_pending_merge() {
+        state.clear_pending_merge();
+        state.invalidate_verdict();
+    }
+    let result = merge_judge::cancel_github_merge(host, owner, repo, pr_number).await;
+    if let Err(e) = &result {
+        log::warn!(
+            "⚠️  Auto-merge sweep: could not cancel GitHub merge for PR #{} in {}/{}: {:#}",
+            pr_number,
+            owner,
+            repo,
+            e
+        );
+    }
+    // A failure is retried on later sweeps, even if the PR leaves the listing.
+    state.note_cancel_result(result.is_ok());
+}
+
+/// Decide whether the sweeper may queue a merge for a deterministically
+/// ready orphaned PR, honoring the repo's merge policy.
+///
+/// - No policy file and the PR doesn't change one: merge (unchanged behavior).
+/// - Otherwise: run the merge judge. Only a Merge verdict in enforce mode
+///   allows the merge; Escalate applies `gru:needs-human-review`; observe
+///   mode posts the verdict and never merges.
+///
+/// Returns the merge to perform (pinned to the checked head; direct when a
+/// policy applies), or `None` to skip the PR. Any lookup failure returns
+/// `None`: the sweeper never merges a PR whose policy it could not check.
+#[allow(clippy::too_many_arguments)]
+async fn sweep_policy_allows_merge(
+    config: &LabConfig,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    listed_head_sha: &str,
+    listed_base_ref: &str,
+    repo_policy: &mut Option<Result<Option<merge_judge::MergePolicy>, String>>,
+    minion_id: Option<&str>,
+    judge_state: &mut JudgeState,
+) -> Option<merge_judge::PendingMerge> {
+    if listed_head_sha.is_empty() {
+        log::warn!(
+            "⚠️  Auto-merge sweep: no head SHA for PR #{} in {}/{}; skipping",
+            pr_number,
+            owner,
+            repo
+        );
+        return None;
+    }
+    // The policy depends only on the repo's default branch: load it once
+    // per repo per sweep. A failed lookup is cached too (as an error), so
+    // every PR in the repo is skipped this sweep, except that PRs changing
+    // a policy file are still escalated below.
+    if repo_policy.is_none() {
+        *repo_policy = Some(
+            merge_judge::load_merge_policy(host, owner, repo)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        );
+    }
+    let changed_files = match merge_judge::fetch_pr_changed_files(host, owner, repo, pr_number)
+        .await
+    {
+        Ok(files) => files,
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: could not list changed files for PR #{} in {}/{}: {:#}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            // Without the file list a policy-file change can't be ruled
+            // out, so no merge (old or new) may stand.
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+            return None;
+        }
+    };
+    // A PR that changes the policy file always escalates and needs no LLM,
+    // so handle it here: a missing backend or temp dir, or an unreadable
+    // policy on the default branch, must not leave it silently unmerged
+    // with no label.
+    if let Some(path) = merge_judge::find_policy_file_change(&changed_files) {
+        merge_judge::handle_policy_file_change(
+            host,
+            owner,
+            repo,
+            pr_number,
+            listed_head_sha,
+            listed_base_ref,
+            path,
+            config.merge.policy_mode == PolicyMode::Observe,
+            minion_id,
+            judge_state,
+        )
+        .await;
+        // Already escalated at this head: a human merges it by hand, so
+        // leave any merge they requested alone. A failed escalation cancel
+        // is retried via the pending escalation.
+        return None;
+    }
+
+    // The protected-file check above doesn't depend on the default-branch
+    // policy, so it runs even when that policy can't be read (e.g. a PR
+    // fixing an oversized or symlinked policy file).
+    let policy = match repo_policy.as_ref().expect("loaded above") {
+        Ok(p) => p.clone(),
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: could not check merge policy for PR #{} in {}/{}: {}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            // Unconditionally: an earlier "no policy" result may be stale
+            // (a policy added since), and this lookup can't confirm it.
+            // Observe mode is a no-op inside.
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+            return None;
+        }
+    };
+    if !sweep_needs_judge(policy.as_ref(), &changed_files) {
+        return Some(merge_judge::PendingMerge {
+            head_sha: listed_head_sha.to_string(),
+            base_ref: listed_base_ref.to_string(),
+            direct: false,
+        });
+    }
+
+    // `config` is already validated, so `review_agent` names a known agent.
+    // The review agent (`review_agent`, repo then global), else the repo's own
+    // agent (`[repos."<spec>"] agent`), else the default.
+    let backend = match crate::agent_registry::resolve_backend_with_config(
+        config
+            .review_agent_for_repo(host, owner, repo)
+            .unwrap_or_else(|| config.default_agent_for_repo(host, owner, repo)),
+        Some(config),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: cannot run merge judge for PR #{} in {}/{}: {:#}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+            return None;
+        }
+    };
+    // A quota-paused backend can't produce a verdict, and invoking it would
+    // count failures toward escalation. Wait for the reset, keeping any
+    // unjudged GitHub merge cancelled.
+    if let Some(pause) = crate::agent_quota::paused_until(backend.config_key()) {
+        log::info!(
+            "⏸️  Auto-merge sweep: agent '{}' quota paused until {}; deferring merge judge for PR #{} in {}/{}",
+            backend.config_key(),
+            crate::agent_quota::format_until(pause.until),
+            pr_number,
+            owner,
+            repo
+        );
+        sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+        return None;
+    }
+    let workdir = match judge_workdir().await {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("⚠️  Auto-merge sweep: {:#}", e);
+            sweep_cancel_unjudged_merge(config, host, owner, repo, pr_number, judge_state).await;
+            return None;
+        }
+    };
+
+    let observe = config.merge.policy_mode == PolicyMode::Observe;
+    match merge_judge::evaluate(
+        backend.as_ref(),
+        host,
+        owner,
+        repo,
+        pr_number,
+        workdir.path(),
+        judge_state,
+        config.merge.confidence_threshold.clamp(1, 10),
+        // Reuse what was fetched above instead of fetching it again.
+        merge_judge::PolicyInputs {
+            changed_files: Some((listed_head_sha.to_string(), changed_files)),
+            policy: Some(policy),
+            observe,
+        },
+    )
+    .await
+    {
+        Ok(response) => match classify_sweep_verdict(response.as_ref(), observe) {
+            SweepVerdict::Merge => {
+                // The readiness checks ran against the head and base listed
+                // at the start of this sweep. Only merge if the judge
+                // evaluated that same head and base; otherwise what would be
+                // merged never passed readiness or the policy check.
+                if judge_state.last_head_sha() == Some(listed_head_sha)
+                    && judge_state.last_base_ref() == Some(listed_base_ref)
+                {
+                    Some(merge_judge::PendingMerge {
+                        head_sha: listed_head_sha.to_string(),
+                        base_ref: listed_base_ref.to_string(),
+                        // A pending auto-merge would also take later pushes.
+                        direct: response.as_ref().is_some_and(|r| r.policy_applied),
+                    })
+                } else {
+                    log::info!(
+                        "Auto-merge sweep: PR #{} in {}/{} changed head or base during the sweep; re-checking next sweep",
+                        pr_number,
+                        owner,
+                        repo
+                    );
+                    // Forget the verdict so the next sweep judges again
+                    // after re-running readiness on the new head. Only the
+                    // verdict: pending cancel/escalation work must survive.
+                    judge_state.invalidate_verdict();
+                    judge_state.clear_pending_merge();
+                    None
+                }
+            }
+            SweepVerdict::Skip => {
+                if response.is_none() {
+                    // Deliver an observe verdict whose earlier post failed.
+                    merge_judge::retry_pending_observe(
+                        host,
+                        owner,
+                        repo,
+                        pr_number,
+                        judge_state,
+                        minion_id,
+                    )
+                    .await;
+                    // A failed cancel is retried even while the judge is
+                    // skipped (e.g. its Wait timer hasn't expired).
+                    merge_judge::retry_pending_cancel(host, owner, repo, pr_number, judge_state)
+                        .await;
+                    // The judge only runs here when a policy applies. With
+                    // no approval pending (e.g. a Wait verdict), a GitHub
+                    // merge someone enabled since isn't backed by a Merge
+                    // verdict: cancel it (observe mode: no action).
+                    if !judge_state.has_pending_merge() {
+                        merge_judge::cancel_unapproved_merge(
+                            host,
+                            owner,
+                            repo,
+                            pr_number,
+                            observe,
+                            Some(true),
+                            judge_state,
+                        )
+                        .await;
+                    }
+                    // Retry an approved merge GitHub didn't accept yet, as
+                    // long as the head is still the one the judge approved.
+                    if let Some(pending) = judge_state.due_pending_merge() {
+                        if pending.head_sha == listed_head_sha
+                            && pending.base_ref == listed_base_ref
+                        {
+                            return Some(pending.clone());
+                        }
+                    }
+                }
+                None
+            }
+            SweepVerdict::Observe => {
+                if let Some(response) = &response {
+                    merge_judge::post_observe_verdict(
+                        host,
+                        owner,
+                        repo,
+                        pr_number,
+                        judge_state,
+                        response,
+                        minion_id,
+                    )
+                    .await;
+                }
+                None
+            }
+            SweepVerdict::Escalate => {
+                tprintln!(
+                    "🚨 Auto-merge sweep: merge judge escalated PR #{} in {}/{} for human review",
+                    pr_number,
+                    owner,
+                    repo,
+                );
+                if let Some(response) = &response {
+                    merge_judge::escalate_pr(
+                        host,
+                        owner,
+                        repo,
+                        pr_number,
+                        response,
+                        minion_id,
+                        judge_state,
+                    )
+                    .await;
+                }
+                None
+            }
+        },
+        Err(e) => {
+            log::warn!(
+                "⚠️  Auto-merge sweep: merge judge failed for PR #{} in {}/{}: {:#}",
+                pr_number,
+                owner,
+                repo,
+                e
+            );
+            if judge_state.should_escalate_on_failure() && observe && judge_state.policy_may_apply()
+            {
+                // Observe mode never labels: report the failure instead.
+                let response = JudgeResponse {
+                    confidence: 0,
+                    action: JudgeAction::Escalate,
+                    reasoning: format!(
+                        "The merge judge failed {} consecutive times (last error: {e:#}). \
+                         In enforce mode this PR would be escalated for human review.",
+                        judge_state.consecutive_failures()
+                    ),
+                    policy_rule: None,
+                    policy_applied: true,
+                };
+                merge_judge::post_observe_verdict(
+                    host,
+                    owner,
+                    repo,
+                    pr_number,
+                    judge_state,
+                    &response,
+                    minion_id,
+                )
+                .await;
+                judge_state.mark_failure_escalated();
+            } else if judge_state.should_escalate_on_failure() {
+                let response = JudgeResponse {
+                    confidence: 0,
+                    action: JudgeAction::Escalate,
+                    reasoning: format!(
+                        "Merge judge failed {} consecutive times (last error: {}). \
+                         Unable to evaluate merge readiness automatically.",
+                        judge_state.consecutive_failures(),
+                        e
+                    ),
+                    policy_rule: None,
+                    policy_applied: judge_state.policy_may_apply(),
+                };
+                merge_judge::escalate_pr(
+                    host,
+                    owner,
+                    repo,
+                    pr_number,
+                    &response,
+                    minion_id,
+                    judge_state,
+                )
+                .await;
+                // Failed steps stay pending in escalate_pr and are retried
+                // (head-checked); don't escalate this failure cap again.
+                judge_state.mark_failure_escalated();
+            }
+            None
+        }
+    }
+}
+
+/// True when an orphaned PR must go through the merge judge: the repo has a
+/// merge policy, or the PR changes a policy file (which always escalates).
+///
+/// Defensive: `sweep_policy_allows_merge` escalates policy-file changes
+/// before calling this, so there the second half never matches. It's kept
+/// so the predicate stays correct for any caller that doesn't.
+fn sweep_needs_judge(policy: Option<&merge_judge::MergePolicy>, changed_files: &[String]) -> bool {
+    policy.is_some() || merge_judge::find_policy_file_change(changed_files).is_some()
+}
+
+/// What the sweeper does with a judge result.
+#[derive(Debug, PartialEq, Eq)]
+enum SweepVerdict {
+    /// Queue the merge.
+    Merge,
+    /// Leave the PR alone this sweep (wait verdict, or judge skipped).
+    Skip,
+    /// Apply `gru:needs-human-review` and post the verdict.
+    Escalate,
+    /// Observe mode: post the hypothetical verdict, take no action.
+    Observe,
+}
+
+fn classify_sweep_verdict(response: Option<&JudgeResponse>, observe: bool) -> SweepVerdict {
+    let Some(response) = response else {
+        // Judge skipped (PR unchanged since its last verdict). A previous
+        // Merge verdict either queued the merge or cleared this state, so
+        // there is nothing to do.
+        return SweepVerdict::Skip;
+    };
+    if observe && response.policy_applied {
+        return SweepVerdict::Observe;
+    }
+    match response.action {
+        JudgeAction::Merge => SweepVerdict::Merge,
+        JudgeAction::Wait(_) => SweepVerdict::Skip,
+        JudgeAction::Escalate => SweepVerdict::Escalate,
+    }
+}
+
+/// Scratch working directory for a judge run outside any Minion worktree.
+/// The judge prompt carries all PR context, so the directory only needs to
+/// exist; it is a git repo because some backends refuse to run elsewhere.
+async fn judge_workdir() -> Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix("gru-merge-judge-")
+        .tempdir()
+        .context("Failed to create merge judge working directory")?;
+    match tokio::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => log::warn!(
+            "git init in merge judge workdir exited with {} (backends that need a repo will \
+             fail): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => log::warn!(
+            "git init in merge judge workdir failed (backends that need a repo will fail): {e}"
+        ),
+    }
+    Ok(dir)
 }
 
 /// Pure predicate: returns `true` if any non-archived entry in `minions`
@@ -3098,6 +4911,30 @@ async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool
     }
 }
 
+/// Returns `true` if a non-archived Minion attached to the PR has a live
+/// process. Fails safe to `true` on registry errors, so nothing is cancelled
+/// under a Minion that may be running.
+async fn is_pr_minion_running(full_repo: &str, pr_number: u64) -> bool {
+    let pr_str = pr_number.to_string();
+    let repo = full_repo.to_string();
+    match with_registry(move |registry| {
+        Ok(registry.list().iter().any(|(_id, info)| {
+            info.repo == repo
+                && info.pr.as_deref() == Some(pr_str.as_str())
+                && info.archived_at.is_none()
+                && info.is_running()
+        }))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            log::warn!("Failed to check registry for PR #{pr_number}: {e} — assuming running");
+            true
+        }
+    }
+}
+
 /// Whether process shutdown has been requested (see [`crate::shutdown`]).
 fn shutting_down() -> bool {
     crate::shutdown::global().is_triggered()
@@ -3123,6 +4960,17 @@ fn classify_interrupt(shutdown_flag: &AtomicBool) -> InterruptAction {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_parse_sweep_judge_key_roundtrip() {
+        let key = sweep_judge_key("github.com", "acme/widgets", 42);
+        assert_eq!(
+            parse_sweep_judge_key(&key),
+            Some(("github.com", "acme", "widgets", "42"))
+        );
+        assert_eq!(parse_sweep_judge_key("nohash"), None);
+        assert_eq!(parse_sweep_judge_key("host/owner#1"), None);
+    }
+
     use super::*;
     use crate::minion_registry::is_process_alive;
 
@@ -3146,12 +4994,466 @@ mod tests {
         assert_eq!(classify_interrupt(&flag), InterruptAction::ForceExit);
     }
 
+    // --- auto-merge sweeper merge-policy gating (#951) ---
+
+    fn judge_response(action: JudgeAction, policy_applied: bool) -> JudgeResponse {
+        JudgeResponse {
+            confidence: 9,
+            action,
+            reasoning: "r".to_string(),
+            policy_rule: None,
+            policy_applied,
+        }
+    }
+
+    #[test]
+    fn test_sweep_needs_judge_without_policy_or_policy_change() {
+        let files = vec!["src/main.rs".to_string(), "README.md".to_string()];
+        assert!(!sweep_needs_judge(None, &files));
+    }
+
+    #[test]
+    fn test_sweep_needs_judge_when_policy_exists() {
+        let policy = merge_judge::MergePolicy {
+            path: "MERGE_POLICY.md",
+            content: "Auth changes need a human.".to_string(),
+        };
+        assert!(sweep_needs_judge(
+            Some(&policy),
+            &["src/auth.rs".to_string()]
+        ));
+    }
+
+    #[test]
+    fn test_sweep_needs_judge_when_pr_changes_policy_file() {
+        let files = vec!["docs/MERGE_POLICY.md".to_string()];
+        assert!(sweep_needs_judge(None, &files));
+    }
+
+    #[test]
+    fn test_classify_sweep_verdict_enforce() {
+        let merge = judge_response(JudgeAction::Merge, true);
+        let escalate = judge_response(JudgeAction::Escalate, true);
+        let wait = judge_response(JudgeAction::Wait(Duration::from_secs(60)), true);
+        assert_eq!(
+            classify_sweep_verdict(Some(&merge), false),
+            SweepVerdict::Merge
+        );
+        assert_eq!(
+            classify_sweep_verdict(Some(&escalate), false),
+            SweepVerdict::Escalate
+        );
+        assert_eq!(
+            classify_sweep_verdict(Some(&wait), false),
+            SweepVerdict::Skip
+        );
+        assert_eq!(classify_sweep_verdict(None, false), SweepVerdict::Skip);
+    }
+
+    #[test]
+    fn test_classify_sweep_verdict_policy_change_never_merges() {
+        let response = merge_judge::policy_change_escalation("MERGE_POLICY.md");
+        assert_eq!(
+            classify_sweep_verdict(Some(&response), false),
+            SweepVerdict::Escalate
+        );
+    }
+
+    #[test]
+    fn test_classify_sweep_verdict_observe_never_acts() {
+        for action in [JudgeAction::Merge, JudgeAction::Escalate] {
+            let response = judge_response(action, true);
+            assert_eq!(
+                classify_sweep_verdict(Some(&response), true),
+                SweepVerdict::Observe
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_sweep_verdict_observe_ignored_without_policy() {
+        let response = judge_response(JudgeAction::Merge, false);
+        assert_eq!(
+            classify_sweep_verdict(Some(&response), true),
+            SweepVerdict::Merge
+        );
+    }
+
+    #[test]
+    fn test_sweep_judge_key() {
+        assert_eq!(
+            sweep_judge_key("github.com", "o/r", 12),
+            "github.com/o/r#12"
+        );
+        assert_ne!(
+            sweep_judge_key("github.com", "o/r", 12),
+            sweep_judge_key("ghe.corp.com", "o/r", 12)
+        );
+    }
+
     #[tokio::test]
     async fn test_reap_children_empty() {
         let mut children: Vec<SpawnedChild> = Vec::new();
         let mut retry_queue = RetryQueue::new(3, 300);
-        reap_children(&mut children, &mut retry_queue).await;
+        reap_children(&mut children, &mut retry_queue, &mut HashSet::new()).await;
         assert!(children.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_blocked_worker_exit_does_not_restore_ready_or_retry() {
+        use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+
+        // Set PATH only in a subprocess so concurrent tests cannot use the fake gh.
+        const FIXTURE_LOG: &str = "GRU_BLOCKED_WORKER_TEST_GH_LOG";
+        if std::env::var_os(FIXTURE_LOG).is_none() {
+            let fixture = tempfile::tempdir().unwrap();
+            let gh = fixture.path().join("gh");
+            let log = fixture.path().join("gh.log");
+            std::fs::write(
+                &gh,
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$GRU_BLOCKED_WORKER_TEST_GH_LOG"
+case "$1 $2" in
+    "issue view") printf '%s\n' '{"labels":[{"name":"gru:blocked"},{"name":"gru:in-progress"}]}' ;;
+    "issue edit") ;;
+    *) exit 1 ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("PATH", fixture.path())
+                .env(FIXTURE_LOG, &log)
+                .args([
+                    "--exact",
+                    "commands::lab::tests::test_blocked_worker_exit_does_not_restore_ready_or_retry",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let calls = std::fs::read_to_string(log).unwrap();
+            let calls: Vec<_> = calls.lines().collect();
+            assert_eq!(
+                calls,
+                [
+                    "issue view 42 --repo fixture/gru --json labels",
+                    "issue edit 42 --repo fixture/gru --remove-label gru:in-progress",
+                ],
+            );
+            return;
+        }
+
+        let meta = SpawnMeta {
+            host: "github.com".into(),
+            owner: "fixture".into(),
+            repo: "gru".into(),
+            issue_number: 42,
+            ready_label: labels::TODO.into(),
+            spawned_at: Instant::now(),
+            retry_attempt: 1,
+            agent_key: "claude".to_string(),
+            quota_waits: 0,
+        };
+        let mut retries = RetryQueue::new(3, 300);
+        assert!(retries.enqueue_failure(
+            &meta.host,
+            &meta.owner,
+            &meta.repo,
+            meta.issue_number,
+            0,
+            "prior failure",
+            None,
+            None,
+            &meta.ready_label,
+        ));
+        handle_failed_exit(
+            &meta,
+            std::process::ExitStatus::from_raw(1 << 8),
+            Duration::from_secs(60),
+            &mut retries,
+        )
+        .await;
+        assert!(!retries.has_pending(&meta.host, &meta.owner, &meta.repo, meta.issue_number));
+    }
+
+    #[tokio::test]
+    async fn test_quota_exit_requeues_without_counting_attempt() {
+        use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+
+        // Same subprocess pattern as the blocked-worker test: PATH (fake gh)
+        // and HOME (empty registry, pause file) only change in a child.
+        const FIXTURE_LOG: &str = "GRU_QUOTA_EXIT_TEST_GH_LOG";
+        if std::env::var_os(FIXTURE_LOG).is_none() {
+            let fixture = tempfile::tempdir().unwrap();
+            let gh = fixture.path().join("gh");
+            let log = fixture.path().join("gh.log");
+            std::fs::write(
+                &gh,
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$GRU_QUOTA_EXIT_TEST_GH_LOG"
+case "$1 $2" in
+    "issue edit") ;;
+    *) exit 1 ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("PATH", fixture.path())
+                .env("HOME", fixture.path())
+                .env(FIXTURE_LOG, &log)
+                .args([
+                    "--exact",
+                    "commands::lab::tests::test_quota_exit_requeues_without_counting_attempt",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let calls = std::fs::read_to_string(log).unwrap();
+            let calls: Vec<_> = calls.lines().collect();
+            // No label check and no gru:blocked: just restore the ready label.
+            assert_eq!(
+                calls,
+                ["issue edit 42 --repo fixture/gru --add-label gru:todo --remove-label gru:in-progress"],
+            );
+            return;
+        }
+
+        let reset = Utc::now() + chrono::Duration::hours(2);
+        crate::agent_quota::record_pause("antigravity", reset, "Individual quota reached");
+
+        let meta = SpawnMeta {
+            host: "github.com".into(),
+            owner: "fixture".into(),
+            repo: "gru".into(),
+            issue_number: 42,
+            ready_label: labels::TODO.into(),
+            spawned_at: Instant::now(),
+            // Already at the last allowed attempt: a counted failure here
+            // would trip the circuit breaker.
+            retry_attempt: 1,
+            agent_key: "antigravity".to_string(),
+            quota_waits: 0,
+        };
+        let mut retries = RetryQueue::new(1, 300);
+        handle_failed_exit(
+            &meta,
+            std::process::ExitStatus::from_raw(EXIT_QUOTA_EXHAUSTED << 8),
+            Duration::from_secs(20),
+            &mut retries,
+        )
+        .await;
+
+        let entries = retries.pending_entries();
+        assert_eq!(entries.len(), 1);
+        let entry = entries[0];
+        assert_eq!(entry.kind, RetryKind::QuotaWait);
+        assert_eq!(entry.attempt, 1, "quota exits don't use up retry attempts");
+        assert_eq!(entry.quota_agent.as_deref(), Some("antigravity"));
+        let wait = entry.due_at.saturating_duration_since(Instant::now());
+        assert!(
+            (Duration::from_secs(7100)..=Duration::from_secs(7200)).contains(&wait),
+            "due at the quota reset, got {:?}",
+            wait
+        );
+    }
+
+    fn quota_lab_config(fallback: Option<&str>) -> LabConfig {
+        let mut config = per_repo_lab_config();
+        config.agent.quota_fallback = fallback.map(String::from);
+        config
+    }
+
+    #[test]
+    fn test_choose_lab_agent_uses_primary_when_not_paused() {
+        let config = quota_lab_config(Some("claude"));
+        assert_eq!(
+            choose_lab_agent_with(&config, "agy-high", |_| None, |_| true),
+            LabAgentChoice::Use("agy-high")
+        );
+    }
+
+    #[test]
+    fn test_choose_lab_agent_pauses_profile_by_backend() {
+        // `agy-high` runs on antigravity, so an antigravity pause covers it.
+        let config = quota_lab_config(None);
+        let until = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(
+            choose_lab_agent_with(
+                &config,
+                "agy-high",
+                |k| (k == "antigravity").then_some(until),
+                |_| true
+            ),
+            LabAgentChoice::Paused {
+                agent_key: "antigravity".to_string(),
+                until
+            }
+        );
+    }
+
+    #[test]
+    fn test_choose_lab_agent_switches_to_unpaused_fallback() {
+        let config = quota_lab_config(Some("claude"));
+        let until = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(
+            choose_lab_agent_with(
+                &config,
+                "agy-high",
+                |k| (k == "antigravity").then_some(until),
+                |_| true
+            ),
+            LabAgentChoice::Use("claude")
+        );
+        // Fallback paused as well: wait.
+        assert!(matches!(
+            choose_lab_agent_with(&config, "agy-high", |_| Some(until), |_| true),
+            LabAgentChoice::Paused { .. }
+        ));
+        // Fallback on the same backend as the paused agent: wait.
+        let config = quota_lab_config(Some("antigravity"));
+        assert!(matches!(
+            choose_lab_agent_with(
+                &config,
+                "agy-high",
+                |k| (k == "antigravity").then_some(until),
+                |_| true
+            ),
+            LabAgentChoice::Paused { .. }
+        ));
+        // Fallback not installed: wait rather than claim with it.
+        let config = quota_lab_config(Some("claude"));
+        assert!(matches!(
+            choose_lab_agent_with(
+                &config,
+                "agy-high",
+                |k| (k == "antigravity").then_some(until),
+                |_| false
+            ),
+            LabAgentChoice::Paused { .. }
+        ));
+    }
+
+    #[test]
+    fn test_find_quota_paused_owner() {
+        let worktree = tempfile::tempdir().unwrap();
+        let mut paused = make_resumable("M001", "fotoetienne/gru", Some(42)).info;
+        paused.worktree = worktree.path().to_path_buf();
+        paused.quota_paused_until = Some(Utc::now() - chrono::Duration::minutes(5));
+        let owner =
+            |info: &MinionInfo| find_quota_paused_owner(&[("M001".to_string(), info.clone())]);
+
+        assert_eq!(owner(&paused), Some("M001".to_string()));
+
+        // No pause recorded, a terminal phase, or a missing worktree: not owned.
+        let mut plain = paused.clone();
+        plain.quota_paused_until = None;
+        assert_eq!(owner(&plain), None);
+        let mut failed = paused.clone();
+        failed.orchestration_phase = OrchestrationPhase::Failed;
+        assert_eq!(owner(&failed), None);
+        let mut gone = paused.clone();
+        gone.worktree = worktree.path().join("missing");
+        assert_eq!(owner(&gone), None);
+    }
+
+    #[test]
+    fn test_quota_paused_minion_ids_skips_terminal_and_unpaused() {
+        let mut paused = make_resumable("M001", "fotoetienne/gru", Some(42)).info;
+        paused.quota_paused_until = Some(Utc::now());
+        let mut plain = paused.clone();
+        plain.quota_paused_until = None;
+        let mut done = paused.clone();
+        done.orchestration_phase = OrchestrationPhase::Failed;
+        let ids = quota_paused_minion_ids(&[
+            ("M001".to_string(), paused),
+            ("M002".to_string(), plain),
+            ("M003".to_string(), done),
+        ]);
+        assert_eq!(ids, vec!["M001".to_string()]);
+    }
+
+    #[test]
+    fn test_quota_waits_reset_after_long_run() {
+        let short = QUOTA_WAIT_PROGRESS_THRESHOLD - Duration::from_secs(1);
+        assert_eq!(quota_waits_before(7, short), 7);
+        assert_eq!(quota_waits_before(7, QUOTA_WAIT_PROGRESS_THRESHOLD), 0);
+        assert_eq!(quota_waits_before(0, Duration::from_secs(3600)), 0);
+    }
+
+    #[test]
+    fn test_held_for_quota_waits_for_agent_phase_and_pending_retry() {
+        let config = test_lab_config(vec!["fotoetienne/gru"]);
+        let until = Utc::now() + chrono::Duration::hours(1);
+        let paused_claude = |k: &str| (k == "claude").then_some(until);
+        let empty = RetryQueue::new(3, 300);
+
+        // RunningAgent on a paused backend: hold.
+        let candidate = make_resumable("M001", "fotoetienne/gru", Some(42));
+        assert!(held_for_quota(&config, &candidate, &empty, paused_claude));
+        // Not paused: resume.
+        assert!(!held_for_quota(&config, &candidate, &empty, |_| None));
+
+        // Monitoring a PR: resume anyway (CI fixes can use the fallback).
+        let mut monitoring = make_resumable("M002", "fotoetienne/gru", Some(43));
+        monitoring.info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        assert!(!held_for_quota(&config, &monitoring, &empty, paused_claude));
+
+        // A pending Lab retry owns the issue, paused or not.
+        let mut queue = RetryQueue::new(3, 300);
+        queue.enqueue_quota_wait(
+            "github.com",
+            "fotoetienne",
+            "gru",
+            42,
+            0,
+            0,
+            Utc::now(),
+            "claude",
+            "quota",
+            labels::TODO,
+        );
+        assert!(held_for_quota(&config, &candidate, &queue, |_| None));
+
+        // Only quota-paused Minions are reclaimed before resuming.
+        assert_eq!(quota_reclaim_target(&candidate), None);
+        let mut paused = make_resumable("M004", "fotoetienne/gru", Some(45));
+        paused.info.quota_paused_until = Some(Utc::now());
+        assert_eq!(
+            quota_reclaim_target(&paused),
+            Some(("fotoetienne", "gru", 45))
+        );
+        // A Minion monitoring a PR keeps its claim; never reclaimed/rolled back.
+        let mut monitoring_paused = make_resumable("M005", "fotoetienne/gru", Some(46));
+        monitoring_paused.info.quota_paused_until = Some(Utc::now());
+        monitoring_paused.info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        assert_eq!(quota_reclaim_target(&monitoring_paused), None);
+
+        // A direct resume that just stopped on quota is held for its minimum
+        // wait even once the shared pause file is gone.
+        let mut queue = RetryQueue::new(3, 300);
+        let other = make_resumable("M003", "fotoetienne/gru", Some(44));
+        queue.record_resume_quota_wait("M003", Utc::now() + chrono::Duration::minutes(5));
+        assert!(held_for_quota(&config, &other, &queue, |_| None));
+        queue.clear_resume_quota_waits("M003");
+        assert!(!held_for_quota(&config, &other, &queue, |_| None));
     }
 
     // --- gru do / gru resume command construction (the lab -> worker handoff) ---
@@ -3169,6 +5471,51 @@ mod tests {
         assert!(inner
             .get_envs()
             .any(|(k, v)| k == "GRU_CONFIG_PATH" && v.is_none()));
+    }
+
+    fn per_repo_lab_config() -> LabConfig {
+        let mut config = test_lab_config(vec!["fotoetienne/gru", "fotoetienne/barehand"]);
+        config.agent.profiles.insert(
+            "agy-high".to_string(),
+            toml::from_str("backend = \"antigravity\"").unwrap(),
+        );
+        config.repos.insert(
+            "fotoetienne/barehand".to_string(),
+            crate::config::RepoConfig {
+                agent: Some("agy-high".to_string()),
+                review_agent: None,
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn test_monitored_repo_lines_show_resolved_agent() {
+        let config = per_repo_lab_config();
+        assert_eq!(
+            monitored_repo_lines(&config),
+            vec![
+                "  • fotoetienne/gru (agent: claude)".to_string(),
+                "  • fotoetienne/barehand (agent: agy-high)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_lab_dispatch_forwards_per_repo_agent() {
+        // Mirrors what spawn_for_candidate_issues / dispatch_due_retries pass
+        // to spawn_minion for a repo with a [repos.*] override.
+        let config = per_repo_lab_config();
+        let agent = config.default_agent_for_repo("github.com", "FotoEtienne", "barehand");
+        let cmd = build_do_command(Path::new("/usr/local/bin/gru"), "42", agent, None);
+        let args: Vec<&std::ffi::OsStr> = cmd.as_std().get_args().collect();
+        let pos = args.iter().position(|a| *a == "--agent").unwrap();
+        assert_eq!(args[pos + 1], "agy-high");
+
+        assert_eq!(
+            config.default_agent_for_repo("github.com", "fotoetienne", "gru"),
+            "claude"
+        );
     }
 
     #[test]
@@ -3329,6 +5676,7 @@ mod tests {
 
         let mut children = vec![SpawnedChild {
             child,
+            resumed_minion: None,
             spawn_meta: None,
         }];
 
@@ -3350,7 +5698,7 @@ mod tests {
         assert!(exited, "child process did not exit within 1s timeout");
 
         let mut retry_queue = RetryQueue::new(3, 300);
-        reap_children(&mut children, &mut retry_queue).await;
+        reap_children(&mut children, &mut retry_queue, &mut HashSet::new()).await;
         assert!(children.is_empty(), "Exited child should be reaped");
     }
 
@@ -3367,11 +5715,12 @@ mod tests {
 
         let mut children = vec![SpawnedChild {
             child,
+            resumed_minion: None,
             spawn_meta: None,
         }];
 
         let mut retry_queue = RetryQueue::new(3, 300);
-        reap_children(&mut children, &mut retry_queue).await;
+        reap_children(&mut children, &mut retry_queue, &mut HashSet::new()).await;
         assert_eq!(children.len(), 1, "Running child should not be reaped");
 
         // Clean up
@@ -3390,6 +5739,8 @@ mod tests {
             ready_label: "gru:todo".to_string(),
             spawned_at: Instant::now(),
             retry_attempt: 0,
+            agent_key: "claude".to_string(),
+            quota_waits: 0,
         };
         assert_eq!(meta.issue_number, 42);
         assert!(meta.spawned_at.elapsed() < Duration::from_secs(60));
@@ -3410,6 +5761,7 @@ mod tests {
 
         let mut children = vec![SpawnedChild {
             child,
+            resumed_minion: None,
             spawn_meta: None,
         }];
 
@@ -3442,6 +5794,7 @@ mod tests {
 
         let mut children = vec![SpawnedChild {
             child,
+            resumed_minion: None,
             spawn_meta: None,
         }];
 
@@ -3489,14 +5842,17 @@ mod tests {
             orchestration_phase: OrchestrationPhase::Completed,
             token_usage: None,
             agent_name: "claude".to_string(),
+            agent_profile: None,
             timeout_deadline: None,
             attempt_count,
             no_watch: false,
             last_review_check_time: None,
             wake_reason: None,
+            quota_paused_until: None,
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            run_dir: None,
         }
     }
 
@@ -3516,6 +5872,52 @@ mod tests {
             candidates.is_empty(),
             "Minion without a PR must not be a candidate"
         );
+    }
+
+    #[test]
+    fn test_find_wake_candidates_waits_for_quota_pause() {
+        // Keep the real ~/.gru pause files out of it.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let mut info = make_completed_minion(Some("10"), 0);
+        info.quota_paused_until = Some(Utc::now() + chrono::Duration::hours(2));
+        let minions = vec![("M001".to_string(), info.clone())];
+        assert!(find_wake_candidates(&minions, 3).is_empty());
+
+        // After the reset it is woken as usual.
+        info.quota_paused_until = Some(Utc::now() - chrono::Duration::minutes(1));
+        let minions = vec![("M001".to_string(), info)];
+        assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
+    }
+
+    #[test]
+    fn test_monitor_quota_exit_on_last_attempt_stays_wakeable() {
+        // A wake-up resume on its last allowed attempt whose monitor exits
+        // during a pause gives the attempt back, so it can be woken after
+        // the reset instead of being stuck at the cap.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let mut info = make_completed_minion(Some("10"), 2);
+        info.record_resume_attempt();
+        assert!(find_wake_candidates(&[("M001".to_string(), info.clone())], 3).is_empty());
+
+        info.record_quota_exit(Utc::now() - chrono::Duration::minutes(1));
+        let minions = vec![("M001".to_string(), info.clone())];
+        assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
+        assert!(quota_wait_over(&info, Utc::now()));
+    }
+
+    #[test]
+    fn test_quota_wait_over_after_recorded_pause_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let now = Utc::now();
+        let mut info = make_completed_minion(Some("10"), 0);
+        assert!(!quota_wait_over(&info, now));
+        info.quota_paused_until = Some(now + chrono::Duration::hours(1));
+        assert!(!quota_wait_over(&info, now));
+        info.quota_paused_until = Some(now - chrono::Duration::minutes(1));
+        assert!(quota_wait_over(&info, now));
     }
 
     #[test]
@@ -3694,6 +6096,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_retry_hold_until_waits_on_auto_resumed_minions_backend() {
+        let until = Utc::now() + chrono::Duration::hours(1);
+        let later = until + chrono::Duration::hours(1);
+        let pauses = |k: &str| match k {
+            "antigravity" => Some(until),
+            "codex" => Some(later),
+            _ => None,
+        };
+        let fallback = LabAgentChoice::Use("claude");
+        // Fresh start with a usable fallback: no hold.
+        assert_eq!(retry_hold_until(None, None, &fallback, pauses), None);
+        // Fresh start with nothing usable: wait for the choice's pause.
+        let paused = LabAgentChoice::Paused {
+            agent_key: "antigravity".to_string(),
+            until,
+        };
+        assert_eq!(retry_hold_until(None, None, &paused, pauses), Some(until));
+        // The Minion that will be auto-resumed is on a paused backend: wait,
+        // even though Lab would pass the fallback.
+        assert_eq!(
+            retry_hold_until(Some("antigravity"), None, &fallback, pauses),
+            Some(until)
+        );
+        // Auto-resume on a usable backend: no hold, even if the choice is paused.
+        assert_eq!(
+            retry_hold_until(Some("claude"), None, &paused, pauses),
+            None
+        );
+        // Quota wait whose worktree is gone (fresh start): its old backend
+        // has recovered, but the repo's agent is paused with no fallback.
+        assert_eq!(
+            retry_hold_until(None, Some("claude"), &paused, pauses),
+            Some(until)
+        );
+        // ...and with a usable choice, it still waits for the quota backend.
+        assert_eq!(
+            retry_hold_until(None, Some("codex"), &fallback, pauses),
+            Some(later)
+        );
+        // Both set: the later pause wins.
+        assert_eq!(
+            retry_hold_until(Some("antigravity"), Some("codex"), &fallback, pauses),
+            Some(later)
+        );
+    }
+
+    #[test]
+    fn test_resume_target_agent_picks_most_recent_live_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut old = make_resumable("M001", "o/r", Some(1)).info;
+        old.worktree = tmp.path().to_path_buf();
+        old.agent_name = "codex".to_string();
+        old.last_activity = Utc::now() - chrono::Duration::hours(2);
+        let mut recent = old.clone();
+        recent.agent_name = "antigravity".to_string();
+        recent.last_activity = Utc::now();
+        let mut failed = recent.clone();
+        failed.agent_name = "pi".to_string();
+        failed.orchestration_phase = OrchestrationPhase::Failed;
+        failed.last_activity = Utc::now() + chrono::Duration::minutes(1);
+        let mut gone = recent.clone();
+        gone.agent_name = "claude".to_string();
+        gone.worktree = tmp.path().join("missing");
+        gone.last_activity = Utc::now() + chrono::Duration::minutes(2);
+
+        let minions = vec![
+            ("M001".to_string(), old),
+            ("M002".to_string(), recent),
+            ("M003".to_string(), failed),
+            ("M004".to_string(), gone),
+        ];
+        assert_eq!(
+            resume_target_agent(minions.clone()).as_deref(),
+            Some("antigravity")
+        );
+        let terminal_only: Vec<_> = minions.into_iter().skip(2).collect();
+        assert_eq!(resume_target_agent(terminal_only), None);
+    }
+
     // --- sort_and_dedup_resumable tests ---
 
     fn make_resumable(minion_id: &str, repo: &str, issue: Option<u64>) -> ResumableMinion {
@@ -3725,14 +6207,17 @@ mod tests {
                 orchestration_phase: OrchestrationPhase::RunningAgent,
                 token_usage: None,
                 agent_name: "claude".to_string(),
+                agent_profile: None,
                 timeout_deadline: None,
                 attempt_count: 0,
                 no_watch: false,
                 last_review_check_time: None,
                 wake_reason: None,
+                quota_paused_until: None,
                 archived_at: None,
                 pending_review_sha: None,
                 session_established: None,
+                run_dir: None,
             },
         }
     }
@@ -4096,5 +6581,191 @@ mod tests {
         // Third reset: exceeds max_resets → should escalate.
         let c3 = tracker.record_reset("owner/repo", 42, window);
         assert!(c3 > usize::try_from(max_resets).unwrap());
+    }
+
+    // --- sweep_policy_allows_merge routing, against a fake `gh` ---
+    //
+    // Each test re-runs itself in a child process whose PATH holds only a
+    // scripted `gh` (so concurrent tests never see it). The child runs the
+    // sweep routing; the parent checks which GitHub calls it made.
+
+    #[cfg(unix)]
+    fn with_fake_sweep_gh(test: &str, env: &[(&str, &str)]) -> Option<Vec<String>> {
+        let mut env = env.to_vec();
+        env.push(("FAKE_PR", "7"));
+        crate::github::fake_gh::run_in_child(&format!("commands::lab::tests::{test}"), &env)
+    }
+
+    #[cfg(unix)]
+    fn sweep_test_config(mode: PolicyMode) -> LabConfig {
+        let mut config = LabConfig::default();
+        config.merge.policy_mode = mode;
+        // Never resolvable: these paths must not need a judge backend.
+        config.agent.default = "no-such-agent".to_string();
+        config
+    }
+
+    #[cfg(unix)]
+    async fn run_sweep_routing(
+        mode: PolicyMode,
+        state: &mut JudgeState,
+    ) -> Option<merge_judge::PendingMerge> {
+        let mut repo_policy = None;
+        sweep_policy_allows_merge(
+            &sweep_test_config(mode),
+            "github.com",
+            "o",
+            "r",
+            "7",
+            "abc",
+            "main",
+            &mut repo_policy,
+            None,
+            state,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    fn count_calls(calls: &[String], needle: &str) -> usize {
+        crate::github::fake_gh::count(calls, needle)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_file_list_failure_cancels_github_merge() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_file_list_failure_cancels_github_merge",
+            &[("FAKE_FILES", "fail")],
+        ) {
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 1);
+            assert_eq!(count_calls(&calls, "--add-label"), 0);
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+        assert!(!state.has_pending_cancel());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_policy_lookup_failure_cancels_and_retries_failed_cancel() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_policy_lookup_failure_cancels_and_retries_failed_cancel",
+            &[
+                ("FAKE_FILES", r#"["src/main.rs",null]"#),
+                ("FAKE_POLICY", "fail"),
+                ("FAKE_CANCEL", "fail"),
+            ],
+        ) {
+            // First sweep's cancel fails, then the retry on the next sweep.
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 2);
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+        // The failed cancel is kept, so the sweeper retains the state and
+        // retries it on the next sweep (and if the PR leaves the listing).
+        assert!(state.has_pending_cancel());
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+        assert!(state.has_pending_cancel());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_protected_change_escalates_once_without_backend() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_protected_change_escalates_once_without_backend",
+            &[("FAKE_FILES", r#"[".github/MERGE_POLICY.md",null]"#)],
+        ) {
+            // Escalated on the first sweep only: cancel, label, comment.
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 1);
+            assert_eq!(count_calls(&calls, "--add-label gru:needs-human-review"), 1);
+            assert_eq!(count_calls(&calls, "pr comment 7"), 1);
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+        assert!(state.protected_escalated_for("abc", "main"));
+        assert!(state.label_was_applied());
+        assert!(!state.has_pending_escalation());
+        // A later sweep at the same head leaves the PR (and any merge a
+        // human requested on it) alone.
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_observe_mode_takes_no_merge_actions() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_observe_mode_takes_no_merge_actions",
+            &[("FAKE_FILES", r#"[".github/MERGE_POLICY.md",null]"#)],
+        ) {
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 0);
+            assert_eq!(count_calls(&calls, "dequeuePullRequest"), 0);
+            assert_eq!(count_calls(&calls, "--add-label"), 0);
+            assert_eq!(count_calls(&calls, "pulls/7/merge"), 0);
+            assert_eq!(count_calls(&calls, "pr merge"), 0);
+            // It reports the verdict, once per head.
+            assert_eq!(count_calls(&calls, "(observe mode)"), 1, "{calls:#?}");
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Observe, &mut state)
+            .await
+            .is_none());
+        assert!(run_sweep_routing(PolicyMode::Observe, &mut state)
+            .await
+            .is_none());
+        assert!(!state.label_was_applied());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_observe_mode_file_list_failure_does_not_cancel() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_observe_mode_file_list_failure_does_not_cancel",
+            &[("FAKE_FILES", "fail")],
+        ) {
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 0);
+            assert_eq!(count_calls(&calls, "autoMergeRequest"), 0);
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Observe, &mut state)
+            .await
+            .is_none());
+        assert!(!state.has_pending_cancel());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_without_policy_merges_via_auto_merge() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_without_policy_merges_via_auto_merge",
+            &[("FAKE_FILES", r#"["src/main.rs",null]"#)],
+        ) {
+            // No policy, no policy-file change: nothing cancelled or labeled.
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 0);
+            assert_eq!(count_calls(&calls, "--add-label"), 0);
+            return;
+        }
+        let mut state = JudgeState::default();
+        let pending = run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .expect("merge allowed");
+        assert_eq!(pending.head_sha, "abc");
+        assert_eq!(pending.base_ref, "main");
+        assert!(!pending.direct);
     }
 }

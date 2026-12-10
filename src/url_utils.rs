@@ -199,7 +199,7 @@ fn build_pr_view_args(pr_num: &str, repo: Option<&str>) -> Vec<String> {
         "view".to_string(),
         pr_num.to_string(),
         "--json".to_string(),
-        "url,headRefName,headRepository,headRepositoryOwner".to_string(),
+        "headRefName,headRepository,headRepositoryOwner,url".to_string(),
     ];
     if let Some(repo) = repo {
         args.push("--repo".to_string());
@@ -208,20 +208,35 @@ fn build_pr_view_args(pr_num: &str, repo: Option<&str>) -> Vec<String> {
     args
 }
 
-/// The PR number belongs to the base repository; the branch belongs to the head repository.
-#[derive(Debug)]
+/// PR metadata resolved by [`parse_pr_info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PrInfo {
+    /// Head repository owner (where the branch lives; differs from
+    /// `base_owner` for fork PRs).
     pub(crate) owner: String,
+    /// Head repository name.
     pub(crate) repo: String,
-    pub(crate) number: String,
-    pub(crate) url: String,
-    pub(crate) head_owner: String,
-    pub(crate) head_repo: String,
+    pub(crate) pr_num: String,
+    /// Head branch name.
     pub(crate) branch: String,
+    /// Canonical API host.
     pub(crate) host: String,
+    /// Owner of the repository the PR was opened against.
+    pub(crate) base_owner: String,
+    /// Name of the repository the PR was opened against.
+    pub(crate) base_repo: String,
+    /// Web URL of the pull request in the base repository.
+    pub(crate) url: String,
 }
 
-/// Resolves a PR number or URL, using GitHub CLI's selected repository for a plain number.
+/// Extracts owner, repo, PR number, and branch name from a PR argument.
+///
+/// Supports both plain PR numbers and GitHub URLs.
+/// `host_registry` defines all recognized hosts. The returned `host` is always
+/// the canonical API host, even when a URL used a configured web UI host.
+/// For plain numbers, fetches metadata from GitHub to get branch info.
+/// `owner`/`repo` in the result are the head repository; `base_owner`/
+/// `base_repo` are the repository the PR targets.
 pub(crate) async fn parse_pr_info(pr: &str, host_registry: &HostRegistry) -> Result<PrInfo> {
     // Extract PR number, gh command, and optional repo qualifier
     let (pr_num, detected_host, repo_flag) = if pr.parse::<u32>().is_ok() {
@@ -232,7 +247,7 @@ pub(crate) async fn parse_pr_info(pr: &str, host_registry: &HostRegistry) -> Res
         let remote_url = git::get_github_remote(host_registry)
             .await
             .context("Failed to get GitHub remote")?;
-        let (host, _det_owner, _det_repo) = git::parse_github_remote(&remote_url, host_registry)
+        let (host, _, _) = git::parse_github_remote(&remote_url, host_registry)
             .context("Failed to parse GitHub remote URL")?;
         github::record_gh_endpoint_from_remote(&remote_url, host_registry);
         (pr.to_string(), host, None)
@@ -309,14 +324,14 @@ fn parse_pr_metadata(
         .context("Missing head repository owner in PR metadata")?;
 
     Ok(PrInfo {
-        owner: base.owner,
-        repo: base.repo,
-        number: pr_num.to_string(),
-        url: url.to_string(),
-        head_owner: head_owner.to_string(),
-        head_repo: head_repo.to_string(),
+        owner: head_owner.to_string(),
+        repo: head_repo.to_string(),
+        pr_num: pr_num.to_string(),
         branch: branch.to_string(),
         host: host.to_string(),
+        base_owner: base.owner,
+        base_repo: base.repo,
+        url: url.to_string(),
     })
 }
 
@@ -744,7 +759,7 @@ mod tests {
                 "view",
                 "42",
                 "--json",
-                "url,headRefName,headRepository,headRepositoryOwner"
+                "headRefName,headRepository,headRepositoryOwner,url"
             ]
         );
         assert!(!args.contains(&"--repo".to_string()));
@@ -762,7 +777,7 @@ mod tests {
 
     #[test]
     fn test_parse_pr_metadata_keeps_fork_separate_from_base() {
-        let metadata = serde_json::json!({
+        let mut metadata = serde_json::json!({
             "url": "https://github.com/upstream/project/pull/42",
             "headRefName": "review/branch",
             "headRepository": { "name": "renamed-project" },
@@ -770,17 +785,21 @@ mod tests {
         });
         let info = parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).unwrap();
         assert_eq!(
-            (info.owner.as_str(), info.repo.as_str()),
+            (info.base_owner.as_str(), info.base_repo.as_str()),
             ("upstream", "project")
         );
         assert_eq!(
-            (info.head_owner.as_str(), info.head_repo.as_str()),
+            (info.owner.as_str(), info.repo.as_str()),
             ("contributor", "renamed-project")
         );
         assert_eq!(info.branch, "review/branch");
-        assert_eq!(info.number, "42");
+        assert_eq!(info.pr_num, "42");
         assert_eq!(info.url, "https://github.com/upstream/project/pull/42");
         assert!(parse_pr_metadata(&metadata, "43", "github.com", &default_hosts()).is_err());
+        for invalid_url in ["https://github.com/upstream/project/issues/42", "not a url"] {
+            metadata["url"] = serde_json::json!(invalid_url);
+            assert!(parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).is_err());
+        }
     }
 
     #[test]
@@ -792,8 +811,8 @@ mod tests {
             "headRepositoryOwner": { "login": "upstream" }
         });
         let info = parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).unwrap();
-        assert_eq!(info.owner, info.head_owner);
-        assert_eq!(info.repo, info.head_repo);
+        assert_eq!(info.owner, info.base_owner);
+        assert_eq!(info.repo, info.base_repo);
         metadata["headRepository"] = serde_json::Value::Null;
         assert!(parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).is_err());
     }
@@ -811,7 +830,7 @@ mod tests {
 
         let info = parse_pr_metadata(&metadata, "42", "ghe.netflix.net", &hosts).unwrap();
         assert_eq!(
-            (info.owner.as_str(), info.repo.as_str()),
+            (info.base_owner.as_str(), info.base_repo.as_str()),
             ("corp", "service")
         );
         assert_eq!(info.host, "ghe.netflix.net");
