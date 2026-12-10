@@ -1096,9 +1096,19 @@ async fn handle_ready_to_merge(
         }
     }
 
+    // The judge may run on a different backend than the Minion (`review_agent`).
+    // While that backend is paused on quota, defer without invoking it so quota
+    // errors don't count toward the judge's failure cap and escalate a ready PR.
+    // The caller waits a poll interval before re-checking.
+    let judge_backend = ctx.judge_backend.as_deref().unwrap_or(ctx.backend);
+    if let Some(pause) = crate::agent_quota::paused_until(judge_backend.config_key()) {
+        announce_quota_deferral(judge_backend.config_key(), pause.until);
+        return LoopAction::Continue;
+    }
+
     // Invoke the merge-readiness judge.
     match merge_judge::evaluate(
-        ctx.judge_backend.as_deref().unwrap_or(ctx.backend),
+        judge_backend,
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
         &ctx.issue_ctx.repo,

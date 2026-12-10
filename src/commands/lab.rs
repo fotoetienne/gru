@@ -4566,6 +4566,7 @@ async fn sweep_policy_allows_merge(
         });
     }
 
+    // `config` is already validated, so `review_agent` names a known agent.
     // The review agent (`review_agent`, repo then global), else the repo's own
     // agent (`[repos."<spec>"] agent`), else the default.
     let backend = match crate::agent_registry::resolve_backend_with_config(
