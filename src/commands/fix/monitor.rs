@@ -1103,12 +1103,10 @@ async fn handle_ready_to_merge(
     let judge_backend = ctx.judge_backend.as_deref().unwrap_or(ctx.backend);
     if let Some(pause) = crate::agent_quota::paused_until(judge_backend.config_key()) {
         announce_quota_deferral(judge_backend.config_key(), pause.until);
-        // No verdict can come while paused, so make sure GitHub can't merge
-        // the PR on its own (auto-merge enabled after startup) in the
-        // meantime. Once per pause end, like the Minion-backend hold.
-        cancel_native_merge_for_quota_hold(state, ctx, pause.until).await;
-        // Keep policy-file protection and unapproved-merge cancellation
-        // running, since repeated ReadyToMerge events skip the quiet timeout.
+        // No verdict can come while paused. `quiet_reconcile` keeps policy-file
+        // protection and cancellation of unapproved merges running (repeated
+        // ReadyToMerge events skip the quiet timeout), and is observe-aware:
+        // in observe mode GitHub merges are left alone.
         quiet_reconcile(state, ctx).await;
         return LoopAction::Continue;
     }
