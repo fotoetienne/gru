@@ -61,6 +61,9 @@ pub(crate) struct PiBackend {
     /// Thinking effort to pass via `--thinking` (`agent.pi.thinking` in config).
     thinking: Option<String>,
     accumulated_usage: Mutex<TokenUsage>,
+    /// Error of a failed final `agent_end` (see `terminal_agent_error`).
+    /// Pi's JSON mode exits 0 after a failed provider request.
+    terminal_error: Mutex<Option<String>>,
 }
 
 impl Default for PiBackend {
@@ -70,6 +73,7 @@ impl Default for PiBackend {
             model: None,
             thinking: None,
             accumulated_usage: Mutex::new(TokenUsage::default()),
+            terminal_error: Mutex::new(None),
         }
     }
 }
@@ -85,6 +89,7 @@ impl PiBackend {
             model,
             thinking,
             accumulated_usage: Mutex::new(TokenUsage::default()),
+            terminal_error: Mutex::new(None),
         }
     }
 
@@ -140,7 +145,30 @@ impl AgentBackend for PiBackend {
     }
 
     fn parse_events(&self, line: &str) -> Vec<AgentEvent> {
-        parse_pi_event(line.trim(), &self.accumulated_usage)
+        let events = parse_pi_event(line.trim(), &self.accumulated_usage);
+        // `agent_end` is the only event that yields `Finished`; an `Error`
+        // alongside it is the run's terminal failure (`terminal_agent_error`).
+        // A new run (`session`/`agent_start`, e.g. an auto-retry) clears it.
+        if events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Started { .. }))
+        {
+            *self.terminal_error.lock().unwrap() = None;
+        }
+        if events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Finished { .. }))
+        {
+            *self.terminal_error.lock().unwrap() = events.iter().find_map(|e| match e {
+                AgentEvent::Error { message } => Some(message.clone()),
+                _ => None,
+            });
+        }
+        events
+    }
+
+    fn take_terminal_error(&self) -> Option<String> {
+        self.terminal_error.lock().unwrap().take()
     }
 
     fn build_resume_command(
@@ -272,6 +300,8 @@ impl AgentBackend for PiBackend {
 
     fn reset_usage(&self) {
         *self.accumulated_usage.lock().unwrap() = TokenUsage::default();
+        // Per-invocation too: don't report a previous run's failure.
+        *self.terminal_error.lock().unwrap() = None;
     }
 
     /// Some environments invoke Pi through a launcher/wrapper that writes its
@@ -379,6 +409,46 @@ struct PiEvent {
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    /// Present on `agent_end` events: the messages of the finished run.
+    #[serde(default)]
+    messages: Option<serde_json::Value>,
+    /// Present on `agent_end` events: Pi will retry the failed request
+    /// automatically, so the run isn't over.
+    #[serde(default, rename = "willRetry")]
+    will_retry: bool,
+}
+
+/// The error a finished Pi run ended with, from an `agent_end` event.
+///
+/// A failed provider request (rate limit, exhausted quota, server error)
+/// ends the run with an assistant message whose `stopReason` is `"error"`
+/// and whose `errorMessage` holds the provider's message. In JSON mode Pi
+/// still exits 0, so this is the only failure signal. Returns `None` when
+/// Pi will retry (`willRetry`), when the run was aborted, or when the last
+/// assistant message succeeded. Only assistant messages are read, never
+/// tool results.
+fn terminal_agent_error(event: &PiEvent) -> Option<String> {
+    if event.will_retry {
+        return None;
+    }
+    let last_assistant = event
+        .messages
+        .as_ref()?
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))?;
+    if last_assistant.get("stopReason").and_then(|r| r.as_str()) != Some("error") {
+        return None;
+    }
+    Some(
+        last_assistant
+            .get("errorMessage")
+            .and_then(|m| m.as_str())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("Pi request failed")
+            .to_string(),
+    )
 }
 
 /// Extracts `provider`/`model` from wherever a given Pi event puts them:
@@ -582,9 +652,14 @@ fn parse_pi_event(line: &str, accumulated_usage: &Mutex<TokenUsage>) -> Vec<Agen
 
         "agent_end" => {
             let totals = accumulated_usage.lock().unwrap().clone();
-            vec![AgentEvent::Finished {
+            let mut events = Vec::with_capacity(2);
+            if let Some(message) = terminal_agent_error(&event) {
+                events.push(AgentEvent::Error { message });
+            }
+            events.push(AgentEvent::Finished {
                 usage: Some(totals),
-            }]
+            });
+            events
         }
 
         "turn_failed" | "error" => {
@@ -1627,5 +1702,68 @@ mod tests {
     fn test_format_pi_tool_summary_edit_no_path_falls_back() {
         let args = serde_json::json!({});
         assert_eq!(format_pi_tool_summary("edit", Some(&args)), "Edit: file");
+    }
+
+    #[test]
+    fn test_failed_agent_end_reports_terminal_error() {
+        let b = backend();
+        let line = r#"{"type":"agent_end","messages":[{"role":"user"},{"role":"assistant","stopReason":"error","errorMessage":"429 You exceeded your current quota"}]}"#;
+        let events = b.parse_events(line);
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::Error { message }, AgentEvent::Finished { .. }]
+                if message == "429 You exceeded your current quota"
+        ));
+        assert_eq!(
+            b.take_terminal_error().as_deref(),
+            Some("429 You exceeded your current quota")
+        );
+        assert_eq!(b.take_terminal_error(), None, "taken once");
+    }
+
+    #[test]
+    fn test_agent_end_without_terminal_error() {
+        let b = backend();
+        for line in [
+            // Pi will retry the request itself.
+            r#"{"type":"agent_end","willRetry":true,"messages":[{"role":"assistant","stopReason":"error","errorMessage":"429"}]}"#,
+            // The user aborted the run.
+            r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"aborted","errorMessage":"aborted"}]}"#,
+            // The last assistant message succeeded.
+            r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"error","errorMessage":"x"},{"role":"assistant","stopReason":"stop"}]}"#,
+            // Only a tool result failed.
+            r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"toolUse"},{"role":"toolResult","stopReason":"error","errorMessage":"quota exceeded"}]}"#,
+            r#"{"type":"agent_end"}"#,
+        ] {
+            let events = b.parse_events(line);
+            assert!(
+                matches!(events.as_slice(), [AgentEvent::Finished { .. }]),
+                "{line}: {events:?}"
+            );
+            assert_eq!(b.take_terminal_error(), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn test_new_run_or_invocation_clears_terminal_error() {
+        let b = backend();
+        let failed = r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"error","errorMessage":"boom"}]}"#;
+        b.parse_events(failed);
+        b.parse_events(r#"{"type":"agent_start"}"#);
+        assert_eq!(b.take_terminal_error(), None);
+        b.parse_events(failed);
+        b.reset_usage();
+        assert_eq!(b.take_terminal_error(), None);
+    }
+
+    #[test]
+    fn test_provider_quota_error_is_detected() {
+        let b = backend();
+        let line = r#"{"type":"error","message":"429 You exceeded your current quota, please check your plan and billing details."}"#;
+        let AgentEvent::Error { message } = single(b.parse_events(line)) else {
+            panic!("expected error event");
+        };
+        let hit = crate::agent_quota::detect_quota_text(&message).expect("quota");
+        assert_eq!(hit.reset_at, None);
     }
 }

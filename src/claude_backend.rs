@@ -191,6 +191,41 @@ impl AgentBackend for ClaudeBackend {
         &["claude"]
     }
 
+    /// Claude Code reports usage limits in its final `result` record
+    /// (`"is_error": true`, message in `result`) and in a synthetic assistant
+    /// message (`"model": "<synthetic>"`), neither of which maps to
+    /// `AgentEvent::Error`.
+    ///
+    /// An error `result` can also carry the model's last prose, which may
+    /// discuss usage limits without hitting one. Claude Code's limit notices
+    /// are a single short line, so longer or multi-line results are skipped.
+    fn quota_error_text(&self, line: &str) -> Option<String> {
+        /// Longest error `result` treated as a possible limit notice.
+        const MAX_NOTICE_LEN: usize = 300;
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        match value.get("type").and_then(|t| t.as_str())? {
+            "result" if value.get("is_error").and_then(|e| e.as_bool()) == Some(true) => {
+                let text = value.get("result")?.as_str()?.trim();
+                (text.len() <= MAX_NOTICE_LEN && !text.contains('\n')).then(|| text.to_string())
+            }
+            "assistant" => {
+                let message = value.get("message")?;
+                if message.get("model").and_then(|m| m.as_str()) != Some("<synthetic>") {
+                    return None;
+                }
+                let text: Vec<&str> = message
+                    .get("content")?
+                    .as_array()?
+                    .iter()
+                    .filter(|block| block.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .filter_map(|block| block.get("text").and_then(|t| t.as_str()))
+                    .collect();
+                (!text.is_empty()).then(|| text.join("\n"))
+            }
+            _ => None,
+        }
+    }
+
     fn build_command(
         &self,
         worktree_path: &Path,
@@ -1087,5 +1122,51 @@ mod tests {
     fn test_format_tool_summary_invalid_json() {
         let result = format_tool_summary("Bash", "not valid json");
         assert_eq!(result, "Tool: Bash");
+    }
+
+    #[test]
+    fn test_quota_error_text_from_error_result() {
+        let b = backend();
+        let line = r#"{"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached|1760000000","session_id":"x"}"#;
+        let text = b.quota_error_text(line).expect("error result text");
+        assert_eq!(text, "Claude AI usage limit reached|1760000000");
+        assert!(crate::agent_quota::detect_quota_text(&text).is_some());
+    }
+
+    #[test]
+    fn test_quota_error_text_from_synthetic_assistant_message() {
+        let b = backend();
+        let line = r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"5-hour limit reached ∙ resets 3pm"}]}}"#;
+        let text = b.quota_error_text(line).expect("synthetic text");
+        let hit = crate::agent_quota::detect_quota_text(&text).expect("quota");
+        assert!(hit.reset_at.is_some());
+    }
+
+    #[test]
+    fn test_quota_error_text_ignores_successful_results_and_real_messages() {
+        let b = backend();
+        // A successful result whose text happens to mention a usage limit.
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"Added usage limit handling"}"#;
+        assert!(b.quota_error_text(ok).is_none());
+        // A real model turn discussing usage limits.
+        let real = r#"{"type":"assistant","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"usage limit reached"}]}}"#;
+        assert!(b.quota_error_text(real).is_none());
+        // Tool results never count.
+        let tool = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"usage limit reached","is_error":true}]}}"#;
+        assert!(b.quota_error_text(tool).is_none());
+    }
+
+    #[test]
+    fn test_quota_error_text_skips_prose_in_error_results() {
+        let b = backend();
+        // Multi-line model prose in an error result.
+        let prose = r#"{"type":"result","subtype":"success","is_error":true,"result":"Done.\n\nI added handling for when the usage limit reached message appears."}"#;
+        assert!(b.quota_error_text(prose).is_none());
+        // A long single-line summary.
+        let long = format!(
+            r#"{{"type":"result","subtype":"success","is_error":true,"result":"usage limit reached {}"}}"#,
+            "x".repeat(400)
+        );
+        assert!(b.quota_error_text(&long).is_none());
     }
 }

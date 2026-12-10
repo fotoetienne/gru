@@ -1,4 +1,5 @@
 mod agent;
+mod agent_quota;
 mod agent_registry;
 mod agent_runner;
 mod antigravity_backend;

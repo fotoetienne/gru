@@ -49,6 +49,7 @@ struct BasicMinionData {
     agent_detail: String,
     is_stale: bool,
     archived_at: Option<DateTime<Utc>>,
+    quota_paused_until: Option<DateTime<Utc>>,
 }
 
 /// Returns the `(compact, verbose)` `AGENT` column values for a Minion:
@@ -169,6 +170,37 @@ fn format_mode_display(
         }
         _ => (false, "stopped".to_string()),
     }
+}
+
+/// Mode text for a stopped Minion whose agent hit its usage quota, e.g.
+/// `paused (quota, until 14:05)`. `None` once the pause is over or while a
+/// process is running.
+fn quota_pause_display(
+    is_running: bool,
+    quota_paused_until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let until = quota_paused_until.filter(|u| !is_running && *u > now)?;
+    Some(format!(
+        "paused (quota, until {})",
+        until.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+    ))
+}
+
+/// Lists agents whose usage quota is exhausted, if any.
+fn print_paused_agents(pauses: &[(String, crate::agent_quota::QuotaPause)]) {
+    if pauses.is_empty() {
+        return;
+    }
+    println!("⏸️  Paused agents (usage quota exhausted):");
+    for (agent, pause) in pauses {
+        println!(
+            "   {} until {}",
+            agent,
+            crate::agent_quota::format_until(pause.until)
+        );
+    }
+    println!();
 }
 
 /// Maximum column width before truncation with ellipsis.
@@ -414,6 +446,9 @@ pub(crate) async fn handle_status(
             .map(|(minion_id, info)| {
                 let is_stale = !info.worktree.exists();
                 let (agent_name, agent_detail) = agent_columns(&info);
+                // Includes a peer's extension of the shared backend pause,
+                // which this Minion's own record may not have caught up with.
+                let quota_paused_until = info.quota_pause_end();
                 BasicMinionData {
                     minion_id,
                     repo: info.repo,
@@ -432,6 +467,7 @@ pub(crate) async fn handle_status(
                     agent_detail,
                     is_stale,
                     archived_at: info.archived_at,
+                    quota_paused_until,
                 }
             })
             .collect();
@@ -482,6 +518,10 @@ pub(crate) async fn handle_status(
                     let is_archived = basic.archived_at.is_some() && !is_running;
                     let mode_display = if is_archived {
                         "archived".to_string()
+                    } else if let Some(paused) =
+                        quota_pause_display(is_running, basic.quota_paused_until, Utc::now())
+                    {
+                        paused
                     } else {
                         mode_display
                     };
@@ -556,6 +596,8 @@ pub(crate) async fn handle_status(
     if !show_all {
         minions.retain(|m| !m.is_archived);
     }
+
+    print_paused_agents(&crate::agent_quota::list_pauses());
 
     if minions.is_empty() {
         if archived_count > 0 {
@@ -647,6 +689,19 @@ mod tests {
     }
 
     // --- calculate_uptime tests ---
+
+    #[test]
+    fn test_quota_pause_display() {
+        let now = Utc::now();
+        let later = now + chrono::Duration::hours(2);
+        let shown = quota_pause_display(false, Some(later), now).unwrap();
+        assert!(shown.starts_with("paused (quota, until "), "{shown}");
+        assert!(quota_pause_display(true, Some(later), now).is_none());
+        assert!(
+            quota_pause_display(false, Some(now - chrono::Duration::minutes(1)), now).is_none()
+        );
+        assert!(quota_pause_display(false, None, now).is_none());
+    }
 
     #[test]
     fn test_calculate_uptime_seconds() {

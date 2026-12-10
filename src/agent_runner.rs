@@ -6,13 +6,14 @@
 //! and passes normalized `AgentEvent` values to the caller's callback.
 
 use crate::agent::{AgentBackend, AgentEvent, TimestampedEventRef, TokenUsage};
+use crate::agent_quota::{QuotaExhausted, QuotaTracker};
 use anyhow::{Context, Result};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::time::Instant;
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
 
@@ -60,6 +61,27 @@ pub(crate) fn session_id_persister(minion_id: String) -> SessionIdCallback {
 /// generic catch-all. 3 is outside both ranges and not reserved by any
 /// convention relevant here (SIGINT = 130, panic = 101).
 pub(crate) const EXIT_ALREADY_RUNNING: i32 = 3;
+
+/// Internal CLI contract: exit code returned by `gru do` / `gru resume` when
+/// the agent stopped because its usage quota is exhausted. The Minion stays
+/// resumable and the backend's pause is recorded in `agent_quota`; Lab
+/// requeues the issue for the reset time without counting a retry attempt.
+pub(crate) const EXIT_QUOTA_EXHAUSTED: i32 = 4;
+
+/// Maps an agent's raw exit code onto one that can't be mistaken for Gru's
+/// reserved `gru do`/`gru resume` exit codes (`EXIT_ALREADY_RUNNING`,
+/// `EXIT_QUOTA_EXHAUSTED`), which Lab interprets specially.
+pub(crate) fn non_reserved_exit_code(code: i32) -> i32 {
+    if code == EXIT_ALREADY_RUNNING || code == EXIT_QUOTA_EXHAUSTED {
+        1
+    } else {
+        code
+    }
+}
+
+/// How long to keep draining the agent's stderr after it exits. A
+/// grandchild that inherited the pipe can hold it open indefinitely.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Classification of inactivity state based on elapsed time since last event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +160,10 @@ pub(crate) struct AgentRunResult {
     /// (see `AgentBackend::captured_session_id`). Always `None` for backends
     /// that honor Gru's pre-generated session ID.
     pub(crate) captured_session_id: Option<String>,
+    /// Set when the process exited non-zero after reporting that its usage
+    /// quota is exhausted. The runner has already recorded the backend's
+    /// pause (see `agent_quota::record_pause`).
+    pub(crate) quota: Option<QuotaExhausted>,
 }
 
 /// Parses a timeout string into a Duration.
@@ -242,6 +268,10 @@ where
     // This is defensive — backends should already set this in build_command(),
     // but forcing it here prevents silent failures from misconfigured commands.
     cmd.stdout(std::process::Stdio::piped());
+    // Pipe stderr too so quota messages printed there can be detected. It is
+    // forwarded line by line to our own stderr, so terminals and log files
+    // see the same output as before.
+    cmd.stderr(std::process::Stdio::piped());
 
     // Clear any usage accumulated by a prior invocation before spawning
     // this one. A backend instance is reused across independent
@@ -278,6 +308,44 @@ where
         .context("Failed to capture stdout from agent process")?;
 
     let mut reader = BufReader::new(stdout);
+
+    // Shared so detections, and an unterminated last line, survive if the
+    // forwarding task has to be aborted (a grandchild still holding the pipe
+    // after the agent exits).
+    let stderr_quota = std::sync::Arc::new(std::sync::Mutex::new(StderrQuotaState::default()));
+    let stderr_task = child.stderr.take().map(|stderr| {
+        let state = stderr_quota.clone();
+        tokio::spawn(async move {
+            let mut stderr = stderr;
+            let mut out = tokio::io::stderr();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        // Forward each chunk as soon as it's read, so `\r`
+                        // progress redraws show up without waiting for a
+                        // newline. Write errors are ignored: a closed stderr
+                        // must not stop quota detection. Tokio's stderr does
+                        // the blocking write off the runtime's worker threads.
+                        let _ = out.write_all(&chunk[..n]).await;
+                        let _ = out.flush().await;
+                        state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .feed(&chunk[..n]);
+                    }
+                }
+            }
+        })
+    });
+
+    // Quota detections from stdout: non-JSON lines, structured error
+    // records, and `AgentEvent::Error` messages.
+    let mut stdout_quota = QuotaTracker::default();
+    // When the runner last read a tool event from stdout (see
+    // `STDERR_QUOTA_GRACE`).
+    let mut last_work_progress_at: Option<Instant> = None;
 
     // Parse timeout if provided
     let max_timeout = if let Some(timeout_str) = timeout_opt {
@@ -378,12 +446,33 @@ where
             // Parse the line through the backend
             let events = backend.parse_events(trimmed);
 
+            // Tool activity after a quota message on stdout means the CLI
+            // recovered (extra usage, an internal retry) and kept working,
+            // so that message no longer explains how the run ends. stderr
+            // detections are left alone: stdout is buffered, so a tool event
+            // read now may predate a quota error already read from stderr.
+            if events.iter().any(is_work_progress) {
+                stdout_quota.clear();
+                last_work_progress_at = Some(Instant::now());
+            }
+
+            // Watch for quota messages. JSON lines are only inspected
+            // through the backend's error hook so tool output can't match.
+            if serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
+                stdout_quota.observe(trimmed);
+            } else if let Some(text) = backend.quota_error_text(trimmed) {
+                stdout_quota.observe(&text);
+            }
+
             for event in events {
                 // Log the event to events.jsonl
                 log_event(events_dir, &event).await?;
 
                 if matches!(event, AgentEvent::Finished { usage: Some(_) }) {
                     got_finished_usage = true;
+                }
+                if let AgentEvent::Error { message } = &event {
+                    stdout_quota.observe(message);
                 }
 
                 // Accumulate token usage from events
@@ -443,17 +532,194 @@ where
     }
 
     // Always wait for the process
-    let status = child.wait().await.context("Failed to wait for child")?;
+    let mut status = child.wait().await.context("Failed to wait for child")?;
+
+    // Some CLIs (Pi in JSON mode) exit 0 after a failed request and report
+    // the failure only in the stream. Treat that as a failed run, so callers
+    // don't count it as a success and quota detection (gated on a failed
+    // exit) can see it. The message already went through `stdout_quota` as
+    // an `AgentEvent::Error`.
+    if let Some(message) = backend.take_terminal_error() {
+        if status.success() && stream_result.is_ok() {
+            log::warn!(
+                "Agent '{}' exited 0 but its run ended with an error: {}",
+                backend.config_key(),
+                message
+            );
+            status = failed_exit_status();
+        }
+    }
+
+    let mut quota_tracker = stdout_quota;
+    if let Some(mut task) = stderr_task {
+        match timeout(STDERR_DRAIN_TIMEOUT, &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::debug!("stderr forwarding task failed: {}", e),
+            Err(_) => {
+                log::debug!("Agent stderr still open after exit; stopping forwarding");
+                task.abort();
+            }
+        }
+    }
+    let stderr_tracker =
+        std::mem::take(&mut *stderr_quota.lock().unwrap_or_else(|e| e.into_inner())).finish();
+    let stderr_hit_at = stderr_tracker.hit_at();
+    if let Some(hit) = stderr_tracker.into_hit() {
+        if stderr_hit_is_stale(stderr_hit_at, last_work_progress_at) {
+            log::debug!("Ignoring stderr quota message: the agent kept working after it");
+        } else {
+            quota_tracker.merge(hit);
+        }
+    }
 
     // Now check if there was a stream error
     stream_result?;
+
+    // A quota message only counts if the run failed on its own: a successful
+    // run that printed one (e.g. a warning about an approaching limit)
+    // finished its work, and a signal or Ctrl-C ended it for another reason.
+    let quota = quota_tracker
+        .into_hit()
+        .filter(|_| is_quota_exit_status(&status));
+    if let Some(hit) = &quota {
+        record_quota_pause(backend, hit).await;
+    }
 
     // Return the exit status and token usage for caller to handle
     Ok(AgentRunResult {
         status,
         token_usage,
         captured_session_id,
+        quota,
     })
+}
+
+/// How long after a stderr quota message stdout tool events may still be
+/// buffered output from before it. Tool events read later than this mean the
+/// agent kept working, so the message doesn't explain how the run ended.
+const STDERR_QUOTA_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether a stderr quota detection seen at `hit_at` is outdated because the
+/// runner read stdout tool events well after it.
+///
+/// Both times are taken when the runner reads the line, not when the agent
+/// wrote it. If the stdout reader falls more than the grace window behind
+/// (heavy load), older buffered tool events can make a real stderr quota
+/// error look stale. That is deliberately biased toward not pausing: the run
+/// is then handled as an ordinary failure, which is the conservative outcome.
+fn stderr_hit_is_stale(hit_at: Option<Instant>, last_work_progress_at: Option<Instant>) -> bool {
+    match (hit_at, last_work_progress_at) {
+        (Some(hit), Some(progress)) => progress > hit + STDERR_QUOTA_GRACE,
+        _ => false,
+    }
+}
+
+/// Whether `event` shows the agent still doing work (calling tools).
+fn is_work_progress(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. }
+    )
+}
+
+/// Whether an exit could have been caused by a quota error: a non-zero exit
+/// code, excluding signal deaths and the conventional SIGINT/SIGTERM codes
+/// (130, 143) a wrapper reports when the user interrupts the run.
+fn is_quota_exit_status(status: &std::process::ExitStatus) -> bool {
+    matches!(status.code(), Some(code) if code != 0 && code != 130 && code != 143)
+}
+
+/// Quota detection state for the agent's stderr: the tracker plus the bytes
+/// of a line not yet ended by `\n`/`\r`.
+#[derive(Default)]
+struct StderrQuotaState {
+    tracker: QuotaTracker,
+    pending: Vec<u8>,
+}
+
+impl StderrQuotaState {
+    fn feed(&mut self, chunk: &[u8]) {
+        for line in split_stderr_lines(&mut self.pending, chunk) {
+            self.tracker.observe(&line);
+        }
+    }
+
+    /// The tracker, after checking any unterminated last line (a quota
+    /// message printed without a newline, possibly by a run whose forwarding
+    /// task had to be aborted).
+    fn finish(mut self) -> QuotaTracker {
+        if !self.pending.is_empty() {
+            let rest = String::from_utf8_lossy(&self.pending).into_owned();
+            self.tracker.observe(&rest);
+        }
+        self.tracker
+    }
+}
+
+/// Longest stderr line kept for quota detection. Longer runs of output with
+/// no line break are passed on in pieces, so the buffer can't grow without
+/// bound.
+const MAX_STDERR_LINE_LEN: usize = 8192;
+
+/// Appends `chunk` to `pending` and returns the complete lines in it. Both
+/// `\n` and `\r` end a line, so `\r` progress redraws don't pile up. A line
+/// longer than [`MAX_STDERR_LINE_LEN`] is returned in pieces.
+fn split_stderr_lines(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for &byte in chunk {
+        if byte == b'\n' || byte == b'\r' {
+            if !pending.is_empty() {
+                lines.push(String::from_utf8_lossy(pending).into_owned());
+                pending.clear();
+            }
+        } else {
+            pending.push(byte);
+            if pending.len() >= MAX_STDERR_LINE_LEN {
+                lines.push(String::from_utf8_lossy(pending).into_owned());
+                pending.clear();
+            }
+        }
+    }
+    lines
+}
+
+/// An exit status with code 1, for a run that exited 0 but reported a
+/// terminal error (see `AgentBackend::take_terminal_error`).
+fn failed_exit_status() -> std::process::ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(1 << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(1)
+    }
+}
+
+/// Logs a detected quota error and records the backend's shared pause.
+/// The pause file update runs on the blocking pool (see
+/// `agent_quota::record_pause_async`).
+async fn record_quota_pause(backend: &dyn AgentBackend, hit: &QuotaExhausted) {
+    let until = hit.pause_until(chrono::Utc::now());
+    let source = if hit.reset_at.is_some() {
+        "reported by the agent"
+    } else {
+        "default pause; the agent gave no reset time"
+    };
+    log::warn!(
+        "⏸️  Agent '{}' quota exhausted: {}",
+        backend.config_key(),
+        hit.message
+    );
+    log::warn!(
+        "⏸️  Pausing '{}' until {} ({})",
+        backend.config_key(),
+        crate::agent_quota::format_until(until),
+        source
+    );
+    crate::agent_quota::record_pause_async(backend.config_key(), until, &hit.message).await;
 }
 
 /// Accumulates token usage from an `AgentEvent` into a running total.
@@ -1192,5 +1458,312 @@ mod tests {
 
         assert_eq!(result.captured_session_id, None);
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    async fn run_script(script: &str) -> AgentRunResult {
+        let backend = crate::agent::test_support::ScriptBackend::new(script, false);
+        let events_dir = tempfile::tempdir().unwrap();
+        run_agent_with_stream_monitoring(
+            sh(script),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Pi's JSON-mode output for a run whose provider request failed, as
+    /// `Agent::handleRunFailure` emits it (message_start / message_end /
+    /// turn_end / agent_end with a `stopReason: "error"` assistant message),
+    /// wrapped in a shell script that then exits `exit_code`.
+    fn pi_failed_run_script(error: &str, will_retry: bool, exit_code: i32) -> String {
+        let msg = format!(
+            r#"{{"role":"assistant","content":[{{"type":"text","text":""}}],"provider":"openai","model":"gpt-x","stopReason":"error","errorMessage":"{error}","timestamp":1}}"#
+        );
+        let lines = [
+            r#"{"type":"agent_start"}"#.to_string(),
+            format!(r#"{{"type":"message_start","message":{msg}}}"#),
+            format!(r#"{{"type":"message_end","message":{msg}}}"#),
+            format!(r#"{{"type":"turn_end","message":{msg},"toolResults":[]}}"#),
+            format!(r#"{{"type":"agent_end","messages":[{msg}],"willRetry":{will_retry}}}"#),
+        ];
+        let quoted: Vec<String> = lines.iter().map(|l| format!("'{l}'")).collect();
+        format!("printf '%s\\n' {}; exit {exit_code}", quoted.join(" "))
+    }
+
+    async fn run_pi_script(script: &str) -> AgentRunResult {
+        let backend = crate::pi_backend::PiBackend::default();
+        let events_dir = tempfile::tempdir().unwrap();
+        run_agent_with_stream_monitoring(
+            sh(script),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_pi_zero_exit_quota_failure_is_a_quota_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let script = pi_failed_run_script(
+            "429 You exceeded your current quota, please check your plan and billing details.",
+            false,
+            0,
+        );
+        let result = run_pi_script(&script).await;
+        assert!(!result.status.success(), "terminal error must fail the run");
+        assert!(result.quota.is_some(), "quota detected despite exit 0");
+        assert!(crate::agent_quota::paused_until("pi").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_pi_zero_exit_other_failure_fails_without_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let script = pi_failed_run_script("500 Internal server error", false, 0);
+        let result = run_pi_script(&script).await;
+        assert!(!result.status.success());
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::paused_until("pi").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pi_retried_failure_then_success_is_a_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        // Pi retries a rate-limited request itself (`willRetry`), and the
+        // retry succeeds.
+        let failed = pi_failed_run_script("429 Rate limit exceeded", true, 0);
+        let failed = failed.trim_end_matches("; exit 0");
+        let script = format!(
+            "{failed}; printf '%s\\n' '{{\"type\":\"agent_start\"}}' \
+             '{{\"type\":\"agent_end\",\"messages\":[{{\"role\":\"assistant\",\"stopReason\":\"stop\"}}]}}'; exit 0"
+        );
+        let result = run_pi_script(&script).await;
+        assert!(result.status.success());
+        assert!(result.quota.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pi_quota_text_in_tool_result_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        // A tool result that mentions a quota, and a successful run.
+        let script = r#"printf '%s\n' '{"type":"agent_start"}' '{"type":"tool_execution_end","toolCallId":"t1","toolName":"read","result":{"content":[{"type":"text","text":"Error: You exceeded your current quota"}]},"isError":true}' '{"type":"agent_end","messages":[{"role":"toolResult","stopReason":"error","errorMessage":"You exceeded your current quota"},{"role":"assistant","stopReason":"stop"}]}'; exit 0"#;
+        let result = run_pi_script(script).await;
+        assert!(result.status.success());
+        assert!(result.quota.is_none());
+    }
+
+    #[test]
+    fn test_stderr_state_checks_unterminated_last_line() {
+        let mut state = StderrQuotaState::default();
+        state.feed(b"progress\rQuota exceeded. Resets in 2h");
+        assert!(state.finish().into_hit().is_some());
+    }
+
+    #[test]
+    fn test_split_stderr_lines() {
+        let mut pending = Vec::new();
+        assert!(split_stderr_lines(&mut pending, b"Quota exceeded. Resets").is_empty());
+        assert_eq!(
+            split_stderr_lines(&mut pending, b" in 2h\nnext"),
+            vec!["Quota exceeded. Resets in 2h".to_string()]
+        );
+        // `\r` redraws end lines too; empty segments are dropped.
+        assert_eq!(
+            split_stderr_lines(&mut pending, b"\r\n|\r/\r"),
+            vec!["next".to_string(), "|".to_string(), "/".to_string()]
+        );
+        assert!(pending.is_empty());
+        // A long run with no line break is passed on in bounded pieces.
+        let long = vec![b'x'; MAX_STDERR_LINE_LEN * 2 + 5];
+        let lines = split_stderr_lines(&mut pending, &long);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.len() == MAX_STDERR_LINE_LEN));
+        assert_eq!(pending.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_quota_on_unterminated_stderr_is_detected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let result = run_script("printf 'usage limit reached' >&2; exit 1").await;
+        assert!(result.quota.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_quota_on_stderr_is_detected_and_pause_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script(
+            "echo 'Individual quota reached. Please upgrade. Resets in' >&2; \
+             echo '2h30m.' >&2; exit 1",
+        )
+        .await;
+
+        let hit = result.quota.expect("quota detected");
+        let secs = hit
+            .reset_at
+            .unwrap()
+            .signed_duration_since(chrono::Utc::now())
+            .num_seconds();
+        assert!((2 * 3600 + 29 * 60..=2 * 3600 + 30 * 60).contains(&secs));
+        let pause = crate::agent_quota::paused_until("script").expect("pause recorded");
+        assert_eq!(pause.until, hit.reset_at.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_quota_on_plain_stdout_line_is_detected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script("echo 'You have hit your usage limit.'; exit 2").await;
+        assert!(result.quota.is_some());
+        assert!(result.quota.unwrap().reset_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_quota_message_on_successful_run_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script("echo 'usage limit reached, resets in 1h' >&2; exit 0").await;
+        assert!(result.status.success());
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::paused_until("script").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_quota_text_inside_json_lines_is_ignored() {
+        // JSON stdout lines (e.g. tool output) are only inspected through the
+        // backend's `quota_error_text` hook, which ScriptBackend doesn't set.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result =
+            run_script(r#"echo '{"content":"usage limit reached, resets in 1h"}'; exit 1"#).await;
+        assert!(!result.status.success());
+        assert!(result.quota.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_quota_message_followed_by_tool_use_is_ignored() {
+        // The CLI reported a limit, then kept working (extra usage, an
+        // internal retry); the later failure isn't a quota exit.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result =
+            run_script("echo 'usage limit reached, resets in 1h'; echo 'tool:Bash'; exit 1").await;
+        assert!(!result.status.success());
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::paused_until("script").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_stderr_quota_followed_by_later_tool_use_is_ignored() {
+        // The CLI warned on stderr, then kept working well past the
+        // pipe-buffer race window before failing for another reason.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script(
+            "echo 'usage limit reached, resets in 1h' >&2; sleep 3; echo 'tool:Bash'; exit 1",
+        )
+        .await;
+        assert!(!result.status.success());
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::paused_until("script").is_none());
+    }
+
+    #[test]
+    fn test_stderr_hit_is_stale() {
+        let now = Instant::now();
+        assert!(!stderr_hit_is_stale(None, Some(now)));
+        assert!(!stderr_hit_is_stale(Some(now), None));
+        // Buffered stdout read just after (or before) the stderr hit.
+        assert!(!stderr_hit_is_stale(
+            Some(now),
+            Some(now + Duration::from_millis(500))
+        ));
+        assert!(!stderr_hit_is_stale(
+            Some(now + Duration::from_secs(1)),
+            Some(now)
+        ));
+        // Tool activity well after it.
+        assert!(stderr_hit_is_stale(
+            Some(now),
+            Some(now + Duration::from_secs(10))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_stderr_quota_survives_stdout_tool_events() {
+        // No sleep: the stderr reader may see the quota error before the
+        // runner reads the (older, buffered) stdout tool event, or after.
+        // Either order must still count as a quota exit.
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script(
+            "echo 'tool:Bash'; echo 'usage limit reached, resets in 1h' >&2; \
+             echo 'tool:Read'; exit 1",
+        )
+        .await;
+        assert!(result.quota.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_quota_message_on_interrupted_run_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let result = run_script("echo 'usage limit reached' >&2; exit 130").await;
+        assert!(result.quota.is_none());
+        let result = run_script("echo 'usage limit reached' >&2; kill -TERM $$").await;
+        assert!(result.status.code().is_none());
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::paused_until("script").is_none());
+    }
+
+    #[test]
+    fn test_non_reserved_exit_code() {
+        assert_eq!(non_reserved_exit_code(EXIT_ALREADY_RUNNING), 1);
+        assert_eq!(non_reserved_exit_code(EXIT_QUOTA_EXHAUSTED), 1);
+        assert_eq!(non_reserved_exit_code(2), 2);
+        assert_eq!(non_reserved_exit_code(137), 137);
+    }
+
+    #[tokio::test]
+    async fn test_grandchild_holding_stderr_does_not_hang_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let started = std::time::Instant::now();
+        // The background sleep keeps the stderr pipe open after `sh` exits.
+        let result =
+            run_script("sleep 10 >/dev/null & echo 'usage limit reached' >&2; exit 1").await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "runner waited for the grandchild: {:?}",
+            started.elapsed()
+        );
+        assert!(result.quota.is_some());
     }
 }

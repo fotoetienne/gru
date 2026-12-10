@@ -330,7 +330,7 @@ fn apply_profile(mut o: AgentOverrides, profile: &AgentProfileConfig) -> AgentOv
 /// Resolves `name` against an already-loaded config: built-in backend names
 /// first, then `[agent.profiles.<name>]`. Pure so it's testable without
 /// touching the filesystem.
-fn resolve_agent_with_config(
+pub(crate) fn resolve_agent_with_config(
     name: &str,
     config: Option<&crate::config::LabConfig>,
 ) -> anyhow::Result<ResolvedAgent> {

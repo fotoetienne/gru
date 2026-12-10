@@ -120,6 +120,36 @@
 # Can be overridden per-run with `gru do 42 --agent codex`.
 # For codex setup details, see docs/AGENTS.md.
 # default = "claude"
+#
+# When an agent reports that its usage quota is exhausted (e.g. agy's
+# "Individual quota reached ... Resets in 4h18m13s"), Gru pauses that
+# backend until the reset time instead of failing the issue. `gru lab`
+# stops claiming new work for it and requeues the issue for the reset
+# without counting a retry attempt; `gru status` lists paused agents.
+# Pauses are per backend, not per profile: profiles on the same backend
+# pause together even if their `env` points them at different accounts.
+# Any Gru run can record a pause, including `gru review` and `gru prompt`.
+# While a Minion's agent is paused, its PR monitor holds review and comment
+# feedback and skips auto-merge until the reset, even for an approved PR.
+#
+# Reset times that name a clock time ("resets 3pm", "resets at 15:00") are
+# read in the machine's local time zone, and any zone the CLI prints after
+# them is ignored. If `gru lab` runs in a different zone than the CLI's
+# account (e.g. UTC on a server), such a pause can end hours early or late.
+# An early guess only costs one more quota hit; relative times ("Resets in
+# 4h18m") are not affected.
+#
+# Agent (built-in or profile) to switch to while another agent is paused.
+# Lab claims new issues with it, and auto-rebase / CI-fix runs for paused
+# Minions use it. A Minion's own session always stays on its own agent, so
+# review responses wait for the reset. When unset, Lab waits for the reset
+# and those runs use "claude"; if no other agent is usable, they wait too.
+# quota_fallback = "claude"
+#
+# Pause length in minutes when the quota message gives no reset time
+# (1 to 11520). Read once per process: a running `gru lab` picks up a
+# change after it restarts.
+# quota_default_pause_mins = 60
 
 # [agent.claude]
 # Override the Claude Code CLI binary path. Useful if claude is

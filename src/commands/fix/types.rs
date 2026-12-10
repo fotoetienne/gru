@@ -100,6 +100,8 @@ pub(crate) struct AgentResult {
     pub(crate) status: ExitStatus,
     /// Session ID the backend assigned during this run, if any.
     pub(crate) captured_session_id: Option<String>,
+    /// Set when the run failed because the agent's usage quota is exhausted.
+    pub(crate) quota: Option<crate::agent_quota::QuotaExhausted>,
 }
 
 /// Result of checking for existing minions on an issue.

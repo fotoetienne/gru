@@ -2,6 +2,7 @@ use crate::agent::AgentBackend;
 use crate::agent_registry;
 use crate::agent_runner::{
     is_stuck_or_timeout_error, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
+    EXIT_QUOTA_EXHAUSTED,
 };
 use crate::commands::fix::{
     agent_exit_code, create_pr_phase, effective_start_phase, fetch_issue_details, monitor_pr_phase,
@@ -178,7 +179,8 @@ async fn check_resumption_preconditions(
         }
     }
 
-    // Increment attempt_count for observability.  We do NOT enforce
+    // Increment attempt_count for observability (given back if the run stops
+    // on a usage quota, see `record_quota_exit`).  We do NOT enforce
     // max_resume_attempts here — that limit is enforced by `gru lab`'s
     // `should_resume_candidate()` for daemon-driven retries.  User-initiated
     // paths (`gru resume`, `gru attach` auto-resume) should not be blocked
@@ -186,7 +188,7 @@ async fn check_resumption_preconditions(
     let mid = minion.minion_id.clone();
     if let Err(e) = with_registry(move |reg| {
         reg.update(&mid, |info| {
-            info.attempt_count = info.attempt_count.saturating_add(1);
+            info.record_resume_attempt();
         })
     })
     .await
@@ -436,12 +438,19 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
 
     // Check agent result — non-zero exit means failure
     if let Some(ref result) = agent_result {
+        if result.quota.is_some() {
+            // run_agent_phase recorded the pause and kept the phase resumable.
+            cleanup_registry(&wt_ctx.minion_id).await;
+            return Ok(EXIT_QUOTA_EXHAUSTED);
+        }
         if !result.status.success() {
             println!("❌ Agent session exited with non-zero status");
             if agent_only {
                 cleanup_registry(&wt_ctx.minion_id).await;
             }
-            return Ok(result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED));
+            return Ok(crate::agent_runner::non_reserved_exit_code(
+                result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED),
+            ));
         }
     }
 

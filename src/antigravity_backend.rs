@@ -1714,4 +1714,36 @@ mod tests {
         let events = b.parse_events(&result_line("SUCCESS", 1, &usage_json(1, 2, 0, 3), ""));
         assert_eq!(finished_usage(&events), Some(usage(1, 2, 3)));
     }
+
+    #[test]
+    fn test_quota_error_result_is_detected() {
+        let b = backend();
+        let line = r#"{"event":"result","result":{"status":"ERROR","error":"Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h18m13s."}}"#;
+        let message = b
+            .parse_events(line)
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::Error { message } => Some(message),
+                _ => None,
+            })
+            .expect("error event");
+        let hit = crate::agent_quota::detect_quota_text(&message).expect("quota");
+        let secs = hit
+            .reset_at
+            .unwrap()
+            .signed_duration_since(chrono::Utc::now())
+            .num_seconds();
+        assert!((4 * 3600 + 18 * 60..=4 * 3600 + 18 * 60 + 13).contains(&secs));
+    }
+
+    #[test]
+    fn test_quota_warning_line_is_detected() {
+        // agy prints the warning as plain text (not JSON), which the runner
+        // checks directly.
+        let line = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h18m13s.";
+        assert!(backend().parse_events(line).is_empty());
+        assert!(crate::agent_quota::detect_quota_text(line)
+            .and_then(|h| h.reset_at)
+            .is_some());
+    }
 }

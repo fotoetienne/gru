@@ -118,6 +118,7 @@ pub(super) async fn setup_worktree(
         no_watch: opts.no_watch,
         last_review_check_time: None,
         wake_reason: None,
+        quota_paused_until: None,
         archived_at: None,
         pending_review_sha: None,
         session_established,

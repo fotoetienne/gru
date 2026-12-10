@@ -510,6 +510,32 @@ pub(crate) trait AgentBackend: Send + Sync {
     fn sanitize_oneshot_output(&self, raw: &str) -> String {
         raw.to_string()
     }
+
+    /// Extracts the error text from a structured stdout record that the
+    /// backend reports as an error but doesn't map to `AgentEvent::Error`
+    /// (e.g. Claude's `{"type":"result","is_error":true,...}`).
+    ///
+    /// The runner checks the returned text for quota / usage-limit messages
+    /// (see `agent_quota`). It already checks stderr, non-JSON stdout lines,
+    /// and `AgentEvent::Error` messages, so backends whose errors arrive
+    /// that way don't need to override this. Must not return tool output:
+    /// an agent reading a file that mentions a usage limit would otherwise
+    /// pause its own backend. Defaults to `None`.
+    fn quota_error_text(&self, _line: &str) -> Option<String> {
+        None
+    }
+
+    /// Returns (and forgets) the error the last invocation's stream reported
+    /// as how the run ended, for CLIs that can exit 0 after a failed request.
+    ///
+    /// The runner calls this once after the process exits. If it returns
+    /// `Some` for a zero exit, the run is treated as failed (exit status 1),
+    /// so callers and quota detection see the failure instead of a success.
+    /// The message must already have been emitted as `AgentEvent::Error`.
+    /// Defaults to `None`.
+    fn take_terminal_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Shared test doubles for code that drives an `AgentBackend`.
@@ -568,6 +594,13 @@ pub(crate) mod test_support {
         fn parse_events(&self, line: &str) -> Vec<AgentEvent> {
             if let Some(id) = line.strip_prefix("init:") {
                 *self.captured.lock().unwrap() = Some(id.to_string());
+            }
+            if let Some(name) = line.strip_prefix("tool:") {
+                return vec![AgentEvent::ToolUse {
+                    tool_name: name.to_string(),
+                    tool_use_id: "t1".to_string(),
+                    input_summary: None,
+                }];
             }
             vec![AgentEvent::Ping]
         }

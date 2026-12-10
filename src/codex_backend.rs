@@ -1245,4 +1245,15 @@ mod tests {
     fn test_extract_message_text_none() {
         assert_eq!(extract_message_text(&None), None);
     }
+
+    #[test]
+    fn test_usage_limit_error_is_detected() {
+        let b = backend();
+        let line = r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Upgrade to Pro or try again in 2 hours 13 minutes."}}"#;
+        let AgentEvent::Error { message } = single(b.parse_events(line)) else {
+            panic!("expected error event");
+        };
+        let hit = crate::agent_quota::detect_quota_text(&message).expect("quota");
+        assert!(hit.reset_at.is_some());
+    }
 }

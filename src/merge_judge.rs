@@ -2383,6 +2383,19 @@ pub(crate) async fn guard_policy_push(
     if !touches_policy {
         return true;
     }
+    cancel_merge_with_retries(host, owner, repo, pr_number, "a policy change").await
+}
+
+/// Cancels GitHub's auto-merge and merge-queue entry for a PR, retrying a few
+/// times. `false` if that keeps failing or shutdown began; the caller must
+/// then not push. `what` names what the push would publish, for the log.
+pub(crate) async fn cancel_merge_with_retries(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    what: &str,
+) -> bool {
     for attempt in 0..POLICY_PUSH_CANCEL_ATTEMPTS {
         if attempt > 0
             && crate::shutdown::global()
@@ -2395,14 +2408,11 @@ pub(crate) async fn guard_policy_push(
         match cancel_github_merge(host, owner, repo, pr_number).await {
             Ok(()) => return true,
             Err(e) => log::warn!(
-                "Could not cancel GitHub merge before pushing a policy change to PR #{pr_number}: {e:#}"
+                "Could not cancel GitHub merge before pushing {what} to PR #{pr_number}: {e:#}"
             ),
         }
     }
-    log::warn!(
-        "⚠️  Not pushing: the commits change a merge policy file and GitHub's merge for PR \
-         #{pr_number} couldn't be cancelled"
-    );
+    log::warn!("⚠️  Not pushing {what}: GitHub's merge for PR #{pr_number} couldn't be cancelled");
     false
 }
 

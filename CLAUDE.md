@@ -143,6 +143,7 @@ git commit --no-verify
 - `src/session_claim.rs` - Session/workspace claiming logic
 - `src/version_check.rs` - Latest-release lookup and startup "new version available" notice
 - `src/shutdown.rs` - Process-wide shutdown signal; lets long sleeps (e.g. rate-limit backoff) return early on Ctrl-C
+- `src/agent_quota.rs` - Agent usage-quota detection (reset-time parsing) and shared per-backend pause state used by `gru lab`, `gru status`, and auxiliary-run fallback
 
 ### Key Architectural Decisions
 
@@ -332,8 +333,11 @@ When making changes, keep docs in sync:
 │   ├── logs/           # Lab and worker logs
 │   │   ├── lab.log     # `gru lab` output (rotated: lab.log.1, lab.log.2, ...)
 │   │   └── <owner>-<repo>-issue-<n>.log, resume-<id>.log  # Per-worker logs, pruned after 30 days
-│   └── minions/        # Per-Minion advisory lockfiles (issue #865)
-│       └── <minion_id>.lock  # Held for lifetime of owning worker/resume/attach process
+│   ├── minions/        # Per-Minion advisory lockfiles (issue #865)
+│   │   └── <minion_id>.lock  # Held for lifetime of owning worker/resume/attach process
+│   └── agent_quota/    # Agent quota pauses (issue #1005)
+│       ├── <backend>.json    # {"until": ..., "message": ...}; ignored once expired
+│       └── <backend>.lock    # Serializes pause updates for that backend
 └── archive/            # Completed work (future)
 ```
 

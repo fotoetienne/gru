@@ -1,6 +1,21 @@
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+/// Converts a wall-clock time to an `Instant` (now, if already past).
+///
+/// `Instant` doesn't advance while the machine is suspended, so a deadline
+/// converted this way runs late by however long the machine slept. Quota
+/// waits, which last hours, therefore also keep the wall-clock time (see
+/// `RetryEntry::reset_at` and `ResumeQuotaHold`).
+pub fn instant_for(until: DateTime<Utc>) -> Instant {
+    let wait = until
+        .signed_duration_since(Utc::now())
+        .to_std()
+        .unwrap_or_default();
+    Instant::now() + wait
+}
 
 /// Default base delay for failure retries (10 seconds).
 const DEFAULT_BASE_DELAY_SECS: u64 = 10;
@@ -19,6 +34,9 @@ pub enum RetryKind {
     Continuation,
     /// Agent crashed, timed out, or stalled. Backoff retry, fresh session.
     Failure,
+    /// Agent stopped on an exhausted usage quota. Due at the quota reset;
+    /// doesn't count as a failure attempt.
+    QuotaWait,
 }
 
 impl std::fmt::Display for RetryKind {
@@ -26,6 +44,7 @@ impl std::fmt::Display for RetryKind {
         match self {
             RetryKind::Continuation => write!(f, "continuation"),
             RetryKind::Failure => write!(f, "failure"),
+            RetryKind::QuotaWait => write!(f, "quota-wait"),
         }
     }
 }
@@ -60,6 +79,36 @@ pub struct RetryEntry {
     /// `config.daemon.label` through the spawn path so retries preserve a
     /// customized pickup label instead of falling back to `gru:todo`.
     pub ready_label: String,
+    /// For quota waits: the backend key (`agent_quota`) whose pause must end
+    /// before dispatch. Dispatch re-checks it and pushes `due_at` out if a
+    /// peer extended the pause meanwhile.
+    pub quota_agent: Option<String>,
+    /// Consecutive quota waits for this issue, so Lab can stop requeueing
+    /// an issue that keeps "hitting the quota" (e.g. a misdetected message).
+    pub quota_waits: u32,
+    /// For quota waits (and retries held for a quota): the wall-clock reset
+    /// time. The entry is also due once
+    /// this passes, so a machine that slept through the reset doesn't wait
+    /// out the remaining `due_at` (which stops during sleep) as well.
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+impl RetryEntry {
+    /// Time until this entry is due: the earlier of `due_at` and, for quota
+    /// waits, the wall-clock `reset_at` (which keeps counting while the
+    /// machine sleeps). Zero once due.
+    pub fn remaining(&self, now: Instant, wall_now: DateTime<Utc>) -> Duration {
+        let monotonic = self.due_at.saturating_duration_since(now);
+        match self.reset_at {
+            Some(reset) => monotonic.min(
+                reset
+                    .signed_duration_since(wall_now)
+                    .to_std()
+                    .unwrap_or_default(),
+            ),
+            None => monotonic,
+        }
+    }
 }
 
 /// In-memory retry queue for the lab poll loop.
@@ -74,6 +123,20 @@ pub struct RetryQueue {
     max_attempts: u32,
     /// Maximum backoff delay in seconds.
     max_backoff_secs: u64,
+    /// Quota waits for Minions Lab resumes directly (`gru resume`), which
+    /// have no retry entry. Keyed by Minion ID.
+    resume_quota_holds: HashMap<String, ResumeQuotaHold>,
+}
+
+/// Quota bookkeeping for a directly resumed Minion: how many resumes in a row
+/// stopped on quota, and when it may be resumed again.
+///
+/// `until` is wall-clock time: the hold lasts hours, and an `Instant` would
+/// not advance while the machine sleeps.
+#[derive(Debug, Clone, Copy)]
+struct ResumeQuotaHold {
+    waits: u32,
+    until: DateTime<Utc>,
 }
 
 impl RetryQueue {
@@ -83,6 +146,7 @@ impl RetryQueue {
             entries: HashMap::new(),
             max_attempts,
             max_backoff_secs,
+            resume_quota_holds: HashMap::new(),
         }
     }
 
@@ -135,10 +199,65 @@ impl RetryQueue {
                 workspace_path,
                 host: host.to_string(),
                 ready_label: ready_label.to_string(),
+                quota_agent: None,
+                quota_waits: 0,
+                reset_at: None,
             },
         );
 
         true
+    }
+
+    /// Enqueue a retry for an issue whose agent stopped on an exhausted
+    /// quota, due when the quota resets.
+    ///
+    /// Unlike [`RetryQueue::enqueue_failure`] this never refuses and keeps
+    /// `current_attempt` unchanged: hitting a quota says nothing about
+    /// whether the task can succeed, so it must not trip the circuit breaker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_quota_wait(
+        &mut self,
+        host: &str,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        current_attempt: u32,
+        previous_quota_waits: u32,
+        until: DateTime<Utc>,
+        quota_agent: &str,
+        reason: &str,
+        ready_label: &str,
+    ) {
+        let key = entry_key(host, owner, repo, issue_number);
+        let due_at = instant_for(until);
+        log::info!(
+            "⏸️  Enqueuing quota wait for {}/{}#{} (due in {}s): {}",
+            owner,
+            repo,
+            issue_number,
+            due_at.saturating_duration_since(Instant::now()).as_secs(),
+            reason
+        );
+        self.entries.insert(
+            key,
+            RetryEntry {
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+                issue_number,
+                kind: RetryKind::QuotaWait,
+                attempt: current_attempt,
+                due_at,
+                reason: reason.to_string(),
+                session_id: None,
+                minion_id: None,
+                workspace_path: None,
+                host: host.to_string(),
+                ready_label: ready_label.to_string(),
+                quota_agent: Some(quota_agent.to_string()),
+                quota_waits: previous_quota_waits.saturating_add(1),
+                reset_at: Some(until),
+            },
+        );
     }
 
     /// Enqueue a continuation retry with fixed 1-second delay.
@@ -184,6 +303,9 @@ impl RetryQueue {
                 workspace_path: Some(workspace_path),
                 host: host.to_string(),
                 ready_label: ready_label.to_string(),
+                quota_agent: None,
+                quota_waits: 0,
+                reset_at: None,
             },
         );
     }
@@ -193,10 +315,11 @@ impl RetryQueue {
     /// Continuation retries are returned first (higher priority).
     pub fn take_due(&mut self) -> Vec<RetryEntry> {
         let now = Instant::now();
+        let wall_now = Utc::now();
         let due_keys: Vec<String> = self
             .entries
             .iter()
-            .filter(|(_, entry)| entry.due_at <= now)
+            .filter(|(_, entry)| entry.remaining(now, wall_now).is_zero())
             .map(|(key, _)| key.clone())
             .collect();
 
@@ -208,7 +331,7 @@ impl RetryQueue {
         // Continuation retries get priority
         due.sort_by_key(|e| match e.kind {
             RetryKind::Continuation => 0,
-            RetryKind::Failure => 1,
+            RetryKind::Failure | RetryKind::QuotaWait => 1,
         });
 
         due
@@ -236,10 +359,40 @@ impl RetryQueue {
         self.entries.contains_key(&key)
     }
 
+    /// Records that a directly resumed Minion stopped on quota and must not
+    /// be resumed before `until`. An existing hold is never shortened, like
+    /// the shared pause. Returns how many resumes in a row have now stopped
+    /// on quota.
+    pub fn record_resume_quota_wait(&mut self, minion_id: &str, until: DateTime<Utc>) -> u32 {
+        let hold = self
+            .resume_quota_holds
+            .entry(minion_id.to_string())
+            .or_insert(ResumeQuotaHold { waits: 0, until });
+        hold.waits = hold.waits.saturating_add(1);
+        hold.until = hold.until.max(until);
+        hold.waits
+    }
+
+    /// Forgets a directly resumed Minion's quota waits (its last resume
+    /// ended for some other reason).
+    pub fn clear_resume_quota_waits(&mut self, minion_id: &str) {
+        self.resume_quota_holds.remove(minion_id);
+    }
+
+    /// When a directly resumed Minion may be resumed again, if that's still
+    /// in the future.
+    pub fn resume_quota_hold(&self, minion_id: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.resume_quota_holds
+            .get(minion_id)
+            .map(|hold| hold.until)
+            .filter(|until| *until > now)
+    }
+
     /// Get all pending retry entries (for status display).
     pub fn pending_entries(&self) -> Vec<&RetryEntry> {
+        let (now, wall_now) = (Instant::now(), Utc::now());
         let mut entries: Vec<&RetryEntry> = self.entries.values().collect();
-        entries.sort_by_key(|e| e.due_at);
+        entries.sort_by_key(|e| e.remaining(now, wall_now));
         entries
     }
 
@@ -294,6 +447,120 @@ mod tests {
         assert_eq!(backoff_delay(5, 300), Duration::from_secs(160));
         // attempt 6: 10s * 2^5 = 320s → capped at 300s
         assert_eq!(backoff_delay(6, 300), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn test_enqueue_quota_wait_keeps_attempt_and_due_time() {
+        let mut queue = RetryQueue::new(1, 300);
+        let reset = Utc::now() + chrono::Duration::hours(4);
+        queue.enqueue_quota_wait(
+            "github.com",
+            "owner",
+            "repo",
+            42,
+            1,
+            0,
+            reset,
+            "antigravity",
+            "quota",
+            "gru:todo",
+        );
+        assert!(queue.has_pending("github.com", "owner", "repo", 42));
+        let entry = queue.pending_entries()[0].clone();
+        assert_eq!(entry.kind, RetryKind::QuotaWait);
+        assert_eq!(entry.attempt, 1, "quota waits don't count as attempts");
+        assert_eq!(entry.reset_at, Some(reset));
+        let due_in = entry.due_at.saturating_duration_since(Instant::now());
+        assert!(due_in > Duration::from_secs(4 * 3600 - 60));
+        assert_eq!(entry.quota_agent.as_deref(), Some("antigravity"));
+        assert_eq!(entry.quota_waits, 1);
+        assert!(queue.take_due().is_empty(), "not due before the reset");
+
+        // The attempt budget is untouched: one real failure is still allowed
+        // from attempt 0 even though a quota wait happened at attempt 1.
+        assert!(queue.enqueue_failure(
+            "github.com",
+            "owner",
+            "repo",
+            7,
+            0,
+            "boom",
+            None,
+            None,
+            "gru:todo"
+        ));
+    }
+
+    #[test]
+    fn test_quota_wait_entry_is_due_after_reset() {
+        let mut queue = RetryQueue::new(3, 300);
+        queue.enqueue_quota_wait(
+            "github.com",
+            "owner",
+            "repo",
+            42,
+            0,
+            0,
+            Utc::now(),
+            "claude",
+            "quota",
+            "gru:todo",
+        );
+        let due = queue.take_due();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].kind, RetryKind::QuotaWait);
+    }
+
+    #[test]
+    fn test_remaining_uses_earlier_of_monotonic_and_wall_clock() {
+        let mut queue = RetryQueue::new(3, 300);
+        queue.enqueue_quota_wait(
+            "github.com",
+            "owner",
+            "repo",
+            42,
+            0,
+            0,
+            Utc::now() + chrono::Duration::hours(4),
+            "claude",
+            "quota",
+            "gru:todo",
+        );
+        let mut entry = queue.pending_entries()[0].clone();
+        let (now, wall_now) = (Instant::now(), Utc::now());
+        assert!(entry.remaining(now, wall_now) > Duration::from_secs(3 * 3600));
+        // After a suspend, the wall clock has moved on but `due_at` hasn't.
+        entry.reset_at = Some(wall_now + chrono::Duration::minutes(10));
+        let left = entry.remaining(now, wall_now);
+        assert!(left <= Duration::from_secs(600) && left > Duration::from_secs(590));
+        entry.reset_at = Some(wall_now - chrono::Duration::minutes(1));
+        assert!(entry.remaining(now, wall_now).is_zero());
+    }
+
+    #[test]
+    fn test_quota_wait_is_due_at_wall_clock_reset_after_sleep() {
+        // After a suspend, `due_at` (monotonic) is still in the future but
+        // the wall-clock reset has passed: the entry is due.
+        let mut queue = RetryQueue::new(3, 300);
+        queue.enqueue_quota_wait(
+            "github.com",
+            "owner",
+            "repo",
+            42,
+            0,
+            0,
+            Utc::now() + chrono::Duration::hours(4),
+            "claude",
+            "quota",
+            "gru:todo",
+        );
+        let mut entry = queue.take_due().pop().map_or_else(
+            || queue.pending_entries()[0].clone(),
+            |e| panic!("due too early: {e:?}"),
+        );
+        entry.reset_at = Some(Utc::now() - chrono::Duration::minutes(1));
+        queue.reinsert(entry);
+        assert_eq!(queue.take_due().len(), 1);
     }
 
     #[test]
@@ -409,6 +676,9 @@ mod tests {
                 workspace_path: None,
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
+                quota_agent: None,
+                quota_waits: 0,
+                reset_at: None,
             },
         );
 
@@ -438,6 +708,9 @@ mod tests {
                 workspace_path: None,
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
+                quota_agent: None,
+                quota_waits: 0,
+                reset_at: None,
             },
         );
 
@@ -467,6 +740,9 @@ mod tests {
                 workspace_path: None,
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
+                quota_agent: None,
+                quota_waits: 0,
+                reset_at: None,
             },
         );
 
@@ -486,6 +762,9 @@ mod tests {
                 workspace_path: Some(PathBuf::from("/tmp")),
                 host: "github.com".to_string(),
                 ready_label: "gru:todo".to_string(),
+                quota_agent: None,
+                quota_waits: 0,
+                reset_at: None,
             },
         );
 
@@ -590,6 +869,9 @@ mod tests {
             workspace_path: None,
             host: "github.com".to_string(),
             ready_label: "gru:todo".to_string(),
+            quota_agent: None,
+            quota_waits: 0,
+            reset_at: None,
         };
 
         queue.reinsert(entry);
@@ -598,5 +880,24 @@ mod tests {
         let entries = queue.pending_entries();
         assert_eq!(entries[0].due_at, original_due);
         assert_eq!(entries[0].attempt, 2);
+    }
+
+    #[test]
+    fn resume_quota_waits_count_and_hold() {
+        let mut queue = RetryQueue::new(3, 300);
+        let now = Utc::now();
+        let later = now + chrono::Duration::minutes(10);
+        assert_eq!(queue.resume_quota_hold("M1", now), None);
+        assert_eq!(queue.record_resume_quota_wait("M1", later), 1);
+        assert_eq!(queue.record_resume_quota_wait("M1", later), 2);
+        // An earlier deadline doesn't shorten the hold.
+        assert_eq!(queue.record_resume_quota_wait("M1", now), 3);
+        assert_eq!(queue.resume_quota_hold("M1", now), Some(later));
+        assert_eq!(queue.resume_quota_hold("M1", now), Some(later));
+        assert_eq!(queue.resume_quota_hold("M1", later), None);
+        assert_eq!(queue.resume_quota_hold("M2", now), None);
+        queue.clear_resume_quota_waits("M1");
+        assert_eq!(queue.resume_quota_hold("M1", now), None);
+        assert_eq!(queue.record_resume_quota_wait("M1", later), 1);
     }
 }
