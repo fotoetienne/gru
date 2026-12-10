@@ -5464,6 +5464,7 @@ esac
             "fotoetienne/barehand".to_string(),
             crate::config::RepoConfig {
                 agent: Some("agy-high".to_string()),
+                review_agent: None,
             },
         );
         config

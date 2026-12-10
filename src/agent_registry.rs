@@ -145,6 +145,27 @@ pub(crate) fn resolve_default_agent_name_for_repo(target: Option<(&str, &str, &s
     }
 }
 
+/// Resolves the agent for a repo's automated self-reviews and merge judge:
+/// `[repos."<spec>"] review_agent`, then `[agent] review_agent`.
+///
+/// `None` means neither is set (or config can't be loaded), so callers keep
+/// the usual agent resolution. A config load failure logs a warning.
+pub(crate) fn resolve_review_agent_name(host: &str, owner: &str, repo: &str) -> Option<String> {
+    match crate::config::try_load_config_strict() {
+        Ok(Some(c)) => c
+            .review_agent_for_repo(host, owner, repo)
+            .map(str::to_string),
+        Ok(None) => None,
+        Err(err) => {
+            log::warn!(
+                "Failed to load config.toml ({:#}); ignoring review_agent settings.",
+                err
+            );
+            None
+        }
+    }
+}
+
 /// Picks the agent name for a command targeting `(host, owner, repo)`:
 /// the explicit `--agent` value when given, else
 /// [`resolve_default_agent_name_for_repo`].

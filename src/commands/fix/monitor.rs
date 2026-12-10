@@ -699,6 +699,24 @@ fn review_command(
     cmd
 }
 
+/// Backend for the merge judge: the resolved `review_agent` when set and
+/// constructible, else `None` (callers fall back to the Minion's backend).
+fn resolve_judge_backend(review_agent: Option<&str>) -> Option<Box<dyn AgentBackend>> {
+    let name = review_agent?;
+    match crate::agent_registry::resolve_backend(name) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            log::warn!(
+                "⚠️  Failed to resolve review_agent '{}' for the merge judge: {:#}; \
+                 using the Minion's agent.",
+                name,
+                e
+            );
+            None
+        }
+    }
+}
+
 /// Trigger a PR review as a separate process.
 /// `agent` is passed as `--agent` so the review runs on the Minion's own agent.
 /// If `review_timeout` is `Some`, the review is killed after that duration.
@@ -796,6 +814,9 @@ enum LoopAction {
 /// Immutable context shared across all event handlers.
 struct MonitorContext<'a> {
     backend: &'a dyn AgentBackend,
+    /// Backend for the merge judge when a `review_agent` resolved. `None`
+    /// means the judge uses `backend`.
+    judge_backend: Option<Box<dyn AgentBackend>>,
     issue_ctx: &'a IssueContext,
     wt_ctx: &'a WorktreeContext,
     pr_number: &'a str,
@@ -1077,7 +1098,7 @@ async fn handle_ready_to_merge(
 
     // Invoke the merge-readiness judge.
     match merge_judge::evaluate(
-        ctx.backend,
+        ctx.judge_backend.as_deref().unwrap_or(ctx.backend),
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
         &ctx.issue_ctx.repo,
@@ -3191,6 +3212,14 @@ pub(crate) async fn monitor_pr_lifecycle(
         );
     }
 
+    // `review_agent` (repo, then global) overrides the agent for the
+    // self-review and the judge. Review responses stay on `backend`.
+    let review_agent = crate::agent_registry::resolve_review_agent_name(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+    );
+
     // Capture timestamp before self-review so that any reviews submitted
     // during the review are not missed when the monitoring loop starts.
     let pre_review_time = chrono::Utc::now();
@@ -3293,7 +3322,7 @@ pub(crate) async fn monitor_pr_lifecycle(
             save_pending_review_sha(&wt_ctx.minion_id, sha).await;
         }
         // Review on the Minion's own agent (profile if still valid, else backend).
-        let review_agent = {
+        let minion_agent = {
             let mid = wt_ctx.minion_id.clone();
             let recorded = minion_registry::with_registry(move |reg| {
                 Ok(reg
@@ -3317,11 +3346,13 @@ pub(crate) async fn monitor_pr_lifecycle(
                 )
             })
         };
+        // An explicit `review_agent` overrides the Minion's own agent.
+        let self_review_agent = review_agent.clone().or(minion_agent);
         match trigger_pr_review(
             pr_number,
             &wt_ctx.checkout_path,
             review_timeout,
-            review_agent.as_deref(),
+            self_review_agent.as_deref(),
         )
         .await
         {
@@ -3418,6 +3449,7 @@ pub(crate) async fn monitor_pr_lifecycle(
     }
     let ctx = MonitorContext {
         backend,
+        judge_backend: resolve_judge_backend(review_agent.as_deref()),
         issue_ctx,
         wt_ctx,
         pr_number,
@@ -3980,6 +4012,13 @@ mod tests {
     }
 
     /// Build test fixtures for handle_monitor_error tests.
+    #[test]
+    fn judge_backend_resolves_review_agent_backend() {
+        assert!(resolve_judge_backend(None).is_none());
+        let backend = resolve_judge_backend(Some("codex")).expect("built-in agent resolves");
+        assert_eq!(backend.name(), "codex");
+    }
+
     fn make_test_fixtures() -> (IssueContext, WorktreeContext) {
         let issue_ctx = IssueContext {
             owner: "test-owner".to_string(),
@@ -4055,6 +4094,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4089,6 +4129,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4112,6 +4153,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4172,6 +4214,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4219,6 +4262,7 @@ mod tests {
         wt_ctx.checkout_path = missing_checkout_path;
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4278,6 +4322,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let mut ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4300,6 +4345,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
@@ -4346,6 +4392,7 @@ mod tests {
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
             backend: &backend,
+            judge_backend: None,
             issue_ctx: &issue_ctx,
             wt_ctx: &wt_ctx,
             pr_number: "123",
