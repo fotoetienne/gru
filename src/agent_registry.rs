@@ -436,6 +436,31 @@ pub(crate) fn resolve_recorded_agent(
     resolve_recorded_with_config(agent_name, profile, config.as_ref())
 }
 
+/// The `--agent` value that makes a child `gru` command (e.g. `gru review`)
+/// run on the agent a Minion was recorded with.
+///
+/// Mirrors [`resolve_recorded_agent`]: the recorded profile name is used when
+/// it still exists in `config` and points at the recorded backend; otherwise
+/// (no profile, deleted, or repointed at another backend) the recorded
+/// backend name is used.
+pub(crate) fn recorded_agent_cli_name(
+    agent_name: &str,
+    agent_profile: Option<&str>,
+    config: Option<&crate::config::LabConfig>,
+) -> String {
+    match (agent_profile, config) {
+        (Some(profile), Some(c))
+            if c.agent
+                .profiles
+                .get(profile)
+                .is_some_and(|p| p.backend == agent_name) =>
+        {
+            profile.to_string()
+        }
+        _ => agent_name.to_string(),
+    }
+}
+
 /// Static process names of a built-in backend, without loading config.
 ///
 /// Returns an empty list for unknown names. Used where a broken config must
@@ -869,6 +894,32 @@ mod tests {
         f.write_all(toml_str.as_bytes()).unwrap();
         f.flush().unwrap();
         f
+    }
+
+    #[test]
+    fn test_recorded_agent_cli_name() {
+        let cfg = parse_config(
+            "[agent.profiles.agy-high]\nbackend = \"antigravity\"\n\n\
+             [agent.profiles.moved]\nbackend = \"claude\"\n",
+        );
+        let name = |agent: &str, profile: Option<&str>, c: Option<&crate::config::LabConfig>| {
+            recorded_agent_cli_name(agent, profile, c)
+        };
+        // Valid profile wins over its backend.
+        assert_eq!(
+            name("antigravity", Some("agy-high"), Some(&cfg)),
+            "agy-high"
+        );
+        // No profile recorded: backend name.
+        assert_eq!(name("claude", None, Some(&cfg)), "claude");
+        // Profile deleted, or no config at all: backend name.
+        assert_eq!(name("antigravity", Some("gone"), Some(&cfg)), "antigravity");
+        assert_eq!(name("antigravity", Some("agy-high"), None), "antigravity");
+        // Profile now points at a different backend: recorded backend.
+        assert_eq!(
+            name("antigravity", Some("moved"), Some(&cfg)),
+            "antigravity"
+        );
     }
 
     fn parse_config(toml_str: &str) -> crate::config::LabConfig {
