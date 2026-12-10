@@ -161,6 +161,12 @@ fn rebase_backend<'a>(
     }
 }
 
+/// Whether conflict resolution should wait for the reset: the Minion's own
+/// agent is paused and there is no usable fallback to run it on.
+fn own_backend_paused_without_fallback(own_paused: bool, fallback_available: bool) -> bool {
+    own_paused && !fallback_available
+}
+
 /// Before force-pushing a rebase: if it would publish a policy-file change,
 /// GitHub's merge must be cancelled first ([`merge_judge::guard_policy_push`]).
 async fn guard_rebase_push(
@@ -326,6 +332,20 @@ async fn auto_rebase_pr(
             let local_branch = get_current_branch(checkout_path).await?;
 
             let quota_fallback = crate::agent_quota::aux_fallback_backend(backend);
+            // Checked before `rebase_backend`, which would pick Claude for a
+            // backend that resumes its latest session; Claude may not be
+            // installed, and the Minion's own agent is about to come back.
+            if own_backend_paused_without_fallback(
+                crate::agent_quota::paused_until(backend.config_key()).is_some(),
+                quota_fallback.is_some(),
+            ) {
+                println!(
+                    "⏸️  Agent '{}' quota exhausted and no usable fallback; deferring conflict \
+                     resolution",
+                    backend.config_key()
+                );
+                return Ok(AutoRebaseResult::DeferredForQuota);
+            }
             let chosen = rebase_backend(backend, quota_fallback.as_deref());
             // `None` makes run_agent_rebase use the default agent.
             let chosen_key =
@@ -925,32 +945,17 @@ async fn handle_ready_to_merge(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
 ) -> LoopAction {
-    // Hold while the head commit is a quota checkpoint (partial work). On
-    // API failure, hold too; the caller waits a poll interval and retries.
-    match crate::github::pr_head_commit_subject(
-        &ctx.issue_ctx.host,
-        &ctx.issue_ctx.owner,
-        &ctx.issue_ctx.repo,
-        ctx.pr_number,
-    )
-    .await
-    {
-        Ok(subject) if is_quota_checkpoint_subject(&subject) => {
-            println!(
-                "⏸️  PR #{} ends in a quota checkpoint commit — not merging until work lands on top",
-                ctx.pr_number
-            );
-            return LoopAction::Continue;
-        }
-        Ok(_) => {}
-        Err(e) => {
-            log::warn!(
-                "Failed to read PR #{} head commit: {:#} — holding merge",
-                ctx.pr_number,
-                e
-            );
-            return LoopAction::Continue;
-        }
+    // Hold while a response cut off by the agent's quota is unfinished: the
+    // PR may lack edits it still has to make. Merging waits for the
+    // continuation; deleting the marker file dismisses it.
+    if response_pending(ctx.wt_ctx) {
+        println!(
+            "⏸️  PR #{} has a review response interrupted by the agent's quota — not merging \
+             until it finishes (to dismiss, delete {})",
+            ctx.pr_number,
+            quota_pending_path(ctx.wt_ctx).display()
+        );
+        return LoopAction::Continue;
     }
 
     // All merge gates pass — remove gru:blocked if it was stale
@@ -1699,9 +1704,7 @@ async fn handle_new_reviews(
 /// Before pushing after a response that ran out of quota, commits the edits
 /// to tracked files it left uncommitted (if tracked files were clean before
 /// it ran), so the push's sync isn't refused over a dirty checkout and
-/// turned into `PushRefused`. If the run only created untracked files, the
-/// checkpoint is an empty commit: it still marks the response unfinished,
-/// so [`continue_quota_checkpoint`] picks it up and the merge stays held.
+/// turned into `PushRefused`.
 ///
 /// The edits are kept, not discarded: the run may already have posted its
 /// replies ("fixed in ...") before committing. Those threads then count as
@@ -1710,8 +1713,10 @@ async fn handle_new_reviews(
 /// commits; the session that continues after the reset (and CI) sees it.
 /// Untracked files are never staged: they may be scratch files, so they stay
 /// in the worktree for the continuation to commit or delete, and the PR
-/// comment lists them. If the commit fails, the tracked edits are discarded
-/// as a last resort so the push can still go out.
+/// comment lists them. If the commit fails, the edits stay in the worktree.
+///
+/// Whatever the checkout holds, this records the response as unfinished
+/// ([`mark_response_pending`]) so it is continued after the reset.
 async fn checkpoint_quota_interrupted_edits(
     ctx: &MonitorContext<'_>,
     agent_result: &Result<Option<Uuid>>,
@@ -1719,16 +1724,25 @@ async fn checkpoint_quota_interrupted_edits(
 ) {
     let stopped_on_quota =
         matches!(agent_result, Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some());
-    let Some(pre_run) = pre_run.filter(|_| stopped_on_quota) else {
+    if !stopped_on_quota {
+        return;
+    }
+    // Recorded first and whatever the checkout looks like: the run may have
+    // committed its edits and answered every thread already, so there can be
+    // nothing to checkpoint and no unanswered feedback left to bring it back.
+    mark_response_pending(ctx.wt_ctx);
+    let Some(pre_run) = pre_run else {
         return;
     };
     let checkout = &ctx.wt_ctx.checkout_path;
     match crate::ci::checkpoint_tracked_changes(checkout, QUOTA_CHECKPOINT_MESSAGE, pre_run).await {
-        Ok(checkpoint) if !checkpoint.made_commit() => {}
+        Ok(checkpoint) if checkpoint.is_empty() => {}
         Ok(checkpoint) => {
-            println!("💾 Committed the edits of the response interrupted by the agent's quota");
-            // Only a notice: continuing the work keys off the checkpoint
-            // commit (see `continue_quota_checkpoint`), not this comment.
+            if !checkpoint.committed.is_empty() {
+                println!("💾 Committed the edits of the response interrupted by the agent's quota");
+            }
+            // Only a notice: continuing the work keys off the pending marker
+            // (see `continue_quota_checkpoint`), not this comment.
             if let Ok(pr_num) = ctx.pr_number.parse::<u64>() {
                 let body = quota_checkpoint_comment(&ctx.wt_ctx.minion_id, &checkpoint);
                 if let Err(e) = crate::github::post_comment_via_cli(
@@ -1744,19 +1758,52 @@ async fn checkpoint_quota_interrupted_edits(
                 }
             }
         }
-        Err(e) => {
-            log::warn!(
-                "⚠️  Could not commit the interrupted response's edits: {:#}; discarding them",
-                e
-            );
-            if let Err(e) = crate::ci::reset_tracked_changes(checkout).await {
-                log::warn!(
-                    "⚠️  Could not discard the interrupted response's edits: {:#}",
-                    e
-                );
-            }
+        // The edits stay in the worktree: the response may have replied
+        // to its threads already, so dropping them would lose the fix for
+        // good. The continuation after the reset sees and finishes them.
+        Err(e) => log::warn!(
+            "⚠️  Could not commit the interrupted response's edits: {:#}; leaving them in the \
+             worktree for the continuation",
+            e
+        ),
+    }
+}
+
+/// Name of the file in the Minion directory that records an unfinished
+/// quota-interrupted response.
+const QUOTA_PENDING_MARKER: &str = ".gru_quota_response_pending";
+
+fn quota_pending_path(wt_ctx: &WorktreeContext) -> std::path::PathBuf {
+    wt_ctx.minion_dir.join(QUOTA_PENDING_MARKER)
+}
+
+/// Records that a review or comment response was cut off by the agent's
+/// quota and still has to be finished. Persisted in the Minion directory, so
+/// it survives restarts and is independent of the checkout's commits (a CI
+/// fix on top, or nothing to commit at all). Cleared only when a
+/// continuation completes, or by deleting the file to dismiss it.
+fn mark_response_pending(wt_ctx: &WorktreeContext) {
+    let path = quota_pending_path(wt_ctx);
+    if let Err(e) = std::fs::write(&path, Utc::now().to_rfc3339()) {
+        log::warn!(
+            "⚠️  Could not record the interrupted response at {}: {}",
+            path.display(),
+            e
+        );
+    }
+}
+
+fn clear_response_pending(wt_ctx: &WorktreeContext) {
+    let path = quota_pending_path(wt_ctx);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("⚠️  Could not clear {}: {}", path.display(), e);
         }
     }
+}
+
+fn response_pending(wt_ctx: &WorktreeContext) -> bool {
+    quota_pending_path(wt_ctx).exists()
 }
 
 /// Subject line of the commit [`checkpoint_quota_interrupted_edits`] makes.
@@ -1769,15 +1816,6 @@ const QUOTA_CHECKPOINT_MESSAGE: &str = concat!(
     "\n\nThe response stopped before committing these changes. ",
     "It continues after the quota resets."
 );
-
-/// Whether a commit subject is a quota checkpoint. While one is the PR's head
-/// commit, [`handle_ready_to_merge`] holds the merge: the checkpoint is
-/// partial work, and may include scratch files the agent never meant to
-/// commit. Any commit on top (the resumed response's, or a human's) releases
-/// the hold.
-fn is_quota_checkpoint_subject(subject: &str) -> bool {
-    subject.trim() == QUOTA_CHECKPOINT_SUBJECT
-}
 
 /// PR comment listing what a quota checkpoint committed and the untracked
 /// files it left out, so a reviewer can check them before the work
@@ -1795,10 +1833,7 @@ fn quota_checkpoint_comment(minion_id: &str, checkpoint: &crate::ci::Checkpoint)
     let mut body =
         format!("💾 Minion {minion_id} ran out of agent quota partway through a review response. ");
     if checkpoint.committed.is_empty() {
-        body.push_str(
-            "It hadn't changed any tracked files, so Gru made an empty WIP checkpoint commit \
-             to mark the response as unfinished.\n",
-        );
+        body.push_str("It hadn't changed any tracked files yet.\n");
     } else {
         body.push_str(
             "Its uncommitted edits to tracked files were committed as a WIP checkpoint so \
@@ -1815,15 +1850,15 @@ fn quota_checkpoint_comment(minion_id: &str, checkpoint: &crate::ci::Checkpoint)
     }
     body.push_str(
         "\nThe response continues after the quota resets. \
-         Gru won't merge this PR while the checkpoint is its latest commit.",
+         Gru won't merge this PR until it has finished.",
     );
     body.push_str(&crate::progress_comments::minion_signature(minion_id));
     body
 }
 
-/// Continuation runs per monitor loop for one quota checkpoint. After that,
-/// the merge hold in [`handle_ready_to_merge`] stays until someone commits on
-/// top of the checkpoint.
+/// Continuation runs per monitor loop for an interrupted response. After
+/// that, the merge hold in [`handle_ready_to_merge`] stays until the marker
+/// file is deleted.
 const MAX_CHECKPOINT_CONTINUATIONS: u32 = 3;
 
 /// Finishes a review or comment response that a quota cut off.
@@ -1831,10 +1866,11 @@ const MAX_CHECKPOINT_CONTINUATIONS: u32 = 3;
 /// [`checkpoint_quota_interrupted_edits`] commits the partial edits, and the
 /// interrupted run may already have replied to every thread. Those threads
 /// are then filtered out after the reset, so no feedback round would pick the
-/// work up again. The checkpoint commit itself marks the pending work: it is
-/// on the branch, so this also works after a restart. While it is the head
-/// of the PR, this resumes the session with a continuation prompt once the
-/// quota allows.
+/// work up again. [`mark_response_pending`] records the pending work on disk,
+/// so this works after a restart and when other commits land in between
+/// (e.g. a fallback agent's CI fix). Once the quota allows, this resumes the
+/// session with a continuation prompt; the marker is cleared when that run
+/// finishes and its commits are pushed.
 ///
 /// Runs from the top of the monitor loop, so a quiet PR gets here too (the
 /// loop wakes at least every [`QUIET_RECONCILE_INTERVAL`], and at the reset
@@ -1848,29 +1884,13 @@ async fn continue_quota_checkpoint(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
 ) -> Option<LoopAction> {
-    if !quota_checkpoint_pending(state, ctx).await {
+    if !quota_checkpoint_pending(state, ctx) {
         return None;
     }
     if crate::agent_quota::paused_until(ctx.backend.config_key()).is_some() {
         return None;
     }
     let checkout = &ctx.wt_ctx.checkout_path;
-    // Someone may have pushed on top already, which finishes it.
-    match crate::github::pr_head_commit_subject(
-        &ctx.issue_ctx.host,
-        &ctx.issue_ctx.owner,
-        &ctx.issue_ctx.repo,
-        ctx.pr_number,
-    )
-    .await
-    {
-        Ok(subject) if is_quota_checkpoint_subject(&subject) => {}
-        Ok(_) => return None,
-        Err(e) => {
-            log::warn!("Failed to read PR #{} head commit: {:#}", ctx.pr_number, e);
-            return None;
-        }
-    }
 
     state.checkpoint_continuations += 1;
     println!(
@@ -1883,7 +1903,6 @@ async fn continue_quota_checkpoint(
     ));
     let session_start = Utc::now() - chrono::Duration::minutes(1);
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
-    // The checkpoint left tracked files clean, so any new edits are this run's.
     let pre_run = crate::ci::pre_run_state(checkout).await;
     let agent_result = invoke_agent_for_reviews(
         ctx.backend,
@@ -1928,6 +1947,7 @@ async fn continue_quota_checkpoint(
         }
         Ok(captured) => {
             state.record_session_id(ctx.wt_ctx, captured);
+            clear_response_pending(ctx.wt_ctx);
             println!("✅ Finished the interrupted response");
             LoopAction::Continue
         }
@@ -1938,13 +1958,10 @@ async fn continue_quota_checkpoint(
     })
 }
 
-/// Whether a quota checkpoint is HEAD and [`continue_quota_checkpoint`] will
-/// still try to finish it. A local check only (no API call).
-async fn quota_checkpoint_pending(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> bool {
-    state.checkpoint_continuations < MAX_CHECKPOINT_CONTINUATIONS
-        && crate::ci::head_subject(&ctx.wt_ctx.checkout_path)
-            .await
-            .is_ok_and(|subject| is_quota_checkpoint_subject(&subject))
+/// Whether an interrupted response is waiting to be finished and
+/// [`continue_quota_checkpoint`] will still try. A local check only.
+fn quota_checkpoint_pending(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> bool {
+    state.checkpoint_continuations < MAX_CHECKPOINT_CONTINUATIONS && response_pending(ctx.wt_ctx)
 }
 
 /// How long the monitor loop may wait for an event while a quota checkpoint
@@ -1971,18 +1988,15 @@ fn checkpoint_wake_interval(
 fn quota_checkpoint_continuation_prompt(pr_number: &str) -> String {
     format!(
         "Your previous response to feedback on PR #{pr_number} stopped partway because the \
-         agent's usage quota ran out. Gru committed your uncommitted edits as a WIP checkpoint: \
-         the latest commit, \"{QUOTA_CHECKPOINT_SUBJECT}\". The quota has reset, so finish that \
-         response now.\n\n\
-         - Look at the checkpoint (`git show HEAD`) and the PR's feedback, and complete any \
-         change that is unfinished.\n\
-         - The checkpoint holds only edits to tracked files. Run `git status` for untracked \
-         files the interrupted run created: commit the ones that belong to the change and \
-         delete the rest.\n\
-         - Commit on top of the checkpoint. Don't amend, squash or drop it.\n\
-         - If nothing is left to change, run `git commit --allow-empty -m \"Complete the \
-         response interrupted by the agent's quota\"`. Gru won't merge the PR while the \
-         checkpoint is its latest commit.\n\
+         agent's usage quota ran out. The quota has reset, so finish that response now.\n\n\
+         - Run `git log` and `git status`. Gru may have committed your uncommitted edits to \
+         tracked files as a WIP checkpoint (\"{QUOTA_CHECKPOINT_SUBJECT}\"). If that commit \
+         failed, the edits are still uncommitted in the worktree. Other commits may have \
+         landed since.\n\
+         - Look at the PR's feedback and complete any change that is unfinished.\n\
+         - Untracked files the interrupted run created are not in the checkpoint: commit the \
+         ones that belong to the change and delete the rest.\n\
+         - Commit on top of what is there. Don't amend, squash or drop existing commits.\n\
          - Don't reply again to threads you already answered. Reply only to feedback you \
          hadn't answered yet."
     )
@@ -2042,6 +2056,30 @@ async fn push_pending_commits(
     pr_number: &str,
     what: &str,
 ) -> bool {
+    // While a quota-interrupted response is unfinished, what's pushed may lack
+    // edits it still has to make. GitHub's own auto-merge or queue entry
+    // (which Gru deliberately leaves in place on repos without a merge policy)
+    // would take it as soon as checks pass, so cancel it first. Gru's own
+    // merge is held separately (see `handle_ready_to_merge`).
+    if response_pending(wt_ctx)
+        && !merge_judge::cancel_merge_with_retries(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            pr_number,
+            "an unfinished response",
+        )
+        .await
+    {
+        post_merge_cancel_failure(
+            issue_ctx,
+            wt_ctx,
+            pr_number,
+            &format!("The commits for {what} come from a response the agent's quota cut off."),
+        )
+        .await;
+        return false;
+    }
     if !cancel_merge_before_policy_push(issue_ctx, wt_ctx, pr_number).await {
         post_merge_cancel_failure(
             issue_ctx,
@@ -2392,7 +2430,7 @@ async fn handle_merge_conflict(
     // The auto-rebase needs a clean worktree, and a pending quota checkpoint
     // may have left untracked files for the continuation to commit or
     // delete. Wait for it rather than spend rebase attempts on a refusal.
-    if quota_checkpoint_pending(state, ctx).await
+    if quota_checkpoint_pending(state, ctx)
         && !crate::ci::is_checkout_clean(&ctx.wt_ctx.checkout_path).await
     {
         println!(
@@ -3282,7 +3320,7 @@ pub(crate) async fn monitor_pr_lifecycle(
                 LoopAction::Break => break,
             }
         }
-        let checkpoint_pending = quota_checkpoint_pending(&state, &ctx).await;
+        let checkpoint_pending = quota_checkpoint_pending(&state, &ctx);
 
         // While the Minion's own agent is paused on quota, review and
         // comment responses can't run. Hold that feedback (without moving
@@ -3487,15 +3525,6 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn test_quota_checkpoint_subject_matches_commit_message() {
-        let subject = QUOTA_CHECKPOINT_MESSAGE.lines().next().unwrap();
-        assert!(is_quota_checkpoint_subject(subject));
-        assert!(is_quota_checkpoint_subject(&format!("{subject}\n")));
-        assert!(!is_quota_checkpoint_subject("Address review: fix parser"));
-        assert!(!is_quota_checkpoint_subject(""));
-    }
-
-    #[test]
     fn test_checkpoint_wake_interval_stops_at_reset() {
         let now = Utc::now();
         let quiet = Duration::from_secs(300);
@@ -3521,13 +3550,9 @@ mod tests {
         let prompt = quota_checkpoint_continuation_prompt("1006");
         assert!(prompt.contains("PR #1006"));
         assert!(prompt.contains(QUOTA_CHECKPOINT_SUBJECT));
-        assert!(prompt.contains("--allow-empty"));
         assert!(prompt.contains("Don't amend"));
         assert!(prompt.contains("git status"));
-        // The empty commit it suggests releases the merge hold.
-        assert!(!is_quota_checkpoint_subject(
-            "Complete the response interrupted by the agent's quota"
-        ));
+        assert!(prompt.contains("still uncommitted"));
     }
 
     #[test]
@@ -3564,7 +3589,7 @@ mod tests {
                 untracked: vec!["new.rs".to_string()],
             },
         );
-        assert!(only_untracked.contains("empty WIP checkpoint"));
+        assert!(only_untracked.contains("hadn't changed any tracked files"));
         assert!(only_untracked.contains("- `new.rs`"));
 
         let many = Checkpoint {
@@ -3656,6 +3681,37 @@ mod tests {
         assert!(rebase_backend(&own, None).is_some());
         let codex = crate::codex_backend::CodexBackend::new(None, None);
         assert!(rebase_backend(&codex, None).is_none());
+    }
+
+    #[test]
+    fn test_rebase_defers_when_own_backend_paused_without_fallback() {
+        assert!(own_backend_paused_without_fallback(true, false));
+        assert!(!own_backend_paused_without_fallback(true, true));
+        assert!(!own_backend_paused_without_fallback(false, false));
+        assert!(!own_backend_paused_without_fallback(false, true));
+    }
+
+    #[test]
+    fn test_response_pending_marker_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt_ctx = WorktreeContext {
+            minion_id: "M001".to_string(),
+            branch_name: "minion/issue-1-M001".to_string(),
+            minion_dir: dir.path().to_path_buf(),
+            checkout_path: dir.path().join("checkout"),
+            session_id: Uuid::new_v4(),
+            session_established: None,
+        };
+        assert!(!response_pending(&wt_ctx));
+        mark_response_pending(&wt_ctx);
+        assert!(response_pending(&wt_ctx));
+        // Independent of the checkout: nothing there to commit.
+        mark_response_pending(&wt_ctx);
+        assert!(response_pending(&wt_ctx));
+        clear_response_pending(&wt_ctx);
+        assert!(!response_pending(&wt_ctx));
+        // Clearing when absent is fine.
+        clear_response_pending(&wt_ctx);
     }
 
     #[test]

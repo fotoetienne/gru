@@ -132,6 +132,13 @@
 # While a Minion's agent is paused, its PR monitor holds review and comment
 # feedback and skips auto-merge until the reset, even for an approved PR.
 #
+# Reset times that name a clock time ("resets 3pm", "resets at 15:00") are
+# read in the machine's local time zone, and any zone the CLI prints after
+# them is ignored. If `gru lab` runs in a different zone than the CLI's
+# account (e.g. UTC on a server), such a pause can end hours early or late.
+# An early guess only costs one more quota hit; relative times ("Resets in
+# 4h18m") are not affected.
+#
 # Agent (built-in or profile) to switch to while another agent is paused.
 # Lab claims new issues with it, and auto-rebase / CI-fix runs for paused
 # Minions use it. A Minion's own session always stays on its own agent, so

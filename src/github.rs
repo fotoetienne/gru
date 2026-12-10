@@ -1382,32 +1382,6 @@ pub async fn is_pr_open_via_cli(owner: &str, repo: &str, host: &str, number: u64
     Ok(state == "open")
 }
 
-/// Returns the subject line of the PR's head commit, as GitHub sees it.
-pub(crate) async fn pr_head_commit_subject(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    number: &str,
-) -> Result<String> {
-    let repo_full = repo_slug(owner, repo);
-    let stdout = run_gh(
-        host,
-        &[
-            "pr",
-            "view",
-            number,
-            "--repo",
-            &repo_full,
-            "--json",
-            "commits",
-            "--jq",
-            ".commits[-1].messageHeadline",
-        ],
-    )
-    .await?;
-    Ok(stdout.trim().to_string())
-}
-
 /// Check whether a PR has been merged.
 ///
 /// Returns `true` if the PR state is "MERGED", `false` otherwise.
