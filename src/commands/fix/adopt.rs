@@ -193,8 +193,7 @@ fn check_adoptable(
 /// Resolves a PR argument (number or URL) to `(host, owner, repo, number)` of
 /// the base repository.
 ///
-/// Unlike `url_utils::parse_pr_info`, this returns the base repo rather than
-/// the head repo, so fork PRs resolve to the repo they target.
+/// Resolves only the base repository and PR number; adoption fetches its own metadata.
 async fn resolve_pr_target(
     arg: &str,
     host_registry: &HostRegistry,

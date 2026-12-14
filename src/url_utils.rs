@@ -54,18 +54,19 @@ fn clean_url(url: &str) -> &str {
 ///
 /// Returns `None` if the URL is not a valid GitHub issue/PR URL.
 pub(crate) fn parse_github_url(url: &str, host_registry: &HostRegistry) -> Option<GitHubUrl> {
-    let cleaned = clean_url(url);
-    let parts = git::split_github_url(cleaned)?;
+    let mut parsed = parse_github_resource_url(url)?;
+    parsed.host = host_registry.canonical_host(&parsed.host)?;
+    Some(parsed)
+}
 
-    // parse_github_url is for web URLs — SSH remote URLs are not valid here.
+fn parse_github_resource_url(url: &str) -> Option<GitHubUrl> {
+    let parts = git::split_github_url(clean_url(url))?;
     if !matches!(
         parts.scheme,
         git::GitUrlScheme::Https | git::GitUrlScheme::Http
     ) {
         return None;
     }
-
-    let canonical = host_registry.canonical_host(parts.host)?;
 
     // Expect exactly `/owner/repo/(issues|pull)/<num>`
     let path = parts.rest.strip_prefix('/')?;
@@ -86,7 +87,7 @@ pub(crate) fn parse_github_url(url: &str, host_registry: &HostRegistry) -> Optio
     let number = number_str.parse::<u32>().ok()?;
 
     Some(GitHubUrl {
-        host: canonical,
+        host: parts.host.to_string(),
         owner: owner.to_string(),
         repo: repo.to_string(),
         resource_type,
@@ -224,13 +225,8 @@ pub(crate) struct PrInfo {
     pub(crate) base_owner: String,
     /// Name of the repository the PR was opened against.
     pub(crate) base_repo: String,
-}
-
-/// The `(owner, repo)` a PR belongs to, from its `url` field
-/// (`https://<host>/<owner>/<repo>/pull/<n>`).
-fn base_repo_from_pr_url(url: &str, host_registry: &HostRegistry) -> Option<(String, String)> {
-    let parsed = parse_github_url(url, host_registry)?;
-    (parsed.resource_type == GitHubResourceType::Pull).then_some((parsed.owner, parsed.repo))
+    /// Web URL of the pull request in the base repository.
+    pub(crate) url: String,
 }
 
 /// Extracts owner, repo, PR number, and branch name from a PR argument.
@@ -243,7 +239,7 @@ fn base_repo_from_pr_url(url: &str, host_registry: &HostRegistry) -> Option<(Str
 /// `base_repo` are the repository the PR targets.
 pub(crate) async fn parse_pr_info(pr: &str, host_registry: &HostRegistry) -> Result<PrInfo> {
     // Extract PR number, gh command, and optional repo qualifier
-    let (pr_num, detected_host, repo_flag, fallback_base) = if pr.parse::<u32>().is_ok() {
+    let (pr_num, detected_host, repo_flag) = if pr.parse::<u32>().is_ok() {
         // Plain number: detect repo from current directory to pick gh vs ghe
         git::detect_git_repo()
             .await
@@ -251,10 +247,10 @@ pub(crate) async fn parse_pr_info(pr: &str, host_registry: &HostRegistry) -> Res
         let remote_url = git::get_github_remote(host_registry)
             .await
             .context("Failed to get GitHub remote")?;
-        let (host, det_owner, det_repo) = git::parse_github_remote(&remote_url, host_registry)
+        let (host, _, _) = git::parse_github_remote(&remote_url, host_registry)
             .context("Failed to parse GitHub remote URL")?;
         github::record_gh_endpoint_from_remote(&remote_url, host_registry);
-        (pr.to_string(), host, None, Some((det_owner, det_repo)))
+        (pr.to_string(), host, None)
     } else if let Some(parsed) = parse_github_url(pr, host_registry) {
         if parsed.resource_type != GitHubResourceType::Pull {
             // Parsed successfully but wrong resource type (e.g., issue URL given for review command)
@@ -265,12 +261,7 @@ pub(crate) async fn parse_pr_info(pr: &str, host_registry: &HostRegistry) -> Res
         }
         github::record_gh_endpoint_from_web_url(pr, host_registry);
         let repo_full = github::repo_slug(&parsed.owner, &parsed.repo);
-        (
-            parsed.number.to_string(),
-            parsed.host,
-            Some(repo_full),
-            Some((parsed.owner, parsed.repo)),
-        )
+        (parsed.number.to_string(), parsed.host, Some(repo_full))
     } else if let Some(msg) = unrecognized_host_error(pr, host_registry) {
         anyhow::bail!("{}", msg);
     } else {
@@ -298,35 +289,49 @@ pub(crate) async fn parse_pr_info(pr: &str, host_registry: &HostRegistry) -> Res
     let json: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout))
         .context("Failed to parse PR metadata JSON")?;
 
+    parse_pr_metadata(&json, &pr_num, &detected_host, host_registry)
+}
+
+fn parse_pr_metadata(
+    json: &serde_json::Value,
+    pr_num: &str,
+    host: &str,
+    host_registry: &HostRegistry,
+) -> Result<PrInfo> {
+    let url = json["url"].as_str().context("Missing URL in PR metadata")?;
+    let base =
+        parse_github_resource_url(url).context("Invalid base repository URL in PR metadata")?;
+    // The selected API host's CLI response can use a separate web hostname.
+    let canonical_host = host_registry.canonical_host(&base.host);
+    anyhow::ensure!(
+        base.resource_type == GitHubResourceType::Pull
+            && Some(base.number) == pr_num.parse().ok()
+            && canonical_host.as_deref().unwrap_or(host) == host,
+        "PR metadata URL does not match the requested pull request"
+    );
+
     let branch = json["headRefName"]
         .as_str()
-        .context("Missing branch name in PR metadata")?
-        .to_string();
-    let repo = json["headRepository"]["name"]
+        .filter(|value| !value.is_empty())
+        .context("Missing branch name in PR metadata")?;
+    let head_repo = json["headRepository"]["name"]
         .as_str()
-        .context("Missing repo name in PR metadata")?
-        .to_string();
-    let owner = json["headRepositoryOwner"]["login"]
+        .filter(|value| !value.is_empty())
+        .context("Missing head repository name in PR metadata")?;
+    let head_owner = json["headRepositoryOwner"]["login"]
         .as_str()
-        .context("Missing owner in PR metadata")?
-        .to_string();
-
-    // The PR's own URL names the repo it targets; fall back to the repo we
-    // asked about (URL argument or checkout remote), then the head repo.
-    let (base_owner, base_repo) = json["url"]
-        .as_str()
-        .and_then(|url| base_repo_from_pr_url(url, host_registry))
-        .or(fallback_base)
-        .unwrap_or_else(|| (owner.clone(), repo.clone()));
+        .filter(|value| !value.is_empty())
+        .context("Missing head repository owner in PR metadata")?;
 
     Ok(PrInfo {
-        owner,
-        repo,
-        pr_num,
-        branch,
-        host: detected_host,
-        base_owner,
-        base_repo,
+        owner: head_owner.to_string(),
+        repo: head_repo.to_string(),
+        pr_num: pr_num.to_string(),
+        branch: branch.to_string(),
+        host: host.to_string(),
+        base_owner: base.owner,
+        base_repo: base.repo,
+        url: url.to_string(),
     })
 }
 
@@ -771,21 +776,69 @@ mod tests {
     }
 
     #[test]
-    fn test_base_repo_from_pr_url() {
+    fn test_parse_pr_metadata_keeps_fork_separate_from_base() {
+        let mut metadata = serde_json::json!({
+            "url": "https://github.com/upstream/project/pull/42",
+            "headRefName": "review/branch",
+            "headRepository": { "name": "renamed-project" },
+            "headRepositoryOwner": { "login": "contributor" }
+        });
+        let info = parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).unwrap();
+        assert_eq!(
+            (info.base_owner.as_str(), info.base_repo.as_str()),
+            ("upstream", "project")
+        );
+        assert_eq!(
+            (info.owner.as_str(), info.repo.as_str()),
+            ("contributor", "renamed-project")
+        );
+        assert_eq!(info.branch, "review/branch");
+        assert_eq!(info.pr_num, "42");
+        assert_eq!(info.url, "https://github.com/upstream/project/pull/42");
+        assert!(parse_pr_metadata(&metadata, "43", "github.com", &default_hosts()).is_err());
+        for invalid_url in ["https://github.com/upstream/project/issues/42", "not a url"] {
+            metadata["url"] = serde_json::json!(invalid_url);
+            assert!(parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).is_err());
+        }
+    }
+
+    #[test]
+    fn test_parse_pr_metadata_accepts_same_repository_and_rejects_missing_head() {
+        let mut metadata = serde_json::json!({
+            "url": "https://github.com/upstream/project/pull/42",
+            "headRefName": "feature",
+            "headRepository": { "name": "project" },
+            "headRepositoryOwner": { "login": "upstream" }
+        });
+        let info = parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).unwrap();
+        assert_eq!(info.owner, info.base_owner);
+        assert_eq!(info.repo, info.base_repo);
+        metadata["headRepository"] = serde_json::Value::Null;
+        assert!(parse_pr_metadata(&metadata, "42", "github.com", &default_hosts()).is_err());
+    }
+
+    #[test]
+    fn test_parse_pr_metadata_accepts_unregistered_ghe_web_host() {
         let hosts = hosts_with_ghe();
+        let url = "https://github.netflix.net/corp/service/pull/42";
+        let mut metadata = serde_json::json!({
+            "url": url,
+            "headRefName": "review/branch",
+            "headRepository": { "name": "service-fork" },
+            "headRepositoryOwner": { "login": "contributor" }
+        });
+
+        let info = parse_pr_metadata(&metadata, "42", "ghe.netflix.net", &hosts).unwrap();
         assert_eq!(
-            base_repo_from_pr_url("https://github.com/org/project/pull/7", &hosts),
-            Some(("org".to_string(), "project".to_string()))
+            (info.base_owner.as_str(), info.base_repo.as_str()),
+            ("corp", "service")
         );
-        assert_eq!(
-            base_repo_from_pr_url("https://ghe.netflix.net/corp/svc/pull/3", &hosts),
-            Some(("corp".to_string(), "svc".to_string()))
-        );
-        assert_eq!(
-            base_repo_from_pr_url("https://github.com/org/project/issues/7", &hosts),
-            None
-        );
-        assert_eq!(base_repo_from_pr_url("not a url", &hosts), None);
+        assert_eq!(info.host, "ghe.netflix.net");
+        assert_eq!(info.url, url);
+        assert!(parse_github_url(url, &hosts).is_none());
+
+        metadata["url"] = serde_json::json!("https://github.com/corp/service/pull/42");
+        assert!(parse_pr_metadata(&metadata, "42", "ghe.netflix.net", &hosts).is_err());
     }
 
     // --- parse_pr_info validation tests (only format validation; gh calls need network) ---
