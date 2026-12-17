@@ -1667,6 +1667,22 @@ pub(crate) enum SyncedPush {
 /// nothing is pushed. A missing remote branch is never created
 /// ([`SyncedPush::RemoteBranchMissing`]).
 pub(crate) async fn sync_and_push(worktree_path: &Path, branch: &str) -> Result<SyncedPush> {
+    // Pushing HEAD to `branch` is only right when `branch` is checked out. After
+    // a failed rebase agent leaves the checkout detached or on another branch,
+    // refuse rather than publish that work to the PR.
+    let current = run_git_in(worktree_path, &["symbolic-ref", "-q", "--short", "HEAD"]).await?;
+    let current = String::from_utf8_lossy(&current.stdout).trim().to_string();
+    if current != branch {
+        anyhow::bail!(
+            "refusing to push: checkout is on '{}', not '{}'",
+            if current.is_empty() {
+                "a detached HEAD"
+            } else {
+                &current
+            },
+            branch
+        );
+    }
     if sync_with_remote_branch(worktree_path, branch).await? == RemoteSync::NoRemoteBranch {
         return Ok(SyncedPush::RemoteBranchMissing);
     }
@@ -3565,6 +3581,18 @@ mod tests {
         assert!(head_differs_from_pushed_tip(&mine, "feature")
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_sync_and_push_refuses_off_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        git_ok(&mine, &["checkout", "-q", "--detach"]);
+        let err = sync_and_push(&mine, "feature").await.unwrap_err();
+        assert!(err.to_string().contains("refusing to push"));
+        git_ok(&mine, &["checkout", "-q", "-b", "other"]);
+        assert!(sync_and_push(&mine, "feature").await.is_err());
     }
 
     #[tokio::test]

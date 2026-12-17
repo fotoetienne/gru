@@ -4923,12 +4923,12 @@ fn minion_has_pr_entry_with(
             && info.pr.as_deref() == Some(pr_number)
             && info.archived_at.is_none()
             && (info.is_running()
-                || lock_held(id)
                 || (crate::minion_registry::is_pr_monitoring_command(&info.command)
                     && (info.orchestration_phase == OrchestrationPhase::Failed
                         || !info.orchestration_phase.is_terminal()
                         || info.quota_paused_until.is_some()
-                        || has_pending_quota_response(info))))
+                        || has_pending_quota_response(info)))
+                || lock_held(id))
     })
 }
 
