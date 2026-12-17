@@ -197,6 +197,7 @@ fn is_blocked_by_schema_error(text: &str) -> bool {
 
 /// Interpret the output of the `gh api graphql` blockedBy call. Pure.
 pub(crate) fn parse_graphql_blockers(
+    host: &str,
     success: bool,
     stdout: &str,
     stderr: &str,
@@ -208,7 +209,11 @@ pub(crate) fn parse_graphql_blockers(
             log::warn!("GraphQL rate limited fetching blockers for #{issue_number}");
             return GraphqlBlockers::Failed;
         }
-        if crate::graphql::is_graphql_unavailable(stderr)
+        // On github.com GraphQL always exists, so a 401/403/404 there is a
+        // per-repo/token problem, not a missing schema: don't cache it.
+        let endpoint_missing =
+            host != "github.com" && crate::graphql::is_graphql_unavailable(stderr);
+        if endpoint_missing
             || is_blocked_by_schema_error(stderr)
             || is_blocked_by_schema_error(stdout)
         {
@@ -274,9 +279,9 @@ async fn blockers_via_graphql(
         "60s",
         "-f",
         query_arg.as_str(),
-        "-F",
+        "-f",
         owner_arg.as_str(),
-        "-F",
+        "-f",
         repo_arg.as_str(),
         "-F",
         number_arg.as_str(),
@@ -293,6 +298,7 @@ async fn blockers_via_graphql(
             }
         };
     parse_graphql_blockers(
+        host,
         output.status.success(),
         &String::from_utf8_lossy(&output.stdout),
         &String::from_utf8_lossy(&output.stderr),
@@ -888,7 +894,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            parse_graphql_blockers(true, &out, "", 9),
+            parse_graphql_blockers("h", true, &out, "", 9),
             GraphqlBlockers::Open(vec![1, 3])
         );
     }
@@ -897,7 +903,7 @@ mod tests {
     fn test_graphql_all_closed_is_authoritative_empty() {
         let out = gql(r#"{"number":2,"state":"CLOSED"}"#, false);
         assert_eq!(
-            parse_graphql_blockers(true, &out, "", 9),
+            parse_graphql_blockers("h", true, &out, "", 9),
             GraphqlBlockers::Open(vec![])
         );
     }
@@ -906,7 +912,7 @@ mod tests {
     fn test_graphql_has_next_page_needs_rest() {
         let out = gql(r#"{"number":1,"state":"OPEN"}"#, true);
         assert_eq!(
-            parse_graphql_blockers(true, &out, "", 9),
+            parse_graphql_blockers("h", true, &out, "", 9),
             GraphqlBlockers::NeedsRest
         );
     }
@@ -915,11 +921,11 @@ mod tests {
     fn test_graphql_schema_error_is_unsupported() {
         let out = r#"{"errors":[{"message":"Field 'blockedBy' doesn't exist on type 'Issue'"}]}"#;
         assert_eq!(
-            parse_graphql_blockers(true, out, "", 9),
+            parse_graphql_blockers("h", true, out, "", 9),
             GraphqlBlockers::Unsupported
         );
         assert_eq!(
-            parse_graphql_blockers(false, out, "gh: Field 'blockedBy' doesn't exist", 9),
+            parse_graphql_blockers("h", false, out, "gh: Field 'blockedBy' doesn't exist", 9),
             GraphqlBlockers::Unsupported
         );
     }
@@ -927,27 +933,38 @@ mod tests {
     #[test]
     fn test_graphql_endpoint_unavailable_is_unsupported() {
         assert_eq!(
-            parse_graphql_blockers(false, "", "gh: Not Found (HTTP 404)", 9),
+            parse_graphql_blockers("ghes.example.com", false, "", "gh: Not Found (HTTP 404)", 9),
             GraphqlBlockers::Unsupported
+        );
+        // github.com always has GraphQL: a 404 there is not cached.
+        assert_eq!(
+            parse_graphql_blockers("github.com", false, "", "gh: Not Found (HTTP 404)", 9),
+            GraphqlBlockers::Failed
         );
     }
 
     #[test]
     fn test_graphql_rate_limit_and_other_errors_fail_without_rest() {
         assert_eq!(
-            parse_graphql_blockers(false, "", "API rate limit exceeded", 9),
+            parse_graphql_blockers("h", false, "", "API rate limit exceeded", 9),
             GraphqlBlockers::Failed
         );
         assert_eq!(
-            parse_graphql_blockers(false, "", "HTTP 500 boom", 9),
+            parse_graphql_blockers("h", false, "", "HTTP 500 boom", 9),
             GraphqlBlockers::Failed
         );
         assert_eq!(
-            parse_graphql_blockers(true, "not json", "", 9),
+            parse_graphql_blockers("h", true, "not json", "", 9),
             GraphqlBlockers::Failed
         );
         assert_eq!(
-            parse_graphql_blockers(true, r#"{"data":{"repository":{"issue":null}}}"#, "", 9),
+            parse_graphql_blockers(
+                "h",
+                true,
+                r#"{"data":{"repository":{"issue":null}}}"#,
+                "",
+                9
+            ),
             GraphqlBlockers::Failed
         );
     }
