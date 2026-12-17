@@ -1488,9 +1488,9 @@ async fn find_minions_needing_wake(
         // fail — prevents hammering the GitHub API during transient outages.
         wake_check_times.insert(pr_key.clone(), (Utc::now(), WAKE_COOLDOWN));
 
-        // Fetch PR open/author/mergeable info and all reviews.
-        let pr_info =
-            match pr_monitor::get_pr_wake_state(&host, &owner, &repo_name, &pr_number).await {
+        // One GraphQL call for PR state and reviews (REST fallback inside).
+        let (wake_state, reviews) =
+            match pr_monitor::get_wake_scan_data(&host, &owner, &repo_name, &pr_number).await {
                 Ok(r) => r,
                 Err(e) => {
                     log::warn!(
@@ -1502,7 +1502,6 @@ async fn find_minions_needing_wake(
                     continue;
                 }
             };
-        let (wake_state, _pr_author) = pr_info;
 
         let mergeable = match wake_state {
             pr_monitor::PrWakeState::Open { mergeable } => mergeable,
@@ -1529,20 +1528,6 @@ async fn find_minions_needing_wake(
             }
         };
         let has_merge_conflict = mergeable == Some(false);
-
-        let reviews = match pr_monitor::get_all_reviews(&host, &owner, &repo_name, &pr_number).await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!(
-                    "Failed to fetch reviews for {} (PR #{}): {}",
-                    minion_id,
-                    pr_number,
-                    e
-                );
-                continue;
-            }
-        };
 
         let since = info.last_review_check_time.unwrap_or(info.started_at);
         let unaddressed = pr_monitor::count_unaddressed_reviews(&reviews, &minion_id, since);
