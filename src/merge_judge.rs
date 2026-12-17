@@ -2096,7 +2096,9 @@ async fn apply_merge_cancellations(
     let id_arg = format!("id={}", todo.pr_id);
     if todo.disable_auto_merge {
         let m = "query=mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
-        match github::run_gh_with_retry(host, &["api", "graphql", "-f", m, "-f", &id_arg]).await {
+        match github::run_gh_with_max_retries(host, &["api", "graphql", "-f", m, "-f", &id_arg], 0)
+            .await
+        {
             Ok(_) => {
                 log::info!("Disabled GitHub auto-merge on PR #{pr_number} before escalating");
             }
@@ -2109,7 +2111,9 @@ async fn apply_merge_cancellations(
     }
     if todo.dequeue {
         let m = "query=mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }";
-        match github::run_gh_with_retry(host, &["api", "graphql", "-f", m, "-f", &id_arg]).await {
+        match github::run_gh_with_max_retries(host, &["api", "graphql", "-f", m, "-f", &id_arg], 0)
+            .await
+        {
             Ok(_) => {
                 log::info!("Removed PR #{pr_number} from the merge queue before escalating");
             }
@@ -2166,6 +2170,33 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
     if !state.has_pending_merge() {
         return;
     }
+    // The checks below can wait out a shared rate-limit pause. Bound them so a
+    // paused host can't stall the serial reconcile loop for other hosts; the
+    // pending merge is simply re-checked on the next pass.
+    let budget = Duration::from_secs(REVOKE_CHECK_BUDGET_SECS);
+    if tokio::time::timeout(
+        budget,
+        revoke_pending_merge_inner(host, owner, repo, pr_number, state),
+    )
+    .await
+    .is_err()
+    {
+        log::warn!(
+            "Timed out after {REVOKE_CHECK_BUDGET_SECS}s checking PR #{pr_number} for a withdrawn merge; will retry"
+        );
+    }
+}
+
+/// Upper bound on one withdrawn-authorization check (see above).
+const REVOKE_CHECK_BUDGET_SECS: u64 = 120;
+
+async fn revoke_pending_merge_inner(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    state: &mut JudgeState,
+) {
     let gate = match fetch_pr_gate(host, owner, repo, pr_number).await {
         Ok(g) => g,
         Err(e) => {
@@ -3511,6 +3542,13 @@ pub(crate) async fn merge_pr(
     let pr_num: u64 = pr_number
         .parse()
         .with_context(|| format!("Invalid PR number {pr_number}"))?;
+    // If a peer Minion has signalled a core rate-limit pause, the checks below
+    // would sleep through it and then act on pre-wait results. Defer instead;
+    // the caller retries while the head is unchanged.
+    if crate::shared_rate_limit::read_rate_limit_until(host).is_some() {
+        anyhow::bail!("Not merging PR #{pr_number}: GitHub rate limit pause active; will retry");
+    }
+    let validation_started = std::time::Instant::now();
     let crate::merge_readiness::ReadinessAtHead {
         readiness,
         head_sha: readiness_head,
@@ -3521,6 +3559,13 @@ pub(crate) async fn merge_pr(
     // calls), immediately before validating, so a retarget or hold added in
     // the meantime is seen.
     let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
+    // The validation straddled a rate-limit wait or slow retries: the CI and
+    // approval results may be stale. Re-validate on the next attempt.
+    if validation_started.elapsed() > Duration::from_secs(60) {
+        anyhow::bail!(
+            "Not merging PR #{pr_number}: validation took too long and may be stale; will retry"
+        );
+    }
     if let Some(reason) = merge_gate_failure(pending, &gate, &readiness_head, readiness.is_ready())
     {
         anyhow::bail!("Not merging PR #{pr_number}: {reason}");
@@ -3613,9 +3658,10 @@ async fn enqueue_pr(host: &str, repo_full: &str, pr_number: &str, head_sha: &str
     let query = format!("query={ENQUEUE_MUTATION}");
     let id = format!("id={}", node_id.trim());
     let oid = format!("oid={head_sha}");
-    match github::run_gh_with_retry(
+    match github::run_gh_with_max_retries(
         host,
         &["api", "graphql", "-f", &query, "-f", &id, "-f", &oid],
+        0,
     )
     .await
     {

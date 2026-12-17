@@ -805,7 +805,24 @@ pub(crate) async fn wait_for_ci(
             return Ok(CiResult::Timeout);
         }
 
-        let checks = fetch_check_runs(host, owner, repo, head_sha).await?;
+        // The shared rate-limit gate can make the fetch sleep; bound it by the
+        // time left in the current phase and let the deadline checks above
+        // report NoChecks/Timeout on the next iteration.
+        let deadline = if checks_found {
+            completion_timeout
+        } else {
+            wait_timeout.min(completion_timeout)
+        };
+        let remaining = deadline
+            .saturating_sub(start.elapsed())
+            .max(Duration::from_millis(1));
+        let checks =
+            match tokio::time::timeout(remaining, fetch_check_runs(host, owner, repo, head_sha))
+                .await
+            {
+                Ok(res) => res?,
+                Err(_) => continue,
+            };
 
         if checks.is_empty() {
             sleep(poll_interval).await;

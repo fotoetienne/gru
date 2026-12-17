@@ -16,6 +16,8 @@ const MAX_DELAY_SECS: u64 = 60;
 /// Prevents `gru status` and other commands from hanging indefinitely
 /// when `gh` calls fail slowly (e.g., querying non-existent issues).
 pub(crate) const GH_TIMEOUT_SECS: u64 = 30;
+/// Per-attempt timeout for `--paginate` calls (many requests per process).
+pub(crate) const GH_PAGINATE_TIMEOUT_SECS: u64 = 180;
 
 /// Build a `"owner/repo"` slug from separate components.
 pub(crate) fn repo_slug(owner: &str, repo: &str) -> String {
@@ -349,7 +351,20 @@ pub(crate) fn truncated_args_display(args: &[&str]) -> String {
 /// rate-limit gate and retries transient failures. For autonomous callers;
 /// interactive commands should keep the fail-fast [`run_gh`].
 pub(crate) async fn run_gh_with_retry(host: &str, args: &[&str]) -> Result<String> {
-    let output = gh_api_with_retry(host, args, DEFAULT_MAX_RETRIES).await?;
+    run_gh_with_max_retries(host, args, DEFAULT_MAX_RETRIES).await
+}
+
+/// [`run_gh_with_retry`] with an explicit transient-retry budget. Use `0` for
+/// non-idempotent mutations: a timeout or 5xx is then reported to the caller,
+/// who must re-read state and recompute the action instead of blindly
+/// replaying it. (A rate-limit rejection is still retried once; the call was
+/// not applied.)
+pub(crate) async fn run_gh_with_max_retries(
+    host: &str,
+    args: &[&str],
+    max_retries: u32,
+) -> Result<String> {
+    let output = gh_api_with_retry(host, args, max_retries).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!(
@@ -492,14 +507,24 @@ impl RetryEnv for GhRetryEnv<'_> {
                 .await
         };
         let display = truncated_args_display(self.args);
-        let timed = tokio::time::timeout(Duration::from_secs(GH_TIMEOUT_SECS), call);
+        // `--paginate` runs many requests under one process; give it a longer
+        // budget so a large but healthy listing isn't timed out every attempt.
+        let secs = if self.args.contains(&"--paginate") {
+            GH_PAGINATE_TIMEOUT_SECS
+        } else {
+            GH_TIMEOUT_SECS
+        };
+        let timed = tokio::time::timeout(Duration::from_secs(secs), call);
         match unless_shutdown(crate::shutdown::global(), timed)
             .await
             .with_context(|| format!("gh {} not run", display))?
         {
             Ok(res) => res.with_context(|| format!("Failed to execute: gh {}", display)),
             // Per-attempt timeout: surface as a retryable transient failure.
-            Err(_) => Ok(timeout_output(&display)),
+            Err(_) => {
+                log::warn!("gh {} timed out after {}s", display, secs);
+                Ok(timeout_output(secs))
+            }
         }
     }
 
@@ -525,7 +550,7 @@ impl RetryEnv for GhRetryEnv<'_> {
 
 /// Synthetic failed `Output` for a per-attempt timeout. The stderr text matches
 /// [`is_retryable_error`] so the retry loop treats it as transient.
-fn timeout_output(display: &str) -> Output {
+fn timeout_output(secs: u64) -> Output {
     #[cfg(unix)]
     let status = {
         use std::os::unix::process::ExitStatusExt;
@@ -539,7 +564,9 @@ fn timeout_output(display: &str) -> Output {
     Output {
         status,
         stdout: Vec::new(),
-        stderr: format!("gh {} timed out after {}s", display, GH_TIMEOUT_SECS).into_bytes(),
+        // No command arguments here: stderr is pattern-matched by the retry
+        // classifier, and args (e.g. a PR number like 429) could match it.
+        stderr: format!("gh timed out after {secs}s").into_bytes(),
     }
 }
 
@@ -3822,7 +3849,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_retry_per_attempt_timeout_is_retried_as_transient() {
-        let mut env = FakeRetryEnv::new(vec![timeout_output("api x"), fake_output(0, "")]);
+        let mut env = FakeRetryEnv::new(vec![timeout_output(30), fake_output(0, "")]);
         let out = retry_gh_call(&mut env, "api x", 3).await.unwrap();
         assert!(out.status.success());
         assert_eq!(env.runs, 2, "timeout must be retried, not bailed on");
@@ -3830,7 +3857,7 @@ mod tests {
 
     #[test]
     fn test_timeout_output_is_retryable() {
-        let out = timeout_output("api x");
+        let out = timeout_output(30);
         assert!(!out.status.success());
         assert!(is_retryable_error(&String::from_utf8_lossy(&out.stderr)));
     }
