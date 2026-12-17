@@ -568,9 +568,235 @@ pub(crate) fn build_ci_fix_prompt(
     prompt
 }
 
-/// Fetches check runs for a given PR ref using the gh CLI.
-/// Returns a list of CheckRun structs parsed from the gh CLI output.
+const CHECK_RUNS_GRAPHQL_QUERY: &str = r#"query($owner: String!, $repo: String!, $sha: String!) {
+  repository(owner: $owner, name: $repo) {
+    object(expression: $sha) {
+      __typename
+      ... on Commit {
+        statusCheckRollup {
+          contexts(first: 100) {
+            pageInfo { hasNextPage }
+            nodes {
+              __typename
+              ... on CheckRun {
+                name
+                status
+                conclusion
+                startedAt
+                completedAt
+                title
+                summary
+                text
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
+/// Raw fields of a check run, in a shape shared by the GraphQL and REST paths.
+struct RawCheckRun<'a> {
+    name: Option<&'a str>,
+    status: &'a str,
+    conclusion: Option<&'a str>,
+    started_at: Option<&'a str>,
+    completed_at: Option<&'a str>,
+    title: Option<&'a str>,
+    summary: Option<&'a str>,
+    text: Option<&'a str>,
+}
+
+/// Builds a [`CheckRun`] from raw fields. `status`/`conclusion` are matched
+/// case-insensitively so GraphQL's SCREAMING_SNAKE_CASE and REST's lowercase
+/// values normalize identically. Returns `None` only for an empty status;
+/// any other unrecognized status (`waiting`, `pending`, `requested`, ...) maps
+/// to [`CheckStatus::Unknown`] so it is never silently dropped (which would let
+/// `all_checks_completed` return `true` while a check is still pending).
+fn build_check_run(raw: RawCheckRun<'_>) -> Option<CheckRun> {
+    let status = match raw.status.to_ascii_lowercase().as_str() {
+        "" => return None,
+        "queued" => CheckStatus::Queued,
+        "in_progress" => CheckStatus::InProgress,
+        "completed" => CheckStatus::Completed,
+        _ => CheckStatus::Unknown,
+    };
+
+    let conclusion = raw
+        .conclusion
+        .and_then(|c| match c.to_ascii_lowercase().as_str() {
+            "success" => Some(CheckConclusion::Success),
+            "failure" => Some(CheckConclusion::Failure),
+            "cancelled" => Some(CheckConclusion::Cancelled),
+            "timed_out" => Some(CheckConclusion::TimedOut),
+            "action_required" => Some(CheckConclusion::ActionRequired),
+            "neutral" => Some(CheckConclusion::Neutral),
+            "skipped" => Some(CheckConclusion::Skipped),
+            "stale" => Some(CheckConclusion::Stale),
+            _ => None,
+        });
+
+    let output_parts: Vec<&str> = [raw.title, raw.summary, raw.text]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+    let output = if output_parts.is_empty() {
+        None
+    } else {
+        Some(output_parts.join("\n\n"))
+    };
+
+    Some(CheckRun {
+        name: raw.name.unwrap_or("unknown").to_string(),
+        status,
+        conclusion,
+        duration: compute_duration(raw.started_at, raw.completed_at),
+        output,
+    })
+}
+
+/// Result of interpreting a GraphQL check-runs response.
+#[derive(Debug)]
+enum GraphqlCheckRuns {
+    /// Parsed check runs (possibly empty).
+    Runs(Vec<CheckRun>),
+    /// Commit resolved but has no `statusCheckRollup` yet (checks not registered).
+    NoRollup,
+    /// Result is incomplete or unresolved; use paginated REST instead.
+    NeedsRest,
+}
+
+fn parse_graphql_check_runs(stdout: &str) -> Result<GraphqlCheckRuns> {
+    let json: serde_json::Value =
+        serde_json::from_str(stdout).context("Failed to parse GraphQL check-runs response")?;
+
+    if let Some(errors) = json["errors"].as_array().filter(|e| !e.is_empty()) {
+        if json["data"]["repository"].is_null() {
+            let msgs: Vec<&str> = errors
+                .iter()
+                .map(|e| e["message"].as_str().unwrap_or("unknown error"))
+                .collect();
+            anyhow::bail!(
+                "GraphQL check-runs query returned errors: {}",
+                msgs.join("; ")
+            );
+        }
+        // Partial errors may have nulled the rollup; don't trust the data.
+        return Ok(GraphqlCheckRuns::NeedsRest);
+    }
+
+    let object = &json["data"]["repository"]["object"];
+    if object.is_null() || object["__typename"].as_str() != Some("Commit") {
+        return Ok(GraphqlCheckRuns::NeedsRest);
+    }
+    let rollup = &object["statusCheckRollup"];
+    if rollup.is_null() {
+        return Ok(GraphqlCheckRuns::NoRollup);
+    }
+    let contexts = &rollup["contexts"];
+    if contexts["pageInfo"]["hasNextPage"].as_bool() != Some(false) {
+        return Ok(GraphqlCheckRuns::NeedsRest);
+    }
+
+    let mut checks = Vec::new();
+    for node in contexts["nodes"].as_array().into_iter().flatten() {
+        // Legacy commit `StatusContext` nodes are skipped on purpose: the REST
+        // `check-runs` endpoint never returned them either.
+        if node["__typename"].as_str() != Some("CheckRun") {
+            continue;
+        }
+        if let Some(run) = build_check_run(RawCheckRun {
+            name: node["name"].as_str(),
+            status: node["status"].as_str().unwrap_or(""),
+            conclusion: node["conclusion"].as_str(),
+            started_at: node["startedAt"].as_str(),
+            completed_at: node["completedAt"].as_str(),
+            title: node["title"].as_str(),
+            summary: node["summary"].as_str(),
+            text: node["text"].as_str(),
+        }) {
+            checks.push(run);
+        }
+    }
+    Ok(GraphqlCheckRuns::Runs(checks))
+}
+
+/// Interprets the raw result of the GraphQL call.
+///
+/// Rate-limit failures propagate (no REST fallback). An unavailable endpoint
+/// (GHES) or a nonzero exit whose stdout carries a partial response falls back
+/// to REST; other failures propagate.
+fn interpret_graphql_output(success: bool, stdout: &str, stderr: &str) -> Result<GraphqlCheckRuns> {
+    if success {
+        return parse_graphql_check_runs(stdout);
+    }
+    if github::is_rate_limit_error(stderr) {
+        anyhow::bail!("GraphQL check-runs query rate limited: {}", stderr.trim());
+    }
+    if crate::graphql::is_graphql_unavailable(stderr) {
+        return Ok(GraphqlCheckRuns::NeedsRest);
+    }
+    // Field errors: gh exits nonzero but stdout may hold a partial response.
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(stdout) {
+        if !json["data"]["repository"].is_null() {
+            return Ok(GraphqlCheckRuns::NeedsRest);
+        }
+    }
+    anyhow::bail!("GraphQL check-runs query failed: {}", stderr.trim())
+}
+
+/// Fetches check runs for a commit.
+///
+/// Uses a single GraphQL query (1 point) when available, falling back to
+/// paginated REST on GHES without GraphQL, when the result has more than one
+/// page, or when the ref doesn't resolve to a commit. Rate-limit and shutdown
+/// errors propagate without a REST fallback.
 pub(crate) async fn fetch_check_runs(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    git_ref: &str,
+) -> Result<Vec<CheckRun>> {
+    let owner_arg = format!("owner={owner}");
+    let repo_arg = format!("repo={repo}");
+    let sha_arg = format!("sha={git_ref}");
+    let query_arg = format!("query={CHECK_RUNS_GRAPHQL_QUERY}");
+    // Use the raw output: `gh api graphql` exits nonzero on field errors even
+    // when partial data is returned, and we need that stdout to decide on REST.
+    // `gh --cache` also covers `/graphql` POSTs (cache key includes the body).
+    let output = github::gh_api_with_retry(
+        host,
+        &[
+            "api", "graphql", "--cache", "20s", "-f", &query_arg, "-f", &owner_arg, "-f",
+            &repo_arg, "-f", &sha_arg,
+        ],
+        github::DEFAULT_MAX_RETRIES,
+    )
+    .await?;
+
+    match interpret_graphql_output(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )? {
+        GraphqlCheckRuns::Runs(runs) => return Ok(runs),
+        GraphqlCheckRuns::NoRollup => return Ok(Vec::new()),
+        GraphqlCheckRuns::NeedsRest => {
+            log::info!(
+                "GraphQL check-runs for {}/{}@{} unavailable, incomplete or unresolved; using REST",
+                owner,
+                repo,
+                git_ref
+            );
+        }
+    }
+
+    fetch_check_runs_rest(host, owner, repo, git_ref).await
+}
+
+async fn fetch_check_runs_rest(
     host: &str,
     owner: &str,
     repo: &str,
@@ -596,71 +822,30 @@ pub(crate) async fn fetch_check_runs(
         ],
     )
     .await?;
-    let mut checks = Vec::new();
+    parse_rest_check_runs(&stdout)
+}
 
+fn parse_rest_check_runs(stdout: &str) -> Result<Vec<CheckRun>> {
+    let mut checks = Vec::new();
     for line in stdout.lines() {
         if line.trim().is_empty() {
             continue;
         }
-
         let json: serde_json::Value = serde_json::from_str(line)
             .with_context(|| format!("Failed to parse check run JSON: {}", line))?;
-
-        let status = match json["status"].as_str().unwrap_or("") {
-            "queued" => CheckStatus::Queued,
-            "in_progress" => CheckStatus::InProgress,
-            "completed" => CheckStatus::Completed,
-            _ => continue,
-        };
-
-        let conclusion = json["conclusion"].as_str().and_then(|c| match c {
-            "success" => Some(CheckConclusion::Success),
-            "failure" => Some(CheckConclusion::Failure),
-            "cancelled" => Some(CheckConclusion::Cancelled),
-            "timed_out" => Some(CheckConclusion::TimedOut),
-            "action_required" => Some(CheckConclusion::ActionRequired),
-            "neutral" => Some(CheckConclusion::Neutral),
-            "skipped" => Some(CheckConclusion::Skipped),
-            "stale" => Some(CheckConclusion::Stale),
-            _ => None,
-        });
-
-        // Build output from available fields
-        let mut output_parts = Vec::new();
-        if let Some(title) = json["output_title"].as_str() {
-            if !title.is_empty() {
-                output_parts.push(title.to_string());
-            }
+        if let Some(run) = build_check_run(RawCheckRun {
+            name: json["name"].as_str(),
+            status: json["status"].as_str().unwrap_or(""),
+            conclusion: json["conclusion"].as_str(),
+            started_at: json["started_at"].as_str(),
+            completed_at: json["completed_at"].as_str(),
+            title: json["output_title"].as_str(),
+            summary: json["output_summary"].as_str(),
+            text: json["output_text"].as_str(),
+        }) {
+            checks.push(run);
         }
-        if let Some(summary) = json["output_summary"].as_str() {
-            if !summary.is_empty() {
-                output_parts.push(summary.to_string());
-            }
-        }
-        if let Some(text) = json["output_text"].as_str() {
-            if !text.is_empty() {
-                output_parts.push(text.to_string());
-            }
-        }
-
-        let output_str = if output_parts.is_empty() {
-            None
-        } else {
-            Some(output_parts.join("\n\n"))
-        };
-
-        // Calculate duration from timestamps
-        let duration = compute_duration(json["started_at"].as_str(), json["completed_at"].as_str());
-
-        checks.push(CheckRun {
-            name: json["name"].as_str().unwrap_or("unknown").to_string(),
-            status,
-            conclusion,
-            duration,
-            output: output_str,
-        });
     }
-
     Ok(checks)
 }
 
@@ -2070,6 +2255,136 @@ fn compute_duration(started_at: Option<&str>, completed_at: Option<&str>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gql(nodes: &str, has_next: bool) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"object":{{"__typename":"Commit","statusCheckRollup":{{"contexts":{{"pageInfo":{{"hasNextPage":{has_next}}},"nodes":[{nodes}]}}}}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn test_graphql_parses_check_runs_and_skips_status_contexts() {
+        let nodes = r#"{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"TIMED_OUT","startedAt":"2024-01-01T00:00:00Z","completedAt":"2024-01-01T00:02:34Z","title":"T","summary":"","text":"body"},
+            {"__typename":"StatusContext","context":"legacy"}"#;
+        match parse_graphql_check_runs(&gql(nodes, false)).unwrap() {
+            GraphqlCheckRuns::Runs(runs) => {
+                assert_eq!(runs.len(), 1);
+                assert_eq!(runs[0].name, "build");
+                assert_eq!(runs[0].status, CheckStatus::Completed);
+                assert_eq!(runs[0].conclusion, Some(CheckConclusion::TimedOut));
+                assert_eq!(runs[0].duration.as_deref(), Some("2m 34s"));
+                assert_eq!(runs[0].output.as_deref(), Some("T\n\nbody"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_graphql_null_rollup() {
+        let json = r#"{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":null}}}}"#;
+        assert!(matches!(
+            parse_graphql_check_runs(json).unwrap(),
+            GraphqlCheckRuns::NoRollup
+        ));
+    }
+
+    #[test]
+    fn test_graphql_has_next_page_needs_rest() {
+        assert!(matches!(
+            parse_graphql_check_runs(&gql("", true)).unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+    }
+
+    #[test]
+    fn test_graphql_unresolved_object_needs_rest() {
+        let null_obj = r#"{"data":{"repository":{"object":null}}}"#;
+        assert!(matches!(
+            parse_graphql_check_runs(null_obj).unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+        let tag = r#"{"data":{"repository":{"object":{"__typename":"Tag"}}}}"#;
+        assert!(matches!(
+            parse_graphql_check_runs(tag).unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+    }
+
+    #[test]
+    fn test_non_completed_statuses_map_to_unknown_on_both_paths() {
+        for s in ["WAITING", "PENDING", "REQUESTED"] {
+            let node = format!(r#"{{"__typename":"CheckRun","name":"c","status":"{s}"}}"#);
+            let GraphqlCheckRuns::Runs(runs) =
+                parse_graphql_check_runs(&gql(&node, false)).unwrap()
+            else {
+                panic!("expected runs");
+            };
+            assert_eq!(runs[0].status, CheckStatus::Unknown, "{s}");
+            assert!(!all_checks_completed(&runs));
+
+            let line = format!(r#"{{"name":"c","status":"{}"}}"#, s.to_lowercase());
+            let runs = parse_rest_check_runs(&line).unwrap();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].status, CheckStatus::Unknown, "{s}");
+            assert!(!all_checks_completed(&runs));
+        }
+    }
+
+    #[test]
+    fn test_graphql_errors_in_body() {
+        let fatal = r#"{"data":{"repository":null},"errors":[{"message":"boom"}]}"#;
+        assert!(parse_graphql_check_runs(fatal).is_err());
+        let partial = r#"{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":null}}},"errors":[{"message":"partial"}]}"#;
+        assert!(matches!(
+            parse_graphql_check_runs(partial).unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+    }
+
+    #[test]
+    fn test_graphql_missing_page_info_needs_rest() {
+        let json = r#"{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":{"contexts":{"nodes":[]}}}}}}"#;
+        assert!(matches!(
+            parse_graphql_check_runs(json).unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+    }
+
+    #[test]
+    fn test_interpret_graphql_output_ignores_args_lookalikes() {
+        // Only stderr is classified; repo/SHA values that look like rate-limit
+        // markers must not matter for an ordinary 404.
+        let stderr = "gh: Not Found (HTTP 404)";
+        assert!(matches!(
+            interpret_graphql_output(false, "", stderr).unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+        let err = interpret_graphql_output(false, "", "boom").unwrap_err();
+        assert!(!format!("{err:#}").contains("rate-limiter"));
+    }
+
+    #[test]
+    fn test_interpret_graphql_output_failure_paths() {
+        let partial = r#"{"data":{"repository":{"object":null}},"errors":[{"message":"x"}]}"#;
+        assert!(matches!(
+            interpret_graphql_output(false, partial, "gh: field error").unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+        assert!(matches!(
+            interpret_graphql_output(false, "", "HTTP 404 Not Found").unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+        assert!(interpret_graphql_output(
+            false,
+            partial,
+            "HTTP 403 Forbidden: API rate limit exceeded"
+        )
+        .is_err());
+        assert!(interpret_graphql_output(false, "", "boom").is_err());
+        assert!(
+            interpret_graphql_output(false, r#"{"data":{"repository":null}}"#, "boom").is_err()
+        );
+    }
 
     #[test]
     fn test_is_ci_push_refused_survives_context() {
