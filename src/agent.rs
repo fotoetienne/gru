@@ -214,6 +214,19 @@ fn format_token_count(count: u64) -> String {
 /// When the backend supplies an `install_url()`, it is appended as an install
 /// pointer: the most likely reason a first-run user hits this is that the CLI
 /// isn't installed at all, and a config-key hint alone doesn't help them.
+/// Creates a fresh, empty, private directory to run a judge agent in, so it
+/// never starts in the judged checkout and can't pick up planted config or
+/// context files from a shared temp dir. The directory is intentionally left
+/// behind (it is empty; the OS cleans the temp dir). Falls back to the system
+/// temp dir if creation fails.
+pub(crate) fn judge_scratch_dir() -> std::path::PathBuf {
+    tempfile::Builder::new()
+        .prefix("gru-judge-")
+        .tempdir()
+        .map(tempfile::TempDir::keep)
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
 pub(crate) fn spawn_error_context(
     backend: &dyn AgentBackend,
     cmd: &TokioCommand,

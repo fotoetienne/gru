@@ -1372,6 +1372,19 @@ pub(crate) fn markdown_code_fence(text: &str) -> String {
     format!("{fence}text\n{}\n{fence}", text.trim_end())
 }
 
+/// Longest `reasoning` kept from a verdict. The text is posted to the PR, so
+/// capping it limits how much a prompt-injected judge could exfiltrate.
+const MAX_REASONING_CHARS: usize = 2000;
+
+fn cap_reasoning(reasoning: String) -> String {
+    if reasoning.chars().count() <= MAX_REASONING_CHARS {
+        return reasoning;
+    }
+    let mut s: String = reasoning.chars().take(MAX_REASONING_CHARS).collect();
+    s.push('…');
+    s
+}
+
 /// Invoke the LLM judge via the agent backend, passing the prompt via stdin.
 /// Returns the response text — passed through `backend.sanitize_oneshot_output`
 /// to strip any backend-specific wrapper preamble — on success (even if not
@@ -1484,7 +1497,7 @@ fn parse_judge_response(text: &str) -> Result<JudgeResponse> {
     Ok(JudgeResponse {
         confidence: raw.confidence.min(10),
         action,
-        reasoning: raw.reasoning,
+        reasoning: cap_reasoning(raw.reasoning),
         policy_rule,
         policy_applied: false,
     })
@@ -3723,6 +3736,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.trim(), "ok");
+    }
+
+    #[test]
+    fn test_cap_reasoning() {
+        assert_eq!(cap_reasoning("short".to_string()), "short");
+        let capped = cap_reasoning("é".repeat(MAX_REASONING_CHARS + 50));
+        assert_eq!(capped.chars().count(), MAX_REASONING_CHARS + 1);
+        assert!(capped.ends_with('…'));
     }
 
     #[test]

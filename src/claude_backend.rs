@@ -352,7 +352,7 @@ impl AgentBackend for ClaudeBackend {
     /// so untrusted PR content can't reach Bash or any other tool.
     fn build_judge_command(
         &self,
-        worktree_path: &Path,
+        _worktree_path: &Path,
         prompt_arg: &str,
         github_host: &str,
     ) -> TokioCommand {
@@ -377,7 +377,9 @@ impl AgentBackend for ClaudeBackend {
         cmd.arg("--max-turns")
             .arg("1")
             .arg(prompt_arg)
-            .current_dir(worktree_path)
+            // Not the judged checkout: its CLAUDE.md is attacker-controlled
+            // on a fork PR and would otherwise be loaded as context.
+            .current_dir(crate::agent::judge_scratch_dir())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
@@ -720,6 +722,9 @@ mod tests {
             .any(|w| w == ["--settings", r#"{"disableAllHooks":true}"#]));
         assert!(args.windows(2).any(|w| w == ["--max-turns", "1"]));
         assert_eq!(args.last().unwrap(), "-");
+        let cwd = cmd.as_std().get_current_dir().expect("cwd");
+        assert_ne!(cwd, std::path::Path::new("/tmp/w"));
+        assert_eq!(std::fs::read_dir(cwd).unwrap().count(), 0);
         assert!(cmd
             .as_std()
             .get_envs()

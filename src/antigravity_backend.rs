@@ -459,7 +459,7 @@ impl AgentBackend for AntigravityBackend {
         // `agy` keeps file-read tools, so don't start it in the judged
         // checkout: injected PR text could otherwise ask for local secrets
         // there. The judge prompt is self-contained and needs no worktree.
-        cmd.current_dir(std::env::temp_dir());
+        cmd.current_dir(crate::agent::judge_scratch_dir());
         cmd
     }
 
@@ -911,10 +911,17 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(a.contains(&"--disable-slash-commands".to_string()));
         assert_eq!(&a[a.len() - 2..], ["--input-format", "text"]);
+        let cwd = cmd.as_std().get_current_dir().expect("cwd");
+        assert_ne!(
+            cwd,
+            worktree().as_path(),
+            "judge must not run in the checkout"
+        );
+        assert!(cwd.starts_with(std::env::temp_dir()) && cwd != std::env::temp_dir());
         assert_eq!(
-            cmd.as_std().get_current_dir(),
-            Some(std::env::temp_dir().as_path()),
-            "judge must not run in the judged checkout"
+            std::fs::read_dir(cwd).unwrap().count(),
+            0,
+            "scratch dir is empty"
         );
         assert!(cmd
             .as_std()
