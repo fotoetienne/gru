@@ -3699,25 +3699,62 @@ fn parse_live_merge_state(json: &str) -> Result<LiveMergeState> {
     })
 }
 
+/// Query without `mergeQueue`, for GitHub Enterprise Server versions whose
+/// schema lacks that field.
+const LIVE_MERGE_STATE_QUERY_NO_QUEUE: &str = "query($owner: String!, $repo: String!, $n: Int!) { \
+     repository(owner: $owner, name: $repo) { pullRequest(number: $n) { mergeStateStatus } } }";
+
+/// How many times to read `mergeStateStatus` while GitHub reports `UNKNOWN`
+/// (it computes the value lazily after a push).
+const MERGE_STATE_UNKNOWN_ATTEMPTS: u32 = 3;
+
+async fn fetch_merge_state_once(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<LiveMergeState> {
+    let owner_arg = format!("owner={owner}");
+    let repo_arg = format!("repo={repo}");
+    let n_arg = format!("n={pr_number}");
+    let run = |q: &str| {
+        let query = format!("query={q}");
+        let (owner_arg, repo_arg, n_arg) = (owner_arg.clone(), repo_arg.clone(), n_arg.clone());
+        async move {
+            github::run_gh(
+                host,
+                &[
+                    "api", "graphql", "-f", &query, "-f", &owner_arg, "-f", &repo_arg, "-F", &n_arg,
+                ],
+            )
+            .await
+        }
+    };
+    let out = match run(LIVE_MERGE_STATE_QUERY).await {
+        Ok(out) => out,
+        Err(e) if format!("{e:#}").contains("mergeQueue") => run(LIVE_MERGE_STATE_QUERY_NO_QUEUE)
+            .await
+            .context("Failed to read PR merge state status")?,
+        Err(e) => return Err(e.context("Failed to read PR merge state status")),
+    };
+    parse_live_merge_state(&out)
+}
+
 async fn fetch_merge_state(
     host: &str,
     owner: &str,
     repo: &str,
     pr_number: &str,
 ) -> Result<LiveMergeState> {
-    let query = format!("query={LIVE_MERGE_STATE_QUERY}");
-    let owner_arg = format!("owner={owner}");
-    let repo_arg = format!("repo={repo}");
-    let n_arg = format!("n={pr_number}");
-    let out = github::run_gh(
-        host,
-        &[
-            "api", "graphql", "-f", &query, "-f", &owner_arg, "-f", &repo_arg, "-F", &n_arg,
-        ],
-    )
-    .await
-    .context("Failed to read PR merge state status")?;
-    parse_live_merge_state(&out)
+    let mut state = fetch_merge_state_once(host, owner, repo, pr_number).await?;
+    for _ in 1..MERGE_STATE_UNKNOWN_ATTEMPTS {
+        if state.status != "UNKNOWN" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        state = fetch_merge_state_once(host, owner, repo, pr_number).await?;
+    }
+    Ok(state)
 }
 
 /// Decide whether GitHub's `mergeStateStatus` allows a direct merge. Returns
