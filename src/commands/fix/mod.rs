@@ -117,6 +117,7 @@ async fn spawn_worker(
     // spawning so the worker's own acquire can't contend with it.
     #[cfg(not(unix))]
     let handoff_lock = {
+        log::debug!("minion lock handoff unsupported on this platform; releasing before spawn");
         drop(handoff_lock);
         None::<MinionLock>
     };

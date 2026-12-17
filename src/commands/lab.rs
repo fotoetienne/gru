@@ -3119,7 +3119,10 @@ async fn is_issue_claimed(repo: &str, issue_number: Option<u64>) -> Result<bool>
                 // launcher or issue-linked prompt/review that hasn't recorded
                 // a PID yet. Without the lock check Lab would claim the issue
                 // and leave it in progress with no worker once `gru do`
-                // exits as already running (issue #977).
+                // exits as already running (issue #977). `&&` short-circuits:
+                // the cheap registry predicates above run first, so the lock
+                // probe (filesystem I/O inside the registry closure) only
+                // happens for this repo's live, non-terminal entries.
                 && (info.is_validated_running()
                     || crate::minion_lock::lock_state(id) == crate::minion_lock::LockState::Owner)
         });

@@ -42,9 +42,11 @@ pub(crate) const INHERITED_LOCK_FD_ENV: &str = "GRU_MINION_LOCK_FD";
 #[cfg(unix)]
 static INHERITED_FD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
 
-/// Reads [`INHERITED_LOCK_FD_ENV`] once at startup. The environment is not
-/// mutated; the fd is CLOEXEC after adoption and `spawn_worker` scrubs the
-/// variable from child environments.
+/// Reads and clears [`INHERITED_LOCK_FD_ENV`] once at startup. Call it from
+/// `main` before the runtime starts (clearing an env var is not thread-safe).
+/// Clearing keeps the fd number out of agent subprocesses and nested `gru`
+/// calls; `spawn_worker` also strips the variable from every child it spawns
+/// without a handoff.
 pub(crate) fn capture_inherited_fd_from_env() {
     #[cfg(unix)]
     if let Some(v) = std::env::var_os(INHERITED_LOCK_FD_ENV) {
@@ -256,9 +258,24 @@ impl MinionLock {
             .truncate(false)
             .open(&marker_path)
             .with_context(|| format!("Failed to open cleanup marker {}", marker_path.display()))?;
-        marker
-            .try_lock_exclusive()
-            .with_context(|| format!("Failed to lock cleanup marker {}", marker_path.display()))?;
+        // Retry briefly: `lock_state` probes the marker with a short shared
+        // lock, and that must not make cleanup skip a minion.
+        let mut attempt = 0;
+        loop {
+            match marker.try_lock_exclusive() {
+                Ok(()) => break,
+                Err(e) if is_lock_contention(&e) && attempt + 1 < ACQUIRE_ATTEMPTS => {
+                    attempt += 1;
+                    std::thread::sleep(ACQUIRE_RETRY_DELAY);
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "Failed to lock cleanup marker {}",
+                        marker_path.display()
+                    )))
+                }
+            }
+        }
         lock._cleanup_marker = Some(marker);
         Ok(lock)
     }

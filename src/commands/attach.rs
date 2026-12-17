@@ -14,6 +14,21 @@ use std::process::Stdio;
 use tokio::process::Command;
 use uuid::Uuid;
 
+/// Whether a Minion looks like it is still starting: not registered yet, no
+/// PID recorded, or (on Unix) a recorded PID that isn't alive. Any live PID
+/// goes through the normal claim / auto-stop path. On non-Unix `is_running()`
+/// is always false, so, like `check_and_claim_session`, a recorded PID is
+/// trusted there.
+fn is_starting_up(info: Option<&crate::minion_registry::MinionInfo>) -> bool {
+    match info {
+        None => true,
+        Some(info) => match info.pid {
+            None => true,
+            Some(_) => cfg!(unix) && !info.is_running(),
+        },
+    }
+}
+
 /// Handles the attach command to interactively attach to a Minion's agent session.
 /// Returns 0 on success, 1 on error.
 ///
@@ -81,28 +96,14 @@ pub(crate) async fn handle_attach(
     // race would roll the entry back to Stopped under the real owner, so
     // refuse up front instead (issue #977).
     let mid = minion.minion_id.clone();
-    let starting_up = with_registry(move |reg| {
-        Ok(match reg.get(&mid) {
-            // Not registered (yet): an owner holding the lock may be about to
-            // register, so treat it as potentially starting.
-            None => true,
-            Some(info) => match info.pid {
-                None => true,
-                // Any live PID (even a legacy one without a start time) goes
-                // through the normal claim / auto-stop path below. On non-Unix
-                // `is_running()` is always false, so, like
-                // `check_and_claim_session`, trust a recorded PID there.
-                Some(_) => cfg!(unix) && !info.is_running(),
-            },
-        })
-    })
-    .await
-    .with_context(|| {
-        format!(
+    let starting_up = with_registry(move |reg| Ok(is_starting_up(reg.get(&mid))))
+        .await
+        .with_context(|| {
+            format!(
             "Could not read Minion {} from the registry to check whether it is still starting up",
             minion.minion_id
         )
-    })?;
+        })?;
     if starting_up && crate::minion_lock::lock_state(&minion.minion_id) == LockState::Owner {
         anyhow::bail!(
             "Minion {} is still starting up (it holds its lock but has no running agent yet). \
@@ -710,5 +711,24 @@ mod tests {
         let minion_id = format!("TEST_{}", Uuid::new_v4().simple());
         let result = auto_stop_minion(&minion_id, temp_dir.path()).await;
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn starting_up_guard_decisions() {
+        assert!(is_starting_up(None), "unregistered counts as starting");
+        let mut info = registry_entry("claude", None);
+        info.pid = None;
+        assert!(is_starting_up(Some(&info)), "no PID counts as starting");
+        #[cfg(unix)]
+        {
+            info.pid = Some(std::process::id());
+            info.pid_start_time =
+                crate::minion_registry::get_process_start_time(std::process::id());
+            assert!(!is_starting_up(Some(&info)), "live PID is not starting");
+            // A PID that is certainly not alive.
+            info.pid = Some(u32::MAX - 1);
+            info.pid_start_time = None;
+            assert!(is_starting_up(Some(&info)), "dead PID counts as starting");
+        }
     }
 }
