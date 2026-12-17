@@ -2915,6 +2915,33 @@ fn monitor_deadline_passed(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -
         .map_or(true, |r| r.is_zero())
 }
 
+/// How often a long `ReadyToMerge` sleep rechecks for a new quota pause.
+const QUOTA_PAUSE_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// [`sleep_with_timeout`] that also returns when the Minion's backend becomes
+/// quota-paused during the sleep, so the lifecycle loop can cancel a GitHub
+/// auto-merge (`cancel_native_merge_for_quota_hold`) while feedback is held
+/// instead of up to 300s later. A pause already active at the start was
+/// handled by the loop, so it doesn't cut the sleep short.
+async fn sleep_until_quota_pause(
+    backoff: Duration,
+    state: &MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+) -> Option<LoopAction> {
+    let key = ctx.backend.config_key();
+    if crate::agent_quota::paused_until(key).is_some() {
+        return sleep_with_timeout(backoff, state, ctx).await;
+    }
+    tokio::select! {
+        action = sleep_with_timeout(backoff, state, ctx) => action,
+        _ = async {
+            while crate::agent_quota::paused_until(key).is_none() {
+                tokio::time::sleep(QUOTA_PAUSE_RECHECK_INTERVAL).await;
+            }
+        } => None,
+    }
+}
+
 async fn sleep_with_timeout(
     backoff: Duration,
     state: &MonitorLoopState,
@@ -3155,7 +3182,7 @@ async fn handle_pr_event(
             LoopAction::Continue => {
                 let sleep = current_ready_to_merge_sleep(state, ctx);
                 state.ready_to_merge_cycles = state.ready_to_merge_cycles.saturating_add(1);
-                sleep_with_timeout(sleep, state, ctx)
+                sleep_until_quota_pause(sleep, state, ctx)
                     .await
                     .unwrap_or(LoopAction::Continue)
             }
