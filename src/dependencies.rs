@@ -235,6 +235,11 @@ pub(crate) fn parse_graphql_blockers(
     };
     if let Some(errs) = v.get("errors").filter(|e| !e.is_null()) {
         let text = errs.to_string();
+        // GraphQL reports rate limits as HTTP 200 with a RATE_LIMITED error.
+        if crate::github::is_rate_limit_error(&text) || text.contains("RATE_LIMITED") {
+            log::warn!("GraphQL rate limited fetching blockers for #{issue_number}");
+            return GraphqlBlockers::Failed;
+        }
         if is_blocked_by_schema_error(&text) {
             return GraphqlBlockers::Unsupported;
         }
@@ -976,5 +981,14 @@ mod tests {
         mark_blocked_by_unsupported(host);
         assert!(blocked_by_unsupported(host));
         assert!(!blocked_by_unsupported("other.example.com"));
+    }
+
+    #[test]
+    fn test_graphql_rate_limited_in_200_is_failed_not_unsupported() {
+        let out = r#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded for blockedBy"}]}"#;
+        assert_eq!(
+            parse_graphql_blockers("h", true, out, "", 9),
+            GraphqlBlockers::Failed
+        );
     }
 }
