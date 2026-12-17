@@ -93,6 +93,36 @@ impl PiBackend {
         }
     }
 
+    /// Shared tail of the one-shot commands: model flags, prompt/stdin, cwd, env.
+    ///
+    /// When `prompt_arg` is `"-"`, the prompt argument is omitted and stdin is
+    /// piped instead — `pi -p -` emits nothing, so the sentinel must not be
+    /// passed as a literal argument.
+    fn finish_oneshot(
+        &self,
+        mut cmd: TokioCommand,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand {
+        self.apply_model_flags(&mut cmd);
+
+        if prompt_arg == "-" {
+            cmd.stdin(std::process::Stdio::piped());
+        } else {
+            cmd.arg(prompt_arg);
+            cmd.stdin(std::process::Stdio::null());
+        }
+
+        cmd.current_dir(worktree_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
+            .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
+        cmd.env("GH_HOST", crate::github::gh_endpoint(github_host));
+        cmd
+    }
+
     /// Appends `--model`/`--thinking` flags (in that order) to `cmd` when
     /// configured. Must be called *before* the prompt argument is added —
     /// Pi's `-p <prompt>` positional could otherwise swallow trailing flags
@@ -257,22 +287,29 @@ impl AgentBackend for PiBackend {
         let mut cmd = TokioCommand::new(&self.binary);
         // Locks in the safe default; see build_command for rationale.
         cmd.arg("-p").arg("--no-approve");
-        self.apply_model_flags(&mut cmd);
+        self.finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
+    }
 
-        if prompt_arg == "-" {
-            cmd.stdin(std::process::Stdio::piped());
-        } else {
-            cmd.arg(prompt_arg);
-            cmd.stdin(std::process::Stdio::null());
-        }
-
-        cmd.current_dir(worktree_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
-            .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
-        cmd.env("GH_HOST", crate::github::gh_endpoint(github_host));
-        cmd
+    /// `--no-tools` disables every built-in tool (bash, edit, write, read),
+    /// so untrusted PR content can't act on the host.
+    fn build_judge_command(
+        &self,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand {
+        let mut cmd = TokioCommand::new(&self.binary);
+        cmd.arg("-p")
+            .arg("--no-approve")
+            .arg("--no-tools")
+            // Extensions can register their own shell/file tools, which
+            // `--no-tools` doesn't cover. This also drops extension-provided
+            // model providers, so a Pi install whose configured provider
+            // comes from an extension can't judge; such users should set a
+            // different `review_agent` (see docs/LAB.md).
+            .arg("--no-extensions")
+            .arg("--no-skills");
+        self.finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
     }
 
     /// Omits `--session-id` entirely (unlike `build_command`) so repeated CI
@@ -986,6 +1023,24 @@ mod tests {
                 .any(|(k, v)| *k == "GH_HOST" && *v == Some("github.com".as_ref())),
             "GH_HOST should be set on the oneshot command"
         );
+    }
+
+    #[test]
+    fn test_build_judge_command_disables_tools() {
+        let b = backend();
+        let path = std::path::PathBuf::from("/tmp/worktree");
+        let cmd = b.build_judge_command(&path, "-", "github.com");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"-p".to_string()));
+        assert!(args.contains(&"--no-approve".to_string()));
+        assert!(args.contains(&"--no-tools".to_string()));
+        assert!(args.contains(&"--no-extensions".to_string()));
+        assert!(args.contains(&"--no-skills".to_string()));
+        assert!(!args.contains(&"-".to_string()));
     }
 
     #[test]

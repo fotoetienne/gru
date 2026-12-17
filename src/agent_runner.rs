@@ -1192,6 +1192,15 @@ mod tests {
             unimplemented!("not exercised by this test")
         }
 
+        fn build_judge_command(
+            &self,
+            _worktree_path: &Path,
+            _prompt_arg: &str,
+            _github_host: &str,
+        ) -> TokioCommand {
+            unimplemented!("not exercised by this test")
+        }
+
         fn build_ci_fix_command(
             &self,
             _worktree_path: &Path,

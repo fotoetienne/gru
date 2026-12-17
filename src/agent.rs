@@ -214,6 +214,19 @@ fn format_token_count(count: u64) -> String {
 /// When the backend supplies an `install_url()`, it is appended as an install
 /// pointer: the most likely reason a first-run user hits this is that the CLI
 /// isn't installed at all, and a config-key hint alone doesn't help them.
+/// Creates a fresh, empty, private directory to run a judge agent in, so it
+/// never starts in the judged checkout and can't pick up planted config or
+/// context files from a shared temp dir. The directory is intentionally left
+/// behind (it is empty; the OS cleans the temp dir). Falls back to the system
+/// temp dir if creation fails.
+pub(crate) fn judge_scratch_dir() -> std::path::PathBuf {
+    tempfile::Builder::new()
+        .prefix("gru-judge-")
+        .tempdir()
+        .map(tempfile::TempDir::keep)
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
 pub(crate) fn spawn_error_context(
     backend: &dyn AgentBackend,
     cmd: &TokioCommand,
@@ -368,6 +381,23 @@ pub(crate) trait AgentBackend: Send + Sync {
     /// `github_host` is forwarded as `GH_HOST` so `gh` CLI calls inside the
     /// agent target the correct GitHub Enterprise host.
     fn build_oneshot_command(
+        &self,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand;
+
+    /// Builds a one-shot command for LLM judge invocations whose prompt embeds
+    /// untrusted content (PR diffs, titles, bodies, comments).
+    ///
+    /// Same contract as `build_oneshot_command` (plain-text stdout, `"-"`
+    /// stdin sentinel, `GH_HOST`), but the agent must not be able to execute
+    /// tools or shell commands, and the command must not pass any
+    /// permission/sandbox-bypass flag. A prompt injection in the judged
+    /// content then has no way to act on the host. Each backend uses its CLI's
+    /// no-tools or read-only mode; there is deliberately no default so a new
+    /// backend can't silently inherit full access.
+    fn build_judge_command(
         &self,
         worktree_path: &Path,
         prompt_arg: &str,
@@ -635,6 +665,17 @@ pub(crate) mod test_support {
         }
 
         fn build_oneshot_command(
+            &self,
+            _worktree_path: &Path,
+            _prompt_arg: &str,
+            _github_host: &str,
+        ) -> TokioCommand {
+            // The judge must use `build_judge_command`; a one-shot call here
+            // would mean untrusted content reached a full-access command.
+            panic!("build_oneshot_command must not be used; use build_judge_command");
+        }
+
+        fn build_judge_command(
             &self,
             _worktree_path: &Path,
             _prompt_arg: &str,
@@ -1185,6 +1226,14 @@ mod tests {
                 None
             }
             fn build_oneshot_command(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: &str,
+            ) -> tokio::process::Command {
+                unimplemented!()
+            }
+            fn build_judge_command(
                 &self,
                 _: &std::path::Path,
                 _: &str,

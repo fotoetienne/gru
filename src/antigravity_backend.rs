@@ -137,6 +137,25 @@ impl AntigravityBackend {
         cmd
     }
 
+    fn finish_oneshot(
+        mut cmd: TokioCommand,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand {
+        if prompt_arg == "-" {
+            cmd.arg("--input-format").arg("text");
+            cmd.stdin(std::process::Stdio::piped());
+        } else {
+            cmd.arg(format!("--print={prompt_arg}"));
+            cmd.stdin(std::process::Stdio::null());
+        }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit());
+        apply_common_env(&mut cmd, worktree_path, github_host);
+        cmd
+    }
+
     fn add_model_args(&self, cmd: &mut TokioCommand) {
         if let Some(model) = &self.model {
             cmd.arg("--model").arg(model);
@@ -401,17 +420,40 @@ impl AgentBackend for AntigravityBackend {
         github_host: &str,
     ) -> TokioCommand {
         self.command_is_resume.store(false, Ordering::SeqCst);
-        let mut cmd = self.base_command(None, "text");
-        if prompt_arg == "-" {
-            cmd.arg("--input-format").arg("text");
-            cmd.stdin(std::process::Stdio::piped());
-        } else {
-            cmd.arg(format!("--print={prompt_arg}"));
-            cmd.stdin(std::process::Stdio::null());
-        }
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit());
-        apply_common_env(&mut cmd, worktree_path, github_host);
+        let cmd = self.base_command(None, "text");
+        Self::finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
+    }
+
+    /// `agy` has no flag that removes its tools, so the judge runs without
+    /// `--dangerously-skip-permissions` (tool requests aren't auto-approved),
+    /// with the terminal sandbox forced on (`--sandbox`) and in `plan` mode.
+    /// `plan` mode is only known to restrict edits; it may still allow
+    /// read-only shell commands, so `--sandbox` is what actually confines the
+    /// agent. Not smoke-run in print mode: if it hangs, the judge times out
+    /// and the PR is escalated.
+    fn build_judge_command(
+        &self,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand {
+        self.command_is_resume.store(false, Ordering::SeqCst);
+        // The judge runs from a scratch dir, so lookups must be resolved
+        // against the worktree first; see `resolve_judge_binary`.
+        let program = resolve_judge_binary(&self.binary, worktree_path, std::env::var_os("PATH"));
+        let mut cmd = TokioCommand::new(program);
+        cmd.arg("--output-format")
+            .arg("text")
+            .arg("--disable-slash-commands")
+            .arg("--sandbox")
+            .arg("--mode")
+            .arg("plan");
+        self.add_model_args(&mut cmd);
+        let mut cmd = Self::finish_oneshot(cmd, worktree_path, prompt_arg, github_host);
+        // `agy` keeps file-read tools, so don't start it in the judged
+        // checkout: injected PR text could otherwise ask for local secrets
+        // there. The judge prompt is self-contained and needs no worktree.
+        cmd.current_dir(crate::agent::judge_scratch_dir());
         cmd
     }
 
@@ -461,6 +503,27 @@ impl AgentBackend for AntigravityBackend {
 }
 
 /// Applies the cwd/env settings shared by every command.
+/// Resolves the `agy` binary against the worktree, since the judge runs from a
+/// scratch dir. A relative path-containing override (`./agy-wrapper`) is joined
+/// to the worktree; a bare name is resolved via `path_var` with relative or
+/// empty PATH entries counting as the worktree, so a planted binary in the
+/// scratch/temp dir can never be found. An unresolvable bare name is returned
+/// as-is so the spawn error names it.
+fn resolve_judge_binary(
+    binary: &str,
+    worktree_path: &Path,
+    path_var: Option<std::ffi::OsString>,
+) -> std::path::PathBuf {
+    let binary = Path::new(binary);
+    if !binary.is_relative() {
+        binary.to_path_buf()
+    } else if binary.components().count() > 1 {
+        worktree_path.join(binary)
+    } else {
+        which::which_in(binary, path_var, worktree_path).unwrap_or_else(|_| binary.to_path_buf())
+    }
+}
+
 fn apply_common_env(cmd: &mut TokioCommand, worktree_path: &Path, github_host: &str) {
     cmd.current_dir(worktree_path)
         // Keep the gru->worker handshake vars from leaking into `agy` and its
@@ -850,6 +913,69 @@ mod tests {
         assert!(!a.contains(&"--input-format".to_string()));
         assert_eq!(a.last().unwrap(), "--print=judge this");
         assert_common_env(&cmd, "github.com");
+    }
+
+    #[test]
+    fn test_build_judge_command_does_not_grant_tool_execution() {
+        let b = AntigravityBackend::new(None, Some("m".to_string()), None);
+        let cmd = b.build_judge_command(&worktree(), "-", "github.com");
+        let a = args(&cmd);
+        assert!(!a.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!a.iter().any(|x| x == "--settings"));
+        assert!(a.contains(&"--sandbox".to_string()));
+        assert!(a.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(a.contains(&"--disable-slash-commands".to_string()));
+        assert_eq!(&a[a.len() - 2..], ["--input-format", "text"]);
+        let cwd = cmd.as_std().get_current_dir().expect("cwd");
+        assert_ne!(
+            cwd,
+            worktree().as_path(),
+            "judge must not run in the checkout"
+        );
+        assert!(cwd.starts_with(std::env::temp_dir()) && cwd != std::env::temp_dir());
+        assert_eq!(
+            std::fs::read_dir(cwd).unwrap().count(),
+            0,
+            "scratch dir is empty"
+        );
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "GH_HOST" && v.is_some()));
+
+        let literal = b.build_judge_command(&worktree(), "judge this", "github.com");
+        assert_eq!(args(&literal).last().unwrap(), "--print=judge this");
+    }
+
+    #[test]
+    fn test_build_judge_command_resolves_relative_binary_against_worktree() {
+        let rel = AntigravityBackend::new(Some("./agy-wrapper".to_string()), None, None);
+        let cmd = rel.build_judge_command(&worktree(), "-", "github.com");
+        assert_eq!(
+            cmd.as_std().get_program(),
+            worktree().join("./agy-wrapper").as_os_str()
+        );
+
+        // A bare name that PATH can't resolve falls back to the bare name.
+        let bare = AntigravityBackend::new(Some("gru-no-such-agy".to_string()), None, None);
+        let cmd = bare.build_judge_command(&worktree(), "-", "github.com");
+        assert_eq!(cmd.as_std().get_program(), "gru-no-such-agy");
+
+        // A bare name found only via a relative PATH entry resolves into the
+        // worktree, never the scratch dir.
+        let wt = tempfile::tempdir().unwrap();
+        let exe = wt.path().join("gru-test-agy");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let prog = resolve_judge_binary("gru-test-agy", wt.path(), Some(".".into()));
+            assert!(
+                prog.is_absolute() && prog.starts_with(wt.path()),
+                "{prog:?}"
+            );
+        }
     }
 
     #[test]

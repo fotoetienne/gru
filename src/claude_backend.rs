@@ -348,6 +348,46 @@ impl AgentBackend for ClaudeBackend {
         cmd
     }
 
+    /// No built-in tools (`--tools ""`) and no `--dangerously-skip-permissions`,
+    /// so untrusted PR content can't reach Bash or any other tool.
+    fn build_judge_command(
+        &self,
+        _worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand {
+        let mut cmd = TokioCommand::new(&self.binary);
+        cmd.arg("--print")
+            .arg("--output-format")
+            .arg("text")
+            .arg("--tools")
+            .arg("")
+            // Hooks, MCP servers, and skills from the judged repo's checkout
+            // aren't "tools" and would still load; only user settings apply.
+            .arg("--setting-sources")
+            .arg("user")
+            // User-level hooks run independently of `--tools`.
+            .arg("--settings")
+            .arg(r#"{"disableAllHooks":true}"#)
+            .arg("--strict-mcp-config")
+            .arg("--disable-slash-commands");
+        if let Some(model) = &self.model {
+            cmd.arg("--model").arg(model);
+        }
+        cmd.arg("--max-turns")
+            .arg("1")
+            .arg(prompt_arg)
+            // Not the judged checkout: its CLAUDE.md is attacker-controlled
+            // on a fork PR and would otherwise be loaded as context.
+            .current_dir(crate::agent::judge_scratch_dir())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
+            .env_remove(crate::labels::GRU_CONFIG_PATH_ENV)
+            .env("GH_HOST", crate::github::gh_endpoint(github_host));
+        cmd
+    }
+
     fn build_ci_fix_command(
         &self,
         worktree_path: &Path,
@@ -657,6 +697,38 @@ mod tests {
                 "{key} should be removed"
             );
         }
+    }
+
+    #[test]
+    fn test_build_judge_command_disables_tools_and_permission_bypass() {
+        let b = ClaudeBackend::new(None, None, None);
+        let cmd = b.build_judge_command(std::path::Path::new("/tmp/w"), "-", "github.com");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let i = args.iter().position(|a| a == "--tools").expect("--tools");
+        assert_eq!(
+            args[i + 1],
+            "",
+            "--tools must be empty to disable all tools"
+        );
+        assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(args.windows(2).any(|w| w == ["--setting-sources", "user"]));
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--settings", r#"{"disableAllHooks":true}"#]));
+        assert!(args.windows(2).any(|w| w == ["--max-turns", "1"]));
+        assert_eq!(args.last().unwrap(), "-");
+        let cwd = cmd.as_std().get_current_dir().expect("cwd");
+        assert_ne!(cwd, std::path::Path::new("/tmp/w"));
+        assert_eq!(std::fs::read_dir(cwd).unwrap().count(), 0);
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "GH_HOST" && v.is_some()));
     }
 
     #[test]

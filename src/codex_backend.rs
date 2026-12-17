@@ -59,6 +59,33 @@ impl CodexBackend {
             model,
         }
     }
+
+    /// Shared tail of the one-shot commands: model, prompt/stdin, cwd, env.
+    fn finish_oneshot(
+        &self,
+        mut cmd: TokioCommand,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand {
+        add_model_arg(&mut cmd, self.model.as_deref());
+
+        // When prompt_arg is "-", callers stream the actual prompt via stdin.
+        if prompt_arg == "-" {
+            cmd.stdin(std::process::Stdio::piped());
+        } else {
+            cmd.arg(prompt_arg);
+            cmd.stdin(std::process::Stdio::null());
+        }
+
+        cmd.current_dir(worktree_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
+            .env_remove(crate::labels::GRU_CONFIG_PATH_ENV)
+            .env("GH_HOST", crate::github::gh_endpoint(github_host));
+        cmd
+    }
 }
 
 impl AgentBackend for CodexBackend {
@@ -144,23 +171,37 @@ impl AgentBackend for CodexBackend {
     ) -> TokioCommand {
         let mut cmd = TokioCommand::new(&self.binary);
         cmd.arg("exec").arg(CODEX_BYPASS_SANDBOX_FLAG);
-        add_model_arg(&mut cmd, self.model.as_deref());
+        self.finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
+    }
 
-        // When prompt_arg is "-", callers stream the actual prompt via stdin.
-        if prompt_arg == "-" {
-            cmd.stdin(std::process::Stdio::piped());
-        } else {
-            cmd.arg(prompt_arg);
-            cmd.stdin(std::process::Stdio::null());
+    /// Read-only sandbox, no bypass flag, shell tool and user MCP servers
+    /// disabled via `-c` overrides.
+    fn build_judge_command(
+        &self,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand {
+        let mut cmd = TokioCommand::new(&self.binary);
+        cmd.arg("exec")
+            .arg("--sandbox")
+            .arg("read-only")
+            // Never pause to ask for (or escalate to) broader permissions.
+            .arg("-c")
+            .arg("approval_policy=\"never\"");
+        // Remove the shell tool (verified against the real CLI: the agent
+        // reports it can't run commands), so injected content can't read host
+        // secrets into a verdict. Also drop user-configured MCP servers and
+        // web search. A managed Codex install may still inject MCP tools
+        // that `-c` can't override.
+        for override_ in [
+            "features.shell_tool=false",
+            "mcp_servers={}",
+            "web_search=\"disabled\"",
+        ] {
+            cmd.arg("-c").arg(override_);
         }
-
-        cmd.current_dir(worktree_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .env_remove(crate::labels::GRU_RETRY_PARENT_ENV)
-            .env_remove(crate::labels::GRU_CONFIG_PATH_ENV)
-            .env("GH_HOST", crate::github::gh_endpoint(github_host));
-        cmd
+        self.finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
     }
 
     fn build_ci_fix_command(
@@ -751,6 +792,30 @@ mod tests {
                 .any(|(k, v)| *k == "GH_HOST" && *v == Some("github.com".as_ref())),
             "GH_HOST should be set on the oneshot command"
         );
+    }
+
+    #[test]
+    fn test_build_judge_command_is_read_only_without_bypass() {
+        let b = backend();
+        let path = std::path::PathBuf::from("/tmp/worktree");
+        let cmd = b.build_judge_command(&path, "-", "github.com");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"exec".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "approval_policy=\"never\""]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "features.shell_tool=false"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "mcp_servers={}"]));
+        assert!(!args.iter().any(|a| a.contains("dangerously")));
+        assert!(!args.contains(&"--full-auto".to_string()));
+        assert!(!args.contains(&"-".to_string()));
     }
 
     #[test]
