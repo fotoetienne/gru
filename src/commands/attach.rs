@@ -1,6 +1,6 @@
 use crate::agent::AgentBackend;
 use crate::agent_registry;
-use crate::minion_lock::MinionLock;
+use crate::minion_lock::{LockState, MinionLock};
 use crate::minion_registry::{
     is_process_alive_with_start_time, is_session_established, revert_to_stopped, with_registry,
     MinionMode, MinionRegistry,
@@ -73,6 +73,27 @@ pub(crate) async fn handle_attach(
         with_registry(move |reg| Ok(unestablished_session_message(reg, &mid))).await
     {
         anyhow::bail!(msg);
+    }
+
+    // A process that holds the owner lock but has no live PID recorded yet
+    // (a launcher, `gru prompt` or `gru review` still starting up) is not
+    // something the claim below can stop. Claiming and then losing the lock
+    // race would roll the entry back to Stopped under the real owner, so
+    // refuse up front instead (issue #977).
+    let mid = minion.minion_id.clone();
+    let starting_up = with_registry(move |reg| {
+        Ok(reg
+            .get(&mid)
+            .is_some_and(|info| !info.is_validated_running()))
+    })
+    .await
+    .unwrap_or(false);
+    if starting_up && crate::minion_lock::lock_state(&minion.minion_id) == LockState::Owner {
+        anyhow::bail!(
+            "Minion {} is still starting up (it holds its lock but has no running agent yet). \
+             Try again in a moment.",
+            minion.minion_id
+        );
     }
 
     // Atomically check registry state, get session_id + agent_name, and claim as Interactive.

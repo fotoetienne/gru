@@ -76,6 +76,13 @@ pub(super) async fn check_existing_minions(
         }
         if attempt == 1 {
             eprintln!("⏳ `gru clean` is working on a Minion for this issue; waiting...");
+        } else if attempt % 60 == 1 {
+            // Every ~30s so a hung (alive but stuck) `gru clean` is visible.
+            eprintln!(
+                "⏳ Still waiting for `gru clean` to finish with a Minion for this issue \
+                 ({}s so far)...",
+                attempt / 2
+            );
         }
         tokio::time::sleep(CLEANUP_WAIT_INTERVAL).await;
     }

@@ -2327,6 +2327,14 @@ async fn try_spawn_for_issue(
                         if entry_info.is_validated_running() {
                             continue;
                         }
+                        // Likewise a live owner that hasn't recorded a PID yet
+                        // (launcher, prompt, review): stamping this child's PID
+                        // would make `gru stop` signal the wrong process.
+                        if crate::minion_lock::lock_state(&mid)
+                            == crate::minion_lock::LockState::Owner
+                        {
+                            continue;
+                        }
                         registry.update(&mid, |info| {
                             info.pid = Some(pid);
                             info.pid_start_time =

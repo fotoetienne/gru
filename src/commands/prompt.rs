@@ -792,11 +792,6 @@ async fn register_and_run_agent(
     let agent = agent_registry::resolve_agent(cfg.agent_name)?;
     let registry_info = build_minion_registry_info(cfg, fetched, ws, &agent);
     let backend = agent.backend;
-    // Hold the per-minion lock from before registration until this process
-    // exits: until the agent's PID is recorded the entry has no PID, and the
-    // lock is what tells `gru do` / `gru clean` it is live (issue #977).
-    let _minion_lock = crate::minion_lock::MinionLock::try_acquire(cfg.minion_id)
-        .context("Failed to lock Minion")?;
     let minion_id_owned = cfg.minion_id.to_string();
     with_registry(move |registry| registry.register(minion_id_owned, registry_info)).await?;
 
@@ -976,6 +971,11 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
     // Phase 4: Set up workspace
     let minion_id = minion::generate_minion_id().context("Failed to generate Minion ID")?;
     println!("🆔 Session: {}", minion_id);
+    // Hold the per-minion lock from before the workspace exists until this
+    // process exits, so `gru clean` / `gru do` see the minion as live during
+    // setup and before the agent's PID is recorded (issue #977).
+    let _minion_lock =
+        crate::minion_lock::MinionLock::try_acquire(&minion_id).context("Failed to lock Minion")?;
     let session_id = Uuid::new_v4();
     let workspace = workspace::Workspace::new().context("Failed to initialize Gru workspace")?;
     let ws = setup_prompt_workspace(&mut fetched, &opts, &minion_id, &workspace).await?;
