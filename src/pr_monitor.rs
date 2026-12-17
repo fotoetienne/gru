@@ -426,6 +426,9 @@ impl From<RawCheckRun> for CheckRun {
 struct CheckRunsResponse {
     check_runs: Vec<RawCheckRun>,
 }
+/// How often a sleeping `monitor_pr` rechecks `hold_feedback` while held.
+const HOLD_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Idle-poll backoff that survives `monitor_pr` re-entries.
 ///
 /// The caller wraps `monitor_pr` in a timeout and re-enters it, so a counter
@@ -559,8 +562,16 @@ pub(crate) async fn monitor_pr(
                         "s"
                     },
                 );
+                // While feedback is held, wake periodically to recheck the
+                // hold (a local check) so a quota reset ends the held backoff
+                // promptly instead of after the full interval.
+                let wake = if backoff.was_holding {
+                    next.min(Instant::now() + HOLD_RECHECK_INTERVAL)
+                } else {
+                    next
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep_until(next) => {}
+                    _ = tokio::time::sleep_until(wake) => {}
                     _ = &mut ctrl_c => {
                         return Ok((MonitorResult::Interrupted, last_check_time));
                     }

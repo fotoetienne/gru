@@ -861,6 +861,10 @@ struct MonitorLoopState {
     ready_to_merge_cycles: u32,
     /// When the judge's last `Wait` verdict expires.
     judge_wait_until: Option<tokio::time::Instant>,
+    /// The last judge evaluation errored. Some errors (e.g. a failed PR
+    /// snapshot) don't count toward `consecutive_failures`, but still call
+    /// for the shorter failure retry cap.
+    judge_eval_errored: bool,
 }
 
 /// How many poll cycles to suppress merge-conflict detection after a successful
@@ -913,6 +917,16 @@ fn skip_label_lookup(
     }
 }
 
+/// Time left on a judge `Wait`, or `None` once it has expired.
+fn active_wait_remaining(
+    until: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<Duration> {
+    until
+        .map(|t| t.saturating_duration_since(now))
+        .filter(|d| !d.is_zero())
+}
+
 /// What can shorten a `ReadyToMerge` sleep.
 #[derive(Default)]
 struct ReadySleepCaps {
@@ -962,11 +976,14 @@ fn current_ready_to_merge_sleep(state: &MonitorLoopState, ctx: &MonitorContext<'
         pending: state.judge_state.has_pending_merge()
             || state.judge_state.has_pending_escalation()
             || state.judge_state.has_pending_cancel(),
-        judge_wait_remaining: state
-            .judge_wait_until
-            .map(|t| t.saturating_duration_since(tokio::time::Instant::now())),
+        // An expired wait is no longer a cap: it would pin the sleep to the
+        // 1s floor and override the failure and quota backoffs.
+        judge_wait_remaining: active_wait_remaining(
+            state.judge_wait_until,
+            tokio::time::Instant::now(),
+        ),
         quota_remaining,
-        judge_failing: state.judge_state.consecutive_failures() > 0,
+        judge_failing: state.judge_state.consecutive_failures() > 0 || state.judge_eval_errored,
         monitor_remaining: ctx
             .monitor_timeout
             .checked_sub(state.monitor_start.elapsed()),
@@ -1032,6 +1049,7 @@ impl MonitorLoopState {
             poll_backoff: pr_monitor::PollBackoff::default(),
             ready_to_merge_cycles: 0,
             judge_wait_until: None,
+            judge_eval_errored: false,
         }
     }
 
@@ -1225,6 +1243,8 @@ async fn handle_ready_to_merge(
         return LoopAction::Continue;
     }
 
+    // Cleared here; set again if this evaluation errors.
+    state.judge_eval_errored = false;
     // Invoke the merge-readiness judge. Any verdict resets the backoff and
     // supersedes an earlier `Wait`; a skipped invocation (`Ok(None)`) keeps it.
     match merge_judge::evaluate(
@@ -1247,6 +1267,9 @@ async fn handle_ready_to_merge(
             if response.policy_applied && state.policy_mode == PolicyMode::Observe =>
         {
             state.reset_ready_to_merge_backoff();
+            if let JudgeAction::Wait(duration) = &response.action {
+                state.judge_wait_until = Some(tokio::time::Instant::now() + *duration);
+            }
             println!(
                 "👁️  Observe mode: merge policy applies to PR #{} — reporting verdict without acting",
                 ctx.pr_number
@@ -1373,6 +1396,7 @@ async fn handle_ready_to_merge(
             .await;
         }
         Err(e) => {
+            state.judge_eval_errored = true;
             log::warn!("⚠️  Merge judge failed: {:#}", e);
             if state.judge_state.should_escalate_on_failure()
                 && state.policy_mode == PolicyMode::Observe
@@ -2976,9 +3000,15 @@ async fn handle_pr_event(
     if event.is_ok() {
         state.consecutive_errors = 0;
     }
-    // Anything but an unchanged ReadyToMerge restarts that backoff.
+    // Anything but an unchanged ReadyToMerge restarts that backoff. A polling
+    // error says nothing about the judge's verdict, so an active `Wait` stays
+    // a cap; any real event supersedes it.
     if !matches!(event, Ok((MonitorResult::ReadyToMerge { .. }, _))) {
+        let wait = state.judge_wait_until;
         state.reset_ready_to_merge_backoff();
+        if event.is_err() {
+            state.judge_wait_until = wait;
+        }
     }
     // Whether the retry below has an escalation step to finish; it may apply
     // the hold label, making a poll's label reading stale.
@@ -3966,6 +3996,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ready_to_merge_sleep(3, &caps), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn expired_judge_wait_is_not_a_cap() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(active_wait_remaining(None, now), None);
+        assert_eq!(active_wait_remaining(Some(now), now), None);
+        assert_eq!(
+            active_wait_remaining(Some(now + Duration::from_secs(9)), now),
+            Some(Duration::from_secs(9))
+        );
     }
 
     #[test]
