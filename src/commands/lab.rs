@@ -341,7 +341,7 @@ pub(crate) async fn handle_lab(
     // Track the last time we polled each Completed minion for new reviews.
     // Not persisted — resets on daemon restart, which is fine since the cooldown
     // only serves to rate-limit GitHub API calls within a session.
-    let mut wake_check_times: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let mut wake_check_times: WakeCheckTimes = HashMap::new();
 
     // Recovery scan timer. Uses a single Option<Instant>:
     //   None  → first main-loop iteration (after the initial startup poll): set to
@@ -1290,12 +1290,21 @@ fn host_for_repo(config: &LabConfig, owner_repo: &str) -> Option<String> {
 /// Minimum time between GitHub API calls for the review wake-up scan per minion.
 const WAKE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
+/// Cooldown for PRs closed without merging; these rarely reopen. A closed-then-reopened
+/// PR may therefore go unnoticed for up to this long (accepted tradeoff).
+const CLOSED_PR_WAKE_COOLDOWN: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// In-memory wake-scan state keyed by `(repo, pr_number)`: last poll time and the
+/// cooldown that applies to it (long for closed-unmerged PRs).
+type WakeCheckTimes = HashMap<(String, String), (DateTime<Utc>, Duration)>;
+
 /// Returns the IDs of Completed minions eligible for a review wake-up check.
 ///
 /// A candidate must:
 /// - Be in the `Completed` phase (this also implicitly prevents double-flip: a minion
 ///   already flipped to `MonitoringPr` will no longer match `== Completed`)
 /// - Have a PR number (no point polling if there's no PR)
+/// - Be the newest entry for its `(repo, pr_number)` and not have `pr_merged` set on any entry
 /// - Not exceed `max_attempts` (bounded autonomy)
 /// - Have a PR monitoring lifecycle (only "do"/"fix" commands; see `MinionInfo::has_pr_monitoring_lifecycle`)
 /// - Not be a `--no-watch` minion (fire-and-forget minions skip PR monitoring on resume)
@@ -1307,17 +1316,47 @@ pub(crate) fn find_wake_candidates(
     max_attempts: u32,
 ) -> Vec<String> {
     let now = Utc::now();
-    minions
+    // Group every entry with a PR by (repo, pr_number) and take the newest, so an
+    // older sibling is never woken in place of a newest entry that is ineligible
+    // (no_watch, live phase, quota pause, ...). A merged flag on any entry wins.
+    let mut newest: HashMap<(&str, &str), &(String, MinionInfo)> = HashMap::new();
+    let mut merged: HashSet<(&str, &str)> = HashSet::new();
+    let mut order: Vec<(&str, &str)> = Vec::new();
+    for entry in minions {
+        let Some(pr) = entry.1.pr.as_deref() else {
+            continue;
+        };
+        let key = (entry.1.repo.as_str(), pr);
+        if entry.1.pr_merged {
+            merged.insert(key);
+        }
+        // One-shot entries (e.g. a self-review's `gru review`) never own PR
+        // monitoring; they must not displace the do/fix owner as "newest".
+        if !entry.1.has_pr_monitoring_lifecycle() {
+            continue;
+        }
+        match newest.get(&key) {
+            Some(prev) if (prev.1.started_at, &prev.0) >= (entry.1.started_at, &entry.0) => {}
+            Some(_) => {
+                newest.insert(key, entry);
+            }
+            None => {
+                order.push(key);
+                newest.insert(key, entry);
+            }
+        }
+    }
+    order
         .iter()
+        .filter(|k| !merged.contains(*k))
+        .map(|k| newest[k])
         .filter(|(_id, info)| {
             info.orchestration_phase == OrchestrationPhase::Completed
-                && info.pr.is_some()
                 && info.attempt_count < max_attempts
-                && info.has_pr_monitoring_lifecycle()
                 && !info.no_watch
                 && !matches!(info.quota_pause_end(), Some(until) if until > now)
         })
-        .map(|(id, _info)| id.clone())
+        .map(|(id, _)| id.clone())
         .collect()
 }
 
@@ -1363,12 +1402,12 @@ pub(crate) fn within_wake_cooldown(
 /// Scan Completed minions for open PRs with new external reviews or merge conflicts,
 /// and flip them back to `MonitoringPr` so the resume chain picks them up.
 ///
-/// `wake_check_times` is an in-memory map of minion_id → last GitHub API poll time,
+/// `wake_check_times` is an in-memory map of (repo, pr_number) → last GitHub API poll time,
 /// used to enforce `WAKE_COOLDOWN` across poll cycles without persisting to disk.
 async fn find_minions_needing_wake(
     config: &LabConfig,
     max_attempts: u32,
-    wake_check_times: &mut HashMap<String, DateTime<Utc>>,
+    wake_check_times: &mut WakeCheckTimes,
     resumed_this_session: &mut HashSet<String>,
     shutdown_flag: &AtomicBool,
 ) -> Result<()> {
@@ -1406,14 +1445,18 @@ async fn find_minions_needing_wake(
         // The resume chain's own `resumed_this_session.remove()` below handles
         // clearing the entry after the phase flip.
 
-        let last_check = wake_check_times
-            .get(&minion_id)
+        let pr_key = match &info.pr {
+            Some(p) => (info.repo.clone(), p.clone()),
+            None => continue,
+        };
+        let (last_check, cooldown) = wake_check_times
+            .get(&pr_key)
             .copied()
-            .unwrap_or(DateTime::UNIX_EPOCH);
+            .unwrap_or((DateTime::UNIX_EPOCH, WAKE_COOLDOWN));
 
         // Skip if the cooldown window hasn't elapsed (avoids burning GitHub API quota).
         let now = Utc::now();
-        if within_wake_cooldown(last_check, now, WAKE_COOLDOWN) {
+        if within_wake_cooldown(last_check, now, cooldown) {
             let elapsed = now
                 .signed_duration_since(last_check)
                 .to_std()
@@ -1421,7 +1464,7 @@ async fn find_minions_needing_wake(
             log::debug!(
                 "Skipping wake check for {} (cooldown: {:.0?} remaining)",
                 minion_id,
-                WAKE_COOLDOWN.saturating_sub(elapsed)
+                cooldown.saturating_sub(elapsed)
             );
             continue;
         }
@@ -1443,13 +1486,11 @@ async fn find_minions_needing_wake(
 
         // Record the check time immediately so the cooldown applies even when API calls
         // fail — prevents hammering the GitHub API during transient outages.
-        wake_check_times.insert(minion_id.clone(), Utc::now());
+        wake_check_times.insert(pr_key.clone(), (Utc::now(), WAKE_COOLDOWN));
 
         // Fetch PR open/author/mergeable info and all reviews.
         let pr_info =
-            match pr_monitor::get_pr_info_for_wake_check(&host, &owner, &repo_name, &pr_number)
-                .await
-            {
+            match pr_monitor::get_pr_wake_state(&host, &owner, &repo_name, &pr_number).await {
                 Ok(r) => r,
                 Err(e) => {
                     log::warn!(
@@ -1461,18 +1502,32 @@ async fn find_minions_needing_wake(
                     continue;
                 }
             };
-        let (pr_open, _pr_author, mergeable) = pr_info;
+        let (wake_state, _pr_author) = pr_info;
 
-        // Skip closed/merged PRs early to avoid unnecessary review API calls.
-        if !pr_open {
-            log::debug!(
-                "Skipping {} — PR #{} is closed/merged",
-                minion_id,
-                pr_number
-            );
-            continue;
-        }
-
+        let mergeable = match wake_state {
+            pr_monitor::PrWakeState::Open { mergeable } => mergeable,
+            pr_monitor::PrWakeState::Merged => {
+                // Persist so this PR is never polled again, even across restarts.
+                let repo_key = info.repo.clone();
+                let pr_key_num = pr_number.clone();
+                if let Err(e) =
+                    with_registry(move |reg| reg.mark_pr_merged(&repo_key, &pr_key_num)).await
+                {
+                    log::warn!("Failed to persist pr_merged for PR #{}: {}", pr_number, e);
+                }
+                log::debug!("PR #{} is merged; no longer polling", pr_number);
+                continue;
+            }
+            pr_monitor::PrWakeState::Closed => {
+                wake_check_times.insert(pr_key.clone(), (Utc::now(), CLOSED_PR_WAKE_COOLDOWN));
+                log::debug!(
+                    "Skipping {} — PR #{} is closed (unmerged); long cooldown applied",
+                    minion_id,
+                    pr_number
+                );
+                continue;
+            }
+        };
         let has_merge_conflict = mergeable == Some(false);
 
         let reviews = match pr_monitor::get_all_reviews(&host, &owner, &repo_name, &pr_number).await
@@ -1496,11 +1551,11 @@ async fn find_minions_needing_wake(
         // held feedback (comments, failed CI) may still need handling even
         // when no formal review or conflict shows up here.
         let quota_wait_over = quota_wait_over(&info, Utc::now());
-        if !should_wake_minion(pr_open, unaddressed, has_merge_conflict) && !quota_wait_over {
+        // The PR is known to be open here (Merged/Closed `continue`d above).
+        if !should_wake_minion(true, unaddressed, has_merge_conflict) && !quota_wait_over {
             log::debug!(
-                "No wake needed for {} (pr_open={}, unaddressed={}, conflict={})",
+                "No wake needed for {} (unaddressed={}, conflict={})",
                 minion_id,
-                pr_open,
                 unaddressed,
                 has_merge_conflict
             );
@@ -2612,7 +2667,7 @@ async fn poll_and_spawn(
     retry_queue: &mut RetryQueue,
     no_resume: bool,
     resumed_this_session: &mut HashSet<String>,
-    wake_check_times: &mut HashMap<String, DateTime<Utc>>,
+    wake_check_times: &mut WakeCheckTimes,
     shutdown_flag: &AtomicBool,
 ) -> Result<PollResult> {
     // Prune stale registry entries (worktrees that no longer exist, checking PR status)
@@ -5851,6 +5906,7 @@ esac
             attempt_count,
             no_watch: false,
             last_review_check_time: None,
+            pr_merged: false,
             wake_reason: None,
             quota_paused_until: None,
             archived_at: None,
@@ -6013,6 +6069,78 @@ esac
             candidates.is_empty(),
             "Fire-and-forget (--no-watch) minions must not be wake candidates"
         );
+    }
+
+    #[test]
+    fn test_find_wake_candidates_skips_pr_merged() {
+        let mut info = make_completed_minion(Some("42"), 0);
+        info.pr_merged = true;
+        assert!(find_wake_candidates(&[("M001".to_string(), info)], 3).is_empty());
+    }
+
+    #[test]
+    fn test_find_wake_candidates_dedupes_by_repo_and_pr() {
+        let mut old = make_completed_minion(Some("42"), 0);
+        old.started_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        let new = make_completed_minion(Some("42"), 0);
+        let mut other_repo = make_completed_minion(Some("42"), 0);
+        other_repo.repo = "other/repo".to_string();
+        let minions = vec![
+            ("M001".to_string(), old),
+            ("M002".to_string(), new),
+            ("M003".to_string(), other_repo),
+        ];
+        let c = find_wake_candidates(&minions, 3);
+        assert_eq!(c, vec!["M002".to_string(), "M003".to_string()]);
+    }
+
+    #[test]
+    fn test_find_wake_candidates_newest_ineligible_blocks_older() {
+        let mut old = make_completed_minion(Some("42"), 0);
+        old.started_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        let mut new = make_completed_minion(Some("42"), 0);
+        new.no_watch = true;
+        let minions = vec![("M001".to_string(), old), ("M002".to_string(), new)];
+        assert!(find_wake_candidates(&minions, 3).is_empty());
+    }
+
+    #[test]
+    fn test_find_wake_candidates_merged_sibling_blocks_pr() {
+        let mut old = make_completed_minion(Some("42"), 0);
+        old.started_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        old.pr_merged = true;
+        let new = make_completed_minion(Some("42"), 0);
+        let minions = vec![("M001".to_string(), old), ("M002".to_string(), new)];
+        assert!(find_wake_candidates(&minions, 3).is_empty());
+    }
+
+    #[test]
+    fn test_find_wake_candidates_newer_review_sibling_does_not_displace_owner() {
+        let mut owner = make_completed_minion(Some("42"), 0);
+        owner.started_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        let mut review = make_completed_minion(Some("42"), 0);
+        review.command = "review".to_string();
+        let minions = vec![("M001".to_string(), owner), ("M002".to_string(), review)];
+        assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
+
+        // A merged flag on the review sibling still suppresses the PR.
+        let mut merged_review = make_completed_minion(Some("42"), 0);
+        merged_review.command = "review".to_string();
+        merged_review.pr_merged = true;
+        let owner = make_completed_minion(Some("42"), 0);
+        let minions = vec![
+            ("M001".to_string(), owner),
+            ("M002".to_string(), merged_review),
+        ];
+        assert!(find_wake_candidates(&minions, 3).is_empty());
+    }
+
+    #[test]
+    fn test_closed_pr_cooldown_outlasts_default() {
+        let now = Utc::now();
+        let last = now - chrono::Duration::minutes(30);
+        assert!(!within_wake_cooldown(last, now, WAKE_COOLDOWN));
+        assert!(within_wake_cooldown(last, now, CLOSED_PR_WAKE_COOLDOWN));
     }
 
     // --- within_wake_cooldown tests ---
@@ -6216,6 +6344,7 @@ esac
                 attempt_count: 0,
                 no_watch: false,
                 last_review_check_time: None,
+                pr_merged: false,
                 wake_reason: None,
                 quota_paused_until: None,
                 archived_at: None,
