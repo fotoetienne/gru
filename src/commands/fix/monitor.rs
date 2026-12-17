@@ -241,7 +241,8 @@ async fn git_in(path: &Path, args: &[&str]) -> std::io::Result<std::process::Out
 }
 
 /// Whether the checkout holds work the PR doesn't have: edits (tracked or
-/// untracked), or commits beyond the last pushed tip. Fails safe to `true`
+/// untracked), or a HEAD that differs from the last pushed tip (unpublished
+/// commits or a rewind). Fails safe to `true`
 /// when the checkout can't be inspected.
 async fn local_work_pending(checkout_path: &Path) -> bool {
     match git_in(checkout_path, &["status", "--porcelain"]).await {
@@ -256,7 +257,7 @@ async fn local_work_pending(checkout_path: &Path) -> bool {
         Ok(b) => b,
         Err(_) => return true,
     };
-    crate::git::has_unpushed_commits(checkout_path, &branch)
+    crate::git::head_differs_from_pushed_tip(checkout_path, &branch)
         .await
         .unwrap_or(true)
 }

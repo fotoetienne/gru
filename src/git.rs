@@ -1719,6 +1719,26 @@ pub(crate) async fn has_unpushed_commits(worktree_path: &Path, branch: &str) -> 
     }
 }
 
+/// Whether HEAD differs from the last tip this worktree integrated or pushed
+/// for `branch`, in either direction: unpublished commits, or a rewind behind
+/// the tip. Without a checkpoint it falls back to the remote-tracking ref, and
+/// to `true` (assume different) when neither exists.
+pub(crate) async fn head_differs_from_pushed_tip(
+    worktree_path: &Path,
+    branch: &str,
+) -> Result<bool> {
+    validate_branch_name(branch)?;
+    let base = match resolve_ref(worktree_path, &synced_ref(branch)).await? {
+        Some(sha) => Some(sha),
+        None => resolve_ref(worktree_path, &format!("refs/remotes/origin/{branch}")).await?,
+    };
+    let Some(base) = base else {
+        return Ok(true);
+    };
+    let head = resolve_ref(worktree_path, "HEAD").await?;
+    Ok(head.as_deref() != Some(base.as_str()))
+}
+
 /// Paths changed by the commits [`has_unpushed_commits`] would publish
 /// (renames listed as a deletion plus an addition). Errors if there is no
 /// pushed base to compare against.
@@ -3518,6 +3538,33 @@ mod tests {
         assert!(has_unpushed_commits(&mine, "feature").await.unwrap());
         sync_and_push(&mine, "feature").await.unwrap();
         assert!(!has_unpushed_commits(&mine, "feature").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_head_differs_from_pushed_tip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        assert!(!head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
+        // Unpublished commit.
+        std::fs::write(mine.join("c.txt"), "c").unwrap();
+        git_ok(&mine, &["add", "."]);
+        git_ok(&mine, &["commit", "-m", "local"]);
+        assert!(head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
+        sync_and_push(&mine, "feature").await.unwrap();
+        assert!(!head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
+        // Rewind behind the pushed tip.
+        git_ok(&mine, &["reset", "--hard", "HEAD~1"]);
+        assert!(!has_unpushed_commits(&mine, "feature").await.unwrap());
+        assert!(head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
