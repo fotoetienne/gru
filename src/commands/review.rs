@@ -216,6 +216,11 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
     };
 
     // Register the Minion (spawn_blocking to avoid holding lock during review)
+    // Hold the per-minion lock from before registration until this process
+    // exits: until the agent's PID is recorded the entry has no PID, and the
+    // lock is what tells `gru do` / `gru clean` it is live (issue #977).
+    let _minion_lock =
+        crate::minion_lock::MinionLock::try_acquire(&minion_id).context("Failed to lock Minion")?;
     let minion_id_clone = minion_id.clone();
     with_registry(move |registry| registry.register(minion_id_clone, registry_info)).await?;
 

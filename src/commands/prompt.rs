@@ -792,6 +792,11 @@ async fn register_and_run_agent(
     let agent = agent_registry::resolve_agent(cfg.agent_name)?;
     let registry_info = build_minion_registry_info(cfg, fetched, ws, &agent);
     let backend = agent.backend;
+    // Hold the per-minion lock from before registration until this process
+    // exits: until the agent's PID is recorded the entry has no PID, and the
+    // lock is what tells `gru do` / `gru clean` it is live (issue #977).
+    let _minion_lock = crate::minion_lock::MinionLock::try_acquire(cfg.minion_id)
+        .context("Failed to lock Minion")?;
     let minion_id_owned = cfg.minion_id.to_string();
     with_registry(move |registry| registry.register(minion_id_owned, registry_info)).await?;
 
