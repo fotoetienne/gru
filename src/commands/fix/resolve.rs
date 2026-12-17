@@ -49,8 +49,12 @@ pub(super) async fn check_existing_minions(
     // `gru clean` may be deleting (or about to skip) one of this issue's
     // Minions. A cleanup claim doesn't guarantee deletion, so starting fresh
     // could leave two live Minions for the issue. Wait for cleanup to finish
-    // and re-evaluate; give up with an error (retryable by Lab) if it doesn't.
-    for attempt in 0..CLEANUP_WAIT_ATTEMPTS {
+    // and re-evaluate. Waiting (rather than failing) keeps Lab from charging a
+    // cleanup delay against its failure budget; the claim is a kernel flock, so
+    // it is released if `gru clean` dies.
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
         let repo_for_check = repo_for_check.clone();
         let existing =
             with_registry(move |registry| Ok(registry.find_by_issue(&repo_for_check, issue_num)))
@@ -61,25 +65,22 @@ pub(super) async fn check_existing_minions(
             .map(|(id, _)| (id.clone(), crate::minion_lock::lock_state(id)))
             .collect();
         if !cleanup_pending(&existing, &states) {
-            return Ok(evaluate_existing_minions(
+            return Ok(evaluate_with_own_pid(
                 owner,
                 repo,
                 issue_num,
                 existing,
                 &|id| states.get(id).copied().unwrap_or(LockState::Free),
+                Some(std::process::id()),
             ));
         }
-        if attempt == 0 {
+        if attempt == 1 {
             eprintln!("⏳ `gru clean` is working on a Minion for this issue; waiting...");
         }
         tokio::time::sleep(CLEANUP_WAIT_INTERVAL).await;
     }
-    anyhow::bail!(
-        "A Minion for issue #{issue_num} is being cleaned up (`gru clean` holds its lock); retry shortly"
-    )
 }
 
-const CLEANUP_WAIT_ATTEMPTS: u32 = 20;
 const CLEANUP_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Whether any non-terminal entry is currently claimed by `gru clean`.
@@ -94,12 +95,26 @@ fn cleanup_pending(
 
 /// Pure core of [`check_existing_minions`], extracted so it can be unit-tested
 /// without a live registry.
+#[cfg(test)]
 fn evaluate_existing_minions(
+    owner: &str,
+    repo: &str,
+    issue_num: u64,
+    existing: Vec<(String, MinionInfo)>,
+    lock_state: &dyn Fn(&str) -> LockState,
+) -> ExistingMinionCheck {
+    evaluate_with_own_pid(owner, repo, issue_num, existing, lock_state, None)
+}
+
+/// `own_pid` is the calling launcher's PID; Lab stamps it onto existing
+/// entries, so it must not count as a live owner.
+fn evaluate_with_own_pid(
     owner: &str,
     repo: &str,
     issue_num: u64,
     mut existing: Vec<(String, MinionInfo)>,
     lock_state: &dyn Fn(&str) -> LockState,
+    own_pid: Option<u32>,
 ) -> ExistingMinionCheck {
     if existing.is_empty() {
         return ExistingMinionCheck::None;
@@ -142,6 +157,9 @@ fn evaluate_existing_minions(
         !info.orchestration_phase.is_terminal()
             && state_of(id) != LockState::Cleanup
             && ((info.is_running()
+                // Lab stamps the launcher's own PID onto existing entries; it
+                // is not an owner of the Minion.
+                && (own_pid.is_none() || info.pid != own_pid)
                 && (info.pid_start_time.is_some()
                     || !cfg!(any(target_os = "macos", target_os = "linux"))))
                 || lock_live(id))
@@ -485,6 +503,31 @@ mod tests {
         assert!(!cleanup_pending(&[("A".into(), done)], &states));
         states.insert("A".to_string(), LockState::Owner);
         assert!(!cleanup_pending(&[("A".into(), live)], &states));
+    }
+
+    /// After cleanup releases its claim without deleting the entry, Lab's
+    /// stamp of the launcher's own PID must not look like a live owner.
+    #[test]
+    fn launchers_own_pid_is_not_a_running_owner() {
+        let tmp = tempdir().unwrap();
+        let info = make_info(
+            OrchestrationPhase::RunningAgent,
+            Some(std::process::id()),
+            tmp.path().to_path_buf(),
+        );
+        let result = evaluate_with_own_pid(
+            "owner",
+            "repo",
+            329,
+            vec![("M1ku".into(), info)],
+            &|_| LockState::Free,
+            Some(std::process::id()),
+        );
+        assert!(
+            matches!(result, ExistingMinionCheck::Resumable(..)),
+            "got: {:?}",
+            result
+        );
     }
 
     /// A Failed minion with a live PID (from lab's spurious PID stamp) must not

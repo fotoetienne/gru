@@ -180,8 +180,7 @@ fn lock_path(state_dir: &Path, minion_id: &str) -> io::Result<PathBuf> {
 pub(crate) struct MinionLock {
     // Declared first so it is released *before* `file`: a new owner must never
     // see the main lock free while a stale cleanup marker is still held.
-    #[allow(dead_code)]
-    cleanup_marker: Option<File>,
+    _cleanup_marker: Option<File>,
     // Held only for its Drop impl / underlying fd; not otherwise accessed.
     #[allow(dead_code)]
     file: File,
@@ -251,7 +250,7 @@ impl MinionLock {
         marker
             .try_lock_exclusive()
             .with_context(|| format!("Failed to lock cleanup marker {}", marker_path.display()))?;
-        lock.cleanup_marker = Some(marker);
+        lock._cleanup_marker = Some(marker);
         Ok(lock)
     }
 
@@ -283,7 +282,7 @@ impl MinionLock {
             match file.try_lock_exclusive() {
                 Ok(()) => {
                     return Ok(MinionLock {
-                        cleanup_marker: None,
+                        _cleanup_marker: None,
                         file,
                         minion_id: minion_id.to_string(),
                         path,
@@ -366,21 +365,27 @@ impl MinionLock {
         // into agent subprocesses.
         // SAFETY: plain fcntl on an fd we just confirmed is the lockfile.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
-            return Err(io::Error::last_os_error())
-                .with_context(|| format!("Failed to set CLOEXEC on lock fd {fd}"));
+            // It is our lockfile: close it so the fallback acquire can't
+            // contend with this inherited open file description.
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err).with_context(|| format!("Failed to set CLOEXEC on lock fd {fd}"));
         }
         // Matching dev/inode only shows this is the same file. Re-taking the
         // exclusive lock succeeds on the genuinely inherited open file
         // description (it already owns the lock) and fails if another owner
         // holds the flock through a separately opened fd.
         if let Err(e) = file.try_lock_exclusive() {
+            // Close the (matching) inherited fd so it can't keep the flock's
+            // open file description alive and block the fallback acquire.
+            unsafe { libc::close(fd) };
             return Err(anyhow::Error::new(e)
                 .context(format!("Inherited fd {fd} does not own {}", path.display())));
         }
         let file = std::mem::ManuallyDrop::into_inner(file);
 
         Ok(MinionLock {
-            cleanup_marker: None,
+            _cleanup_marker: None,
             file,
             minion_id: minion_id.to_string(),
             path,
