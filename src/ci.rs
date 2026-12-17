@@ -578,11 +578,22 @@ pub(crate) async fn fetch_check_runs(
 ) -> Result<Vec<CheckRun>> {
     let repo_full = github::repo_slug(owner, repo);
 
-    let endpoint = format!("repos/{}/commits/{}/check-runs", repo_full, git_ref);
+    let endpoint = format!(
+        "repos/{}/commits/{}/check-runs?per_page=100",
+        repo_full, git_ref
+    );
     let jq_filter = ".check_runs[] | {name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, output_title: .output.title, output_summary: .output.summary, output_text: .output.text}";
-    let stdout = github::run_gh(
+    let stdout = github::run_gh_with_retry(
         host,
-        &["api", &endpoint, "--cache", "20s", "--jq", jq_filter],
+        &[
+            "api",
+            &endpoint,
+            "--paginate",
+            "--cache",
+            "20s",
+            "--jq",
+            jq_filter,
+        ],
     )
     .await?;
     let mut checks = Vec::new();

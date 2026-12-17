@@ -621,7 +621,7 @@ async fn run_gh_parallel(host: &str, arg_sets: Vec<Vec<String>>) -> Result<Vec<S
         let host = host.to_string();
         set.spawn(async move {
             let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            let result = github::run_gh(&host, &refs).await?;
+            let result = github::run_gh_with_retry(&host, &refs).await?;
             Ok::<_, anyhow::Error>((idx, result))
         });
     }
@@ -678,7 +678,7 @@ async fn fetch_head_and_base(
 async fn fetch_pr_gate(host: &str, owner: &str, repo: &str, pr_number: &str) -> Result<PrGate> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/pulls/{pr_number}");
-    let out = github::run_gh(
+    let out = github::run_gh_with_retry(
         host,
         &[
             "api",
@@ -906,7 +906,7 @@ pub(crate) async fn comments_unchanged_since_verdict(
 /// advisor and shouldn't fail when CI metadata is unavailable.
 async fn fetch_ci_conclusion(host: &str, repo_full: &str, head_sha: &str) -> String {
     let endpoint = format!("repos/{repo_full}/commits/{head_sha}/check-runs");
-    let output = match github::run_gh(
+    let output = match github::run_gh_with_retry(
         host,
         &[
             "api",
@@ -1867,7 +1867,7 @@ pub(crate) async fn has_needs_human_review_label(
 
     // Uncached: a cached "no label" right after Gru escalated would look
     // like a human cleared the hold, re-running the judge and escalating again.
-    let stdout = github::run_gh(host, &["api", &endpoint]).await?;
+    let stdout = github::run_gh_with_retry(host, &["api", &endpoint]).await?;
 
     #[derive(Deserialize)]
     struct Label {
@@ -2077,7 +2077,7 @@ async fn read_merge_cancellations(
     let owner_arg = format!("owner={owner}");
     let repo_arg = format!("repo={repo}");
     let n_arg = format!("n={pr_number}");
-    let out = github::run_gh(
+    let out = github::run_gh_with_retry(
         host,
         &[
             "api", "graphql", "-f", &query, "-f", &owner_arg, "-f", &repo_arg, "-F", &n_arg,
@@ -2096,14 +2096,14 @@ async fn apply_merge_cancellations(
     let id_arg = format!("id={}", todo.pr_id);
     if todo.disable_auto_merge {
         let m = "query=mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
-        github::run_gh(host, &["api", "graphql", "-f", m, "-f", &id_arg])
+        github::run_gh_with_retry(host, &["api", "graphql", "-f", m, "-f", &id_arg])
             .await
             .context("Failed to disable auto-merge")?;
         log::info!("Disabled GitHub auto-merge on PR #{pr_number} before escalating");
     }
     if todo.dequeue {
         let m = "query=mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }";
-        github::run_gh(host, &["api", "graphql", "-f", m, "-f", &id_arg])
+        github::run_gh_with_retry(host, &["api", "graphql", "-f", m, "-f", &id_arg])
             .await
             .context("Failed to remove PR from the merge queue")?;
         log::info!("Removed PR #{pr_number} from the merge queue before escalating");
@@ -2869,7 +2869,7 @@ pub(crate) async fn load_merge_policy(
     let query_arg = format!("query={}", policy_lookup_query());
     let owner_arg = format!("owner={owner}");
     let repo_arg = format!("repo={repo}");
-    let output = github::run_gh(
+    let output = github::run_gh_with_retry(
         host,
         &[
             // No --cache: a stale answer could miss a just-merged policy.
@@ -2966,7 +2966,7 @@ async fn link_target_lacks_policy(host: &str, owner: &str, repo: &str, dir: &str
     let repo_arg = format!("repo={repo}");
     // A variable, not interpolated: the target is repo content.
     let expr_arg = format!("expr=HEAD:{dir}");
-    let output = github::run_gh(
+    let output = github::run_gh_with_retry(
         host,
         &[
             "api", "graphql", "-f", QUERY, "-f", &owner_arg, "-f", &repo_arg, "-f", &expr_arg,
@@ -3023,7 +3023,7 @@ pub(crate) async fn fetch_pr_changed_files(
 ) -> Result<Vec<String>> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/pulls/{pr_number}/files?per_page=100");
-    let output = github::run_gh(
+    let output = github::run_gh_with_retry(
         host,
         &[
             // No --cache: a list cached against an older head could miss a
@@ -3377,7 +3377,7 @@ pub(crate) async fn post_observe_verdict_at(
     let endpoint = format!("repos/{repo_full}/issues/{pr_number}/comments?per_page=100");
     let existing = async {
         let bot_login = github::get_authenticated_user(host).await?;
-        let comments = github::run_gh(
+        let comments = github::run_gh_with_retry(
             host,
             &[
                 "api",
@@ -3588,7 +3588,7 @@ const ENQUEUE_MUTATION: &str = "mutation($id: ID!, $oid: GitObjectID!) { \
      mergeQueueEntry { id } } }";
 
 async fn enqueue_pr(host: &str, repo_full: &str, pr_number: &str, head_sha: &str) -> Result<()> {
-    let node_id = github::run_gh(
+    let node_id = github::run_gh_with_retry(
         host,
         &[
             "api",
@@ -3602,7 +3602,7 @@ async fn enqueue_pr(host: &str, repo_full: &str, pr_number: &str, head_sha: &str
     let query = format!("query={ENQUEUE_MUTATION}");
     let id = format!("id={}", node_id.trim());
     let oid = format!("oid={head_sha}");
-    match github::run_gh(
+    match github::run_gh_with_retry(
         host,
         &["api", "graphql", "-f", &query, "-f", &id, "-f", &oid],
     )
