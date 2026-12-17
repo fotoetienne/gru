@@ -411,6 +411,9 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
 
     // Workspace setup
     let minion_id = minion::generate_minion_id().context("Failed to generate Minion ID")?;
+    // Protect the new minion from `gru clean` until the worker takes over (issue #977).
+    let minion_lock = crate::minion_lock::MinionLock::try_acquire(&minion_id)
+        .with_context(|| format!("Failed to lock new Minion {minion_id}"))?;
     println!("📋 Generated Minion ID: {}", minion_id);
 
     let ws = workspace::Workspace::new().context("Failed to initialize Gru workspace")?;
@@ -600,7 +603,15 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         ignore_deps: true,
         worker: None,
     };
-    let worker = spawn_worker(&issue_url, &minion_id, &minion_dir, &fix_opts).await?;
+    let worker = spawn_worker(
+        &issue_url,
+        &minion_id,
+        &minion_dir,
+        &fix_opts,
+        Some(&minion_lock),
+    )
+    .await?;
+    drop(minion_lock);
     let worker_pid = worker.pid;
     println!(
         "Minion {} adopted PR #{} (issue #{}, PID: {})",

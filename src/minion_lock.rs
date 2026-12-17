@@ -35,6 +35,9 @@ use fs2::FileExt;
 use crate::session_claim::SessionClaimError;
 use crate::workspace::Workspace;
 
+/// Environment variable carrying the inherited lock fd from launcher to worker.
+pub(crate) const INHERITED_LOCK_FD_ENV: &str = "GRU_MINION_LOCK_FD";
+
 /// Subdirectory under `~/.gru/state/` holding per-minion lockfiles.
 const MINION_LOCKS_SUBDIR: &str = "minions";
 
@@ -186,6 +189,70 @@ impl MinionLock {
                 }
             }
         }
+    }
+
+    /// Raw fd of the lockfile, for handing the lock to a spawned worker.
+    #[cfg(unix)]
+    pub(crate) fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        self.file.as_raw_fd()
+    }
+
+    /// Adopts a lock the launcher took before spawning this process (issue #977).
+    ///
+    /// The launcher takes the lock before creating the worktree and passes the
+    /// open fd to the worker (the flock lives on the open file description, so
+    /// it survives the launcher dropping its copy). Fails unless `fd` really
+    /// refers to `<state>/minions/<minion_id>.lock`, so a stale or unrelated
+    /// fd number from the environment can never be mistaken for the lock.
+    #[cfg(unix)]
+    pub(crate) fn adopt_inherited_in_dir(
+        state_dir: &Path,
+        minion_id: &str,
+        fd: std::os::unix::io::RawFd,
+    ) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::FromRawFd;
+
+        validate_minion_id(minion_id)
+            .with_context(|| format!("Invalid minion ID for lock: {minion_id:?}"))?;
+        let path = lock_path(state_dir, minion_id)
+            .with_context(|| format!("Failed to resolve lock path for {minion_id:?}"))?;
+        let expected = std::fs::metadata(&path)
+            .with_context(|| format!("Failed to stat lock file {}", path.display()))?;
+
+        // SAFETY: the caller hands us ownership of `fd`. If it is not an open
+        // fd, `metadata()` below fails; if it is an unrelated file, the
+        // dev/inode check fails and we leak it (never close a foreign fd).
+        let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let actual = file
+            .metadata()
+            .context("Inherited lock fd is not a valid open file")?;
+        if actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+            anyhow::bail!("Inherited fd {fd} is not the lock file {}", path.display());
+        }
+        let file = std::mem::ManuallyDrop::into_inner(file);
+
+        // Don't leak the lock into agent subprocesses.
+        // SAFETY: plain fcntl on an fd we own.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        Ok(MinionLock {
+            file,
+            minion_id: minion_id.to_string(),
+            path,
+        })
+    }
+
+    /// [`Self::adopt_inherited_in_dir`] under the global workspace state dir.
+    #[cfg(unix)]
+    pub(crate) fn adopt_inherited(minion_id: &str, fd: std::os::unix::io::RawFd) -> Result<Self> {
+        let ws = Workspace::global().context("Failed to initialize workspace for minion lock")?;
+        Self::adopt_inherited_in_dir(ws.state(), minion_id, fd)
     }
 
     /// The minion ID associated with this lock (for diagnostics / tests).
@@ -532,5 +599,34 @@ mod tests {
             other_err, 0,
             "no worker should fail with an unexpected error"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopted_inherited_lock_keeps_minion_held() {
+        use std::os::unix::io::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = MinionLock::try_acquire_in_dir(tmp.path(), "M900").unwrap();
+        // Simulate the child's copy of the fd.
+        let dup = unsafe { libc::dup(launcher.file.as_raw_fd()) };
+        assert!(dup >= 0);
+        let adopted = MinionLock::adopt_inherited_in_dir(tmp.path(), "M900", dup).unwrap();
+        drop(launcher);
+        assert!(is_held_in_dir(tmp.path(), "M900"));
+        drop(adopted);
+        assert!(!is_held_in_dir(tmp.path(), "M900"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_rejects_fd_for_other_file() {
+        use std::os::unix::io::IntoRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let _real = MinionLock::try_acquire_in_dir(tmp.path(), "M901").unwrap();
+        let other = tmp.path().join("other");
+        std::fs::write(&other, "x").unwrap();
+        let fd = File::open(&other).unwrap().into_raw_fd();
+        assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M901", fd).is_err());
+        unsafe { libc::close(fd) };
     }
 }

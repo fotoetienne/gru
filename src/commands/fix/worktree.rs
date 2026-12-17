@@ -3,6 +3,7 @@ use crate::agent_registry;
 use crate::agent_runner::parse_timeout;
 use crate::git;
 use crate::minion;
+use crate::minion_lock::MinionLock;
 use crate::minion_registry::{
     initial_session_established, with_registry, MinionInfo, MinionMode, OrchestrationPhase,
 };
@@ -21,13 +22,19 @@ pub(super) fn format_branch_name(issue_num: Option<u64>, minion_id: &str) -> Str
 }
 
 /// Sets up the workspace: generates minion ID, clones repo, creates worktree,
-/// registers the minion in the registry.
+/// registers the minion in the registry. Returns the minion's lock, held since
+/// before the worktree was created.
 pub(super) async fn setup_worktree(
     ctx: &IssueContext,
     agent: &agent_registry::ResolvedAgent,
     opts: &FixOptions,
-) -> Result<WorktreeContext> {
+) -> Result<(WorktreeContext, MinionLock)> {
     let minion_id = minion::generate_minion_id().context("Failed to generate Minion ID")?;
+    // Take the per-minion lock before any side effects so `gru clean` sees the
+    // minion as live from the moment its worktree exists (issue #977). The
+    // caller hands it to the worker.
+    let minion_lock = MinionLock::try_acquire(&minion_id)
+        .with_context(|| format!("Failed to lock new Minion {minion_id}"))?;
     println!("📋 Generated Minion ID: {}", minion_id);
 
     println!(
@@ -130,14 +137,17 @@ pub(super) async fn setup_worktree(
 
     println!("📝 Registered Minion {} in registry", minion_id);
 
-    Ok(WorktreeContext {
-        minion_id,
-        branch_name,
-        minion_dir,
-        checkout_path,
-        session_id,
-        session_established,
-    })
+    Ok((
+        WorktreeContext {
+            minion_id,
+            branch_name,
+            minion_dir,
+            checkout_path,
+            session_id,
+            session_established,
+        },
+        minion_lock,
+    ))
 }
 
 #[cfg(test)]
