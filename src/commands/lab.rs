@@ -4939,10 +4939,40 @@ fn minion_has_pr_entry_with(
 async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool {
     let pr_str = pr_number.to_string();
     let repo = full_repo.to_string();
-    match with_registry(move |registry| Ok(minion_has_pr_entry(&registry.list(), &repo, &pr_str)))
-        .await
-    {
-        Ok(result) => result,
+    let lookup = with_registry(move |registry| {
+        let minions = registry.list();
+        if minion_has_pr_entry(&minions, &repo, &pr_str) {
+            return Ok((true, Vec::new()));
+        }
+        // Stopped monitoring Minions that look finished: entries recorded
+        // `Completed` before rebase failures were held can still have unpushed
+        // work in their checkout.
+        let finished: Vec<(std::path::PathBuf, String)> = minions
+            .iter()
+            .filter(|(_, info)| {
+                info.repo == repo
+                    && info.pr.as_deref() == Some(pr_str.as_str())
+                    && info.archived_at.is_none()
+                    && crate::minion_registry::is_pr_monitoring_command(&info.command)
+            })
+            .map(|(_, info)| (info.worktree.clone(), info.branch.clone()))
+            .collect();
+        Ok((false, finished))
+    })
+    .await;
+    match lookup {
+        Ok((true, _)) => true,
+        Ok((false, finished)) => {
+            for (worktree, branch) in finished {
+                if finished_checkout_has_unpushed_work(&worktree, &branch).await {
+                    log::info!(
+                        "PR #{pr_number} in {full_repo}: a stopped Minion's checkout has unpushed work — treating as monitored"
+                    );
+                    return true;
+                }
+            }
+            false
+        }
         Err(e) => {
             log::warn!(
                 "Failed to check registry for PR #{}: {} — assuming monitored (fail-safe)",
@@ -4952,6 +4982,39 @@ async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool
             true
         }
     }
+}
+
+/// Best-effort check of a finished Minion's checkout for work the PR lacks:
+/// tracked or untracked edits, or commits beyond the last pushed tip. Errors
+/// and missing checkouts count as "nothing pending", since a finished Minion's
+/// checkout is often cleaned up and holding the PR forever would defeat the
+/// sweep.
+async fn finished_checkout_has_unpushed_work(minion_dir: &std::path::Path, branch: &str) -> bool {
+    let checkout = crate::workspace::resolve_checkout_path(minion_dir);
+    if !checkout.join(".git").exists() {
+        return false;
+    }
+    let status = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .output()
+        .await;
+    if matches!(&status, Ok(out) if out.status.success() && !out.stdout.is_empty()) {
+        return true;
+    }
+    crate::git::has_unpushed_commits(&checkout, branch)
+        .await
+        .unwrap_or(false)
 }
 
 /// Returns `true` if a non-archived Minion attached to the PR has a live
@@ -6536,6 +6599,31 @@ esac
                 |_| false
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn test_finished_checkout_unpushed_work() {
+        let dir = tempfile::tempdir().unwrap();
+        // No checkout: nothing pending.
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main").await);
+        // Legacy layout: the Minion dir is the checkout. Uncommitted edits count.
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main").await);
     }
 
     #[test]
