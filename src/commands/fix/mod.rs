@@ -184,6 +184,8 @@ fn acquire_inherited_lock(minion_id: &str) -> Option<MinionLock> {
             .ok()?
             .parse()
             .ok()?;
+        // Don't expose the fd number to agent subprocesses.
+        std::env::remove_var(crate::minion_lock::INHERITED_LOCK_FD_ENV);
         match MinionLock::adopt_inherited(minion_id, fd) {
             Ok(lock) => Some(lock),
             Err(e) => {

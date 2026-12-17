@@ -218,6 +218,15 @@ impl MinionLock {
             .with_context(|| format!("Invalid minion ID for lock: {minion_id:?}"))?;
         let path = lock_path(state_dir, minion_id)
             .with_context(|| format!("Failed to resolve lock path for {minion_id:?}"))?;
+        // Never let the inherited fd leak into agent subprocesses, even if we
+        // go on to reject it: a leaked copy would hold the flock past the worker.
+        // SAFETY: plain fcntl; an invalid fd just makes F_GETFD return -1.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
         let expected = std::fs::metadata(&path)
             .with_context(|| format!("Failed to stat lock file {}", path.display()))?;
 
@@ -233,14 +242,6 @@ impl MinionLock {
         }
         let file = std::mem::ManuallyDrop::into_inner(file);
 
-        // Don't leak the lock into agent subprocesses.
-        // SAFETY: plain fcntl on an fd we own.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
         Ok(MinionLock {
             file,
             minion_id: minion_id.to_string(),
@@ -613,6 +614,8 @@ mod tests {
         let adopted = MinionLock::adopt_inherited_in_dir(tmp.path(), "M900", dup).unwrap();
         drop(launcher);
         assert!(is_held_in_dir(tmp.path(), "M900"));
+        let flags = unsafe { libc::fcntl(adopted.raw_fd(), libc::F_GETFD) };
+        assert!(flags & libc::FD_CLOEXEC != 0, "adopted fd must be CLOEXEC");
         drop(adopted);
         assert!(!is_held_in_dir(tmp.path(), "M900"));
     }
