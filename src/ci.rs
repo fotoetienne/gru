@@ -2351,6 +2351,19 @@ mod tests {
     }
 
     #[test]
+    fn test_interpret_graphql_output_ignores_args_lookalikes() {
+        // Only stderr is classified; repo/SHA values that look like rate-limit
+        // markers must not matter for an ordinary 404.
+        let stderr = "gh: Not Found (HTTP 404)";
+        assert!(matches!(
+            interpret_graphql_output(false, "", stderr).unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+        let err = interpret_graphql_output(false, "", "boom").unwrap_err();
+        assert!(!format!("{err:#}").contains("rate-limiter"));
+    }
+
+    #[test]
     fn test_interpret_graphql_output_failure_paths() {
         let partial = r#"{"data":{"repository":{"object":null}},"errors":[{"message":"x"}]}"#;
         assert!(matches!(
