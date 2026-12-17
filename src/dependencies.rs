@@ -262,10 +262,13 @@ pub(crate) fn parse_graphql_blockers(
     {
         return GraphqlBlockers::NeedsRest;
     }
-    let nodes = conn.get("nodes").and_then(|n| n.as_array());
+    // A missing/null `nodes` is an incomplete response, not an empty list.
+    let Some(nodes) = conn.get("nodes").and_then(|n| n.as_array()) else {
+        log::warn!("GraphQL blockedBy response missing nodes for #{issue_number}");
+        return GraphqlBlockers::Failed;
+    };
     let open = nodes
-        .into_iter()
-        .flatten()
+        .iter()
         .filter(|n| n.get("state").and_then(|s| s.as_str()) == Some("OPEN"))
         .filter_map(|n| n.get("number").and_then(|x| x.as_u64()))
         .collect();
@@ -1011,6 +1014,15 @@ mod tests {
         assert_eq!(
             parse_api_output(true, "[1]\nnot json", "", 9),
             ApiResult::Unavailable
+        );
+    }
+
+    #[test]
+    fn test_graphql_missing_nodes_is_failed_not_empty() {
+        let out = r#"{"data":{"repository":{"issue":{"blockedBy":{"pageInfo":{"hasNextPage":false},"nodes":null}}}}}"#;
+        assert_eq!(
+            parse_graphql_blockers("h", true, out, "", 9),
+            GraphqlBlockers::Failed
         );
     }
 }
