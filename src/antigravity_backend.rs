@@ -438,7 +438,16 @@ impl AgentBackend for AntigravityBackend {
         github_host: &str,
     ) -> TokioCommand {
         self.command_is_resume.store(false, Ordering::SeqCst);
-        let mut cmd = TokioCommand::new(&self.binary);
+        // The judge runs from the temp dir, so a relative path-containing
+        // override (`./agy-wrapper`) must be resolved against the worktree
+        // first; bare names keep PATH lookup.
+        let binary = Path::new(&self.binary);
+        let program = if binary.is_relative() && binary.components().count() > 1 {
+            worktree_path.join(binary)
+        } else {
+            binary.to_path_buf()
+        };
+        let mut cmd = TokioCommand::new(program);
         cmd.arg("--output-format")
             .arg("text")
             .arg("--disable-slash-commands")
@@ -914,6 +923,24 @@ mod tests {
 
         let literal = b.build_judge_command(&worktree(), "judge this", "github.com");
         assert_eq!(args(&literal).last().unwrap(), "--print=judge this");
+    }
+
+    #[test]
+    fn test_build_judge_command_resolves_relative_binary_against_worktree() {
+        let rel = AntigravityBackend::new(Some("./agy-wrapper".to_string()), None, None);
+        let cmd = rel.build_judge_command(&worktree(), "-", "github.com");
+        assert_eq!(
+            cmd.as_std().get_program(),
+            worktree().join("./agy-wrapper").as_os_str()
+        );
+
+        let bare = AntigravityBackend::new(Some("agy".to_string()), None, None);
+        let cmd = bare.build_judge_command(&worktree(), "-", "github.com");
+        assert_eq!(cmd.as_std().get_program(), "agy");
+
+        let abs = AntigravityBackend::new(Some("/opt/agy".to_string()), None, None);
+        let cmd = abs.build_judge_command(&worktree(), "-", "github.com");
+        assert_eq!(cmd.as_std().get_program(), "/opt/agy");
     }
 
     #[test]
