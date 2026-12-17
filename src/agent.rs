@@ -374,6 +374,23 @@ pub(crate) trait AgentBackend: Send + Sync {
         github_host: &str,
     ) -> TokioCommand;
 
+    /// Builds a one-shot command for LLM judge invocations whose prompt embeds
+    /// untrusted content (PR diffs, titles, bodies, comments).
+    ///
+    /// Same contract as `build_oneshot_command` (plain-text stdout, `"-"`
+    /// stdin sentinel, `GH_HOST`), but the agent must not be able to execute
+    /// tools or shell commands, and the command must not pass any
+    /// permission/sandbox-bypass flag. A prompt injection in the judged
+    /// content then has no way to act on the host. Each backend uses its CLI's
+    /// no-tools or read-only mode; there is deliberately no default so a new
+    /// backend can't silently inherit full access.
+    fn build_judge_command(
+        &self,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand;
+
     /// Builds a streaming command for a CI fix invocation.
     ///
     /// Unlike `build_oneshot_command`, this command must produce a stream-json
@@ -635,6 +652,15 @@ pub(crate) mod test_support {
         }
 
         fn build_oneshot_command(
+            &self,
+            _worktree_path: &Path,
+            _prompt_arg: &str,
+            _github_host: &str,
+        ) -> TokioCommand {
+            self.sh()
+        }
+
+        fn build_judge_command(
             &self,
             _worktree_path: &Path,
             _prompt_arg: &str,
@@ -1185,6 +1211,14 @@ mod tests {
                 None
             }
             fn build_oneshot_command(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: &str,
+            ) -> tokio::process::Command {
+                unimplemented!()
+            }
+            fn build_judge_command(
                 &self,
                 _: &std::path::Path,
                 _: &str,

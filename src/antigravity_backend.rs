@@ -137,6 +137,25 @@ impl AntigravityBackend {
         cmd
     }
 
+    fn finish_oneshot(
+        mut cmd: TokioCommand,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand {
+        if prompt_arg == "-" {
+            cmd.arg("--input-format").arg("text");
+            cmd.stdin(std::process::Stdio::piped());
+        } else {
+            cmd.arg(format!("--print={prompt_arg}"));
+            cmd.stdin(std::process::Stdio::null());
+        }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit());
+        apply_common_env(&mut cmd, worktree_path, github_host);
+        cmd
+    }
+
     fn add_model_args(&self, cmd: &mut TokioCommand) {
         if let Some(model) = &self.model {
             cmd.arg("--model").arg(model);
@@ -401,18 +420,29 @@ impl AgentBackend for AntigravityBackend {
         github_host: &str,
     ) -> TokioCommand {
         self.command_is_resume.store(false, Ordering::SeqCst);
-        let mut cmd = self.base_command(None, "text");
-        if prompt_arg == "-" {
-            cmd.arg("--input-format").arg("text");
-            cmd.stdin(std::process::Stdio::piped());
-        } else {
-            cmd.arg(format!("--print={prompt_arg}"));
-            cmd.stdin(std::process::Stdio::null());
-        }
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit());
-        apply_common_env(&mut cmd, worktree_path, github_host);
-        cmd
+        let cmd = self.base_command(None, "text");
+        Self::finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
+    }
+
+    /// `agy` has no flag that removes its tools, so the judge runs without
+    /// `--dangerously-skip-permissions` (tool requests aren't auto-approved),
+    /// with the terminal sandbox forced on (`--sandbox`) and in `plan` mode.
+    fn build_judge_command(
+        &self,
+        worktree_path: &Path,
+        prompt_arg: &str,
+        github_host: &str,
+    ) -> TokioCommand {
+        self.command_is_resume.store(false, Ordering::SeqCst);
+        let mut cmd = TokioCommand::new(&self.binary);
+        cmd.arg("--output-format")
+            .arg("text")
+            .arg("--disable-slash-commands")
+            .arg("--sandbox")
+            .arg("--mode")
+            .arg("plan");
+        self.add_model_args(&mut cmd);
+        Self::finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
     }
 
     /// Identical to `build_command`: fresh `agy` runs never share
@@ -850,6 +880,23 @@ mod tests {
         assert!(!a.contains(&"--input-format".to_string()));
         assert_eq!(a.last().unwrap(), "--print=judge this");
         assert_common_env(&cmd, "github.com");
+    }
+
+    #[test]
+    fn test_build_judge_command_does_not_grant_tool_execution() {
+        let b = AntigravityBackend::new(None, Some("m".to_string()), None);
+        let cmd = b.build_judge_command(&worktree(), "-", "github.com");
+        let a = args(&cmd);
+        assert!(!a.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!a.iter().any(|x| x == "--settings"));
+        assert!(a.contains(&"--sandbox".to_string()));
+        assert!(a.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(a.contains(&"--disable-slash-commands".to_string()));
+        assert_eq!(&a[a.len() - 2..], ["--input-format", "text"]);
+        assert_common_env(&cmd, "github.com");
+
+        let literal = b.build_judge_command(&worktree(), "judge this", "github.com");
+        assert_eq!(args(&literal).last().unwrap(), "--print=judge this");
     }
 
     #[test]

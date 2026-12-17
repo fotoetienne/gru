@@ -4029,6 +4029,15 @@ mod tests {
             tokio::process::Command::new("true")
         }
 
+        fn build_judge_command(
+            &self,
+            _worktree_path: &Path,
+            _prompt_arg: &str,
+            _github_host: &str,
+        ) -> tokio::process::Command {
+            tokio::process::Command::new("true")
+        }
+
         fn build_ci_fix_command(
             &self,
             _worktree_path: &Path,
