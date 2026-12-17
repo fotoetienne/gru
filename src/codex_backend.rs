@@ -184,7 +184,12 @@ impl AgentBackend for CodexBackend {
         github_host: &str,
     ) -> TokioCommand {
         let mut cmd = TokioCommand::new(&self.binary);
-        cmd.arg("exec").arg("--sandbox").arg("read-only");
+        cmd.arg("exec")
+            .arg("--sandbox")
+            .arg("read-only")
+            // Never pause to ask for (or escalate to) broader permissions.
+            .arg("-c")
+            .arg("approval_policy=\"never\"");
         self.finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
     }
 
@@ -790,6 +795,9 @@ mod tests {
             .collect();
         assert!(args.contains(&"exec".to_string()));
         assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "approval_policy=\"never\""]));
         assert!(!args.iter().any(|a| a.contains("dangerously")));
         assert!(!args.contains(&"--full-auto".to_string()));
         assert!(!args.contains(&"-".to_string()));

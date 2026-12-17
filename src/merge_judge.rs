@@ -3712,6 +3712,19 @@ mod tests {
         assert_eq!(out.trim(), "verdict");
     }
 
+    #[tokio::test]
+    async fn test_invoke_judge_uses_judge_command_not_oneshot() {
+        use crate::agent::test_support::ScriptBackend;
+        // ScriptBackend::build_oneshot_command panics, so this fails if the
+        // judge ever goes back to the full-access one-shot command.
+        let backend = ScriptBackend::new("cat >/dev/null; echo ok", false);
+        let dir = std::env::temp_dir();
+        let out = invoke_judge_cli_raw(&backend, &dir, "p", "github.com")
+            .await
+            .unwrap();
+        assert_eq!(out.trim(), "ok");
+    }
+
     #[test]
     fn test_markdown_code_fence_basic() {
         assert_eq!(markdown_code_fence("boom\n"), "```text\nboom\n```");

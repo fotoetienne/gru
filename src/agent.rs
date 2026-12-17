@@ -657,7 +657,9 @@ pub(crate) mod test_support {
             _prompt_arg: &str,
             _github_host: &str,
         ) -> TokioCommand {
-            self.sh()
+            // The judge must use `build_judge_command`; a one-shot call here
+            // would mean untrusted content reached a full-access command.
+            panic!("build_oneshot_command must not be used; use build_judge_command");
         }
 
         fn build_judge_command(

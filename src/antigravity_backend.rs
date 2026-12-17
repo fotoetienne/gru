@@ -427,6 +427,10 @@ impl AgentBackend for AntigravityBackend {
     /// `agy` has no flag that removes its tools, so the judge runs without
     /// `--dangerously-skip-permissions` (tool requests aren't auto-approved),
     /// with the terminal sandbox forced on (`--sandbox`) and in `plan` mode.
+    /// `plan` mode is only known to restrict edits; it may still allow
+    /// read-only shell commands, so `--sandbox` is what actually confines the
+    /// agent. Not smoke-run in print mode: if it hangs, the judge times out
+    /// and the PR is escalated.
     fn build_judge_command(
         &self,
         worktree_path: &Path,
