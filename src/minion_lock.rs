@@ -838,8 +838,9 @@ mod tests {
         let _owner = MinionLock::try_acquire_in_dir(tmp.path(), "M904").unwrap();
         let path = lock_path(tmp.path(), "M904").unwrap();
         let fd = File::open(&path).unwrap().into_raw_fd();
+        // `adopt_inherited_in_dir` closes a matching fd when it rejects it, so
+        // closing again here could hit an unrelated reused descriptor.
         assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M904", fd).is_err());
-        unsafe { libc::close(fd) };
     }
 
     #[test]

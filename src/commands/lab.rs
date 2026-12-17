@@ -2321,6 +2321,12 @@ async fn try_spawn_for_issue(
                         if entry_info.orchestration_phase.is_terminal() {
                             continue;
                         }
+                        // Never overwrite a genuinely live owner's PID (e.g. a
+                        // running agent that started after Lab's liveness
+                        // check): that would hide it from session exclusion.
+                        if entry_info.is_running() {
+                            continue;
+                        }
                         registry.update(&mid, |info| {
                             info.pid = Some(pid);
                             info.pid_start_time =
