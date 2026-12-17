@@ -174,8 +174,29 @@ impl Worktree {
             return Ok(false);
         }
 
-        // If ls-remote returns empty, the branch doesn't exist on remote
-        Ok(output.stdout.is_empty())
+        if !output.stdout.is_empty() {
+            return Ok(false);
+        }
+
+        // ls-remote is empty: either the branch was deleted, or it was never pushed
+        // (issue #983). Only report "deleted" when we have evidence it was pushed —
+        // a PR (in any state) for this branch implies a push happened. On lookup
+        // errors, propagate so callers fall back to the conservative default.
+        self.has_any_pr().await
+    }
+
+    /// Whether a PR in any state exists for this branch (evidence it was pushed).
+    async fn has_any_pr(&self) -> Result<bool> {
+        if let Some(pr) = &self.pr_number {
+            // `gh pr view` succeeds for open, closed, and merged PRs alike.
+            github::run_gh(
+                &self.host,
+                &["pr", "view", pr, "--repo", &self.repo, "--json", "number"],
+            )
+            .await?;
+            return Ok(true);
+        }
+        Ok(self.count_prs_in_state("all").await? > 0)
     }
 
     /// Count PRs in a given state for this branch on GitHub.
@@ -756,6 +777,48 @@ mod tests {
             !merged,
             "Branch with unmerged commits should not be reported as merged"
         );
+    }
+
+    /// A branch present on the remote is never "remote deleted".
+    #[tokio::test]
+    async fn test_check_remote_deleted_false_when_branch_on_remote() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (bare_path, work_path) = setup_test_repo(temp_dir.path()).await;
+        let wl = work_path.to_string_lossy().to_string();
+        run_git(&["-C", &wl, "checkout", "-b", "minion/issue-1-M001"]).await;
+        run_git(&["-C", &wl, "push", "origin", "minion/issue-1-M001"]).await;
+
+        let wt = Worktree {
+            path: work_path,
+            branch: "minion/issue-1-M001".to_string(),
+            repo: "owner/repo".to_string(),
+            host: "github.com".to_string(),
+            bare_repo_path: bare_path,
+            pr_number: None,
+            registry_issue: None,
+        };
+        assert!(!wt.check_remote_deleted().await.unwrap());
+    }
+
+    /// Issue #983: a never-pushed branch has no PR, so a missing remote ref must not
+    /// be reported as "remote deleted" (lookup failures also resolve to false).
+    #[tokio::test]
+    async fn test_check_remote_deleted_false_for_never_pushed_branch() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (bare_path, work_path) = setup_test_repo(temp_dir.path()).await;
+        let wl = work_path.to_string_lossy().to_string();
+        run_git(&["-C", &wl, "checkout", "-b", "minion/issue-2-M002"]).await;
+
+        let wt = Worktree {
+            path: work_path,
+            branch: "minion/issue-2-M002".to_string(),
+            repo: "nonexistent-owner-983/nonexistent-repo-983".to_string(),
+            host: "github.com".to_string(),
+            bare_repo_path: bare_path,
+            pr_number: None,
+            registry_issue: None,
+        };
+        assert!(!wt.check_remote_deleted().await.unwrap_or(false));
     }
 
     #[test]
