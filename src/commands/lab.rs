@@ -1290,7 +1290,8 @@ fn host_for_repo(config: &LabConfig, owner_repo: &str) -> Option<String> {
 /// Minimum time between GitHub API calls for the review wake-up scan per minion.
 const WAKE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
-/// Cooldown for PRs closed without merging; these rarely reopen.
+/// Cooldown for PRs closed without merging; these rarely reopen. A closed-then-reopened
+/// PR may therefore go unnoticed for up to this long (accepted tradeoff).
 const CLOSED_PR_WAKE_COOLDOWN: Duration = Duration::from_secs(3 * 60 * 60);
 
 /// In-memory wake-scan state keyed by `(repo, pr_number)`: last poll time and the
@@ -1330,7 +1331,7 @@ pub(crate) fn find_wake_candidates(
             merged.insert(key);
         }
         match newest.get(&key) {
-            Some(prev) if prev.1.started_at >= entry.1.started_at => {}
+            Some(prev) if (prev.1.started_at, &prev.0) >= (entry.1.started_at, &entry.0) => {}
             Some(_) => {
                 newest.insert(key, entry);
             }
@@ -1538,8 +1539,6 @@ async fn find_minions_needing_wake(
                 continue;
             }
         };
-        let pr_open = true;
-
         let has_merge_conflict = mergeable == Some(false);
 
         let reviews = match pr_monitor::get_all_reviews(&host, &owner, &repo_name, &pr_number).await
@@ -1563,11 +1562,11 @@ async fn find_minions_needing_wake(
         // held feedback (comments, failed CI) may still need handling even
         // when no formal review or conflict shows up here.
         let quota_wait_over = quota_wait_over(&info, Utc::now());
-        if !should_wake_minion(pr_open, unaddressed, has_merge_conflict) && !quota_wait_over {
+        // The PR is known to be open here (Merged/Closed `continue`d above).
+        if !should_wake_minion(true, unaddressed, has_merge_conflict) && !quota_wait_over {
             log::debug!(
-                "No wake needed for {} (pr_open={}, unaddressed={}, conflict={})",
+                "No wake needed for {} (unaddressed={}, conflict={})",
                 minion_id,
-                pr_open,
                 unaddressed,
                 has_merge_conflict
             );
