@@ -111,13 +111,18 @@ pub(crate) fn parse_api_output(
         return ApiResult::Supported(vec![]);
     }
 
-    match serde_json::from_str::<Vec<u64>>(trimmed) {
-        Ok(numbers) => ApiResult::Supported(numbers),
-        Err(e) => {
-            log::warn!("Failed to parse dependencies API response: {}", e);
-            ApiResult::Unavailable
+    // `--paginate --jq` emits one JSON array per page; concatenate them all.
+    let mut numbers = Vec::new();
+    for page in serde_json::Deserializer::from_str(trimmed).into_iter::<Vec<u64>>() {
+        match page {
+            Ok(n) => numbers.extend(n),
+            Err(e) => {
+                log::warn!("Failed to parse dependencies API response: {}", e);
+                return ApiResult::Unavailable;
+            }
         }
     }
+    ApiResult::Supported(numbers)
 }
 
 /// Process the result of running the `gh api` dependencies command.
@@ -142,15 +147,210 @@ pub(crate) fn interpret_api_call(
     }
 }
 
+const BLOCKED_BY_QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      blockedBy(first: 100) {
+        pageInfo { hasNextPage }
+        nodes { number state }
+      }
+    }
+  }
+}"#;
+
+/// Hosts whose GraphQL schema lacks `Issue.blockedBy` (or has no GraphQL at
+/// all). Probed at most once per process.
+static BLOCKED_BY_UNSUPPORTED_HOSTS: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+fn blocked_by_unsupported(host: &str) -> bool {
+    BLOCKED_BY_UNSUPPORTED_HOSTS
+        .lock()
+        .map(|g| g.as_ref().is_some_and(|s| s.contains(host)))
+        .unwrap_or(false)
+}
+
+fn mark_blocked_by_unsupported(host: &str) {
+    if let Ok(mut g) = BLOCKED_BY_UNSUPPORTED_HOSTS.lock() {
+        g.get_or_insert_with(Default::default)
+            .insert(host.to_string());
+    }
+}
+
+/// Outcome of interpreting a GraphQL `blockedBy` call.
+#[derive(Debug, PartialEq)]
+pub(crate) enum GraphqlBlockers {
+    /// Authoritative: open blocker numbers (possibly empty).
+    Open(Vec<u64>),
+    /// More than one page of blockers; the caller should use REST.
+    NeedsRest,
+    /// Host lacks GraphQL or `Issue.blockedBy`; cache and use REST.
+    Unsupported,
+    /// Any other failure (rate limit, transient, parse): no REST fallback.
+    Failed,
+}
+
+/// True for schema errors meaning `blockedBy` doesn't exist on this host.
+fn is_blocked_by_schema_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("blockedby")
+        && (lower.contains("doesn't exist")
+            || lower.contains("does not exist")
+            || lower.contains("undefinedfield")
+            || lower.contains("cannot query field"))
+}
+
+/// Interpret the output of the `gh api graphql` blockedBy call. Pure.
+pub(crate) fn parse_graphql_blockers(
+    host: &str,
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+    issue_number: u64,
+) -> GraphqlBlockers {
+    if !success {
+        if crate::github::is_rate_limit_error(stderr) || crate::github::is_rate_limit_error(stdout)
+        {
+            log::warn!("GraphQL rate limited fetching blockers for #{issue_number}");
+            return GraphqlBlockers::Failed;
+        }
+        // On github.com GraphQL always exists, so a 401/403/404 there is a
+        // per-repo/token problem, not a missing schema: don't cache it.
+        let endpoint_missing =
+            host != "github.com" && crate::graphql::is_graphql_unavailable(stderr);
+        if endpoint_missing
+            || is_blocked_by_schema_error(stderr)
+            || is_blocked_by_schema_error(stdout)
+        {
+            return GraphqlBlockers::Unsupported;
+        }
+        log::warn!(
+            "GraphQL blockedBy failed for #{issue_number}: {}",
+            stderr.trim()
+        );
+        return GraphqlBlockers::Failed;
+    }
+
+    let v: serde_json::Value = match serde_json::from_str(stdout.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("Failed to parse GraphQL blockedBy response: {e}");
+            return GraphqlBlockers::Failed;
+        }
+    };
+    if let Some(errs) = v.get("errors").filter(|e| !e.is_null()) {
+        let text = errs.to_string();
+        // GraphQL reports rate limits as HTTP 200 with a RATE_LIMITED error.
+        if crate::github::is_rate_limit_error(&text) || text.contains("RATE_LIMITED") {
+            log::warn!("GraphQL rate limited fetching blockers for #{issue_number}");
+            return GraphqlBlockers::Failed;
+        }
+        if is_blocked_by_schema_error(&text) {
+            return GraphqlBlockers::Unsupported;
+        }
+        log::warn!("GraphQL blockedBy returned errors for #{issue_number}: {text}");
+        return GraphqlBlockers::Failed;
+    }
+    let Some(conn) = v.pointer("/data/repository/issue/blockedBy") else {
+        log::warn!("GraphQL blockedBy response missing issue for #{issue_number}");
+        return GraphqlBlockers::Failed;
+    };
+    if conn
+        .pointer("/pageInfo/hasNextPage")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false)
+    {
+        return GraphqlBlockers::NeedsRest;
+    }
+    // A missing/null `nodes` is an incomplete response, not an empty list.
+    let Some(nodes) = conn.get("nodes").and_then(|n| n.as_array()) else {
+        log::warn!("GraphQL blockedBy response missing nodes for #{issue_number}");
+        return GraphqlBlockers::Failed;
+    };
+    let open = nodes
+        .iter()
+        .filter(|n| n.get("state").and_then(|s| s.as_str()) == Some("OPEN"))
+        .filter_map(|n| n.get("number").and_then(|x| x.as_u64()))
+        .collect();
+    GraphqlBlockers::Open(open)
+}
+
+async fn blockers_via_graphql(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    issue_number: u64,
+) -> GraphqlBlockers {
+    let query_arg = format!("query={BLOCKED_BY_QUERY}");
+    let owner_arg = format!("owner={owner}");
+    let repo_arg = format!("repo={repo}");
+    let number_arg = format!("number={issue_number}");
+    let args = [
+        "api",
+        "graphql",
+        "--cache",
+        "60s",
+        "-f",
+        query_arg.as_str(),
+        "-f",
+        owner_arg.as_str(),
+        "-f",
+        repo_arg.as_str(),
+        "-F",
+        number_arg.as_str(),
+    ];
+    // Err covers shutdown, spawn failure: never fall back to REST.
+    let output =
+        match crate::github::gh_api_with_retry(host, &args, crate::github::DEFAULT_MAX_RETRIES)
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                log::debug!("GraphQL blockedBy call for #{issue_number} not completed: {e}");
+                return GraphqlBlockers::Failed;
+            }
+        };
+    parse_graphql_blockers(
+        host,
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+        issue_number,
+    )
+}
+
 /// Fetch open blockers for an issue via the GitHub native dependencies API.
 ///
-/// Calls `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by`
-/// and filters results to those with `state == "open"`.
+/// Uses GraphQL `Issue.blockedBy` (1 point, cached 60s). Falls back to REST
+/// `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by` only
+/// when the host lacks `blockedBy` (cached per host) or there are more than
+/// 100 blockers. Rate-limit and shutdown errors never fall back to REST.
 ///
-/// Returns `Some(blockers)` when the API is supported and returns 200.
-/// Returns `None` on 404 (GHES), 403, 5xx, or any other error — the caller
-/// should fall back to body parsing.
+/// Returns `Some(blockers)` on success (even if empty). Returns `None` when
+/// no API is usable — the caller should fall back to body parsing.
 pub(crate) async fn get_blockers_via_api(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    issue_number: u64,
+) -> Option<Vec<u64>> {
+    if !blocked_by_unsupported(host) {
+        match blockers_via_graphql(host, owner, repo, issue_number).await {
+            GraphqlBlockers::Open(b) => return Some(b),
+            GraphqlBlockers::Failed => return None,
+            GraphqlBlockers::NeedsRest => {}
+            GraphqlBlockers::Unsupported => {
+                log::info!(
+                    "GraphQL Issue.blockedBy unavailable on {host}; using REST dependencies API"
+                );
+                mark_blocked_by_unsupported(host);
+            }
+        }
+    }
+    blockers_via_rest(host, owner, repo, issue_number).await
+}
+
+async fn blockers_via_rest(
     host: &str,
     owner: &str,
     repo: &str,
@@ -174,6 +374,7 @@ pub(crate) async fn get_blockers_via_api(
     cmd.args([
         "api",
         &endpoint,
+        "--paginate",
         "--cache",
         "60s",
         "--jq",
@@ -181,7 +382,7 @@ pub(crate) async fn get_blockers_via_api(
     ]);
     let call = crate::github::output_unless_shutdown(cmd);
     let result = match tokio::time::timeout(
-        std::time::Duration::from_secs(crate::github::GH_TIMEOUT_SECS),
+        std::time::Duration::from_secs(crate::github::GH_PAGINATE_TIMEOUT_SECS),
         call,
     )
     .await
@@ -194,7 +395,7 @@ pub(crate) async fn get_blockers_via_api(
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!(
             "timed out after {}s",
-            crate::github::GH_TIMEOUT_SECS
+            crate::github::GH_PAGINATE_TIMEOUT_SECS
         )),
     };
 
@@ -690,5 +891,138 @@ mod tests {
                 "Body blockers should be respected on {stderr}"
             );
         }
+    }
+
+    // --- GraphQL blockedBy tests ---
+
+    fn gql(nodes: &str, has_next: bool) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"issue":{{"blockedBy":{{"pageInfo":{{"hasNextPage":{has_next}}},"nodes":[{nodes}]}}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn test_graphql_filters_open_and_closed() {
+        let out = gql(
+            r#"{"number":1,"state":"OPEN"},{"number":2,"state":"CLOSED"},{"number":3,"state":"OPEN"}"#,
+            false,
+        );
+        assert_eq!(
+            parse_graphql_blockers("h", true, &out, "", 9),
+            GraphqlBlockers::Open(vec![1, 3])
+        );
+    }
+
+    #[test]
+    fn test_graphql_all_closed_is_authoritative_empty() {
+        let out = gql(r#"{"number":2,"state":"CLOSED"}"#, false);
+        assert_eq!(
+            parse_graphql_blockers("h", true, &out, "", 9),
+            GraphqlBlockers::Open(vec![])
+        );
+    }
+
+    #[test]
+    fn test_graphql_has_next_page_needs_rest() {
+        let out = gql(r#"{"number":1,"state":"OPEN"}"#, true);
+        assert_eq!(
+            parse_graphql_blockers("h", true, &out, "", 9),
+            GraphqlBlockers::NeedsRest
+        );
+    }
+
+    #[test]
+    fn test_graphql_schema_error_is_unsupported() {
+        let out = r#"{"errors":[{"message":"Field 'blockedBy' doesn't exist on type 'Issue'"}]}"#;
+        assert_eq!(
+            parse_graphql_blockers("h", true, out, "", 9),
+            GraphqlBlockers::Unsupported
+        );
+        assert_eq!(
+            parse_graphql_blockers("h", false, out, "gh: Field 'blockedBy' doesn't exist", 9),
+            GraphqlBlockers::Unsupported
+        );
+    }
+
+    #[test]
+    fn test_graphql_endpoint_unavailable_is_unsupported() {
+        assert_eq!(
+            parse_graphql_blockers("ghes.example.com", false, "", "gh: Not Found (HTTP 404)", 9),
+            GraphqlBlockers::Unsupported
+        );
+        // github.com always has GraphQL: a 404 there is not cached.
+        assert_eq!(
+            parse_graphql_blockers("github.com", false, "", "gh: Not Found (HTTP 404)", 9),
+            GraphqlBlockers::Failed
+        );
+    }
+
+    #[test]
+    fn test_graphql_rate_limit_and_other_errors_fail_without_rest() {
+        assert_eq!(
+            parse_graphql_blockers("h", false, "", "API rate limit exceeded", 9),
+            GraphqlBlockers::Failed
+        );
+        assert_eq!(
+            parse_graphql_blockers("h", false, "", "HTTP 500 boom", 9),
+            GraphqlBlockers::Failed
+        );
+        assert_eq!(
+            parse_graphql_blockers("h", true, "not json", "", 9),
+            GraphqlBlockers::Failed
+        );
+        assert_eq!(
+            parse_graphql_blockers(
+                "h",
+                true,
+                r#"{"data":{"repository":{"issue":null}}}"#,
+                "",
+                9
+            ),
+            GraphqlBlockers::Failed
+        );
+    }
+
+    #[test]
+    fn test_unsupported_host_cache() {
+        let host = "ghes-cache-test.example.com";
+        assert!(!blocked_by_unsupported(host));
+        mark_blocked_by_unsupported(host);
+        assert!(blocked_by_unsupported(host));
+        assert!(!blocked_by_unsupported("other.example.com"));
+    }
+
+    #[test]
+    fn test_graphql_rate_limited_in_200_is_failed_not_unsupported() {
+        let out = r#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded for blockedBy"}]}"#;
+        assert_eq!(
+            parse_graphql_blockers("h", true, out, "", 9),
+            GraphqlBlockers::Failed
+        );
+    }
+
+    #[test]
+    fn test_api_paginated_output_concatenates_pages() {
+        assert_eq!(
+            parse_api_output(true, "[1,2]\n[]\n[3]\n", "", 9),
+            ApiResult::Supported(vec![1, 2, 3])
+        );
+    }
+
+    #[test]
+    fn test_api_paginated_output_bad_page_is_unavailable() {
+        assert_eq!(
+            parse_api_output(true, "[1]\nnot json", "", 9),
+            ApiResult::Unavailable
+        );
+    }
+
+    #[test]
+    fn test_graphql_missing_nodes_is_failed_not_empty() {
+        let out = r#"{"data":{"repository":{"issue":{"blockedBy":{"pageInfo":{"hasNextPage":false},"nodes":null}}}}}"#;
+        assert_eq!(
+            parse_graphql_blockers("h", true, out, "", 9),
+            GraphqlBlockers::Failed
+        );
     }
 }
