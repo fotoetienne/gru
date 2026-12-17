@@ -101,7 +101,9 @@ pub(crate) fn lock_state_in_dir(state_dir: &Path, minion_id: &str) -> LockState 
                 let _ = FileExt::unlock(&f);
                 false
             }
-            Err(_) => true,
+            // Only genuine contention proves cleanup holds the marker; any
+            // other error (e.g. ENOLCK) conservatively keeps `Owner`.
+            Err(e) => is_lock_contention(&e),
         },
         // Missing or unreadable marker: no cleanup in progress.
         Ok(Err(_)) | Err(_) => false,

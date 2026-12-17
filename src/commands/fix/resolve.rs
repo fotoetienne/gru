@@ -46,17 +46,50 @@ pub(super) async fn check_existing_minions(
         return Ok(ExistingMinionCheck::None);
     };
     let repo_for_check = crate::github::repo_slug(owner, repo);
-    let existing =
-        with_registry(move |registry| Ok(registry.find_by_issue(&repo_for_check, issue_num)))
-            .await?;
+    // `gru clean` may be deleting (or about to skip) one of this issue's
+    // Minions. A cleanup claim doesn't guarantee deletion, so starting fresh
+    // could leave two live Minions for the issue. Wait for cleanup to finish
+    // and re-evaluate; give up with an error (retryable by Lab) if it doesn't.
+    for attempt in 0..CLEANUP_WAIT_ATTEMPTS {
+        let repo_for_check = repo_for_check.clone();
+        let existing =
+            with_registry(move |registry| Ok(registry.find_by_issue(&repo_for_check, issue_num)))
+                .await?;
+        // One probe per entry, shared by the pending check and the evaluation.
+        let states: std::collections::HashMap<String, LockState> = existing
+            .iter()
+            .map(|(id, _)| (id.clone(), crate::minion_lock::lock_state(id)))
+            .collect();
+        if !cleanup_pending(&existing, &states) {
+            return Ok(evaluate_existing_minions(
+                owner,
+                repo,
+                issue_num,
+                existing,
+                &|id| states.get(id).copied().unwrap_or(LockState::Free),
+            ));
+        }
+        if attempt == 0 {
+            eprintln!("⏳ `gru clean` is working on a Minion for this issue; waiting...");
+        }
+        tokio::time::sleep(CLEANUP_WAIT_INTERVAL).await;
+    }
+    anyhow::bail!(
+        "A Minion for issue #{issue_num} is being cleaned up (`gru clean` holds its lock); retry shortly"
+    )
+}
 
-    Ok(evaluate_existing_minions(
-        owner,
-        repo,
-        issue_num,
-        existing,
-        &crate::minion_lock::lock_state,
-    ))
+const CLEANUP_WAIT_ATTEMPTS: u32 = 20;
+const CLEANUP_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether any non-terminal entry is currently claimed by `gru clean`.
+fn cleanup_pending(
+    existing: &[(String, MinionInfo)],
+    states: &std::collections::HashMap<String, LockState>,
+) -> bool {
+    existing.iter().any(|(id, info)| {
+        !info.orchestration_phase.is_terminal() && states.get(id) == Some(&LockState::Cleanup)
+    })
 }
 
 /// Pure core of [`check_existing_minions`], extracted so it can be unit-tested
@@ -103,8 +136,11 @@ fn evaluate_existing_minions(
         .collect();
     let state_of = |id: &str| states.get(id).copied().unwrap_or(LockState::Free);
     let lock_live = |id: &str| state_of(id) == LockState::Owner;
+    // A cleanup claim is never "running", even if the recorded PID is live
+    // (Lab stamps the new launcher's PID onto non-terminal entries).
     let is_validated_running = |id: &str, info: &MinionInfo| {
         !info.orchestration_phase.is_terminal()
+            && state_of(id) != LockState::Cleanup
             && ((info.is_running()
                 && (info.pid_start_time.is_some()
                     || !cfg!(any(target_os = "macos", target_os = "linux"))))
@@ -416,6 +452,39 @@ mod tests {
             "got: {:?}",
             result
         );
+    }
+
+    /// A cleanup claim on an entry with a live PID is not a running Minion.
+    #[test]
+    fn cleanup_lock_with_live_pid_is_not_running() {
+        let tmp = tempdir().unwrap();
+        let info = make_info(
+            OrchestrationPhase::RunningAgent,
+            Some(std::process::id()),
+            tmp.path().to_path_buf(),
+        );
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Cleanup
+            });
+        assert!(
+            !matches!(result, ExistingMinionCheck::AlreadyRunning),
+            "got: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn cleanup_pending_only_for_non_terminal_cleanup_entries() {
+        let tmp = tempdir().unwrap();
+        let live = make_info(OrchestrationPhase::RunningAgent, None, tmp.path().into());
+        let done = make_info(OrchestrationPhase::Completed, None, tmp.path().into());
+        let mut states = std::collections::HashMap::new();
+        states.insert("A".to_string(), LockState::Cleanup);
+        assert!(cleanup_pending(&[("A".into(), live.clone())], &states));
+        assert!(!cleanup_pending(&[("A".into(), done)], &states));
+        states.insert("A".to_string(), LockState::Owner);
+        assert!(!cleanup_pending(&[("A".into(), live)], &states));
     }
 
     /// A Failed minion with a live PID (from lab's spurious PID stamp) must not
