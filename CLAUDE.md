@@ -271,7 +271,7 @@ When making changes, keep docs in sync:
 - **Native API resolution:** API result is authoritative when available (200). Body text is sole source on 404 (GHES)
 - **Mutually exclusive:** When the API returns a result (even an empty list), it is the sole source of truth — body-text blockers are not merged in. Body parsing is only used when the API is unavailable
 - **GHES compatibility:** When the native dependencies API returns 404, Gru falls back to body-text parsing only. No functionality is lost — body-text deps work identically
-- **Error handling:** 403/500/502/503 errors are logged as warnings and cause fallback to body parsing (same as 404). If body has blockers, they are respected. If body has no blockers, the issue is treated as unblocked
+- **Error handling:** 403/500/502/503 errors are logged as warnings and cause fallback to body parsing (same as 404). If body has blockers, each is looked up and only open ones (or ones whose lookup failed) block. If body has no blockers, the issue is treated as unblocked
 - **`gru do` behavior:** Warns about open blockers but proceeds (user explicitly chose the issue). Use `--ignore-deps` to suppress
 - **`gru:waiting` label:** Deferred. For github.com, the native API provides `is:blocked` visibility. For GHES without native deps, body-text dependencies have no GitHub UI representation. A `gru:waiting` label may be added if GHES users report needing visible feedback — not rejected, just not needed for MVP
 - **Implementation:** `src/dependencies.rs` — see `plans/ISSUE_DEPENDENCIES_PRD.md` for full design

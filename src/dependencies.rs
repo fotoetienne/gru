@@ -200,11 +200,76 @@ pub(crate) fn resolve_blockers(body: &str, api_result: Option<Vec<u64>>) -> Vec<
     }
 }
 
+/// Decide whether a listed body blocker still blocks, from the output of
+/// `gh api repos/{owner}/{repo}/issues/{n} --jq .state`.
+///
+/// Only a successful lookup reporting `closed` clears the blocker. Any
+/// failure or unexpected output keeps it blocking.
+pub(crate) fn state_output_is_blocking(success: bool, stdout: &str) -> bool {
+    !(success && stdout.trim().eq_ignore_ascii_case("closed"))
+}
+
+/// True when a successful lookup returned something other than `open`/`closed`
+/// (e.g. empty output or `null`).
+fn is_unexpected_state(stdout: &str) -> bool {
+    let state = stdout.trim();
+    !(state.eq_ignore_ascii_case("open") || state.eq_ignore_ascii_case("closed"))
+}
+
+fn warn_lookup_failed(number: u64, reason: impl std::fmt::Display) {
+    log::warn!(
+        "⚠️  Couldn't look up state of blocker #{}; treating it as blocking: {}",
+        number,
+        reason
+    );
+}
+
+/// Look up one issue's state; returns true if it should still block.
+async fn issue_is_blocking(host: &str, owner: &str, repo: &str, number: u64) -> bool {
+    let endpoint = format!("repos/{}/{}/issues/{}", owner, repo, number);
+    match gh_cli_command(host)
+        .args(["api", &endpoint, "--cache", "60s", "--jq", ".state"])
+        .output()
+        .await
+    {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            if !o.status.success() {
+                warn_lookup_failed(number, String::from_utf8_lossy(&o.stderr).trim());
+            } else if is_unexpected_state(&stdout) {
+                warn_lookup_failed(number, format!("unexpected state {:?}", stdout.trim()));
+            }
+            state_output_is_blocking(o.status.success(), &stdout)
+        }
+        Err(e) => {
+            warn_lookup_failed(number, e);
+            true
+        }
+    }
+}
+
+/// Keep only candidates for which `is_blocking` returns true, preserving order.
+async fn retain_blocking<F, Fut>(candidates: Vec<u64>, mut is_blocking: F) -> Vec<u64>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut open = Vec::new();
+    for n in candidates {
+        if is_blocking(n).await {
+            open.push(n);
+        }
+    }
+    open
+}
+
 /// Get all open blockers for an issue using both body parsing and the native API.
 ///
 /// Resolution policy:
 /// - Native API wins when it returns 200 (even if the list is empty)
-/// - Body text is the sole source when the API is unavailable (404/error)
+/// - Body text is the sole source when the API is unavailable (404/error);
+///   those issues are then checked and closed ones dropped. A failed state
+///   lookup keeps the issue as a blocker.
 /// - Results are never combined across sources
 pub(crate) async fn get_blockers(
     host: &str,
@@ -214,7 +279,13 @@ pub(crate) async fn get_blockers(
     body: &str,
 ) -> Vec<u64> {
     let api_result = get_blockers_via_api(host, owner, repo, issue_number).await;
-    resolve_blockers(body, api_result)
+    let from_api = api_result.is_some();
+    let candidates = resolve_blockers(body, api_result);
+    if from_api {
+        return candidates;
+    }
+    // Listed numbers may be PRs; `/issues/{n}` covers both (merged PRs report closed).
+    retain_blocking(candidates, |n| issue_is_blocking(host, owner, repo, n)).await
 }
 
 #[cfg(test)]
@@ -405,6 +476,33 @@ mod tests {
         let result = resolve_blockers(body, Some(vec![20]));
         assert_eq!(result, vec![20]);
         assert!(!result.contains(&10));
+    }
+
+    #[test]
+    fn test_state_output_is_blocking() {
+        assert!(!state_output_is_blocking(true, "closed\n"));
+        assert!(state_output_is_blocking(true, "open\n"));
+        assert!(state_output_is_blocking(true, ""));
+        // Failed lookup (even if stdout says closed) keeps blocking
+        assert!(state_output_is_blocking(false, "closed"));
+        assert!(state_output_is_blocking(false, ""));
+    }
+
+    #[test]
+    fn test_is_unexpected_state() {
+        assert!(!is_unexpected_state("open\n"));
+        assert!(!is_unexpected_state("closed"));
+        assert!(is_unexpected_state(""));
+        assert!(is_unexpected_state("null\n"));
+        assert!(is_unexpected_state("weird"));
+    }
+
+    #[tokio::test]
+    async fn test_retain_blocking_filters_and_keeps_order() {
+        let out = retain_blocking(vec![1, 2, 3, 4], |n| async move { n % 2 == 0 }).await;
+        assert_eq!(out, vec![2, 4]);
+        let all_closed = retain_blocking(vec![1, 2], |_| async { false }).await;
+        assert!(all_closed.is_empty());
     }
 
     // --- interpret_api_call tests ---
