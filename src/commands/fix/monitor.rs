@@ -307,13 +307,14 @@ async fn snapshot_ref_tips(checkout_path: &Path) -> Option<Vec<String>> {
 /// commits that weren't reachable from any ref in `tips_before` (captured
 /// before the agent ran): detached, or on another branch. Switching back to
 /// the expected branch would orphan them, even if the agent has since created
-/// a ref for them. Commits already on a remote-tracking ref or on the
-/// expected branch don't count. A HEAD those refs already contained (e.g. a clean checkout
+/// a ref for them. Commits already on the expected branch or on the PR's or
+/// base's remote-tracking ref don't count. A HEAD those refs already contained (e.g. a clean checkout
 /// of `origin/<base>`) holds no new work. Fails safe to `true` when it can't
 /// tell.
 async fn has_orphan_agent_commits(
     checkout_path: &Path,
     expected_branch: &str,
+    base_branch: &str,
     tips_before: Option<&[String]>,
 ) -> bool {
     let current = match git_in(checkout_path, &["symbolic-ref", "-q", "--short", "HEAD"]).await {
@@ -329,15 +330,33 @@ async fn has_orphan_agent_commits(
     let Some(tips) = tips_before else {
         return true;
     };
-    // Commits the refs held before the agent ran, or that are now on a
-    // remote-tracking ref (another Minion's fetch) or on the PR branch
-    // itself (already preserved), are not orphaned. New local refs the agent
-    // created are deliberately not excluded.
+    // Commits the refs held before the agent ran, or that are now on the PR
+    // branch (already preserved) or on the PR's or the base's remote-tracking
+    // ref (another Minion's fetch), are not orphaned. Other refs, local or
+    // remote, are deliberately not excluded: the agent may have published
+    // work to one of them.
+    let pr_remote = format!("refs/remotes/origin/{expected_branch}");
+    let base_remote = format!("refs/remotes/origin/{base_branch}");
     let expected_ref = format!("refs/heads/{expected_branch}");
+    // Resolve the refs that exist now (for-each-ref ignores missing ones).
+    let current_tips = match git_in(
+        checkout_path,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            &pr_remote,
+            &base_remote,
+            &expected_ref,
+        ],
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => return true,
+    };
     let mut args: Vec<&str> = vec!["rev-list", "-n", "1", "HEAD", "--not"];
     args.extend(tips.iter().map(String::as_str));
-    args.push("--remotes");
-    args.push(&expected_ref);
+    args.extend(current_tips.lines());
     match git_in(checkout_path, &args).await {
         Ok(out) if out.status.success() => !out.stdout.is_empty(),
         _ => true,
@@ -530,7 +549,13 @@ async fn auto_rebase_pr(
             // unexpected error so the caller receives an actionable escalation.
             // Commits the agent made off the PR branch would be orphaned by
             // the checkout below. Leave them reachable and hold the PR.
-            if has_orphan_agent_commits(checkout_path, &local_branch, tips_before.as_deref()).await
+            if has_orphan_agent_commits(
+                checkout_path,
+                &local_branch,
+                &base_branch,
+                tips_before.as_deref(),
+            )
+            .await
             {
                 return Err(anyhow::Error::new(DetachedAgentCommits));
             }
@@ -4450,41 +4475,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         // Outside a repo: fail safe.
-        assert!(has_orphan_agent_commits(p, "main", Some(&[])).await);
+        assert!(has_orphan_agent_commits(p, "main", "main", Some(&[])).await);
         git(p, &["init", "-q", "-b", "main"]);
         std::fs::write(p.join("a.txt"), "a").unwrap();
         git(p, &["add", "a.txt"]);
         git(p, &["commit", "-q", "-m", "init"]);
         let tips = snapshot_ref_tips(p).await.unwrap();
         // On the expected branch.
-        assert!(!has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        assert!(!has_orphan_agent_commits(p, "main", "main", Some(&tips)).await);
         // Detached at a commit the refs already had.
         git(p, &["checkout", "-q", "--detach"]);
-        assert!(!has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        assert!(!has_orphan_agent_commits(p, "main", "main", Some(&tips)).await);
         // No snapshot: can't tell.
-        assert!(has_orphan_agent_commits(p, "main", None).await);
+        assert!(has_orphan_agent_commits(p, "main", "main", None).await);
         // Detached with a new commit.
         std::fs::write(p.join("b.txt"), "b").unwrap();
         git(p, &["add", "b.txt"]);
         git(p, &["commit", "-q", "-m", "agent"]);
-        assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        assert!(has_orphan_agent_commits(p, "main", "main", Some(&tips)).await);
         // A recovery branch created afterwards doesn't hide it.
         git(p, &["branch", "recover", "HEAD"]);
-        assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        assert!(has_orphan_agent_commits(p, "main", "main", Some(&tips)).await);
         // The same commit, now on a remote-tracking ref (fetched by someone
         // else), is published rather than orphaned.
-        git(p, &["update-ref", "refs/remotes/origin/feature", "HEAD"]);
-        assert!(!has_orphan_agent_commits(p, "main", Some(&tips)).await);
-        git(p, &["update-ref", "-d", "refs/remotes/origin/feature"]);
-        assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(!has_orphan_agent_commits(p, "main", "main", Some(&tips)).await);
+        git(p, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        // Published to an unrelated remote branch: still agent work.
+        git(p, &["update-ref", "refs/remotes/origin/elsewhere", "HEAD"]);
+        assert!(has_orphan_agent_commits(p, "main", "main", Some(&tips)).await);
+        git(p, &["update-ref", "-d", "refs/remotes/origin/elsewhere"]);
         // Another named branch with that commit.
         git(p, &["checkout", "-q", "recover"]);
-        assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        assert!(has_orphan_agent_commits(p, "main", "main", Some(&tips)).await);
         // Another named branch with nothing new.
         git(p, &["checkout", "-q", "main"]);
         git(p, &["branch", "feature"]);
         git(p, &["checkout", "-q", "-b", "same"]);
-        assert!(!has_orphan_agent_commits(p, "feature", Some(&tips)).await);
+        assert!(!has_orphan_agent_commits(p, "feature", "main", Some(&tips)).await);
     }
 
     #[tokio::test]
