@@ -798,19 +798,10 @@ impl DeliveredIds {
     /// Drop unconfirmed deliveries; prune confirmed ones older than `cursor`
     /// (they can no longer match the `>= cursor` filters).
     fn settle(&mut self, cursor: Option<DateTime<Utc>>) {
-        let keep = |d: &Delivery| d.confirmed && cursor.is_none_or_older_than(d.at);
+        // MSRV predates `Option::is_none_or`.
+        let keep = |d: &Delivery| d.confirmed && cursor.map_or(true, |c| d.at >= c);
         self.reviews.retain(|_, d| keep(d));
         self.comments.retain(|_, d| keep(d));
-    }
-}
-
-trait CursorBound {
-    fn is_none_or_older_than(&self, at: DateTime<Utc>) -> bool;
-}
-
-impl CursorBound for Option<DateTime<Utc>> {
-    fn is_none_or_older_than(&self, at: DateTime<Utc>) -> bool {
-        self.map_or(true, |c| at >= c)
     }
 }
 
@@ -871,10 +862,25 @@ fn cursor_after_reviews(
     Some(earliest.map_or(poll_time, |t| t.min(poll_time)))
 }
 
-/// Set while GraphQL polling is failing over to REST, so a persistent failure
-/// logs one `warn` per streak (later fallbacks log at debug).
-static GRAPHQL_FALLBACK_STREAK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// PRs (`owner/repo#n` on a host) whose GraphQL polling is currently failing
+/// over to REST, so a persistent failure logs one `warn` per PR streak (later
+/// fallbacks log at debug) without one PR's success resetting another's.
+static GRAPHQL_FALLBACK_STREAK: std::sync::Mutex<Option<HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// Update the streak for `key`; returns true if it was already in a streak
+/// (`failing`) or had been (`!failing`).
+fn swap_fallback_streak(key: &str, failing: bool) -> bool {
+    let mut guard = GRAPHQL_FALLBACK_STREAK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if failing {
+        !set.insert(key.to_string())
+    } else {
+        set.remove(key)
+    }
+}
 
 /// Fetch the poll snapshot with one uncached GraphQL call.
 ///
@@ -892,7 +898,7 @@ async fn fetch_poll_snapshot(
     };
     match graphql::fetch_pr_poll_data(host, owner, repo, number).await {
         Ok(graphql::FetchOutcome::Available(data)) => {
-            GRAPHQL_FALLBACK_STREAK.store(false, std::sync::atomic::Ordering::Relaxed);
+            swap_fallback_streak(&format!("{host}/{owner}/{repo}#{pr_number}"), false);
             Ok(Some(data))
         }
         Ok(graphql::FetchOutcome::Unavailable) => {
@@ -905,7 +911,7 @@ async fn fetch_poll_snapshot(
         // to REST unless shutdown was requested.
         Err(e) => {
             ensure_rest_fallback_allowed()?;
-            if GRAPHQL_FALLBACK_STREAK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if swap_fallback_streak(&format!("{host}/{owner}/{repo}#{pr_number}"), true) {
                 log::debug!(
                     "GraphQL poll for PR #{} failed again: {:#}. Using REST.",
                     pr_number,
@@ -5159,6 +5165,23 @@ mod tests {
 
         // Poll 3 (overlap second still visible): nothing re-delivers.
         assert!(pending_comments(std::slice::from_ref(&c), cursor, minion, &delivered).is_empty());
+    }
+
+    #[test]
+    fn fallback_streak_is_tracked_per_pr() {
+        assert!(
+            !swap_fallback_streak("h/o/r#9001", true),
+            "first failure warns"
+        );
+        assert!(swap_fallback_streak("h/o/r#9001", true), "repeat is quiet");
+        // Another PR succeeding does not reset this one's streak.
+        assert!(!swap_fallback_streak("h/o/r#9002", false));
+        assert!(swap_fallback_streak("h/o/r#9001", true));
+        assert!(swap_fallback_streak("h/o/r#9001", false), "success ends it");
+        assert!(
+            !swap_fallback_streak("h/o/r#9001", true),
+            "new streak warns"
+        );
     }
 
     #[test]
