@@ -623,6 +623,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         &minion_id,
         &issue_num.to_string(),
         opts.quiet,
+        None,
     )
     .await?;
     Ok(0)

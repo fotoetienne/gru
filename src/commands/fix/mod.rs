@@ -728,8 +728,20 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     let issue_str = issue_ctx
         .issue_num
         .map_or("?".to_string(), |n| n.to_string());
-    let tail_end =
-        crate::log_viewer::tail_events(events_path, &wt_ctx.minion_id, &issue_str, quiet).await?;
+    // Watch the worker PID we spawned; the registry's `info.pid` may be
+    // overwritten with the agent PID once the worker starts the agent.
+    let worker = crate::log_viewer::WorkerProcess {
+        pid: worker_pid,
+        start_time: crate::minion_registry::get_process_start_time(worker_pid),
+    };
+    let tail_end = crate::log_viewer::tail_events(
+        events_path,
+        &wt_ctx.minion_id,
+        &issue_str,
+        quiet,
+        Some(worker),
+    )
+    .await?;
     if matches!(tail_end, crate::log_viewer::TailEnd::Detached) {
         return Ok(0);
     }
