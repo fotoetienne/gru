@@ -279,6 +279,24 @@ mod tests {
         }
     }
 
+    /// A half-started minion (no PID yet) whose lock is held must be reported as
+    /// AlreadyRunning, not Resumable (issue #977).
+    #[test]
+    fn locked_minion_without_pid_is_already_running() {
+        let tmp = tempdir().unwrap();
+        let _ws = crate::workspace::set_test_workspace(tmp.path().join("gru")).unwrap();
+        let _lock = crate::minion_lock::MinionLock::try_acquire("M1ku").unwrap();
+        let info = make_info(OrchestrationPhase::Setup, None, tmp.path().to_path_buf());
+
+        let result = evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)]);
+
+        assert!(
+            matches!(result, ExistingMinionCheck::AlreadyRunning),
+            "locked minion must be AlreadyRunning, got: {:?}",
+            result
+        );
+    }
+
     /// A Failed minion with a live PID (from lab's spurious PID stamp) must not
     /// block a fresh start. Without the is_terminal() guard this would return
     /// AlreadyRunning, causing EXIT_ALREADY_RUNNING and a thrash loop (#879).
