@@ -460,6 +460,35 @@ pub(crate) async fn gh_api_with_retry(
     retry_gh_call(&mut env, &args_str, max_retries).await
 }
 
+/// Like [`gh_api_with_retry`] but returns a rate-limited response immediately
+/// instead of sleeping until the reset window. Transient-error retries still
+/// apply. For callers (e.g. the lab wake scan) that must not stall on an
+/// exhausted quota and can back off or fall back themselves.
+pub(crate) async fn gh_api_return_on_rate_limit(
+    host: &str,
+    args: &[&str],
+    max_retries: u32,
+) -> Result<Output> {
+    let args_str = truncated_args_display(args);
+    let mut env = GhRetryEnv { host, args };
+    retry_gh_call_with(
+        &mut env,
+        &args_str,
+        max_retries,
+        RateLimitPolicy::ReturnImmediately,
+    )
+    .await
+}
+
+/// What to do when a call is rate limited.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RateLimitPolicy {
+    /// Sleep until the reset window and retry once.
+    WaitAndRetry,
+    /// Return the failing output right away.
+    ReturnImmediately,
+}
+
 /// The side effects of [`gh_api_with_retry`], behind a trait so tests can
 /// script `gh` results and shutdown timing without spawning processes.
 trait RetryEnv {
@@ -576,6 +605,15 @@ async fn retry_gh_call(
     args_str: &str,
     max_retries: u32,
 ) -> Result<Output> {
+    retry_gh_call_with(env, args_str, max_retries, RateLimitPolicy::WaitAndRetry).await
+}
+
+async fn retry_gh_call_with(
+    env: &mut impl RetryEnv,
+    args_str: &str,
+    max_retries: u32,
+    policy: RateLimitPolicy,
+) -> Result<Output> {
     let mut attempts = 0;
     let mut rate_limit_retried = false;
 
@@ -604,7 +642,7 @@ async fn retry_gh_call(
 
         // Rate limit errors: sleep until reset, retry once
         if is_rate_limit_error(&stderr) {
-            if rate_limit_retried {
+            if rate_limit_retried || policy == RateLimitPolicy::ReturnImmediately {
                 return Ok(output);
             }
             rate_limit_retried = true;
@@ -3955,6 +3993,35 @@ mod tests {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(String::from_utf8_lossy(&out.stderr), "HTTP 502 Bad Gateway");
         assert_eq!(env.runs, 1, "must not retry after shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_return_immediately_policy_skips_rate_limit_sleep() {
+        let mut env = FakeRetryEnv::new(vec![
+            fake_output(1, "HTTP 403: API rate limit exceeded"),
+            fake_output(0, ""),
+        ]);
+        env.rate_limit_sleep = SleepOutcome::Cancelled;
+        let out = retry_gh_call_with(&mut env, "api x", 3, RateLimitPolicy::ReturnImmediately)
+            .await
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(env.runs, 1, "rate limit must return without retrying");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_return_immediately_policy_still_retries_transient() {
+        let mut env = FakeRetryEnv::new(vec![
+            fake_output(1, "HTTP 502 Bad Gateway"),
+            fake_output(0, ""),
+        ]);
+        let out = retry_gh_call_with(&mut env, "api x", 3, RateLimitPolicy::ReturnImmediately)
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(env.runs, 2);
     }
 
     #[cfg(unix)]

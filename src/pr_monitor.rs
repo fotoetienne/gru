@@ -741,7 +741,7 @@ async fn fetch_poll_snapshot(
             Ok(None)
         }
         // Rate limits propagate so the caller backs off without burning REST quota.
-        Err(e) if is_rate_limit_error(&format!("{e:#}")) => Err(e),
+        Err(e) if e.downcast_ref::<graphql::GraphqlRateLimited>().is_some() => Err(e),
         // Other GraphQL failures (5xx, resource limits, parse errors) fall back
         // to REST unless shutdown was requested.
         Err(e) => {
@@ -789,7 +789,18 @@ fn review_from_poll(r: &graphql::PollReview) -> Review {
     }
 }
 
+/// Convert a polled comment, resolving the display name locally (no REST
+/// `users/{login}` call): Minion signature ID, else the profile name carried
+/// in the snapshot, else the login.
 fn issue_comment_from_poll(c: &graphql::PollComment) -> IssueComment {
+    let display_name = extract_minion_id_from_signature(&c.body)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            github::sanitize_display_name(
+                c.author_name.as_deref().unwrap_or_default(),
+                &c.author_login,
+            )
+        });
     IssueComment {
         id: c.id,
         body: c.body.clone(),
@@ -797,7 +808,7 @@ fn issue_comment_from_poll(c: &graphql::PollComment) -> IssueComment {
             login: c.author_login.clone(),
         },
         created_at: c.created_at,
-        display_name: String::new(),
+        display_name,
     }
 }
 
@@ -968,8 +979,12 @@ async fn poll_once_graphql(
 
     // Reviews are checked before merge conflicts so reviewer feedback is
     // never dropped when conflicts and reviews overlap.
+    // Both the review and comment filters use the cursor as it was on entry:
+    // an empty-feedback review advances `last_check_time` below, which must
+    // not hide comments posted between the old cursor and `poll_time`.
+    let since = *last_check_time;
     let all_reviews: Vec<Review> = data.reviews.iter().map(review_from_poll).collect();
-    let new_reviews = filter_new_external_reviews(&all_reviews, *last_check_time, minion_id);
+    let new_reviews = filter_new_external_reviews(&all_reviews, since, minion_id);
     let mut review_fetch_failed = false;
     if !new_reviews.is_empty() {
         let feedback =
@@ -986,10 +1001,8 @@ async fn poll_once_graphql(
 
     let all_issue_comments: Vec<IssueComment> =
         data.comments.iter().map(issue_comment_from_poll).collect();
-    let mut new_issue_comments =
-        filter_new_issue_comments(&all_issue_comments, *last_check_time, minion_id);
+    let new_issue_comments = filter_new_issue_comments(&all_issue_comments, since, minion_id);
     if !new_issue_comments.is_empty() {
-        enrich_issue_comments(host, &mut new_issue_comments).await;
         if !review_fetch_failed {
             *last_check_time = poll_time;
         }
@@ -1062,7 +1075,9 @@ async fn poll_once_rest(
     // Check for new reviews BEFORE merge conflicts so that reviewer feedback
     // is never silently dropped when conflicts and reviews overlap.
     let all_reviews = get_all_reviews(host, owner, repo, pr_number).await?;
-    let new_reviews = filter_new_external_reviews(&all_reviews, *last_check_time, minion_id);
+    // Use the entry cursor for both filters (see `poll_once_graphql`).
+    let since = *last_check_time;
+    let new_reviews = filter_new_external_reviews(&all_reviews, since, minion_id);
     // Track whether review feedback fetch had partial failures. When true, the
     // baseline must not advance — otherwise the unfetched inline comments in this
     // window would be permanently lost (same intent as the issue_comments_fetch_failed
@@ -1094,7 +1109,7 @@ async fn poll_once_rest(
     // fetch would permanently lose any human comments posted in that window (they would
     // never be retried), undermining the monitor's ability to respond to PR conversation.
     let (all_issue_comments, issue_comments_fetch_failed) =
-        match fetch_issue_comments(host, owner, repo, pr_number, *last_check_time).await {
+        match fetch_issue_comments(host, owner, repo, pr_number, since).await {
             Ok(c) => (c, false),
             Err(e) => {
                 log::warn!(
@@ -1104,8 +1119,7 @@ async fn poll_once_rest(
                 (vec![], true)
             }
         };
-    let mut new_issue_comments =
-        filter_new_issue_comments(&all_issue_comments, *last_check_time, minion_id);
+    let mut new_issue_comments = filter_new_issue_comments(&all_issue_comments, since, minion_id);
     if !new_issue_comments.is_empty() {
         enrich_issue_comments(host, &mut new_issue_comments).await;
 
@@ -4662,6 +4676,30 @@ mod tests {
         let c = issue_comment_from_poll(&d.comments[0]);
         assert_eq!((c.id, c.body.as_str()), (9, "yo"));
         assert_eq!(count_completed_failures(&check_runs_from_poll(&d)), Some(1));
+    }
+
+    #[test]
+    fn poll_comment_display_name_resolved_locally() {
+        let d = snapshot(|p| {
+            p["comments"]["nodes"] = serde_json::json!([
+                {"databaseId":1,"body":"hi","createdAt":"2024-01-03T00:00:00Z",
+                 "author":{"login":"bob","name":"Bob B"}},
+                {"databaseId":2,"body":"hi","createdAt":"2024-01-03T00:00:00Z",
+                 "author":{"login":"carol"}},
+                {"databaseId":3,"body":"hi","createdAt":"2024-01-03T00:00:00Z","author":null},
+                {"databaseId":4,"body":"ok\n\n<sub>🤖 M1ab</sub>","createdAt":"2024-01-03T00:00:00Z",
+                 "author":{"login":"bob","name":"Bob B"}}
+            ]);
+        });
+        let names: Vec<String> = d
+            .comments
+            .iter()
+            .map(|c| issue_comment_from_poll(c).display_name)
+            .collect();
+        assert_eq!(names[0], "Bob B");
+        assert_eq!(names[1], "carol");
+        assert!(names[2].starts_with("<ghost-comment-author-"));
+        assert_eq!(names[3], "M1ab");
     }
 
     #[test]

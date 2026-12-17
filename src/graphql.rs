@@ -100,7 +100,10 @@ const POLL_QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!
           databaseId
           body
           createdAt
-          author { login }
+          author {
+            login
+            ... on User { name }
+          }
         }
         pageInfo { hasPreviousPage }
       }
@@ -270,6 +273,8 @@ pub(crate) struct PollReview {
 #[derive(Debug, Clone)]
 pub(crate) struct PollComment {
     pub id: u64,
+    /// The author's profile name (users only), when set.
+    pub author_name: Option<String>,
     pub body: String,
     pub created_at: DateTime<Utc>,
     pub author_login: String,
@@ -377,10 +382,16 @@ pub(crate) async fn fetch_pr_poll_data(
         "-F",
         number_arg.as_str(),
     ];
-    let output = github::gh_api_with_retry(host, &args, DEFAULT_MAX_RETRIES).await?;
+    // Return rate limits immediately: callers (lab wake scan, monitor) back off
+    // themselves, and sleeping here would stall issue dispatch.
+    let output = github::gh_api_return_on_rate_limit(host, &args, DEFAULT_MAX_RETRIES).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // Classify the raw failure before adding request metadata below.
+        if is_graphql_rate_limited(&stderr) {
+            return Err(GraphqlRateLimited(stderr.trim().to_string()).into());
+        }
         if poll_stderr_is_unavailable(&stderr) {
             log::info!(
                 "GraphQL unavailable for {}/{} PR #{}: {}. Falling back to REST.",
@@ -405,11 +416,38 @@ pub(crate) async fn fetch_pr_poll_data(
     parse_poll_response(parsed).map(FetchOutcome::Available)
 }
 
+/// A GraphQL call was rate limited. Carried as a typed error so callers
+/// classify it structurally instead of substring-matching a message that may
+/// contain unrelated numbers (e.g. PR #429). The message always contains
+/// "rate limit" so string-based handlers (e.g. `monitor.rs`) still recognize it.
+#[derive(Debug)]
+pub(crate) struct GraphqlRateLimited(pub String);
+
+impl std::fmt::Display for GraphqlRateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GraphQL API rate limit exceeded: {}", self.0)
+    }
+}
+
+impl std::error::Error for GraphqlRateLimited {}
+
+/// Strict rate-limit detection for raw GraphQL failure text. Unlike
+/// [`github::is_rate_limit_error`] it does not match a bare standalone `429`,
+/// which can be a PR or issue number echoed in an unrelated error.
+fn is_graphql_rate_limited(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("rate_limited")
+        || lower.contains("too many requests")
+        || lower.contains("http 429")
+}
+
 /// Whether a failed poll call means GraphQL is unavailable (REST fallback).
 /// Rate limits are checked first: they must propagate to the caller's backoff
 /// rather than trigger a REST fallback.
 fn poll_stderr_is_unavailable(stderr: &str) -> bool {
-    !github::is_rate_limit_error(stderr) && is_graphql_unavailable(stderr)
+    !is_graphql_rate_limited(stderr) && is_graphql_unavailable(stderr)
 }
 
 #[cfg(test)]
@@ -418,6 +456,13 @@ pub(crate) fn parse_poll_response_for_test(v: serde_json::Value) -> PrPollData {
 }
 
 fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
+    if let Some(e) = resp
+        .errors
+        .iter()
+        .find(|e| e.kind.as_deref() == Some("RATE_LIMITED") || is_graphql_rate_limited(&e.message))
+    {
+        return Err(GraphqlRateLimited(e.message.clone()).into());
+    }
     if !resp.errors.is_empty() {
         let messages: Vec<String> = resp.errors.iter().map(|e| e.message.clone()).collect();
         anyhow::bail!("GraphQL query returned errors: {}", messages.join("; "));
@@ -478,6 +523,7 @@ fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
         .enumerate()
         .map(|(idx, c)| PollComment {
             id: c.database_id.unwrap_or(0),
+            author_name: c.author.as_ref().and_then(|a| a.name.clone()),
             body: c.body,
             created_at: c.created_at,
             author_login: c
@@ -693,6 +739,8 @@ struct GqlResponse {
 #[derive(Debug, Deserialize)]
 struct GqlError {
     message: String,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -887,7 +935,15 @@ struct PollCommentNode {
     body: String,
     #[serde(rename = "createdAt")]
     created_at: DateTime<Utc>,
-    author: Option<GqlAuthor>,
+    author: Option<PollCommentAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PollCommentAuthor {
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[cfg(test)]
@@ -1362,7 +1418,33 @@ mod tests {
     fn poll_graphql_error_payload_surfaces_rate_limit() {
         let json = r#"{"data":null,"errors":[{"message":"API rate limit exceeded for user"}]}"#;
         let err = parse_poll(json).unwrap_err();
+        assert!(err.downcast_ref::<GraphqlRateLimited>().is_some());
         assert!(github::is_rate_limit_error(&format!("{err:#}")));
+    }
+
+    #[test]
+    fn poll_error_mentioning_pr_429_is_not_rate_limited() {
+        let json = r#"{"data":null,"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a PullRequest with the number of 429."}]}"#;
+        let err = parse_poll(json).unwrap_err();
+        assert!(err.downcast_ref::<GraphqlRateLimited>().is_none());
+        assert!(!is_graphql_rate_limited(
+            "HTTP 500 for PR #429 in owner/repo"
+        ));
+        assert!(is_graphql_rate_limited(
+            "gh: API rate limit exceeded (HTTP 403)"
+        ));
+        assert!(is_graphql_rate_limited("HTTP 429: too many requests"));
+    }
+
+    #[test]
+    fn poll_comment_author_name_is_captured() {
+        let comments = r#"{"nodes":[
+            {"databaseId":1,"body":"a","createdAt":"2024-01-02T00:00:00Z","author":{"login":"u","name":"Una U"}},
+            {"databaseId":2,"body":"b","createdAt":"2024-01-02T00:00:00Z","author":{"login":"bot"}}
+        ],"pageInfo":{"hasPreviousPage":false}}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "comments", comments)).unwrap();
+        assert_eq!(d.comments[0].author_name.as_deref(), Some("Una U"));
+        assert_eq!(d.comments[1].author_name, None);
     }
 
     #[test]
