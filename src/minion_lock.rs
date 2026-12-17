@@ -38,6 +38,28 @@ use crate::workspace::Workspace;
 /// Environment variable carrying the inherited lock fd from launcher to worker.
 pub(crate) const INHERITED_LOCK_FD_ENV: &str = "GRU_MINION_LOCK_FD";
 
+/// Lock fd passed by the launcher, captured once at startup.
+#[cfg(unix)]
+static INHERITED_FD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
+
+/// Reads and clears [`INHERITED_LOCK_FD_ENV`]. Call at the top of `main`,
+/// before any threads exist, so agent subprocesses never see the fd number.
+pub(crate) fn capture_inherited_fd_from_env() {
+    #[cfg(unix)]
+    if let Some(v) = std::env::var_os(INHERITED_LOCK_FD_ENV) {
+        std::env::remove_var(INHERITED_LOCK_FD_ENV);
+        if let Some(fd) = v.to_str().and_then(|s| s.parse().ok()) {
+            let _ = INHERITED_FD.set(fd);
+        }
+    }
+}
+
+/// The fd captured by [`capture_inherited_fd_from_env`], if any.
+#[cfg(unix)]
+pub(crate) fn captured_inherited_fd() -> Option<std::os::unix::io::RawFd> {
+    INHERITED_FD.get().copied()
+}
+
 /// Subdirectory under `~/.gru/state/` holding per-minion lockfiles.
 const MINION_LOCKS_SUBDIR: &str = "minions";
 
@@ -631,5 +653,42 @@ mod tests {
         let fd = File::open(&other).unwrap().into_raw_fd();
         assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M901", fd).is_err());
         unsafe { libc::close(fd) };
+    }
+
+    /// A real child that inherits the fd (CLOEXEC cleared in `pre_exec`, as in
+    /// `spawn_worker`) keeps the minion held after the launcher drops its lock,
+    /// and releases it when it exits.
+    #[cfg(unix)]
+    #[test]
+    fn child_process_keeps_lock_after_launcher_drops() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = MinionLock::try_acquire_in_dir(tmp.path(), "M902").unwrap();
+        let fd = launcher.raw_fd();
+
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(launcher);
+        assert!(
+            is_held_in_dir(tmp.path(), "M902"),
+            "child must hold the lock"
+        );
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            !is_held_in_dir(tmp.path(), "M902"),
+            "released on child exit"
+        );
     }
 }

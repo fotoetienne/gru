@@ -173,19 +173,14 @@ async fn spawn_worker(
     Ok(crate::log_viewer::WorkerProcess { pid, start_time })
 }
 
-/// Adopts the lock the launcher passed via `GRU_MINION_LOCK_FD`, if any.
+/// Adopts the lock the launcher passed via `GRU_MINION_LOCK_FD` (captured at startup), if any.
 ///
 /// Returns `None` (caller falls back to a normal acquire) when the variable is
 /// absent or does not validate as this minion's lockfile.
 fn acquire_inherited_lock(minion_id: &str) -> Option<MinionLock> {
     #[cfg(unix)]
     {
-        let fd: std::os::unix::io::RawFd = std::env::var(crate::minion_lock::INHERITED_LOCK_FD_ENV)
-            .ok()?
-            .parse()
-            .ok()?;
-        // Don't expose the fd number to agent subprocesses.
-        std::env::remove_var(crate::minion_lock::INHERITED_LOCK_FD_ENV);
+        let fd = crate::minion_lock::captured_inherited_fd()?;
         match MinionLock::adopt_inherited(minion_id, fd) {
             Ok(lock) => Some(lock),
             Err(e) => {
