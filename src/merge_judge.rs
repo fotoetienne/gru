@@ -3616,9 +3616,18 @@ pub(crate) async fn merge_pr(
     } = crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num)
         .await
         .context("Failed to re-check merge readiness")?;
+    // Gru's readiness check doesn't cover every branch-protection rule.
+    // GitHub's mergeStateStatus does, and unlike the merge API's own
+    // enforcement it still applies when the token can bypass rules. Read it
+    // before the PR gate: it can retry for several seconds, and the gate must
+    // be the last thing checked so a retarget or hold added meanwhile is seen.
+    let merge_state = if pending.direct {
+        Some(fetch_merge_state(host, owner, repo, pr_number).await?)
+    } else {
+        None
+    };
     // Fetched after readiness (which can retry and fall back to several REST
-    // calls), immediately before validating, so a retarget or hold added in
-    // the meantime is seen.
+    // calls) and the merge state, immediately before validating.
     let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
     // The validation straddled a rate-limit wait or slow retries: the CI and
     // approval results may be stale. Re-validate on the next attempt.
@@ -3630,13 +3639,15 @@ pub(crate) async fn merge_pr(
     {
         anyhow::bail!("Not merging PR #{pr_number}: {reason}");
     }
-    if pending.direct {
-        // Gru's readiness check doesn't cover every branch-protection rule.
-        // GitHub's mergeStateStatus does, and unlike the merge API's own
-        // enforcement it still applies when the token can bypass rules.
-        let state = fetch_merge_state(host, owner, repo, pr_number).await?;
+    if let Some(state) = merge_state {
         if let Some(reason) = merge_state_failure(&state) {
             anyhow::bail!("Not merging PR #{pr_number}: {reason}");
+        }
+        if state.merge_queue {
+            // Enqueue directly: a REST merge from a bypass-capable token
+            // could succeed and skip the queue (and any rule behind BLOCKED).
+            enqueue_pr(host, &repo_full, pr_number, &pending.head_sha).await?;
+            return Ok(MergeOutcome::Queued);
         }
         return direct_merge(host, &repo_full, pr_number, &pending.head_sha).await;
     }
