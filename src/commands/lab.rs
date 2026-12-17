@@ -4875,18 +4875,14 @@ async fn judge_workdir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-/// Returns `true` if the Minion has an unfinished quota-interrupted response
-/// (the marker lives in the Minion directory, the parent of `checkout/`).
+/// Returns `true` if the Minion has an unfinished quota-interrupted response.
+/// `MinionInfo.worktree` is the Minion directory, where the marker lives. A
+/// lookup error counts as pending, so a PR isn't released on a failed check.
 fn has_pending_quota_response(info: &MinionInfo) -> bool {
-    let minion_dir = if info.worktree.file_name().is_some_and(|n| n == "checkout") {
-        info.worktree.parent().map(|p| p.to_path_buf())
-    } else {
-        Some(info.worktree.clone())
-    };
-    minion_dir.is_some_and(|d| {
-        d.join(crate::commands::fix::monitor::QUOTA_PENDING_MARKER)
-            .exists()
-    })
+    info.worktree
+        .join(crate::commands::fix::monitor::QUOTA_PENDING_MARKER)
+        .try_exists()
+        .unwrap_or(true)
 }
 
 /// Predicate: returns `true` if a non-archived entry in `minions` matches the
@@ -6609,11 +6605,9 @@ esac
     #[test]
     fn test_minion_has_pr_entry_pending_quota_response_blocks() {
         let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("checkout");
-        std::fs::create_dir(&checkout).unwrap();
         let mut info = make_pr_minion("owner/repo", Some("42"), false);
         info.orchestration_phase = OrchestrationPhase::Completed;
-        info.worktree = checkout;
+        info.worktree = dir.path().to_path_buf();
         let minions = vec![("M001".to_string(), info.clone())];
         assert!(!minion_has_pr_entry_with(
             &minions,
