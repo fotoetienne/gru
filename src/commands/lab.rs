@@ -3100,7 +3100,7 @@ async fn is_issue_claimed(repo: &str, issue_number: Option<u64>) -> Result<bool>
     };
     let repo = repo.to_string();
     with_registry(move |registry| {
-        let claimed = registry.list().iter().any(|(_id, info)| {
+        let claimed = registry.list().iter().any(|(id, info)| {
             info.repo == repo
                 && info.issue == Some(issue_number)
                 && info.archived_at.is_none()
@@ -3109,14 +3109,14 @@ async fn is_issue_claimed(repo: &str, issue_number: Option<u64>) -> Result<bool>
                 // from older versions or other stale/corrupt registry state
                 // (issue #879).
                 && !info.orchestration_phase.is_terminal()
-                && info.is_running()
-                // Only trust entries with start-time validation on platforms that
-                // support it (macOS, Linux). Legacy entries (pid_start_time = None)
-                // rely on bare kill(pid, 0) which cannot detect PID recycling.
-                // On other platforms we fall back to plain is_running() to avoid
-                // treating all minions as unclaimed.
-                && (info.pid_start_time.is_some()
-                    || !cfg!(any(target_os = "macos", target_os = "linux")))
+                // A validated live PID (start-time checked on macOS/Linux, so
+                // PID recycling can't fake it), or a held owner lock: a
+                // launcher or issue-linked prompt/review that hasn't recorded
+                // a PID yet. Without the lock check Lab would claim the issue
+                // and leave it in progress with no worker once `gru do`
+                // exits as already running (issue #977).
+                && (info.is_validated_running()
+                    || crate::minion_lock::lock_state(id) == crate::minion_lock::LockState::Owner)
         });
         Ok(claimed)
     })

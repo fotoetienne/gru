@@ -241,19 +241,14 @@ impl MinionLock {
         state_dir: &Path,
         minion_id: &str,
     ) -> Result<Self> {
-        // Take the marker *first*, then the main lock: a prober that sees the
-        // main lock held is then guaranteed to also see the marker, so cleanup
-        // is never briefly mistaken for a live owner. If the main lock can't be
-        // taken, the marker guard drops and nothing is left behind.
-        validate_minion_id(minion_id)
-            .with_context(|| format!("Invalid minion ID for lock: {minion_id:?}"))?;
-        let main_path = lock_path(state_dir, minion_id)
-            .with_context(|| format!("Failed to resolve lock path for {minion_id:?}"))?;
-        if let Some(parent) = main_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create lock directory {}", parent.display()))?;
-        }
-        let marker_path = cleanup_marker_path(&main_path);
+        // Take the main lock first, then the marker. The reverse order would
+        // hold the marker while retrying the main lock, making a live owner
+        // look like `Cleanup` (the dangerous misclassification: it can
+        // authorize a duplicate worker). With main-first, the only transient
+        // misread is a cleanup briefly looking like an `Owner` between the two
+        // acquires or while releasing, which fails safe (`AlreadyRunning`).
+        let mut lock = Self::try_acquire_in_dir(state_dir, minion_id)?;
+        let marker_path = cleanup_marker_path(&lock.path);
         let marker = OpenOptions::new()
             .read(true)
             .write(true)
@@ -264,7 +259,6 @@ impl MinionLock {
         marker
             .try_lock_exclusive()
             .with_context(|| format!("Failed to lock cleanup marker {}", marker_path.display()))?;
-        let mut lock = Self::try_acquire_in_dir(state_dir, minion_id)?;
         lock._cleanup_marker = Some(marker);
         Ok(lock)
     }

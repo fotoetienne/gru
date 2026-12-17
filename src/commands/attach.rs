@@ -84,7 +84,9 @@ pub(crate) async fn handle_attach(
     let starting_up = with_registry(move |reg| {
         Ok(reg
             .get(&mid)
-            .is_some_and(|info| !info.is_validated_running()))
+            // Any live PID (even a legacy one without a start time) goes
+            // through the normal claim / auto-stop path below.
+            .is_some_and(|info| !info.is_running()))
     })
     .await
     .unwrap_or(false);
