@@ -2864,12 +2864,25 @@ async fn handle_merge_conflict(
         }
         Err(e) => {
             log::warn!("⚠️  Auto-rebase error: {:#}", e);
+            let message = if e.downcast_ref::<DetachedAgentCommits>().is_some() {
+                format!(
+                    "Auto-rebase failed and the rebase agent left commits outside the PR branch \
+                     (a detached HEAD or another branch). Gru left the checkout as it is and \
+                     will not push it. To recover: in the Minion checkout, preserve those \
+                     commits (`git branch recover HEAD`), check out `{}`, cherry-pick or merge \
+                     them, then run `gru resume`.",
+                    ctx.wt_ctx.branch_name
+                )
+            } else {
+                "Auto-rebase encountered an unexpected error. Check Minion logs for details."
+                    .to_string()
+            };
             post_escalation_comment(
                 &ctx.issue_ctx.owner,
                 &ctx.issue_ctx.repo,
                 &ctx.issue_ctx.host,
                 ctx.pr_number,
-                "Auto-rebase encountered an unexpected error. Check Minion logs for details.",
+                &message,
                 &ctx.wt_ctx.minion_id,
             )
             .await;

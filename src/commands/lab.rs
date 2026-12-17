@@ -3902,7 +3902,14 @@ async fn sweep_orphaned_auto_merge_prs(
             }
 
             // Skip if a live Minion is already monitoring this PR.
-            if is_pr_monitored_by_live_minion(&full_repo, pr.number, &pr.base_ref_name).await {
+            if is_pr_monitored_by_live_minion(
+                &full_repo,
+                pr.number,
+                &pr.base_ref_name,
+                &pr.head_ref_oid,
+            )
+            .await
+            {
                 log::debug!(
                     "Auto-merge sweep: skipping PR #{} in {} — live Minion is monitoring it",
                     pr.number,
@@ -4189,7 +4196,14 @@ async fn sweep_orphaned_auto_merge_prs(
             // minutes. A Minion that adopted or resumed the PR meanwhile owns
             // it now and may have fixes that aren't pushed yet (which the
             // head-SHA pin can't see): leave the merge to its monitor.
-            if is_pr_monitored_by_live_minion(&full_repo, pr.number, &pr.base_ref_name).await {
+            if is_pr_monitored_by_live_minion(
+                &full_repo,
+                pr.number,
+                &pr.base_ref_name,
+                &pr.head_ref_oid,
+            )
+            .await
+            {
                 log::info!(
                     "Auto-merge sweep: PR #{} in {} was adopted by a Minion during judging; not merging",
                     pr.number,
@@ -4940,6 +4954,7 @@ async fn is_pr_monitored_by_live_minion(
     full_repo: &str,
     pr_number: u64,
     base_branch: &str,
+    head_oid: &str,
 ) -> bool {
     let pr_str = pr_number.to_string();
     let repo = full_repo.to_string();
@@ -4968,7 +4983,9 @@ async fn is_pr_monitored_by_live_minion(
         Ok((true, _)) => true,
         Ok((false, finished)) => {
             for (worktree, branch) in finished {
-                if finished_checkout_has_unpushed_work(&worktree, &branch, base_branch).await {
+                if finished_checkout_has_unpushed_work(&worktree, &branch, base_branch, head_oid)
+                    .await
+                {
                     log::warn!(
                         "PR #{pr_number} in {full_repo}: a stopped Minion's checkout has unpushed or uncommitted work, so the sweep is holding the PR. Resolve or remove it, or see docs/LAB.md on holding and releasing PRs"
                     );
@@ -4998,20 +5015,38 @@ async fn finished_checkout_has_unpushed_work(
     minion_dir: &std::path::Path,
     branch: &str,
     base_branch: &str,
+    head_oid: &str,
 ) -> bool {
     use crate::git::git_output;
-    // Find the checkout. A lookup error (permissions, I/O) is not a missing
-    // checkout: hold the PR.
+    // Find the checkout. Markers are read with `symlink_metadata` so a
+    // dangling `.git` still counts. A lookup error is not a missing checkout:
+    // hold the PR. So is a `checkout/` directory with contents but no marker.
+    let marker = |dir: &std::path::Path| match dir.join(".git").symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
     let checkout = {
         let sub = minion_dir.join("checkout");
-        match sub.join(".git").try_exists() {
+        match marker(&sub) {
             Err(_) => return true,
             Ok(true) => sub,
-            Ok(false) => match minion_dir.join(".git").try_exists() {
-                Err(_) => return true,
-                Ok(false) => return false,
-                Ok(true) => minion_dir.to_path_buf(),
-            },
+            Ok(false) => {
+                match std::fs::read_dir(&sub) {
+                    Ok(mut entries) => {
+                        if entries.next().is_some() {
+                            return true;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return true,
+                }
+                match marker(minion_dir) {
+                    Err(_) => return true,
+                    Ok(false) => return false,
+                    Ok(true) => minion_dir.to_path_buf(),
+                }
+            }
         }
     };
     match git_output(
@@ -5074,18 +5109,33 @@ async fn finished_checkout_has_unpushed_work(
     let Ok(local) = rev(format!("refs/heads/{branch}")).await else {
         return true;
     };
-    if let (Some(local), Some(remote)) = (local, &remote) {
-        // Equal to the remote or to Gru's checkpoint means published (the
-        // other side may have been force-pushed or rewritten since).
-        if local != *remote && synced.as_deref() != Some(local.as_str()) {
-            // Commits the remote doesn't have.
-            match is_ancestor(local.clone(), remote.clone()).await {
-                Ok(false) | Err(()) => return true,
-                Ok(true) => {}
+    // The listed PR head, if it's a commit we have, counts as published.
+    let listed = match rev(head_oid.to_string()).await {
+        Ok(v) => v,
+        Err(()) => return true,
+    };
+    if let Some(local) = &local {
+        // Published: equal to the remote tip, Gru's checkpoint, or the listed
+        // PR head (any of them may have been force-pushed or rewritten since).
+        let published = remote.as_deref() == Some(local.as_str())
+            || synced.as_deref() == Some(local.as_str())
+            || listed.as_deref() == Some(local.as_str());
+        if !published {
+            if let Some(remote) = &remote {
+                // Commits the remote doesn't have.
+                match is_ancestor(local.clone(), remote.clone()).await {
+                    Ok(false) | Err(()) => return true,
+                    Ok(true) => {}
+                }
+            } else if synced.is_none() && listed.is_none() {
+                // Nothing to compare the branch with.
+            } else {
+                // No tracking ref: the branch differs from its checkpoint.
+                return true;
             }
             // Rewound behind what Gru last integrated or pushed.
             if let Some(synced) = &synced {
-                match is_ancestor(local, synced.clone()).await {
+                match is_ancestor(local.clone(), synced.clone()).await {
                     Ok(true) | Err(()) => return true,
                     Ok(false) => {}
                 }
@@ -5093,20 +5143,16 @@ async fn finished_checkout_has_unpushed_work(
         }
     }
     // A HEAD that is detached or on another branch with commits that aren't
-    // on the PR branch, its checkpoint, or the PR's base (e.g. an agent's
+    // on the PR branch, its checkpoint, the listed PR head, or the PR's base (e.g. an agent's
     // unpublished rebase). Commits only some unrelated remote branch has
     // still count. Checkouts of published commits don't.
     let mut known: Vec<String> = Vec::new();
     known.extend(remote);
     known.extend(synced);
-    for base in [
-        format!("refs/remotes/origin/{base_branch}"),
-        "refs/remotes/origin/HEAD".to_string(),
-    ] {
-        match rev(base).await {
-            Ok(tip) => known.extend(tip),
-            Err(()) => return true,
-        }
+    known.extend(listed);
+    match rev(format!("refs/remotes/origin/{base_branch}")).await {
+        Ok(tip) => known.extend(tip),
+        Err(()) => return true,
     }
     if !known.is_empty() {
         let mut args: Vec<&str> = vec!["rev-list", "-n", "1", "HEAD", "--not"];
@@ -6711,7 +6757,7 @@ esac
     async fn test_finished_checkout_unpushed_work() {
         let dir = tempfile::tempdir().unwrap();
         // No checkout: nothing pending.
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // Legacy layout: the Minion dir is the checkout. Uncommitted edits count.
         let run = |args: &[&str]| {
             let st = std::process::Command::new("git")
@@ -6729,21 +6775,21 @@ esac
         };
         run(&["init", "-q", "-b", "main"]);
         std::fs::write(dir.path().join("a.txt"), "a").unwrap();
-        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         run(&["add", "a.txt"]);
         run(&["commit", "-q", "-m", "one"]);
         // No remote-tracking ref: nothing to compare against.
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // Gru's own legacy state file doesn't count.
         std::fs::write(dir.path().join(".gru_pr_state.json"), "{}").unwrap();
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // An unpushed commit does.
         std::fs::write(dir.path().join("b.txt"), "b").unwrap();
         run(&["add", "b.txt"]);
         run(&["commit", "-q", "-m", "two"]);
-        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // The remote advancing past an unchanged local branch is not pending
         // work, even with a stale checkpoint (a fetch after someone else's push).
         run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -6755,22 +6801,22 @@ esac
         run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
         run(&["update-ref", "refs/heads/main", "tip"]);
         run(&["reset", "-q", "--hard", "tip"]);
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // A rewind behind the checkpoint is.
         run(&["reset", "-q", "--hard", "HEAD~1"]);
-        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // A detached HEAD at a published commit is harmless; at a new commit it
         // is pending work.
         run(&["reset", "-q", "--hard", "tip"]);
         run(&["checkout", "-q", "--detach", "origin/main"]);
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         std::fs::write(dir.path().join("d.txt"), "d").unwrap();
         run(&["add", "d.txt"]);
         run(&["commit", "-q", "-m", "agent"]);
-        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // Published only to an unrelated remote branch: still pending.
         run(&["update-ref", "refs/remotes/origin/recovery", "HEAD"]);
-        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // A remote that was force-pushed (rebased) past an unchanged,
         // checkpointed local branch is not pending work.
         run(&["checkout", "-q", "main"]);
@@ -6779,12 +6825,12 @@ esac
         run(&["commit", "-q", "--allow-empty", "-m", "rebased"]);
         run(&["update-ref", "refs/remotes/origin/main", "rebased"]);
         run(&["checkout", "-q", "main"]);
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // A local branch rewound and force-pushed (equal to the remote) isn't
         // pending either.
         run(&["update-ref", "refs/remotes/origin/main", "main"]);
         run(&["update-ref", "refs/worktree/gru-synced/main", "HEAD~1"]);
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main").await);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
     }
 
     #[tokio::test]
@@ -6812,9 +6858,58 @@ esac
         run(&["update-ref", "refs/remotes/origin/release", "HEAD"]);
         run(&["checkout", "-q", "--detach", "origin/release"]);
         // The PR targets `release`, whose tip is published: not pending.
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "release").await);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "release", "").await);
         // Against another base it would look like unpublished work.
-        assert!(finished_checkout_has_unpushed_work(dir.path(), "feature", "main").await);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "feature", "main", "").await);
+    }
+
+    #[tokio::test]
+    async fn test_finished_checkout_marker_checkpoint_and_listed_head() {
+        // A `checkout/` directory with contents but no `.git` marker is held.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("checkout")).unwrap();
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        std::fs::write(dir.path().join("checkout/x.rs"), "x").unwrap();
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-q", "-b", "feature"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let one = run(&["rev-parse", "HEAD"]);
+        run(&["update-ref", "refs/worktree/gru-synced/feature", "HEAD"]);
+        // No tracking ref, branch equals its checkpoint: nothing pending.
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "main", "").await);
+        // No tracking ref and the branch moved past its checkpoint: pending.
+        run(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        let two = run(&["rev-parse", "HEAD"]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "feature", "main", "").await);
+        // The listed PR head already has it: published.
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "main", &two).await);
+        // `origin/HEAD` pointing somewhere unrelated doesn't excuse a commit.
+        run(&["update-ref", "refs/remotes/origin/main", &one]);
+        run(&["update-ref", "refs/remotes/origin/other", &two]);
+        run(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/other",
+        ]);
+        run(&["update-ref", "refs/remotes/origin/feature", &one]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "feature", "main", "").await);
     }
 
     #[test]

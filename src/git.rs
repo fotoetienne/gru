@@ -1754,6 +1754,7 @@ pub(crate) async fn git_output(
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .kill_on_drop(true)
         .output();
     tokio::time::timeout(std::time::Duration::from_secs(30), run)
@@ -1767,9 +1768,9 @@ pub(crate) async fn git_output(
 pub(crate) fn status_has_pending_changes(porcelain: &[u8], legacy_layout: bool) -> bool {
     String::from_utf8_lossy(porcelain).lines().any(|line| {
         let ignorable = legacy_layout
-            && line
-                .strip_prefix("?? ")
-                .is_some_and(crate::commands::clean::is_gru_metadata_file);
+            && line.strip_prefix("?? ").is_some_and(|name| {
+                name == "gru.log" || crate::commands::clean::is_gru_metadata_file(name)
+            });
         !ignorable
     })
 }
@@ -3605,7 +3606,7 @@ mod tests {
     fn test_status_has_pending_changes() {
         assert!(!status_has_pending_changes(b"", true));
         assert!(!status_has_pending_changes(
-            b"?? .gru_pr_state.json\n?? events.jsonl\n?? PR_DESCRIPTION.md\n",
+            b"?? .gru_pr_state.json\n?? events.jsonl\n?? PR_DESCRIPTION.md\n?? gru.log\n",
             true
         ));
         // Not the legacy layout: they are ordinary untracked files.
