@@ -1321,6 +1321,27 @@ impl MinionRegistry {
         Ok(())
     }
 
+    /// Marks every Completed entry for `(repo, pr)` as `pr_merged`, saving once so
+    /// the group is persisted atomically (all entries or none). Returns the count marked.
+    pub(crate) fn mark_pr_merged(&mut self, repo: &str, pr: &str) -> Result<usize> {
+        let mut count = 0;
+        for info in self.data.minions.values_mut() {
+            if info.repo == repo
+                && info.pr.as_deref() == Some(pr)
+                && info.orchestration_phase == OrchestrationPhase::Completed
+                && !info.pr_merged
+            {
+                info.pr_merged = true;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.save()
+                .context("Failed to save registry after marking PR merged")?;
+        }
+        Ok(count)
+    }
+
     /// Creates a boxed callback that registers a child PID in the minion
     /// registry when the agent process spawns.
     ///
@@ -1592,6 +1613,39 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
         assert_eq!(registry.list().len(), 0);
+    }
+
+    #[test]
+    fn test_mark_pr_merged_marks_all_completed_siblings_and_persists() {
+        let temp_dir = tempdir().unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        for (id, repo, pr, phase) in [
+            ("M001", "o/r", "7", OrchestrationPhase::Completed),
+            ("M002", "o/r", "7", OrchestrationPhase::Completed),
+            ("M003", "o/r", "8", OrchestrationPhase::Completed),
+            ("M004", "x/y", "7", OrchestrationPhase::Completed),
+            ("M005", "o/r", "7", OrchestrationPhase::MonitoringPr),
+        ] {
+            let mut info = test_minion_info();
+            info.repo = repo.to_string();
+            info.pr = Some(pr.to_string());
+            info.orchestration_phase = phase;
+            registry.register(id.to_string(), info).unwrap();
+        }
+        assert_eq!(registry.mark_pr_merged("o/r", "7").unwrap(), 2);
+        drop(registry); // release the file lock before reloading
+        let reloaded = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let merged: Vec<String> = {
+            let mut v: Vec<String> = reloaded
+                .list()
+                .into_iter()
+                .filter(|(_, i)| i.pr_merged)
+                .map(|(id, _)| id)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(merged, vec!["M001".to_string(), "M002".to_string()]);
     }
 
     #[test]

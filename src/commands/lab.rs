@@ -1510,23 +1510,8 @@ async fn find_minions_needing_wake(
                 // Persist so this PR is never polled again, even across restarts.
                 let repo_key = info.repo.clone();
                 let pr_key_num = pr_number.clone();
-                if let Err(e) = with_registry(move |reg| {
-                    let ids: Vec<String> = reg
-                        .list()
-                        .into_iter()
-                        .filter(|(_, i)| {
-                            i.repo == repo_key
-                                && i.pr.as_deref() == Some(pr_key_num.as_str())
-                                && i.orchestration_phase == OrchestrationPhase::Completed
-                        })
-                        .map(|(id, _)| id)
-                        .collect();
-                    for id in ids {
-                        reg.update(&id, |i| i.pr_merged = true)?;
-                    }
-                    Ok(())
-                })
-                .await
+                if let Err(e) =
+                    with_registry(move |reg| reg.mark_pr_merged(&repo_key, &pr_key_num)).await
                 {
                     log::warn!("Failed to persist pr_merged for PR #{}: {}", pr_number, e);
                 }
