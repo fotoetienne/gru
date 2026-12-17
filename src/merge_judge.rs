@@ -2088,6 +2088,10 @@ async fn read_merge_cancellations(
     parse_merge_cancellations(&out)
 }
 
+// Mutations use fail-fast `run_gh` (one attempt, no timeout/5xx/rate-limit
+// replay): replaying after a sleep would act on a decision made before the
+// wait, e.g. cancelling auto-merge a human re-enabled after the hold. On
+// failure the caller re-reads state and recomputes on its next pass.
 async fn apply_merge_cancellations(
     host: &str,
     pr_number: &str,
@@ -2096,9 +2100,7 @@ async fn apply_merge_cancellations(
     let id_arg = format!("id={}", todo.pr_id);
     if todo.disable_auto_merge {
         let m = "query=mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
-        match github::run_gh_with_max_retries(host, &["api", "graphql", "-f", m, "-f", &id_arg], 0)
-            .await
-        {
+        match github::run_gh(host, &["api", "graphql", "-f", m, "-f", &id_arg]).await {
             Ok(_) => {
                 log::info!("Disabled GitHub auto-merge on PR #{pr_number} before escalating");
             }
@@ -2111,9 +2113,7 @@ async fn apply_merge_cancellations(
     }
     if todo.dequeue {
         let m = "query=mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }";
-        match github::run_gh_with_max_retries(host, &["api", "graphql", "-f", m, "-f", &id_arg], 0)
-            .await
-        {
+        match github::run_gh(host, &["api", "graphql", "-f", m, "-f", &id_arg]).await {
             Ok(_) => {
                 log::info!("Removed PR #{pr_number} from the merge queue before escalating");
             }
@@ -3658,10 +3658,10 @@ async fn enqueue_pr(host: &str, repo_full: &str, pr_number: &str, head_sha: &str
     let query = format!("query={ENQUEUE_MUTATION}");
     let id = format!("id={}", node_id.trim());
     let oid = format!("oid={head_sha}");
-    match github::run_gh_with_max_retries(
+    // Single attempt: see `apply_merge_cancellations`.
+    match github::run_gh(
         host,
         &["api", "graphql", "-f", &query, "-f", &id, "-f", &oid],
-        0,
     )
     .await
     {
