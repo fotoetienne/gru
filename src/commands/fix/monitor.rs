@@ -1832,7 +1832,7 @@ async fn checkpoint_quota_interrupted_edits(
 
 /// Name of the file in the Minion directory that records an unfinished
 /// quota-interrupted response.
-const QUOTA_PENDING_MARKER: &str = ".gru_quota_response_pending";
+pub(crate) const QUOTA_PENDING_MARKER: &str = ".gru_quota_response_pending";
 
 fn quota_pending_path(wt_ctx: &WorktreeContext) -> std::path::PathBuf {
     wt_ctx.minion_dir.join(QUOTA_PENDING_MARKER)

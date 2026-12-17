@@ -4875,30 +4875,45 @@ async fn judge_workdir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-/// Pure predicate: returns `true` if a non-archived entry in `minions` matches
-/// the given repo and PR number and is still responsible for the PR.
+/// Returns `true` if the Minion has an unfinished quota-interrupted response
+/// (the marker lives in the Minion directory, the parent of `checkout/`).
+fn has_pending_quota_response(info: &MinionInfo) -> bool {
+    let minion_dir = if info.worktree.file_name().is_some_and(|n| n == "checkout") {
+        info.worktree.parent().map(|p| p.to_path_buf())
+    } else {
+        Some(info.worktree.clone())
+    };
+    minion_dir.is_some_and(|d| {
+        d.join(crate::commands::fix::monitor::QUOTA_PENDING_MARKER)
+            .exists()
+    })
+}
+
+/// Predicate: returns `true` if a non-archived entry in `minions` matches the
+/// given repo and PR number and is still responsible for the PR.
 ///
 /// An entry is responsible when its process is alive (`is_running()`), or when
 /// it is `Failed` (its push was refused, so the PR needs a human and the sweep
-/// must not merge it), or it is paused for agent quota and will resume.
+/// must not merge it). It is also responsible while it still has work to do:
+/// an active phase (interrupted or waiting for a Lab slot to be resumed), a
+/// recorded quota pause, or an unfinished quota-interrupted response. Those
+/// Minions may have fixes that aren't pushed yet.
 ///
-/// A stopped entry in any other phase has given up monitoring without a label change (review-round cap, failed rebase, monitor
-/// timeout, repeated API errors) and no longer owns the PR, so the sweep may
-/// merge it once it is ready. A Minion being woken has a brief window before it
-/// records its PID; the sweep can act on the PR in that window.
-fn minion_has_pr_entry(
-    minions: &[(String, MinionInfo)],
-    full_repo: &str,
-    pr_number: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
+/// A stopped entry that finished (`Completed`) has given up monitoring without
+/// a label change (review-round cap, failed rebase, monitor timeout, repeated
+/// API errors) and no longer owns the PR, so the sweep may merge it once it is
+/// ready. A Minion being woken has a brief window before it records its PID;
+/// the sweep can act on the PR in that window.
+fn minion_has_pr_entry(minions: &[(String, MinionInfo)], full_repo: &str, pr_number: &str) -> bool {
     minions.iter().any(|(_id, info)| {
         info.repo == full_repo
             && info.pr.as_deref() == Some(pr_number)
             && info.archived_at.is_none()
             && (info.is_running()
                 || info.orchestration_phase == OrchestrationPhase::Failed
-                || info.quota_paused_until.is_some_and(|t| t > now))
+                || info.orchestration_phase.is_active()
+                || info.quota_paused_until.is_some()
+                || has_pending_quota_response(info))
     })
 }
 
@@ -4908,15 +4923,8 @@ fn minion_has_pr_entry(
 async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool {
     let pr_str = pr_number.to_string();
     let repo = full_repo.to_string();
-    match with_registry(move |registry| {
-        Ok(minion_has_pr_entry(
-            &registry.list(),
-            &repo,
-            &pr_str,
-            chrono::Utc::now(),
-        ))
-    })
-    .await
+    match with_registry(move |registry| Ok(minion_has_pr_entry(&registry.list(), &repo, &pr_str)))
+        .await
     {
         Ok(result) => result,
         Err(e) => {
@@ -6481,7 +6489,7 @@ esac
         info.pid_start_time = None;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
+            minion_has_pr_entry(&minions, "owner/repo", "42"),
             "Running entry with matching repo+PR must return true"
         );
     }
@@ -6489,10 +6497,10 @@ esac
     #[test]
     fn test_minion_has_pr_entry_stopped_monitoring_is_not_monitored() {
         let mut info = make_pr_minion("owner/repo", Some("42"), false);
-        info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        info.orchestration_phase = OrchestrationPhase::Completed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
+            !minion_has_pr_entry(&minions, "owner/repo", "42"),
             "Stopped Minion that quit monitoring must not block the sweep"
         );
     }
@@ -6501,26 +6509,52 @@ esac
     fn test_minion_has_pr_entry_stopped_completed_is_not_monitored() {
         let info = make_pr_minion("owner/repo", Some("42"), false);
         let minions = vec![("M001".to_string(), info)];
-        assert!(!minion_has_pr_entry(
-            &minions,
-            "owner/repo",
-            "42",
-            chrono::Utc::now()
-        ));
+        assert!(!minion_has_pr_entry(&minions, "owner/repo", "42"));
     }
 
     #[test]
     fn test_minion_has_pr_entry_quota_paused_blocks() {
+        // Even an expired pause blocks: the Minion may still be waiting for a
+        // Lab slot to continue.
+        for offset in [chrono::Duration::hours(1), chrono::Duration::hours(-1)] {
+            let mut info = make_pr_minion("owner/repo", Some("42"), false);
+            info.quota_paused_until = Some(chrono::Utc::now() + offset);
+            let minions = vec![("M001".to_string(), info)];
+            assert!(minion_has_pr_entry(&minions, "owner/repo", "42"));
+        }
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_active_phase_blocks() {
+        for phase in [
+            OrchestrationPhase::RunningAgent,
+            OrchestrationPhase::CreatingPr,
+            OrchestrationPhase::MonitoringPr,
+        ] {
+            let mut info = make_pr_minion("owner/repo", Some("42"), false);
+            info.orchestration_phase = phase;
+            let minions = vec![("M001".to_string(), info)];
+            assert!(minion_has_pr_entry(&minions, "owner/repo", "42"));
+        }
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_pending_quota_response_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
         let mut info = make_pr_minion("owner/repo", Some("42"), false);
-        info.orchestration_phase = OrchestrationPhase::MonitoringPr;
-        info.quota_paused_until = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        info.worktree = checkout;
+        let minions = vec![("M001".to_string(), info.clone())];
+        assert!(!minion_has_pr_entry(&minions, "owner/repo", "42"));
+        std::fs::write(
+            dir.path()
+                .join(crate::commands::fix::monitor::QUOTA_PENDING_MARKER),
+            "{}",
+        )
+        .unwrap();
         let minions = vec![("M001".to_string(), info)];
-        assert!(minion_has_pr_entry(
-            &minions,
-            "owner/repo",
-            "42",
-            chrono::Utc::now()
-        ));
+        assert!(minion_has_pr_entry(&minions, "owner/repo", "42"));
     }
 
     #[test]
@@ -6529,12 +6563,7 @@ esac
         let mut failed = make_pr_minion("owner/repo", Some("42"), false);
         failed.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), stopped), ("M002".to_string(), failed)];
-        assert!(minion_has_pr_entry(
-            &minions,
-            "owner/repo",
-            "42",
-            chrono::Utc::now()
-        ));
+        assert!(minion_has_pr_entry(&minions, "owner/repo", "42"));
     }
 
     #[test]
@@ -6543,7 +6572,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
+            minion_has_pr_entry(&minions, "owner/repo", "42"),
             "Failed (push refused) Minion must keep blocking the sweep"
         );
     }
@@ -6554,7 +6583,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
+            !minion_has_pr_entry(&minions, "owner/repo", "42"),
             "Archived entry must not block the sweeper"
         );
     }
@@ -6565,7 +6594,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
+            !minion_has_pr_entry(&minions, "owner/repo", "42"),
             "Entry with a different PR number must not match"
         );
     }
@@ -6576,7 +6605,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
+            !minion_has_pr_entry(&minions, "owner/repo", "42"),
             "Entry for a different repo must not match"
         );
     }
@@ -6587,7 +6616,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
+            !minion_has_pr_entry(&minions, "owner/repo", "42"),
             "Entry with no PR field must not match"
         );
     }
@@ -6596,7 +6625,7 @@ esac
     fn test_minion_has_pr_entry_empty_registry() {
         let minions: Vec<(String, MinionInfo)> = vec![];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
+            !minion_has_pr_entry(&minions, "owner/repo", "42"),
             "Empty registry yields no match"
         );
     }
