@@ -1,6 +1,7 @@
 use crate::ci::{self, CheckRun};
 use crate::github;
 use crate::github::DEFAULT_MAX_RETRIES;
+use crate::graphql;
 use crate::labels;
 use crate::merge_readiness;
 use crate::progress_comments::{extract_minion_id_from_signature, has_minion_signature_for};
@@ -347,6 +348,19 @@ async fn update_readiness_label(
         }
     };
 
+    apply_readiness_transition(host, owner, repo, pr_number, was_ready, readiness).await
+}
+
+/// Update the `ready-to-merge` label for a computed readiness and return
+/// `Some(readiness)` when the PR is ready. Updates `was_ready` in place.
+async fn apply_readiness_transition(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    was_ready: &mut bool,
+    readiness: merge_readiness::MergeReadiness,
+) -> Option<merge_readiness::MergeReadiness> {
     let is_ready = readiness.is_ready();
 
     if is_ready && !*was_ready {
@@ -706,7 +720,92 @@ pub(crate) fn filter_new_external_reviews(
         .collect()
 }
 
+/// Fetch the poll snapshot with one uncached GraphQL call.
+///
+/// `Ok(None)` means GraphQL is unavailable (or `pr_number` isn't numeric) and
+/// the caller should use REST. Errors, including rate limits, propagate
+/// without a REST fallback so `monitor.rs` can back off cleanly.
+async fn fetch_poll_snapshot(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<Option<graphql::PrPollData>> {
+    let Ok(number) = pr_number.parse::<u64>() else {
+        return Ok(None);
+    };
+    match graphql::fetch_pr_poll_data(host, owner, repo, number).await? {
+        graphql::FetchOutcome::Available(data) => Ok(Some(data)),
+        graphql::FetchOutcome::Unavailable => {
+            ensure_rest_fallback_allowed()?;
+            Ok(None)
+        }
+    }
+}
+
+/// REST fallbacks are skipped once shutdown is requested.
+fn ensure_rest_fallback_allowed() -> Result<()> {
+    if crate::shutdown::global().is_triggered() {
+        anyhow::bail!("shutdown requested; skipping REST fallback");
+    }
+    Ok(())
+}
+
+/// Whether the snapshot lacks data that `poll_once` consumes (labels,
+/// reviews, comments since `since`, or check contexts), so REST must be used.
+fn poll_snapshot_needs_rest(data: &graphql::PrPollData, since: DateTime<Utc>) -> bool {
+    data.labels_has_more
+        || data.reviews_need_rest()
+        || data.contexts_has_more
+        || data.comments_need_rest(since)
+}
+
+fn review_from_poll(r: &graphql::PollReview) -> Review {
+    Review {
+        id: r.id,
+        submitted_at: r.submitted_at,
+        user: User {
+            login: r.author_login.clone(),
+        },
+        body: r.body.clone(),
+        state: r.state.clone(),
+    }
+}
+
+fn issue_comment_from_poll(c: &graphql::PollComment) -> IssueComment {
+    IssueComment {
+        id: c.id,
+        body: c.body.clone(),
+        user: User {
+            login: c.author_login.clone(),
+        },
+        created_at: c.created_at,
+        display_name: String::new(),
+    }
+}
+
+/// Convert normalized GraphQL check-run strings into `ci::CheckRun`s (names
+/// aren't needed for failure counting).
+fn check_runs_from_poll(data: &graphql::PrPollData) -> Vec<CheckRun> {
+    fn parse<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+        serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+    }
+    data.check_runs
+        .iter()
+        .map(|cr| CheckRun {
+            name: String::new(),
+            status: cr.status.as_deref().and_then(parse).unwrap_or_default(),
+            conclusion: cr.conclusion.as_deref().and_then(parse),
+            duration: None,
+            output: None,
+        })
+        .collect()
+}
+
 /// Perform a single polling iteration: check PR state, reviews, CI, and merge readiness.
+///
+/// Uses one uncached GraphQL call, falling back to REST when GraphQL is
+/// unavailable or a connection this poll consumes overflowed its page.
 ///
 /// Returns `(Some(result), _)` if an actionable event was detected,
 /// or `(None, _)` if nothing happened and the caller should sleep and retry.
@@ -729,6 +828,171 @@ async fn poll_once(
         return Ok((event, false));
     }
 
+    // Capture the poll time before any API calls so that any event submitted
+    // while the calls are in flight is not silently dropped: its timestamp
+    // will be >= `poll_time` and will therefore be visible on the next poll cycle.
+    let poll_time = Utc::now();
+
+    if let Some(data) = fetch_poll_snapshot(host, owner, repo, pr_number).await? {
+        if let Some(result) = determine_pr_terminal_state(&data.state, data.merged) {
+            return Ok((Some(result), false));
+        }
+        if !poll_snapshot_needs_rest(&data, *last_check_time) {
+            return poll_once_graphql(
+                host,
+                owner,
+                repo,
+                pr_number,
+                data,
+                poll_time,
+                last_check_time,
+                was_ready,
+                minion_id,
+            )
+            .await;
+        }
+        log::info!(
+            "GraphQL poll for PR #{} overflowed a connection; falling back to REST",
+            pr_number
+        );
+        ensure_rest_fallback_allowed()?;
+    }
+
+    poll_once_rest(
+        host,
+        owner,
+        repo,
+        pr_number,
+        poll_time,
+        last_check_time,
+        was_ready,
+        minion_id,
+    )
+    .await
+}
+
+/// Resolve display names for new issue comments: Minion signature ID, else the
+/// GitHub display name (login fallback).
+async fn enrich_issue_comments(host: &str, comments: &mut [IssueComment]) {
+    let mut display_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for comment in comments.iter() {
+        let login = &comment.user.login;
+        if !display_names.contains_key(login)
+            && extract_minion_id_from_signature(&comment.body).is_none()
+        {
+            let name = github::get_user_display_name(host, login).await;
+            display_names.insert(login.clone(), name);
+        }
+    }
+    for comment in comments.iter_mut() {
+        comment.display_name = extract_minion_id_from_signature(&comment.body)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                display_names
+                    .get(&comment.user.login)
+                    .cloned()
+                    .unwrap_or_else(|| comment.user.login.clone())
+            });
+    }
+}
+
+/// `poll_once` body driven by a complete GraphQL snapshot (no REST calls
+/// except `get_review_feedback` when there are new reviews).
+#[allow(clippy::too_many_arguments)]
+async fn poll_once_graphql(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    data: graphql::PrPollData,
+    poll_time: DateTime<Utc>,
+    last_check_time: &mut DateTime<Utc>,
+    was_ready: &mut Option<bool>,
+    minion_id: &str,
+) -> Result<(Option<MonitorResult>, bool)> {
+    let has_label = |name: &str| data.labels.iter().any(|l| l == name);
+    let ready_before = seed_was_ready(was_ready, has_label(READY_TO_MERGE_LABEL));
+
+    // Reviews are checked before merge conflicts so reviewer feedback is
+    // never dropped when conflicts and reviews overlap.
+    let all_reviews: Vec<Review> = data.reviews.iter().map(review_from_poll).collect();
+    let new_reviews = filter_new_external_reviews(&all_reviews, *last_check_time, minion_id);
+    let mut review_fetch_failed = false;
+    if !new_reviews.is_empty() {
+        let feedback =
+            get_review_feedback(host, owner, repo, pr_number, &new_reviews, minion_id).await?;
+        if !feedback.had_fetch_failures {
+            *last_check_time = poll_time;
+        } else {
+            review_fetch_failed = true;
+        }
+        if !feedback.is_empty() {
+            return Ok((Some(MonitorResult::NewReviews(feedback)), false));
+        }
+    }
+
+    let all_issue_comments: Vec<IssueComment> =
+        data.comments.iter().map(issue_comment_from_poll).collect();
+    let mut new_issue_comments =
+        filter_new_issue_comments(&all_issue_comments, *last_check_time, minion_id);
+    if !new_issue_comments.is_empty() {
+        enrich_issue_comments(host, &mut new_issue_comments).await;
+        if !review_fetch_failed {
+            *last_check_time = poll_time;
+        }
+        return Ok((
+            Some(MonitorResult::NewIssueComments(new_issue_comments)),
+            false,
+        ));
+    }
+
+    if data.mergeable == Some(false) {
+        return Ok((Some(MonitorResult::MergeConflict), false));
+    }
+
+    let check_runs = check_runs_from_poll(&data);
+    if let Some(failed_checks) = count_completed_failures(&check_runs) {
+        *last_check_time = poll_time;
+        return Ok((Some(MonitorResult::FailedChecks(failed_checks)), false));
+    }
+
+    let mut ready_now = ready_before;
+    let readiness = merge_readiness::evaluate_graphql_data(&data.to_merge_data());
+    let readiness =
+        apply_readiness_transition(host, owner, repo, pr_number, &mut ready_now, readiness).await;
+    *was_ready = Some(ready_now);
+    let ready_changed = ready_now != ready_before;
+    if readiness.is_some() && has_label(AUTO_MERGE_LABEL) {
+        *last_check_time = poll_time;
+        // The snapshot is uncached, so the label state is fresh.
+        return Ok((
+            Some(MonitorResult::ReadyToMerge {
+                has_needs_human_review: Some(has_label(labels::NEEDS_HUMAN_REVIEW)),
+            }),
+            ready_changed,
+        ));
+    }
+
+    if !review_fetch_failed {
+        *last_check_time = poll_time;
+    }
+    Ok((None, ready_changed))
+}
+
+/// REST implementation of [`poll_once`], used when GraphQL is unavailable or
+/// overflowed.
+#[allow(clippy::too_many_arguments)]
+async fn poll_once_rest(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    poll_time: DateTime<Utc>,
+    last_check_time: &mut DateTime<Utc>,
+    was_ready: &mut Option<bool>,
+    minion_id: &str,
+) -> Result<(Option<MonitorResult>, bool)> {
     // Fetch PR state
     let pr = get_pr(host, owner, repo, pr_number).await?;
     // Seed the readiness-label state from the first poll's own PR data so we
@@ -741,10 +1005,6 @@ async fn poll_once(
         return Ok((Some(result), false));
     }
 
-    // Capture the poll time before any API calls so that any event submitted
-    // while the API calls are in flight is not silently dropped: its timestamp
-    // will be >= `poll_time` and will therefore be visible on the next poll cycle.
-    let poll_time = Utc::now();
     // Fetch all reviews once, then filter for new ones to avoid a double API call.
     // The full list is reused below for merge-readiness evaluation.
     // Check for new reviews BEFORE merge conflicts so that reviewer feedback
@@ -795,30 +1055,7 @@ async fn poll_once(
     let mut new_issue_comments =
         filter_new_issue_comments(&all_issue_comments, *last_check_time, minion_id);
     if !new_issue_comments.is_empty() {
-        // Fetch display names for unique authors of new comments.
-        // Minion-signed comments use the Minion ID; human comments use the
-        // GitHub display name (or login fallback), matching the inline comment path.
-        let mut display_names: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for comment in &new_issue_comments {
-            let login = &comment.user.login;
-            if !display_names.contains_key(login)
-                && extract_minion_id_from_signature(&comment.body).is_none()
-            {
-                let name = github::get_user_display_name(host, login).await;
-                display_names.insert(login.clone(), name);
-            }
-        }
-        for comment in &mut new_issue_comments {
-            comment.display_name = extract_minion_id_from_signature(&comment.body)
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    display_names
-                        .get(&comment.user.login)
-                        .cloned()
-                        .unwrap_or_else(|| comment.user.login.clone())
-                });
-        }
+        enrich_issue_comments(host, &mut new_issue_comments).await;
 
         // Only advance if review fetches also succeeded: if review_fetch_failed is true,
         // the review inline-comment window must not be skipped by this advance.
@@ -956,14 +1193,36 @@ async fn poll_holding_feedback(
     last_check_time: DateTime<Utc>,
     minion_id: &str,
 ) -> Result<Option<MonitorResult>> {
-    let pr = get_pr(host, owner, repo, pr_number).await?;
-    if let Some(result) = determine_pr_terminal_state(&pr.state, pr.merged) {
-        return Ok(Some(result));
-    }
-    if pr.mergeable == Some(false) {
-        return Ok(Some(MonitorResult::MergeConflict));
-    }
-    let check_runs = get_check_runs(host, owner, repo, &pr.head.sha).await?;
+    // Consumes only state, mergeable, and check contexts, so only a
+    // contexts overflow forces REST.
+    let (check_runs, head_sha) =
+        if let Some(data) = fetch_poll_snapshot(host, owner, repo, pr_number).await? {
+            if let Some(result) = determine_pr_terminal_state(&data.state, data.merged) {
+                return Ok(Some(result));
+            }
+            if data.mergeable == Some(false) {
+                return Ok(Some(MonitorResult::MergeConflict));
+            }
+            if data.contexts_has_more {
+                ensure_rest_fallback_allowed()?;
+                (None, data.head_sha)
+            } else {
+                (Some(check_runs_from_poll(&data)), data.head_sha)
+            }
+        } else {
+            let pr = get_pr(host, owner, repo, pr_number).await?;
+            if let Some(result) = determine_pr_terminal_state(&pr.state, pr.merged) {
+                return Ok(Some(result));
+            }
+            if pr.mergeable == Some(false) {
+                return Ok(Some(MonitorResult::MergeConflict));
+            }
+            (None, pr.head.sha)
+        };
+    let check_runs = match check_runs {
+        Some(c) => c,
+        None => get_check_runs(host, owner, repo, &head_sha).await?,
+    };
     if let Some(failed_checks) = count_completed_failures(&check_runs) {
         return Ok(Some(MonitorResult::FailedChecks(failed_checks)));
     }
@@ -1847,6 +2106,44 @@ pub(crate) async fn get_pr_wake_state(
         classify_pr_wake_state(&pr.state, pr.merged, pr.mergeable),
         pr.user.login,
     ))
+}
+
+/// Classify a poll snapshot for the wake-up scan.
+fn wake_state_from_poll(data: &graphql::PrPollData) -> PrWakeState {
+    classify_pr_wake_state(&data.state, data.merged, data.mergeable)
+}
+
+/// Fetch what the lab wake-up scan needs: PR open/merged/closed state and all
+/// submitted reviews.
+///
+/// One uncached GraphQL call; falls back to REST (`get_pr_wake_state` +
+/// `get_all_reviews`) when GraphQL is unavailable or reviews overflowed.
+/// Only the reviews connection is checked for overflow, since the scan uses
+/// neither labels, comments, nor check contexts. Rate-limit errors propagate.
+pub(crate) async fn get_wake_scan_data(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<(PrWakeState, Vec<Review>)> {
+    if let Some(data) = fetch_poll_snapshot(host, owner, repo, pr_number).await? {
+        let state = wake_state_from_poll(&data);
+        // Reviews are irrelevant for a PR that is no longer open.
+        if !state.is_open() {
+            return Ok((state, Vec::new()));
+        }
+        if !data.reviews_need_rest() {
+            let reviews = data.reviews.iter().map(review_from_poll).collect();
+            return Ok((state, reviews));
+        }
+        ensure_rest_fallback_allowed()?;
+    }
+    let (state, _author) = get_pr_wake_state(host, owner, repo, pr_number).await?;
+    if !state.is_open() {
+        return Ok((state, Vec::new()));
+    }
+    let reviews = get_all_reviews(host, owner, repo, pr_number).await?;
+    Ok((state, reviews))
 }
 
 /// Fetch PR info needed for the wake-up scan and conflict re-checks.
@@ -4255,5 +4552,118 @@ mod tests {
         assert!(prompt.contains("<sub>🤖 M1ec</sub>"));
         // The body passes through unchanged, including any sibling Minion signature
         assert!(prompt.contains("<sub>🤖 M1ab</sub>"));
+    }
+
+    // --- GraphQL poll snapshot tests ---
+
+    fn snapshot(overrides: impl FnOnce(&mut serde_json::Value)) -> graphql::PrPollData {
+        let mut v = serde_json::json!({"data":{"repository":{"pullRequest":{
+            "state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","headRefOid":"abc",
+            "createdAt":"2024-01-01T00:00:00Z","author":{"login":"alice"},
+            "labels":{"nodes":[],"pageInfo":{"hasNextPage":false}},
+            "reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},
+            "comments":{"nodes":[],"pageInfo":{"hasPreviousPage":false}},
+            "commits":{"nodes":[]}
+        }}}});
+        overrides(&mut v["data"]["repository"]["pullRequest"]);
+        graphql::parse_poll_response_for_test(v)
+    }
+
+    #[test]
+    fn poll_snapshot_needs_rest_only_for_consumed_connections() {
+        let since = Utc::now();
+        assert!(!poll_snapshot_needs_rest(&snapshot(|_| {}), since));
+        assert!(poll_snapshot_needs_rest(
+            &snapshot(|p| p["labels"]["pageInfo"]["hasNextPage"] = true.into()),
+            since
+        ));
+        assert!(poll_snapshot_needs_rest(
+            &snapshot(|p| p["reviews"]["pageInfo"]["hasNextPage"] = true.into()),
+            since
+        ));
+        // Comments overflow with an empty window forces REST.
+        assert!(poll_snapshot_needs_rest(
+            &snapshot(|p| p["comments"]["pageInfo"]["hasPreviousPage"] = true.into()),
+            since
+        ));
+    }
+
+    #[test]
+    fn poll_snapshot_converts_to_rest_types() {
+        let d = snapshot(|p| {
+            p["reviews"]["nodes"] = serde_json::json!([
+                {"databaseId":5,"state":"COMMENTED","submittedAt":"2024-01-02T00:00:00Z",
+                 "body":"hi","author":{"login":"bob"}}]);
+            p["comments"]["nodes"] = serde_json::json!([
+                {"databaseId":9,"body":"yo","createdAt":"2024-01-03T00:00:00Z","author":{"login":"bob"}}]);
+            p["commits"]["nodes"] = serde_json::json!([{"commit":{"statusCheckRollup":{
+                "state":"FAILURE","contexts":{"nodes":[
+                  {"__typename":"CheckRun","name":"a","status":"COMPLETED","conclusion":"FAILURE"},
+                  {"__typename":"CheckRun","name":"b","status":"COMPLETED","conclusion":"SUCCESS"}
+                ],"pageInfo":{"hasNextPage":false}}}}}]);
+        });
+        let r = review_from_poll(&d.reviews[0]);
+        assert_eq!(
+            (r.id, r.state.as_str(), r.user.login.as_str()),
+            (5, "COMMENTED", "bob")
+        );
+        let c = issue_comment_from_poll(&d.comments[0]);
+        assert_eq!((c.id, c.body.as_str()), (9, "yo"));
+        assert_eq!(count_completed_failures(&check_runs_from_poll(&d)), Some(1));
+    }
+
+    #[test]
+    fn poll_snapshot_in_progress_checks_report_no_failures() {
+        let d = snapshot(|p| {
+            p["commits"]["nodes"] = serde_json::json!([{"commit":{"statusCheckRollup":{
+                "state":"PENDING","contexts":{"nodes":[
+                  {"__typename":"CheckRun","name":"a","status":"IN_PROGRESS","conclusion":null},
+                  {"__typename":"CheckRun","name":"b","status":"COMPLETED","conclusion":"FAILURE"}
+                ],"pageInfo":{"hasNextPage":false}}}}}]);
+        });
+        assert_eq!(count_completed_failures(&check_runs_from_poll(&d)), None);
+    }
+
+    #[test]
+    fn review_at_poll_time_is_seen_on_next_poll() {
+        // `poll_once` captures `poll_time` before the query and advances
+        // `last_check_time` to it; a review submitted during the call has
+        // `submitted_at >= poll_time` and must pass the inclusive filter.
+        let poll_time = Utc::now();
+        let during_call = Review {
+            id: 1,
+            submitted_at: poll_time,
+            user: User {
+                login: "bob".into(),
+            },
+            body: "x".into(),
+            state: "COMMENTED".into(),
+        };
+        let found = filter_new_external_reviews(&[during_call], poll_time, "M1");
+        assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn wake_state_from_snapshot_maps_states() {
+        assert_eq!(
+            wake_state_from_poll(&snapshot(|_| {})),
+            PrWakeState::Open {
+                mergeable: Some(true)
+            }
+        );
+        assert_eq!(
+            wake_state_from_poll(&snapshot(|p| p["state"] = "MERGED".into())),
+            PrWakeState::Merged
+        );
+        assert_eq!(
+            wake_state_from_poll(&snapshot(|p| p["state"] = "CLOSED".into())),
+            PrWakeState::Closed
+        );
+    }
+
+    #[test]
+    fn rest_fallback_blocked_after_shutdown() {
+        // Not triggered by default in tests.
+        assert!(ensure_rest_fallback_allowed().is_ok());
     }
 }

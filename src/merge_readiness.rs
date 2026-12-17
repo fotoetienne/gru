@@ -503,7 +503,7 @@ async fn get_combined_status(
 /// underlying GitHub state. Legacy status contexts from the rollup are
 /// treated like the combined-status API: the gate passes when every context
 /// is in the `success` state, or when there are no contexts at all.
-fn evaluate_graphql_data(data: &graphql::MergeReadinessData) -> MergeReadiness {
+pub(crate) fn evaluate_graphql_data(data: &graphql::MergeReadinessData) -> MergeReadiness {
     if data.draft {
         return MergeReadiness {
             not_draft: false,

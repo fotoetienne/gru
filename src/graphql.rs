@@ -11,6 +11,7 @@
 use crate::github;
 use crate::github::DEFAULT_MAX_RETRIES;
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 /// Sentinels substituted for null author logins. They contain `<`, which is
@@ -19,6 +20,7 @@ use serde::Deserialize;
 /// other or a ghost PR author.
 const GHOST_PR_AUTHOR: &str = "<ghost-pr-author>";
 const GHOST_REVIEW_AUTHOR_PREFIX: &str = "<ghost-review-author-";
+const GHOST_COMMENT_AUTHOR_PREFIX: &str = "<ghost-comment-author-";
 
 const QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
@@ -70,11 +72,71 @@ const QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!) {
   }
 }"#;
 
+const POLL_QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      state
+      isDraft
+      mergeable
+      headRefOid
+      createdAt
+      author { login }
+      labels(first: 50) {
+        nodes { name }
+        pageInfo { hasNextPage }
+      }
+      reviews(first: 100) {
+        nodes {
+          databaseId
+          state
+          submittedAt
+          body
+          author { login }
+        }
+        pageInfo { hasNextPage }
+      }
+      comments(last: 100) {
+        nodes {
+          databaseId
+          body
+          createdAt
+          author { login }
+        }
+        pageInfo { hasPreviousPage }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              state
+              contexts(first: 100) {
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                  }
+                }
+                pageInfo { hasNextPage }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
 /// Outcome of attempting to fetch merge-readiness data via GraphQL.
 #[derive(Debug)]
-pub(crate) enum FetchOutcome {
+pub(crate) enum FetchOutcome<T = MergeReadinessData> {
     /// GraphQL query succeeded and returned usable data.
-    Available(MergeReadinessData),
+    Available(T),
     /// GraphQL endpoint is unavailable (e.g., disabled on GHES, 404/403).
     /// Callers should fall back to REST.
     Unavailable,
@@ -191,6 +253,287 @@ pub(crate) async fn fetch_pr_merge_data(
         .context("Failed to parse GraphQL merge-readiness response")?;
 
     parse_response(parsed).map(FetchOutcome::Available)
+}
+
+/// A submitted (non-`PENDING`) review from the poll query.
+#[derive(Debug, Clone)]
+pub(crate) struct PollReview {
+    pub id: u64,
+    /// SCREAMING_SNAKE_CASE (`APPROVED`, `CHANGES_REQUESTED`, ...), matching REST.
+    pub state: String,
+    pub submitted_at: DateTime<Utc>,
+    pub body: String,
+    pub author_login: String,
+}
+
+/// An issue (conversation) comment from the poll query, oldest first.
+#[derive(Debug, Clone)]
+pub(crate) struct PollComment {
+    pub id: u64,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+    pub author_login: String,
+}
+
+/// Everything a PR poll needs, from one uncached GraphQL query.
+///
+/// Each paginated connection has its own overflow flag so a caller falls back
+/// to REST only for the connections it actually consumes.
+#[derive(Debug)]
+pub(crate) struct PrPollData {
+    /// REST-style state: `open` or `closed` (merged PRs are `closed` + `merged`).
+    pub state: String,
+    pub merged: bool,
+    pub draft: bool,
+    /// `Some(true)` = `MERGEABLE`, `Some(false)` = `CONFLICTING`, `None` = computing.
+    pub mergeable: Option<bool>,
+    pub head_sha: String,
+    pub author_login: String,
+    #[allow(dead_code)] // part of the polled PR snapshot; not yet consumed
+    pub created_at: DateTime<Utc>,
+    pub labels: Vec<String>,
+    /// Submitted reviews only (`PENDING` and `submittedAt: null` are dropped).
+    pub reviews: Vec<PollReview>,
+    pub comments: Vec<PollComment>,
+    pub check_runs: Vec<CheckRunInfo>,
+    pub status_contexts: Vec<StatusContextInfo>,
+    pub rollup_state: Option<String>,
+    pub labels_has_more: bool,
+    pub reviews_has_more: bool,
+    /// A submitted review had a null `databaseId`, so its inline comments
+    /// can't be fetched by id; callers that use reviews must fall back.
+    pub reviews_missing_id: bool,
+    pub contexts_has_more: bool,
+    /// More comments exist before the returned window.
+    pub comments_has_previous: bool,
+}
+
+impl PrPollData {
+    /// Reviews are incomplete or unusable from this payload.
+    pub(crate) fn reviews_need_rest(&self) -> bool {
+        self.reviews_has_more || self.reviews_missing_id
+    }
+
+    /// The `comments(last: 100)` window may not cover everything at or after
+    /// `since`: older comments exist and either the window is empty or its
+    /// oldest comment is not older than `since`.
+    pub(crate) fn comments_need_rest(&self, since: DateTime<Utc>) -> bool {
+        self.comments_has_previous
+            && self
+                .comments
+                .first()
+                .map_or(true, |oldest| oldest.created_at >= since)
+    }
+
+    /// View as merge-readiness data for `evaluate_graphql_data`.
+    pub(crate) fn to_merge_data(&self) -> MergeReadinessData {
+        MergeReadinessData {
+            head_sha: self.head_sha.clone(),
+            draft: self.draft,
+            mergeable: self.mergeable,
+            author_login: self.author_login.clone(),
+            reviews: self
+                .reviews
+                .iter()
+                .map(|r| ReviewInfo {
+                    state: r.state.clone(),
+                    author_login: r.author_login.clone(),
+                })
+                .collect(),
+            check_runs: self.check_runs.clone(),
+            status_contexts: self.status_contexts.clone(),
+            rollup_state: self.rollup_state.clone(),
+            labels: self.labels.clone(),
+            has_more_pages: self.reviews_need_rest() || self.contexts_has_more,
+        }
+    }
+}
+
+/// Fetch everything a PR poll needs in one **uncached** GraphQL query (1 point).
+///
+/// Uncached so re-entries after pushes, replies, or escalations never see
+/// stale data. Rate-limit failures are returned as `Err` (never mapped to
+/// [`FetchOutcome::Unavailable`]) so callers back off instead of burning REST
+/// quota.
+pub(crate) async fn fetch_pr_poll_data(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> Result<FetchOutcome<PrPollData>> {
+    let number_arg = format!("number={pr_number}");
+    let owner_arg = format!("owner={owner}");
+    let repo_arg = format!("repo={repo}");
+    let query_arg = format!("query={POLL_QUERY}");
+    let args = [
+        "api",
+        "graphql",
+        "-f",
+        query_arg.as_str(),
+        "-F",
+        owner_arg.as_str(),
+        "-F",
+        repo_arg.as_str(),
+        "-F",
+        number_arg.as_str(),
+    ];
+    let output = github::gh_api_with_retry(host, &args, DEFAULT_MAX_RETRIES).await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if poll_stderr_is_unavailable(&stderr) {
+            log::info!(
+                "GraphQL unavailable for {}/{} PR #{}: {}. Falling back to REST.",
+                owner,
+                repo,
+                pr_number,
+                stderr.trim()
+            );
+            return Ok(FetchOutcome::Unavailable);
+        }
+        anyhow::bail!(
+            "GraphQL poll query failed for {}/{} PR #{}: {}",
+            owner,
+            repo,
+            pr_number,
+            stderr.trim()
+        );
+    }
+
+    let parsed: PollResponse =
+        serde_json::from_slice(&output.stdout).context("Failed to parse GraphQL poll response")?;
+    parse_poll_response(parsed).map(FetchOutcome::Available)
+}
+
+/// Whether a failed poll call means GraphQL is unavailable (REST fallback).
+/// Rate limits are checked first: they must propagate to the caller's backoff
+/// rather than trigger a REST fallback.
+fn poll_stderr_is_unavailable(stderr: &str) -> bool {
+    !github::is_rate_limit_error(stderr) && is_graphql_unavailable(stderr)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_poll_response_for_test(v: serde_json::Value) -> PrPollData {
+    parse_poll_response(serde_json::from_value(v).unwrap()).unwrap()
+}
+
+fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
+    if !resp.errors.is_empty() {
+        let messages: Vec<String> = resp.errors.iter().map(|e| e.message.clone()).collect();
+        anyhow::bail!("GraphQL query returned errors: {}", messages.join("; "));
+    }
+    let pr = resp
+        .data
+        .and_then(|d| d.repository)
+        .context("GraphQL response missing repository")?
+        .pull_request
+        .context("GraphQL response missing pullRequest")?;
+
+    let (state, merged) = match pr.state.as_str() {
+        "MERGED" => ("closed", true),
+        "CLOSED" => ("closed", false),
+        _ => ("open", false),
+    };
+    let mergeable = match pr.mergeable.as_str() {
+        "MERGEABLE" => Some(true),
+        "CONFLICTING" => Some(false),
+        _ => None,
+    };
+    let author_login = pr
+        .author
+        .map(|a| a.login)
+        .unwrap_or_else(|| GHOST_PR_AUTHOR.to_string());
+
+    // Skip PENDING drafts and unsubmitted reviews before validating
+    // `databaseId`, so a draft review never triggers a spurious REST fallback.
+    let mut reviews = Vec::new();
+    let mut reviews_missing_id = false;
+    for (idx, r) in pr.reviews.nodes.into_iter().enumerate() {
+        if r.state == "PENDING" {
+            continue;
+        }
+        let Some(submitted_at) = r.submitted_at else {
+            continue;
+        };
+        let Some(id) = r.database_id else {
+            reviews_missing_id = true;
+            continue;
+        };
+        reviews.push(PollReview {
+            id,
+            state: r.state,
+            submitted_at,
+            body: r.body.unwrap_or_default(),
+            author_login: r
+                .author
+                .map(|a| a.login)
+                .unwrap_or_else(|| format!("{GHOST_REVIEW_AUTHOR_PREFIX}{idx}>")),
+        });
+    }
+
+    let comments: Vec<PollComment> = pr
+        .comments
+        .nodes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, c)| PollComment {
+            id: c.database_id.unwrap_or(0),
+            body: c.body,
+            created_at: c.created_at,
+            author_login: c
+                .author
+                .map(|a| a.login)
+                .unwrap_or_else(|| format!("{GHOST_COMMENT_AUTHOR_PREFIX}{idx}>")),
+        })
+        .collect();
+
+    let mut check_runs = Vec::new();
+    let mut status_contexts = Vec::new();
+    let mut rollup_state = None;
+    let mut contexts_has_more = false;
+    if let Some(commit_node) = pr.commits.nodes.into_iter().next() {
+        if let Some(rollup) = commit_node.commit.status_check_rollup {
+            rollup_state = rollup.state.as_deref().map(normalize_enum);
+            contexts_has_more = rollup.contexts.page_info.has_next_page;
+            for ctx in rollup.contexts.nodes {
+                match ctx.typename.as_str() {
+                    "CheckRun" => check_runs.push(CheckRunInfo {
+                        status: ctx.status.map(|s| normalize_enum(&s)),
+                        conclusion: ctx.conclusion.map(|c| normalize_enum(&c)),
+                    }),
+                    "StatusContext" => {
+                        if let Some(state) = ctx.state {
+                            status_contexts.push(StatusContextInfo {
+                                state: normalize_enum(&state),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(PrPollData {
+        state: state.to_string(),
+        merged,
+        draft: pr.is_draft,
+        mergeable,
+        head_sha: pr.head_ref_oid,
+        author_login,
+        created_at: pr.created_at,
+        labels: pr.labels.nodes.into_iter().map(|l| l.name).collect(),
+        reviews,
+        comments,
+        check_runs,
+        status_contexts,
+        rollup_state,
+        labels_has_more: pr.labels.page_info.has_next_page,
+        reviews_has_more: pr.reviews.page_info.has_next_page,
+        reviews_missing_id,
+        contexts_has_more,
+        comments_has_previous: pr.comments.page_info.has_previous_page,
+    })
 }
 
 /// Run a GraphQL `gh api graphql` call through [`github::gh_api_with_retry`]
@@ -462,6 +805,89 @@ struct GqlContext {
     conclusion: Option<String>,
     #[serde(default)]
     state: Option<String>,
+}
+
+// --- Poll query response types ---
+
+#[derive(Debug, Deserialize)]
+struct PollResponse {
+    #[serde(default)]
+    data: Option<PollData>,
+    #[serde(default)]
+    errors: Vec<GqlError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PollData {
+    repository: Option<PollRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PollRepository {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<PollPullRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PollPullRequest {
+    state: String,
+    #[serde(rename = "isDraft")]
+    is_draft: bool,
+    mergeable: String,
+    #[serde(rename = "headRefOid")]
+    head_ref_oid: String,
+    #[serde(rename = "createdAt")]
+    created_at: DateTime<Utc>,
+    author: Option<GqlAuthor>,
+    labels: GqlLabelConnection,
+    reviews: PollReviewConnection,
+    comments: PollCommentConnection,
+    commits: GqlCommitConnection,
+}
+
+#[derive(Debug, Deserialize)]
+struct PollReviewConnection {
+    #[serde(default)]
+    nodes: Vec<PollReviewNode>,
+    #[serde(rename = "pageInfo", default)]
+    page_info: GqlPageInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct PollReviewNode {
+    #[serde(rename = "databaseId", default)]
+    database_id: Option<u64>,
+    state: String,
+    #[serde(rename = "submittedAt", default)]
+    submitted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    body: Option<String>,
+    author: Option<GqlAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PollCommentConnection {
+    #[serde(default)]
+    nodes: Vec<PollCommentNode>,
+    #[serde(rename = "pageInfo", default)]
+    page_info: PollPrevPageInfo,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PollPrevPageInfo {
+    #[serde(rename = "hasPreviousPage", default)]
+    has_previous_page: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PollCommentNode {
+    #[serde(rename = "databaseId", default)]
+    database_id: Option<u64>,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "createdAt")]
+    created_at: DateTime<Utc>,
+    author: Option<GqlAuthor>,
 }
 
 #[cfg(test)]
@@ -746,5 +1172,205 @@ mod tests {
         ));
         assert!(!is_graphql_unavailable("500 Internal Server Error"));
         assert!(!is_graphql_unavailable("rate limit exceeded"));
+    }
+
+    // --- Poll query tests ---
+
+    fn poll_json(extra_pr: &str) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{
+                "state":"OPEN","isDraft":false,"mergeable":"MERGEABLE",
+                "headRefOid":"abc","createdAt":"2024-01-01T00:00:00Z",
+                "author":{{"login":"alice"}},
+                "labels":{{"nodes":[{{"name":"gru:auto-merge"}}],"pageInfo":{{"hasNextPage":false}}}},
+                "reviews":{{"nodes":[],"pageInfo":{{"hasNextPage":false}}}},
+                "comments":{{"nodes":[],"pageInfo":{{"hasPreviousPage":false}}}},
+                "commits":{{"nodes":[]}}
+                {extra_pr}
+            }}}}}}}}"#
+        )
+    }
+
+    fn parse_poll(json: &str) -> Result<PrPollData> {
+        parse_poll_response(serde_json::from_str(json).unwrap())
+    }
+
+    fn with_field(json: &str, key: &str, value: &str) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+        let pr = &mut v["data"]["repository"]["pullRequest"];
+        pr[key] = serde_json::from_str(value).unwrap();
+        v.to_string()
+    }
+
+    #[test]
+    fn poll_parses_basic_fields() {
+        let d = parse_poll(&poll_json("")).unwrap();
+        assert_eq!(d.state, "open");
+        assert!(!d.merged);
+        assert_eq!(d.mergeable, Some(true));
+        assert_eq!(d.head_sha, "abc");
+        assert_eq!(d.author_login, "alice");
+        assert_eq!(d.labels, vec!["gru:auto-merge"]);
+        assert!(d.rollup_state.is_none());
+    }
+
+    #[test]
+    fn poll_maps_merged_and_closed_state() {
+        let m = parse_poll(&with_field(&poll_json(""), "state", r#""MERGED""#)).unwrap();
+        assert_eq!((m.state.as_str(), m.merged), ("closed", true));
+        let c = parse_poll(&with_field(&poll_json(""), "state", r#""CLOSED""#)).unwrap();
+        assert_eq!((c.state.as_str(), c.merged), ("closed", false));
+    }
+
+    #[test]
+    fn poll_skips_pending_and_unsubmitted_before_id_check() {
+        let reviews = r#"{"nodes":[
+            {"databaseId":null,"state":"PENDING","submittedAt":null,"body":"","author":{"login":"bob"}},
+            {"databaseId":null,"state":"COMMENTED","submittedAt":null,"body":"","author":{"login":"bob"}},
+            {"databaseId":7,"state":"APPROVED","submittedAt":"2024-01-02T00:00:00Z","body":"ok","author":{"login":"carol"}}
+        ],"pageInfo":{"hasNextPage":false}}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "reviews", reviews)).unwrap();
+        assert_eq!(d.reviews.len(), 1);
+        assert_eq!(d.reviews[0].id, 7);
+        assert_eq!(d.reviews[0].state, "APPROVED");
+        assert!(!d.reviews_missing_id);
+        assert!(!d.reviews_need_rest());
+    }
+
+    #[test]
+    fn poll_flags_submitted_review_missing_database_id() {
+        let reviews = r#"{"nodes":[
+            {"databaseId":null,"state":"APPROVED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":{"login":"carol"}}
+        ],"pageInfo":{"hasNextPage":false}}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "reviews", reviews)).unwrap();
+        assert!(d.reviews.is_empty());
+        assert!(d.reviews_missing_id);
+        assert!(d.reviews_need_rest());
+    }
+
+    #[test]
+    fn poll_ghost_authors_get_distinct_sentinels() {
+        let reviews = r#"{"nodes":[
+            {"databaseId":1,"state":"COMMENTED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":null},
+            {"databaseId":2,"state":"COMMENTED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":null}
+        ],"pageInfo":{"hasNextPage":false}}"#;
+        let comments = r#"{"nodes":[
+            {"databaseId":3,"body":"a","createdAt":"2024-01-02T00:00:00Z","author":null},
+            {"databaseId":4,"body":"b","createdAt":"2024-01-02T00:00:00Z","author":null}
+        ],"pageInfo":{"hasPreviousPage":false}}"#;
+        let json = with_field(&poll_json(""), "reviews", reviews);
+        let json = with_field(&json, "comments", comments);
+        let json = with_field(&json, "author", "null");
+        let d = parse_poll(&json).unwrap();
+        assert_eq!(d.author_login, GHOST_PR_AUTHOR);
+        assert_ne!(d.reviews[0].author_login, d.reviews[1].author_login);
+        assert!(d.reviews[0]
+            .author_login
+            .starts_with("<ghost-review-author-"));
+        assert_ne!(d.comments[0].author_login, d.comments[1].author_login);
+        assert!(d.comments[0]
+            .author_login
+            .starts_with("<ghost-comment-author-"));
+        assert_ne!(d.reviews[0].author_login, d.author_login);
+    }
+
+    #[test]
+    fn poll_normalizes_check_runs_but_not_review_state() {
+        let commits = r#"{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE","contexts":{
+            "nodes":[
+              {"__typename":"CheckRun","name":"t","status":"COMPLETED","conclusion":"TIMED_OUT"},
+              {"__typename":"StatusContext","context":"ci","state":"SUCCESS"}
+            ],"pageInfo":{"hasNextPage":false}}}}}]}"#;
+        let reviews = r#"{"nodes":[
+            {"databaseId":1,"state":"CHANGES_REQUESTED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":{"login":"x"}}
+        ],"pageInfo":{"hasNextPage":false}}"#;
+        let json = with_field(&poll_json(""), "commits", commits);
+        let json = with_field(&json, "reviews", reviews);
+        let d = parse_poll(&json).unwrap();
+        assert_eq!(d.check_runs[0].status.as_deref(), Some("completed"));
+        assert_eq!(d.check_runs[0].conclusion.as_deref(), Some("timed_out"));
+        assert_eq!(d.status_contexts[0].state, "success");
+        assert_eq!(d.rollup_state.as_deref(), Some("failure"));
+        assert_eq!(d.reviews[0].state, "CHANGES_REQUESTED");
+    }
+
+    #[test]
+    fn poll_per_connection_overflow_flags_are_independent() {
+        let labels = r#"{"nodes":[],"pageInfo":{"hasNextPage":true}}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "labels", labels)).unwrap();
+        assert!(d.labels_has_more);
+        assert!(!d.reviews_has_more && !d.contexts_has_more && !d.comments_has_previous);
+        assert!(!d.reviews_need_rest());
+
+        let reviews = r#"{"nodes":[],"pageInfo":{"hasNextPage":true}}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "reviews", reviews)).unwrap();
+        assert!(d.reviews_has_more && d.reviews_need_rest());
+        assert!(!d.labels_has_more);
+
+        let commits = r#"{"nodes":[{"commit":{"statusCheckRollup":{"state":"PENDING","contexts":{
+            "nodes":[],"pageInfo":{"hasNextPage":true}}}}}]}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "commits", commits)).unwrap();
+        assert!(d.contexts_has_more);
+        assert!(!d.reviews_has_more);
+    }
+
+    fn comment_data(has_previous: bool, created: &[&str]) -> PrPollData {
+        let nodes: Vec<String> = created
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    r#"{{"databaseId":{i},"body":"b","createdAt":"{t}","author":{{"login":"u"}}}}"#
+                )
+            })
+            .collect();
+        let comments = format!(
+            r#"{{"nodes":[{}],"pageInfo":{{"hasPreviousPage":{has_previous}}}}}"#,
+            nodes.join(",")
+        );
+        parse_poll(&with_field(&poll_json(""), "comments", &comments)).unwrap()
+    }
+
+    #[test]
+    fn comments_boundary_logic() {
+        let since: DateTime<Utc> = "2024-01-05T00:00:00Z".parse().unwrap();
+        // No older comments: never needs REST.
+        assert!(!comment_data(false, &[]).comments_need_rest(since));
+        assert!(!comment_data(false, &["2024-01-06T00:00:00Z"]).comments_need_rest(since));
+        // Older comments exist, empty window: REST.
+        assert!(comment_data(true, &[]).comments_need_rest(since));
+        // Oldest returned is newer than since: window may not reach back far enough.
+        assert!(comment_data(true, &["2024-01-06T00:00:00Z"]).comments_need_rest(since));
+        // Oldest returned exactly at since: REST (>=).
+        assert!(comment_data(true, &["2024-01-05T00:00:00Z"]).comments_need_rest(since));
+        // Oldest returned predates since: window covers everything after it.
+        assert!(
+            !comment_data(true, &["2024-01-04T00:00:00Z", "2024-01-06T00:00:00Z"])
+                .comments_need_rest(since)
+        );
+    }
+
+    #[test]
+    fn poll_rate_limit_is_not_unavailable() {
+        assert!(!poll_stderr_is_unavailable(
+            "gh: API rate limit exceeded (HTTP 403) forbidden"
+        ));
+        assert!(poll_stderr_is_unavailable("HTTP 404: Not Found"));
+    }
+
+    #[test]
+    fn poll_graphql_error_payload_surfaces_rate_limit() {
+        let json = r#"{"data":null,"errors":[{"message":"API rate limit exceeded for user"}]}"#;
+        let err = parse_poll(json).unwrap_err();
+        assert!(github::is_rate_limit_error(&format!("{err:#}")));
+    }
+
+    #[test]
+    fn poll_to_merge_data_carries_overflow() {
+        let d = parse_poll(&poll_json("")).unwrap();
+        assert!(!d.to_merge_data().has_more_pages);
+        let reviews = r#"{"nodes":[],"pageInfo":{"hasNextPage":true}}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "reviews", reviews)).unwrap();
+        assert!(d.to_merge_data().has_more_pages);
     }
 }
