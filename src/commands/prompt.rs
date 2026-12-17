@@ -710,6 +710,7 @@ fn build_minion_registry_info(
         attempt_count: 0,
         no_watch: false,
         last_review_check_time: None,
+        pr_merged: false,
         wake_reason: None,
         quota_paused_until: None,
         archived_at: None,

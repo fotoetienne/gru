@@ -1805,7 +1805,51 @@ pub(crate) async fn get_pr_info_for_exit_notification(
     Ok(pr.state != "closed" && !pr.merged)
 }
 
-/// Fetch PR info needed for the lab daemon's wake-up scan.
+/// Terminal/open state of a PR as seen by the lab wake-up scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrWakeState {
+    /// PR is open. `mergeable` is `Some(false)` on conflicts, `None` while GitHub computes.
+    Open {
+        mergeable: Option<bool>,
+    },
+    Merged,
+    /// Closed without merging.
+    Closed,
+}
+
+impl PrWakeState {
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(self, PrWakeState::Open { .. })
+    }
+}
+
+fn classify_pr_wake_state(state: &str, merged: bool, mergeable: Option<bool>) -> PrWakeState {
+    if merged {
+        PrWakeState::Merged
+    } else if state == "closed" {
+        PrWakeState::Closed
+    } else {
+        PrWakeState::Open { mergeable }
+    }
+}
+
+/// Fetch PR state for the lab daemon's wake-up scan, distinguishing merged from closed.
+///
+/// Returns `(state, pr_author_login)`.
+pub(crate) async fn get_pr_wake_state(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<(PrWakeState, String)> {
+    let pr = get_pr(host, owner, repo, pr_number).await?;
+    Ok((
+        classify_pr_wake_state(&pr.state, pr.merged, pr.mergeable),
+        pr.user.login,
+    ))
+}
+
+/// Fetch PR info needed for the wake-up scan and conflict re-checks.
 ///
 /// Returns `(is_open, pr_author_login, mergeable)`.
 /// `mergeable` is `Some(false)` when GitHub detects merge conflicts,
@@ -1816,9 +1860,12 @@ pub(crate) async fn get_pr_info_for_wake_check(
     repo: &str,
     pr_number: &str,
 ) -> Result<(bool, String, Option<bool>)> {
-    let pr = get_pr(host, owner, repo, pr_number).await?;
-    let is_open = pr.state != "closed" && !pr.merged;
-    Ok((is_open, pr.user.login, pr.mergeable))
+    let (state, author) = get_pr_wake_state(host, owner, repo, pr_number).await?;
+    let mergeable = match state {
+        PrWakeState::Open { mergeable } => mergeable,
+        _ => None,
+    };
+    Ok((state.is_open(), author, mergeable))
 }
 
 /// Fetch the creation timestamp of a PR from the GitHub API.
@@ -1839,6 +1886,29 @@ pub(crate) async fn get_pr_created_at(
 mod tests {
     use super::*;
     use tokio::time::sleep;
+
+    #[test]
+    fn test_classify_pr_wake_state() {
+        assert_eq!(
+            classify_pr_wake_state("open", false, Some(false)),
+            PrWakeState::Open {
+                mergeable: Some(false)
+            }
+        );
+        assert_eq!(
+            classify_pr_wake_state("closed", true, Some(true)),
+            PrWakeState::Merged
+        );
+        // merged flag wins even if state hasn't propagated
+        assert_eq!(
+            classify_pr_wake_state("open", true, None),
+            PrWakeState::Merged
+        );
+        assert_eq!(
+            classify_pr_wake_state("closed", false, None),
+            PrWakeState::Closed
+        );
+    }
 
     // --- poll backoff tests ---
 

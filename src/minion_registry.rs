@@ -717,6 +717,10 @@ pub(crate) struct MinionInfo {
     /// Fallback: if None (e.g., old registry entries), callers should fall back to started_at.
     #[serde(default)]
     pub(crate) last_review_check_time: Option<DateTime<Utc>>,
+    /// True once the lab wake-up scan has observed this entry's PR as merged.
+    /// Merged PRs are never polled again (persisted across `gru lab` restarts).
+    #[serde(default)]
+    pub(crate) pr_merged: bool,
     /// Set by the lab daemon when waking a Completed minion due to new reviews
     /// (e.g., "Address review comments on PR #42"). Cleared by the resume path after it is read.
     ///
@@ -1529,6 +1533,7 @@ pub(crate) mod test_support {
             attempt_count: 0,
             no_watch: false,
             last_review_check_time: None,
+            pr_merged: false,
             wake_reason: None,
             quota_paused_until: None,
             archived_at: None,
@@ -2461,6 +2466,19 @@ mod tests {
         assert_eq!(info.pid, Some(12345));
         // pid_start_time should default to None for old entries
         assert_eq!(info.pid_start_time, None);
+    }
+
+    #[test]
+    fn test_pr_merged_defaults_false_for_old_entries() {
+        let info = MinionInfo {
+            pr_merged: true,
+            ..test_support::minion_info()
+        };
+        let mut v = serde_json::to_value(&info).unwrap();
+        assert_eq!(v["pr_merged"], true);
+        v.as_object_mut().unwrap().remove("pr_merged");
+        let back: MinionInfo = serde_json::from_value(v).unwrap();
+        assert!(!back.pr_merged);
     }
 
     #[test]
