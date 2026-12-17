@@ -35,6 +35,91 @@ use fs2::FileExt;
 use crate::session_claim::SessionClaimError;
 use crate::workspace::Workspace;
 
+/// Environment variable carrying the inherited lock fd from launcher to worker.
+pub(crate) const INHERITED_LOCK_FD_ENV: &str = "GRU_MINION_LOCK_FD";
+
+/// Lock fd passed by the launcher, captured once at startup.
+#[cfg(unix)]
+static INHERITED_FD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
+
+/// Reads and clears [`INHERITED_LOCK_FD_ENV`] once at startup. Call it from
+/// `main` before the runtime starts (clearing an env var is not thread-safe).
+/// Clearing keeps the fd number out of agent subprocesses and nested `gru`
+/// calls; `spawn_worker` also strips the variable from every child it spawns
+/// without a handoff.
+pub(crate) fn capture_inherited_fd_from_env() {
+    #[cfg(unix)]
+    if let Some(v) = std::env::var_os(INHERITED_LOCK_FD_ENV) {
+        // Safe here: called before the runtime (or any thread) exists. Clearing
+        // keeps the fd number out of agent subprocesses and nested `gru` calls.
+        std::env::remove_var(INHERITED_LOCK_FD_ENV);
+        if let Some(fd) = v.to_str().and_then(|s| s.parse().ok()) {
+            let _ = INHERITED_FD.set(fd);
+        }
+    }
+}
+
+/// The fd captured by [`capture_inherited_fd_from_env`], if any.
+#[cfg(unix)]
+pub(crate) fn captured_inherited_fd() -> Option<std::os::unix::io::RawFd> {
+    INHERITED_FD.get().copied()
+}
+
+/// Path of the cleanup-marker lockfile that sits beside `<id>.lock`.
+fn cleanup_marker_path(lock_file: &Path) -> PathBuf {
+    lock_file.with_extension("cleanup")
+}
+
+/// Who, if anyone, holds a minion's lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockState {
+    /// Nobody holds it.
+    Free,
+    /// A launcher, worker, resume or attach process holds it (live owner).
+    Owner,
+    /// `gru clean` holds it while deleting the minion.
+    Cleanup,
+}
+
+/// Classifies the holder of `minion_id`'s lock. Fails closed to `Owner`.
+pub(crate) fn lock_state(minion_id: &str) -> LockState {
+    match Workspace::global() {
+        Ok(ws) => lock_state_in_dir(ws.state(), minion_id),
+        Err(_) => LockState::Owner,
+    }
+}
+
+/// Test-friendly variant of [`lock_state`].
+pub(crate) fn lock_state_in_dir(state_dir: &Path, minion_id: &str) -> LockState {
+    if !is_held_in_dir(state_dir, minion_id) {
+        return LockState::Free;
+    }
+    // `gru clean` holds a second flock on `<id>.cleanup` alongside the main
+    // lock. Probe it with a shared lock; never read file contents (a held
+    // exclusive lock blocks reads on Windows). Fail closed to `Owner`.
+    let tagged = match lock_path(state_dir, minion_id)
+        .map(|p| cleanup_marker_path(&p))
+        .map(|p| OpenOptions::new().read(true).open(p))
+    {
+        Ok(Ok(f)) => match FileExt::try_lock_shared(&f) {
+            Ok(()) => {
+                let _ = FileExt::unlock(&f);
+                false
+            }
+            // Only genuine contention proves cleanup holds the marker; any
+            // other error (e.g. ENOLCK) conservatively keeps `Owner`.
+            Err(e) => is_lock_contention(&e),
+        },
+        // Missing or unreadable marker: no cleanup in progress.
+        Ok(Err(_)) | Err(_) => false,
+    };
+    if tagged {
+        LockState::Cleanup
+    } else {
+        LockState::Owner
+    }
+}
+
 /// Subdirectory under `~/.gru/state/` holding per-minion lockfiles.
 const MINION_LOCKS_SUBDIR: &str = "minions";
 
@@ -98,6 +183,9 @@ fn lock_path(state_dir: &Path, minion_id: &str) -> io::Result<PathBuf> {
 /// Holding the fd is what enforces the lock — callers should keep this guard
 /// alive for as long as they own the minion's agent process.
 pub(crate) struct MinionLock {
+    // Declared first so it is released *before* `file`: a new owner must never
+    // see the main lock free while a stale cleanup marker is still held.
+    _cleanup_marker: Option<File>,
     // Held only for its Drop impl / underlying fd; not otherwise accessed.
     #[allow(dead_code)]
     file: File,
@@ -135,6 +223,64 @@ impl MinionLock {
     /// directory rather than the global workspace. Used by unit tests to
     /// avoid clashing with the real `~/.gru/state/minions/`.
     pub(crate) fn try_acquire_in_dir(state_dir: &Path, minion_id: &str) -> Result<Self> {
+        Self::acquire_untagged(state_dir, minion_id)
+    }
+
+    /// Takes the lock on behalf of `gru clean`, plus a second "cleanup marker"
+    /// lock on `<id>.cleanup`, so probes ([`lock_state_in_dir`]) can tell a
+    /// cleanup claim from a live owner. The marker is a separate file held with
+    /// its own flock: it is never stale (released on drop or process exit),
+    /// readable on every platform, and published atomically with respect to
+    /// the lock itself. Fails (releasing the main lock) if the marker can't be
+    /// taken.
+    pub(crate) fn try_acquire_for_cleanup(minion_id: &str) -> Result<Self> {
+        let ws = Workspace::global().context("Failed to initialize workspace for minion lock")?;
+        Self::try_acquire_for_cleanup_in_dir(ws.state(), minion_id)
+    }
+
+    /// Test-friendly variant of [`Self::try_acquire_for_cleanup`].
+    pub(crate) fn try_acquire_for_cleanup_in_dir(
+        state_dir: &Path,
+        minion_id: &str,
+    ) -> Result<Self> {
+        // Take the main lock first, then the marker. The reverse order would
+        // hold the marker while retrying the main lock, making a live owner
+        // look like `Cleanup` (the dangerous misclassification: it can
+        // authorize a duplicate worker). With main-first, the only transient
+        // misread is a cleanup briefly looking like an `Owner` between the two
+        // acquires or while releasing, which fails safe (`AlreadyRunning`).
+        let mut lock = Self::try_acquire_in_dir(state_dir, minion_id)?;
+        let marker_path = cleanup_marker_path(&lock.path);
+        let marker = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&marker_path)
+            .with_context(|| format!("Failed to open cleanup marker {}", marker_path.display()))?;
+        // Retry briefly: `lock_state` probes the marker with a short shared
+        // lock, and that must not make cleanup skip a minion.
+        let mut attempt = 0;
+        loop {
+            match marker.try_lock_exclusive() {
+                Ok(()) => break,
+                Err(e) if is_lock_contention(&e) && attempt + 1 < ACQUIRE_ATTEMPTS => {
+                    attempt += 1;
+                    std::thread::sleep(ACQUIRE_RETRY_DELAY);
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "Failed to lock cleanup marker {}",
+                        marker_path.display()
+                    )))
+                }
+            }
+        }
+        lock._cleanup_marker = Some(marker);
+        Ok(lock)
+    }
+
+    fn acquire_untagged(state_dir: &Path, minion_id: &str) -> Result<Self> {
         validate_minion_id(minion_id)
             .with_context(|| format!("Invalid minion ID for lock: {minion_id:?}"))?;
         let path = lock_path(state_dir, minion_id)
@@ -162,6 +308,7 @@ impl MinionLock {
             match file.try_lock_exclusive() {
                 Ok(()) => {
                     return Ok(MinionLock {
+                        _cleanup_marker: None,
                         file,
                         minion_id: minion_id.to_string(),
                         path,
@@ -186,6 +333,96 @@ impl MinionLock {
                 }
             }
         }
+    }
+
+    /// Raw fd of the lockfile, for handing the lock to a spawned worker.
+    #[cfg(unix)]
+    pub(crate) fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        self.file.as_raw_fd()
+    }
+
+    /// Adopts a lock the launcher took before spawning this process (issue #977).
+    ///
+    /// The launcher takes the lock before creating the worktree and passes the
+    /// open fd to the worker (the flock lives on the open file description, so
+    /// it survives the launcher dropping its copy). Fails unless `fd` really
+    /// refers to `<state>/minions/<minion_id>.lock`, so a stale or unrelated
+    /// fd number from the environment can never be mistaken for the lock.
+    #[cfg(unix)]
+    pub(crate) fn adopt_inherited_in_dir(
+        state_dir: &Path,
+        minion_id: &str,
+        fd: std::os::unix::io::RawFd,
+    ) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::FromRawFd;
+
+        validate_minion_id(minion_id)
+            .with_context(|| format!("Invalid minion ID for lock: {minion_id:?}"))?;
+        let path = lock_path(state_dir, minion_id)
+            .with_context(|| format!("Failed to resolve lock path for {minion_id:?}"))?;
+        // Reject anything that can't be a lock fd inherited from the launcher
+        // (stdio fds, negatives, closed fds) before touching it.
+        if fd <= 2 {
+            anyhow::bail!("Inherited lock fd {fd} is out of range");
+        }
+        // SAFETY: `ManuallyDrop` below means we never close `fd`, so a stale or
+        // foreign fd number is left untouched. `F_GETFD` is read-only and an
+        // invalid fd just makes it return -1.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("Inherited lock fd {fd} is not open"));
+        }
+        let expected = std::fs::metadata(&path)
+            .with_context(|| format!("Failed to stat lock file {}", path.display()))?;
+        let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let actual = file
+            .metadata()
+            .context("Inherited lock fd is not a valid open file")?;
+        if actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+            // Foreign fd: leave it exactly as we found it.
+            anyhow::bail!("Inherited fd {fd} is not the lock file {}", path.display());
+        }
+
+        // It is this minion's lockfile. Make it close-on-exec now, before any
+        // further check, so even if we reject it below it can't leak the flock
+        // into agent subprocesses.
+        // SAFETY: plain fcntl on an fd we just confirmed is the lockfile.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+            // It is our lockfile: close it so the fallback acquire can't
+            // contend with this inherited open file description.
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err).with_context(|| format!("Failed to set CLOEXEC on lock fd {fd}"));
+        }
+        // Matching dev/inode only shows this is the same file. Re-taking the
+        // exclusive lock succeeds on the genuinely inherited open file
+        // description (it already owns the lock) and fails if another owner
+        // holds the flock through a separately opened fd.
+        if let Err(e) = file.try_lock_exclusive() {
+            // Close the (matching) inherited fd so it can't keep the flock's
+            // open file description alive and block the fallback acquire.
+            unsafe { libc::close(fd) };
+            return Err(anyhow::Error::new(e)
+                .context(format!("Inherited fd {fd} does not own {}", path.display())));
+        }
+        let file = std::mem::ManuallyDrop::into_inner(file);
+
+        Ok(MinionLock {
+            _cleanup_marker: None,
+            file,
+            minion_id: minion_id.to_string(),
+            path,
+        })
+    }
+
+    /// [`Self::adopt_inherited_in_dir`] under the global workspace state dir.
+    #[cfg(unix)]
+    pub(crate) fn adopt_inherited(minion_id: &str, fd: std::os::unix::io::RawFd) -> Result<Self> {
+        let ws = Workspace::global().context("Failed to initialize workspace for minion lock")?;
+        Self::adopt_inherited_in_dir(ws.state(), minion_id, fd)
     }
 
     /// The minion ID associated with this lock (for diagnostics / tests).
@@ -532,5 +769,121 @@ mod tests {
             other_err, 0,
             "no worker should fail with an unexpected error"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopted_inherited_lock_keeps_minion_held() {
+        use std::os::unix::io::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = MinionLock::try_acquire_in_dir(tmp.path(), "M900").unwrap();
+        // Simulate the child's copy of the fd.
+        let dup = unsafe { libc::dup(launcher.file.as_raw_fd()) };
+        assert!(dup >= 0);
+        let adopted = MinionLock::adopt_inherited_in_dir(tmp.path(), "M900", dup).unwrap();
+        drop(launcher);
+        assert!(is_held_in_dir(tmp.path(), "M900"));
+        let flags = unsafe { libc::fcntl(adopted.raw_fd(), libc::F_GETFD) };
+        assert!(flags & libc::FD_CLOEXEC != 0, "adopted fd must be CLOEXEC");
+        drop(adopted);
+        assert!(!is_held_in_dir(tmp.path(), "M900"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_rejects_fd_for_other_file() {
+        use std::os::unix::io::IntoRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let _real = MinionLock::try_acquire_in_dir(tmp.path(), "M901").unwrap();
+        let other = tmp.path().join("other");
+        std::fs::write(&other, "x").unwrap();
+        let fd = File::open(&other).unwrap().into_raw_fd();
+        // Foreign fds must be left exactly as found (still inheritable here).
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+        }
+        assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M901", fd).is_err());
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, 0, "foreign fd must be untouched");
+        unsafe { libc::close(fd) };
+    }
+
+    /// A real child that inherits the fd (CLOEXEC cleared in `pre_exec`, as in
+    /// `spawn_worker`) keeps the minion held after the launcher drops its lock,
+    /// and releases it when it exits.
+    #[cfg(unix)]
+    #[test]
+    fn child_process_keeps_lock_after_launcher_drops() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = MinionLock::try_acquire_in_dir(tmp.path(), "M902").unwrap();
+        let fd = launcher.raw_fd();
+
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(launcher);
+        assert!(
+            is_held_in_dir(tmp.path(), "M902"),
+            "child must hold the lock"
+        );
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            !is_held_in_dir(tmp.path(), "M902"),
+            "released on child exit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_rejects_invalid_fds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _real = MinionLock::try_acquire_in_dir(tmp.path(), "M903").unwrap();
+        for fd in [-1, 1, 987_654] {
+            assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M903", fd).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_rejects_separately_opened_fd_while_lock_held_elsewhere() {
+        use std::os::unix::io::IntoRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let _owner = MinionLock::try_acquire_in_dir(tmp.path(), "M904").unwrap();
+        let path = lock_path(tmp.path(), "M904").unwrap();
+        let fd = File::open(&path).unwrap().into_raw_fd();
+        // `adopt_inherited_in_dir` closes a matching fd when it rejects it, so
+        // closing again here could hit an unrelated reused descriptor.
+        assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M904", fd).is_err());
+    }
+
+    #[test]
+    fn lock_state_distinguishes_owner_from_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Free);
+        {
+            let _o = MinionLock::try_acquire_in_dir(tmp.path(), "M910").unwrap();
+            assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Owner);
+        }
+        {
+            let _c = MinionLock::try_acquire_for_cleanup_in_dir(tmp.path(), "M910").unwrap();
+            assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Cleanup);
+        }
+        // A stale cleanup tag must not make a later owner look like cleanup.
+        assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Free);
+        let _o = MinionLock::try_acquire_in_dir(tmp.path(), "M910").unwrap();
+        assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Owner);
     }
 }

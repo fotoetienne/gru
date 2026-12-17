@@ -1,5 +1,6 @@
 use super::types::{ExistingMinionCheck, IssueContext, IssueDetails};
 use crate::config::HostRegistry;
+use crate::minion_lock::LockState;
 use crate::minion_registry::{with_registry, MinionInfo, MinionMode};
 use crate::url_utils::parse_issue_info;
 use anyhow::{Context, Result};
@@ -45,20 +46,82 @@ pub(super) async fn check_existing_minions(
         return Ok(ExistingMinionCheck::None);
     };
     let repo_for_check = crate::github::repo_slug(owner, repo);
-    let existing =
-        with_registry(move |registry| Ok(registry.find_by_issue(&repo_for_check, issue_num)))
-            .await?;
+    // `gru clean` may be deleting (or about to skip) one of this issue's
+    // Minions. A cleanup claim doesn't guarantee deletion, so starting fresh
+    // could leave two live Minions for the issue. Wait for cleanup to finish
+    // and re-evaluate. Waiting (rather than failing) keeps Lab from charging a
+    // cleanup delay against its failure budget; the claim is a kernel flock, so
+    // it is released if `gru clean` dies.
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let repo_for_check = repo_for_check.clone();
+        let existing =
+            with_registry(move |registry| Ok(registry.find_by_issue(&repo_for_check, issue_num)))
+                .await?;
+        // One probe per entry, shared by the pending check and the evaluation.
+        let states: std::collections::HashMap<String, LockState> = existing
+            .iter()
+            .map(|(id, _)| (id.clone(), crate::minion_lock::lock_state(id)))
+            .collect();
+        if !cleanup_pending(&existing, &states) {
+            return Ok(evaluate_with_own_pid(
+                owner,
+                repo,
+                issue_num,
+                existing,
+                &|id| states.get(id).copied().unwrap_or(LockState::Free),
+                Some(std::process::id()),
+            ));
+        }
+        if attempt == 1 {
+            eprintln!("⏳ `gru clean` is working on a Minion for this issue; waiting...");
+        } else if attempt % 60 == 1 {
+            // Every ~30s so a hung (alive but stuck) `gru clean` is visible.
+            eprintln!(
+                "⏳ Still waiting for `gru clean` to finish with a Minion for this issue \
+                 ({}s so far)...",
+                attempt / 2
+            );
+        }
+        tokio::time::sleep(CLEANUP_WAIT_INTERVAL).await;
+    }
+}
 
-    Ok(evaluate_existing_minions(owner, repo, issue_num, existing))
+const CLEANUP_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether any non-terminal entry is currently claimed by `gru clean`.
+fn cleanup_pending(
+    existing: &[(String, MinionInfo)],
+    states: &std::collections::HashMap<String, LockState>,
+) -> bool {
+    existing.iter().any(|(id, info)| {
+        !info.orchestration_phase.is_terminal() && states.get(id) == Some(&LockState::Cleanup)
+    })
 }
 
 /// Pure core of [`check_existing_minions`], extracted so it can be unit-tested
 /// without a live registry.
+#[cfg(test)]
 fn evaluate_existing_minions(
     owner: &str,
     repo: &str,
     issue_num: u64,
+    existing: Vec<(String, MinionInfo)>,
+    lock_state: &dyn Fn(&str) -> LockState,
+) -> ExistingMinionCheck {
+    evaluate_with_own_pid(owner, repo, issue_num, existing, lock_state, None)
+}
+
+/// `own_pid` is the calling launcher's PID; Lab stamps it onto existing
+/// entries, so it must not count as a live owner.
+fn evaluate_with_own_pid(
+    owner: &str,
+    repo: &str,
+    issue_num: u64,
     mut existing: Vec<(String, MinionInfo)>,
+    lock_state: &dyn Fn(&str) -> LockState,
+    own_pid: Option<u32>,
 ) -> ExistingMinionCheck {
     if existing.is_empty() {
         return ExistingMinionCheck::None;
@@ -76,24 +139,50 @@ fn evaluate_existing_minions(
     // registry state. Without this guard a Failed minion could appear
     // "AlreadyRunning" because an unrelated live PID is sitting on it,
     // causing EXIT_ALREADY_RUNNING and a thrash loop (issue #879).
-    let is_validated_running = |info: &MinionInfo| {
+    //
+    // A held per-minion lock owned by a launcher/worker/resume/attach counts
+    // as running (issue #977): between worktree setup and the worker's PID
+    // being recorded the registry shows `pid: None`, but the lock is held.
+    // Without this a second `gru do` would auto-resume the half-started
+    // Minion. A lock held by `gru clean` (tagged in the lockfile) is not a live
+    // owner: it must not look like one, or Lab would leave the issue in
+    // progress with no worker.
+    //
+    // Probe each entry's lock exactly once and reuse the snapshot for sorting,
+    // the running check and the resumable search. Re-probing could see `Free`
+    // then `Owner` (a resume starting between the checks) and wrongly allow a
+    // second Minion for the same issue.
+    let states: std::collections::HashMap<String, LockState> = existing
+        .iter()
+        .map(|(id, _)| (id.clone(), lock_state(id)))
+        .collect();
+    let state_of = |id: &str| states.get(id).copied().unwrap_or(LockState::Free);
+    let lock_live = |id: &str| state_of(id) == LockState::Owner;
+    // A cleanup claim is never "running", even if the recorded PID is live
+    // (Lab stamps the new launcher's PID onto non-terminal entries).
+    let is_validated_running = |id: &str, info: &MinionInfo| {
         !info.orchestration_phase.is_terminal()
-            && info.is_running()
-            && (info.pid_start_time.is_some()
-                || !cfg!(any(target_os = "macos", target_os = "linux")))
+            && state_of(id) != LockState::Cleanup
+            && ((info.is_validated_running()
+                // Lab stamps the launcher's own PID onto existing entries; it
+                // is not an owner of the Minion.
+                && (own_pid.is_none() || info.pid != own_pid))
+                || lock_live(id))
     };
 
     // Sort deterministically: validated-running Minions first, then by most recent
     // start time. Use the same predicate as `any_running` below so the sort order
     // is consistent with what triggers the AlreadyRunning path.
-    existing.sort_by(|(_, a), (_, b)| {
-        is_validated_running(b)
-            .cmp(&is_validated_running(a))
-            .then_with(|| b.last_activity.cmp(&a.last_activity))
+    existing.sort_by(|a, b| {
+        is_validated_running(&b.0, &b.1)
+            .cmp(&is_validated_running(&a.0, &a.1))
+            .then_with(|| b.1.last_activity.cmp(&a.1.last_activity))
     });
 
     // Check if any minion is actually running.
-    let any_running = existing.iter().any(|(_, info)| is_validated_running(info));
+    let any_running = existing
+        .iter()
+        .any(|(id, info)| is_validated_running(id, info));
 
     if any_running {
         // Only show non-terminal entries in the error output — terminal ones
@@ -109,7 +198,7 @@ fn evaluate_existing_minions(
         );
 
         for (minion_id, info) in &non_terminal {
-            let actually_running = info.is_running();
+            let actually_running = info.is_running() || lock_live(minion_id);
             let status_msg = if actually_running {
                 match info.mode {
                     MinionMode::Autonomous => "running (autonomous)",
@@ -138,9 +227,12 @@ fn evaluate_existing_minions(
     // Note: Setup-phase minions without a live process may match here if their
     // worktree exists (since Setup is not terminal). In practice, stale Setup
     // entries rarely have worktrees — Lab's prune_stale_entries cleans them up.
-    let resumable = existing
-        .iter()
-        .find(|(_, info)| !info.orchestration_phase.is_terminal() && info.worktree.exists());
+    // A minion whose lock is held by cleanup must not be resumed.
+    let resumable = existing.iter().find(|(id, info)| {
+        !info.orchestration_phase.is_terminal()
+            && info.worktree.exists()
+            && state_of(id) == LockState::Free
+    });
 
     if let Some((minion_id, info)) = resumable {
         return ExistingMinionCheck::Resumable(minion_id.clone(), Box::new(info.clone()));
@@ -272,6 +364,178 @@ mod tests {
         }
     }
 
+    /// A half-started minion (no PID yet, registered Autonomous) whose lock is
+    /// held must be reported as AlreadyRunning, not Resumable (issue #977).
+    #[test]
+    fn locked_minion_without_pid_is_already_running() {
+        let tmp = tempdir().unwrap();
+        let mut info = make_info(OrchestrationPhase::Setup, None, tmp.path().to_path_buf());
+        info.mode = MinionMode::Autonomous;
+
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Owner
+            });
+
+        assert!(
+            matches!(result, ExistingMinionCheck::AlreadyRunning),
+            "locked minion must be AlreadyRunning, got: {:?}",
+            result
+        );
+    }
+
+    /// `gru clean` locks a *Stopped* minion while deleting it. That is neither a
+    /// live owner (AlreadyRunning) nor resumable; a fresh start is allowed.
+    #[test]
+    fn locked_stopped_minion_is_neither_running_nor_resumable() {
+        let tmp = tempdir().unwrap();
+        let info = make_info(
+            OrchestrationPhase::RunningAgent,
+            None,
+            tmp.path().to_path_buf(),
+        );
+
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Cleanup
+            });
+
+        assert!(
+            matches!(result, ExistingMinionCheck::None),
+            "got: {:?}",
+            result
+        );
+    }
+
+    /// `gru resume` holds the lock while the registry still says Stopped; that
+    /// is a live owner, so a concurrent `gru do` must not start a second Minion.
+    #[test]
+    fn locked_stopped_minion_owned_by_resume_is_already_running() {
+        let tmp = tempdir().unwrap();
+        let info = make_info(
+            OrchestrationPhase::RunningAgent,
+            None,
+            tmp.path().to_path_buf(),
+        );
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Owner
+            });
+        assert!(
+            matches!(result, ExistingMinionCheck::AlreadyRunning),
+            "got: {:?}",
+            result
+        );
+    }
+
+    /// Cleanup can lock an Autonomous entry whose PID is dead; that is not a
+    /// live owner.
+    #[test]
+    fn cleanup_lock_on_autonomous_dead_pid_is_not_running() {
+        let tmp = tempdir().unwrap();
+        let mut info = make_info(
+            OrchestrationPhase::RunningAgent,
+            None,
+            tmp.path().to_path_buf(),
+        );
+        info.mode = MinionMode::Autonomous;
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Cleanup
+            });
+        assert!(
+            matches!(result, ExistingMinionCheck::None),
+            "got: {:?}",
+            result
+        );
+    }
+
+    /// The lock is probed once per entry; a later flip from Free to Owner (a
+    /// resume starting mid-evaluation) must not yield an inconsistent answer.
+    #[test]
+    fn lock_state_is_snapshotted_once_per_entry() {
+        let tmp = tempdir().unwrap();
+        let info = make_info(
+            OrchestrationPhase::RunningAgent,
+            None,
+            tmp.path().to_path_buf(),
+        );
+        let calls = std::cell::Cell::new(0);
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    LockState::Free
+                } else {
+                    LockState::Owner
+                }
+            });
+        assert_eq!(calls.get(), 1, "probe must run once per entry");
+        assert!(
+            matches!(result, ExistingMinionCheck::Resumable(..)),
+            "got: {:?}",
+            result
+        );
+    }
+
+    /// A cleanup claim on an entry with a live PID is not a running Minion.
+    #[test]
+    fn cleanup_lock_with_live_pid_is_not_running() {
+        let tmp = tempdir().unwrap();
+        let info = make_info(
+            OrchestrationPhase::RunningAgent,
+            Some(std::process::id()),
+            tmp.path().to_path_buf(),
+        );
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Cleanup
+            });
+        assert!(
+            !matches!(result, ExistingMinionCheck::AlreadyRunning),
+            "got: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn cleanup_pending_only_for_non_terminal_cleanup_entries() {
+        let tmp = tempdir().unwrap();
+        let live = make_info(OrchestrationPhase::RunningAgent, None, tmp.path().into());
+        let done = make_info(OrchestrationPhase::Completed, None, tmp.path().into());
+        let mut states = std::collections::HashMap::new();
+        states.insert("A".to_string(), LockState::Cleanup);
+        assert!(cleanup_pending(&[("A".into(), live.clone())], &states));
+        assert!(!cleanup_pending(&[("A".into(), done)], &states));
+        states.insert("A".to_string(), LockState::Owner);
+        assert!(!cleanup_pending(&[("A".into(), live)], &states));
+    }
+
+    /// After cleanup releases its claim without deleting the entry, Lab's
+    /// stamp of the launcher's own PID must not look like a live owner.
+    #[test]
+    fn launchers_own_pid_is_not_a_running_owner() {
+        let tmp = tempdir().unwrap();
+        let info = make_info(
+            OrchestrationPhase::RunningAgent,
+            Some(std::process::id()),
+            tmp.path().to_path_buf(),
+        );
+        let result = evaluate_with_own_pid(
+            "owner",
+            "repo",
+            329,
+            vec![("M1ku".into(), info)],
+            &|_| LockState::Free,
+            Some(std::process::id()),
+        );
+        assert!(
+            matches!(result, ExistingMinionCheck::Resumable(..)),
+            "got: {:?}",
+            result
+        );
+    }
+
     /// A Failed minion with a live PID (from lab's spurious PID stamp) must not
     /// block a fresh start. Without the is_terminal() guard this would return
     /// AlreadyRunning, causing EXIT_ALREADY_RUNNING and a thrash loop (#879).
@@ -283,7 +547,10 @@ mod tests {
         let live_pid = std::process::id();
         let info = make_info(OrchestrationPhase::Failed, Some(live_pid), worktree);
 
-        let result = evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)]);
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Free
+            });
 
         assert!(
             matches!(result, ExistingMinionCheck::None),
@@ -300,7 +567,10 @@ mod tests {
         let worktree = tmp.path().to_path_buf();
         let info = make_info(OrchestrationPhase::Failed, None, worktree);
 
-        let result = evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)]);
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Free
+            });
 
         assert!(
             matches!(result, ExistingMinionCheck::None),
@@ -317,7 +587,10 @@ mod tests {
         let live_pid = std::process::id();
         let info = make_info(OrchestrationPhase::Completed, Some(live_pid), worktree);
 
-        let result = evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)]);
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Free
+            });
 
         assert!(
             matches!(result, ExistingMinionCheck::None),
@@ -335,7 +608,10 @@ mod tests {
         let live_pid = std::process::id();
         let info = make_info(OrchestrationPhase::RunningAgent, Some(live_pid), worktree);
 
-        let result = evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)]);
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Free
+            });
 
         assert!(
             matches!(result, ExistingMinionCheck::AlreadyRunning),
@@ -351,7 +627,10 @@ mod tests {
         let worktree = tmp.path().to_path_buf();
         let info = make_info(OrchestrationPhase::RunningAgent, None, worktree);
 
-        let result = evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)]);
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                LockState::Free
+            });
 
         assert!(
             matches!(result, ExistingMinionCheck::Resumable(ref id, _) if id == "M1ku"),
@@ -372,7 +651,7 @@ mod tests {
         let active = make_info(OrchestrationPhase::RunningAgent, Some(live_pid), worktree);
         let entries = vec![("M1ku".into(), failed), ("M1lj".into(), active)];
 
-        let result = evaluate_existing_minions("owner", "repo", 329, entries);
+        let result = evaluate_existing_minions("owner", "repo", 329, entries, &|_| LockState::Free);
 
         assert!(
             matches!(result, ExistingMinionCheck::AlreadyRunning),

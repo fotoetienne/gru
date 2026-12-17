@@ -2376,6 +2376,20 @@ async fn try_spawn_for_issue(
                         if entry_info.orchestration_phase.is_terminal() {
                             continue;
                         }
+                        // Never overwrite a genuinely live owner's PID (e.g. a
+                        // running agent that started after Lab's liveness
+                        // check): that would hide it from session exclusion.
+                        if entry_info.is_validated_running() {
+                            continue;
+                        }
+                        // Likewise a live owner that hasn't recorded a PID yet
+                        // (launcher, prompt, review): stamping this child's PID
+                        // would make `gru stop` signal the wrong process.
+                        if crate::minion_lock::lock_state(&mid)
+                            == crate::minion_lock::LockState::Owner
+                        {
+                            continue;
+                        }
                         registry.update(&mid, |info| {
                             info.pid = Some(pid);
                             info.pid_start_time =
@@ -2919,9 +2933,14 @@ async fn dispatch_due_retries(
         // Skip if issue is already being worked on by a live process
         if is_issue_claimed(&full_repo, Some(entry.issue_number)).await? {
             log::info!(
-                "⏭️  Skipping retry for issue #{}: already claimed by live process",
+                "⏭️  Deferring retry for issue #{}: already claimed by live process",
                 entry.issue_number
             );
+            // Keep the retry (and its attempt/quota history): the owner may be
+            // a temporary lock-only prompt/review session. The eligibility
+            // check below still drops it if the issue is no longer actionable
+            // once the owner exits.
+            retry_queue.reinsert(entry);
             continue;
         }
 
@@ -3141,7 +3160,7 @@ async fn is_issue_claimed(repo: &str, issue_number: Option<u64>) -> Result<bool>
     };
     let repo = repo.to_string();
     with_registry(move |registry| {
-        let claimed = registry.list().iter().any(|(_id, info)| {
+        let claimed = registry.list().iter().any(|(id, info)| {
             info.repo == repo
                 && info.issue == Some(issue_number)
                 && info.archived_at.is_none()
@@ -3150,14 +3169,17 @@ async fn is_issue_claimed(repo: &str, issue_number: Option<u64>) -> Result<bool>
                 // from older versions or other stale/corrupt registry state
                 // (issue #879).
                 && !info.orchestration_phase.is_terminal()
-                && info.is_running()
-                // Only trust entries with start-time validation on platforms that
-                // support it (macOS, Linux). Legacy entries (pid_start_time = None)
-                // rely on bare kill(pid, 0) which cannot detect PID recycling.
-                // On other platforms we fall back to plain is_running() to avoid
-                // treating all minions as unclaimed.
-                && (info.pid_start_time.is_some()
-                    || !cfg!(any(target_os = "macos", target_os = "linux")))
+                // A validated live PID (start-time checked on macOS/Linux, so
+                // PID recycling can't fake it), or a held owner lock: a
+                // launcher or issue-linked prompt/review that hasn't recorded
+                // a PID yet. Without the lock check Lab would claim the issue
+                // and leave it in progress with no worker once `gru do`
+                // exits as already running (issue #977). `&&` short-circuits:
+                // the cheap registry predicates above run first, so the lock
+                // probe (filesystem I/O inside the registry closure) only
+                // happens for this repo's live, non-terminal entries.
+                && (info.is_validated_running()
+                    || crate::minion_lock::lock_state(id) == crate::minion_lock::LockState::Owner)
         });
         Ok(claimed)
     })

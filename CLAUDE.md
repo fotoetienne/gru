@@ -334,7 +334,8 @@ When making changes, keep docs in sync:
 │   │   ├── lab.log     # `gru lab` output (rotated: lab.log.1, lab.log.2, ...)
 │   │   └── <owner>-<repo>-issue-<n>.log, resume-<id>.log  # Per-worker logs, pruned after 30 days
 │   ├── minions/        # Per-Minion advisory lockfiles (issue #865)
-│   │   └── <minion_id>.lock  # Held for lifetime of owning worker/resume/attach process
+│   │   ├── <minion_id>.lock     # Held for lifetime of owning worker/resume/attach process
+│   │   └── <minion_id>.cleanup  # Extra lock `gru clean` holds while deleting a minion (marks cleanup vs live owner)
 │   └── agent_quota/    # Agent quota pauses (issue #1005)
 │       ├── <backend>.json    # {"until": ..., "message": ...}; ignored once expired
 │       └── <backend>.lock    # Serializes pause updates for that backend

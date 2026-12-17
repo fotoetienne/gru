@@ -74,6 +74,11 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
     // Generate minion ID for registry tracking
     let minion_id =
         minion::generate_minion_id().context("Failed to generate Minion ID for review")?;
+    // Hold the per-minion lock from before the workspace exists until this
+    // process exits, so `gru clean` / `gru do` see the minion as live during
+    // setup and before the agent's PID is recorded (issue #977).
+    let _minion_lock =
+        crate::minion_lock::MinionLock::try_acquire(&minion_id).context("Failed to lock Minion")?;
 
     // Only the worktree uses the head repository, including reuse of a fork's worktree.
     let bare_path = workspace

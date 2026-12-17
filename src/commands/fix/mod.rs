@@ -48,6 +48,7 @@ async fn spawn_worker(
     minion_id: &str,
     minion_dir: &Path,
     opts: &FixOptions,
+    handoff_lock: Option<MinionLock>,
 ) -> Result<crate::log_viewer::WorkerProcess> {
     let gru_exe = std::env::current_exe().context("Failed to determine gru executable path")?;
 
@@ -108,14 +109,45 @@ async fn spawn_worker(
     cmd.stdout(std::process::Stdio::from(log_file));
     cmd.stderr(std::process::Stdio::from(stderr_file));
 
+    // Hand the launcher's minion lock to the worker (issue #977): the flock
+    // lives on the open file description, so the worker keeps the minion
+    // protected after the launcher drops its copy.
+    cmd.env_remove(crate::minion_lock::INHERITED_LOCK_FD_ENV);
+    // Where fd handoff is unsupported, release the launcher's guard before
+    // spawning so the worker's own acquire can't contend with it.
+    #[cfg(not(unix))]
+    let handoff_lock = {
+        log::debug!("minion lock handoff unsupported on this platform; releasing before spawn");
+        drop(handoff_lock);
+        None::<MinionLock>
+    };
+    #[cfg(unix)]
+    let lock_fd = handoff_lock.as_ref().map(|l| l.raw_fd());
+    #[cfg(not(unix))]
+    let _ = &handoff_lock;
+    #[cfg(unix)]
+    if let Some(fd) = lock_fd {
+        cmd.env(crate::minion_lock::INHERITED_LOCK_FD_ENV, fd.to_string());
+    }
+
     // Create a new session so the worker survives terminal close / SIGHUP
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
+                }
+                // Runs in the child only: let the lock fd survive exec. Only
+                // `setsid` and `fcntl` are called here, both async-signal-safe
+                // (required between fork and exec).
+                if let Some(fd) = lock_fd {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
@@ -125,6 +157,10 @@ async fn spawn_worker(
     let child = cmd
         .spawn()
         .context("Failed to spawn background worker process")?;
+    // The worker now holds its own copy of the lock (or, if adoption fails,
+    // will acquire it itself). Release the launcher's guard right away so the
+    // fallback acquire doesn't contend with us during the registry update below.
+    drop(handoff_lock);
     let pid = child.id();
     let start_time = crate::minion_registry::get_process_start_time(pid);
 
@@ -151,6 +187,29 @@ async fn spawn_worker(
     Ok(crate::log_viewer::WorkerProcess { pid, start_time })
 }
 
+/// Adopts the lock the launcher passed via `GRU_MINION_LOCK_FD` (captured at startup), if any.
+///
+/// Returns `None` (caller falls back to a normal acquire) when the variable is
+/// absent or does not validate as this minion's lockfile.
+fn acquire_inherited_lock(minion_id: &str) -> Option<MinionLock> {
+    #[cfg(unix)]
+    {
+        let fd = crate::minion_lock::captured_inherited_fd()?;
+        match MinionLock::adopt_inherited(minion_id, fd) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                log::warn!("Ignoring inherited minion lock for {minion_id}: {e:#}");
+                None
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = minion_id;
+        None
+    }
+}
+
 /// Worker entry point: runs phases 3-5 for a previously-registered minion.
 ///
 /// Looks up the minion in the registry by ID, resolves the agent backend,
@@ -162,7 +221,8 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
     // `check_and_claim_session` is the primary barrier — this advisory lock
     // is a second layer so a registry bug (stale PID, mode mismatch) cannot
     // produce two live agents against the same minion.
-    let _minion_lock = match MinionLock::try_acquire(minion_id) {
+    let inherited = acquire_inherited_lock(minion_id);
+    let _minion_lock = match inherited.map_or_else(|| MinionLock::try_acquire(minion_id), Ok) {
         Ok(lock) => lock,
         Err(e) => {
             if e.downcast_ref::<SessionClaimError>().is_some() {
@@ -548,9 +608,13 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     ));
 
     // Phase 2: Determine whether to resume or start fresh
+    // Held from before worktree creation until the worker is spawned (issue #977).
+    let mut launch_lock: Option<MinionLock> = None;
     let (wt_ctx, is_fresh) = if force_new {
         let agent = agent_registry::resolve_agent(agent_name)?;
-        (setup_worktree(&issue_ctx, &agent, &opts).await?, true)
+        let (ctx, lock) = setup_worktree(&issue_ctx, &agent, &opts).await?;
+        launch_lock = Some(lock);
+        (ctx, true)
     } else {
         match check_existing_minions(&issue_ctx.owner, &issue_ctx.repo, issue_ctx.issue_num).await?
         {
@@ -561,7 +625,9 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
             // before `setup_worktree`, i.e. before any side effects.
             ExistingMinionCheck::None => {
                 let agent = agent_registry::resolve_agent(agent_name)?;
-                (setup_worktree(&issue_ctx, &agent, &opts).await?, true)
+                let (ctx, lock) = setup_worktree(&issue_ctx, &agent, &opts).await?;
+                launch_lock = Some(lock);
+                (ctx, true)
             }
             ExistingMinionCheck::Resumable(minion_id, info) => {
                 let phase = info.orchestration_phase.clone();
@@ -700,7 +766,14 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     }
 
     // Phase 3: Spawn background worker
-    let worker = spawn_worker(issue, &wt_ctx.minion_id, &wt_ctx.minion_dir, &opts).await?;
+    let worker = spawn_worker(
+        issue,
+        &wt_ctx.minion_id,
+        &wt_ctx.minion_dir,
+        &opts,
+        launch_lock.take(),
+    )
+    .await?;
 
     println!(
         "Minion {} spawned for issue #{} (PID: {})",

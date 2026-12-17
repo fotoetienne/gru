@@ -534,8 +534,18 @@ enum McpAction {
     Uninstall,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Must run before the tokio runtime spawns worker threads: clearing an env
+    // var is not thread-safe (and is `unsafe` in edition 2024).
+    minion_lock::capture_inherited_fd_from_env();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build tokio runtime")
+        .block_on(async_main());
+}
+
+async fn async_main() {
     let cli = Cli::parse();
 
     // Initialize logger based on quiet flag

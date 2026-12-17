@@ -972,6 +972,11 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
     // Phase 4: Set up workspace
     let minion_id = minion::generate_minion_id().context("Failed to generate Minion ID")?;
     println!("🆔 Session: {}", minion_id);
+    // Hold the per-minion lock from before the workspace exists until this
+    // process exits, so `gru clean` / `gru do` see the minion as live during
+    // setup and before the agent's PID is recorded (issue #977).
+    let _minion_lock =
+        crate::minion_lock::MinionLock::try_acquire(&minion_id).context("Failed to lock Minion")?;
     let session_id = Uuid::new_v4();
     let workspace = workspace::Workspace::new().context("Failed to initialize Gru workspace")?;
     let ws = setup_prompt_workspace(&mut fetched, &opts, &minion_id, &workspace).await?;

@@ -945,7 +945,7 @@ type AcquireFn<'a> = &'a dyn Fn(&str) -> Option<crate::minion_lock::MinionLock>;
 
 /// Production [`AcquireFn`]: the real per-minion lockfile.
 fn acquire_minion_lock(id: &str) -> Option<crate::minion_lock::MinionLock> {
-    crate::minion_lock::MinionLock::try_acquire(id).ok()
+    crate::minion_lock::MinionLock::try_acquire_for_cleanup(id).ok()
 }
 
 /// Why [`Claims`] refused a path.
