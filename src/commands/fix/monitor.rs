@@ -242,9 +242,9 @@ async fn git_in(path: &Path, args: &[&str]) -> std::io::Result<std::process::Out
 
 /// Whether the checkout holds work the PR doesn't have: edits (tracked or
 /// untracked), or a HEAD that differs from the last pushed tip (unpublished
-/// commits or a rewind). Fails safe to `true`
-/// when the checkout can't be inspected.
-async fn local_work_pending(checkout_path: &Path) -> bool {
+/// commits or a rewind), or a checkout that is not on `expected_branch`.
+/// Fails safe to `true` when the checkout can't be inspected.
+async fn local_work_pending(checkout_path: &Path, expected_branch: Option<&str>) -> bool {
     match git_in(
         checkout_path,
         &[
@@ -267,17 +267,54 @@ async fn local_work_pending(checkout_path: &Path) -> bool {
         Ok(b) => b,
         Err(_) => return true,
     };
+    // Off the PR branch (an agent that timed out mid-switch): its work may
+    // be on the PR branch or here, so treat it as pending.
+    if expected_branch != Some(branch.as_str()) {
+        return true;
+    }
     crate::git::head_differs_from_pushed_tip(checkout_path, &branch)
         .await
         .unwrap_or(true)
 }
 
+/// Tip commits of every local and remote-tracking ref, captured before the
+/// rebase agent runs. `None` if they couldn't be read.
+async fn snapshot_ref_tips(checkout_path: &Path) -> Option<Vec<String>> {
+    let out = git_in(
+        checkout_path,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .await
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut tips: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    tips.sort();
+    tips.dedup();
+    Some(tips)
+}
+
 /// Whether the checkout is somewhere other than `expected_branch` holding
-/// commits no other ref has: detached, or on another named branch. Switching
-/// back to the expected branch would orphan them. A HEAD that other refs
-/// already contain (e.g. a clean checkout of `origin/<base>`) holds no new
-/// work. Fails safe to `true` when it can't tell.
-async fn has_orphan_agent_commits(checkout_path: &Path, expected_branch: &str) -> bool {
+/// commits that weren't reachable from any ref in `tips_before` (captured
+/// before the agent ran): detached, or on another branch. Switching back to
+/// the expected branch would orphan them, even if the agent has since created
+/// a ref for them. A HEAD those refs already contained (e.g. a clean checkout
+/// of `origin/<base>`) holds no new work. Fails safe to `true` when it can't
+/// tell.
+async fn has_orphan_agent_commits(
+    checkout_path: &Path,
+    expected_branch: &str,
+    tips_before: Option<&[String]>,
+) -> bool {
     let current = match git_in(checkout_path, &["symbolic-ref", "-q", "--short", "HEAD"]).await {
         Ok(out) if out.status.success() => {
             Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -288,24 +325,15 @@ async fn has_orphan_agent_commits(checkout_path: &Path, expected_branch: &str) -
     if current.as_deref() == Some(expected_branch) {
         return false;
     }
-    let refs = match git_in(
-        checkout_path,
-        &[
-            "for-each-ref",
-            "--contains",
-            "HEAD",
-            "--format=%(refname)",
-            "refs/heads",
-            "refs/remotes",
-        ],
-    )
-    .await
-    {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        _ => return true,
+    let Some(tips) = tips_before else {
+        return true;
     };
-    let own_ref = current.map(|c| format!("refs/heads/{c}"));
-    !refs.lines().any(|l| Some(l) != own_ref.as_deref())
+    let mut args: Vec<&str> = vec!["rev-list", "-n", "1", "HEAD", "--not"];
+    args.extend(tips.iter().map(String::as_str));
+    match git_in(checkout_path, &args).await {
+        Ok(out) if out.status.success() => !out.stdout.is_empty(),
+        _ => true,
+    }
 }
 
 /// A failed rebase agent left commits on a detached HEAD or another branch. The checkout is left
@@ -426,6 +454,7 @@ async fn auto_rebase_pr(
             // Capture local branch name now (abort_rebase restores it) so we can
             // recover if the agent leaves the worktree in detached HEAD state.
             let local_branch = get_current_branch(checkout_path).await?;
+            let tips_before = snapshot_ref_tips(checkout_path).await;
 
             let quota_fallback = crate::agent_quota::aux_fallback_backend(backend);
             // Checked before `rebase_backend`, which would pick Claude for a
@@ -493,7 +522,8 @@ async fn auto_rebase_pr(
             // unexpected error so the caller receives an actionable escalation.
             // Commits the agent made off the PR branch would be orphaned by
             // the checkout below. Leave them reachable and hold the PR.
-            if has_orphan_agent_commits(checkout_path, &local_branch).await {
+            if has_orphan_agent_commits(checkout_path, &local_branch, tips_before.as_deref()).await
+            {
                 return Err(anyhow::Error::new(DetachedAgentCommits));
             }
             if let Err(err) = ensure_on_branch(checkout_path, &local_branch).await {
@@ -2705,6 +2735,10 @@ async fn handle_merge_conflict(
         ctx.pr_number, state.rebase_attempts, MAX_REBASE_ATTEMPTS
     );
 
+    // The PR branch, read before the agent can move off it.
+    let pr_branch = super::super::rebase::get_current_branch(&ctx.wt_ctx.checkout_path)
+        .await
+        .ok();
     match auto_rebase_pr(
         &ctx.wt_ctx.checkout_path,
         &ctx.wt_ctx.minion_dir,
@@ -2764,7 +2798,10 @@ async fn handle_merge_conflict(
             )
             .await
             {
-                Ok((_, _, Some(true))) if !local_work_pending(&ctx.wt_ctx.checkout_path).await => {
+                Ok((_, _, Some(true)))
+                    if !local_work_pending(&ctx.wt_ctx.checkout_path, pr_branch.as_deref())
+                        .await =>
+                {
                     log::info!(
                         "PR is already mergeable on GitHub — primary agent resolved the conflict"
                     );
@@ -2795,7 +2832,7 @@ async fn handle_merge_conflict(
             .await;
             // The agent may have left commits or edits behind; hold the PR
             // until they are resolved.
-            if local_work_pending(&ctx.wt_ctx.checkout_path).await {
+            if local_work_pending(&ctx.wt_ctx.checkout_path, pr_branch.as_deref()).await {
                 state.terminal_result = Some(MonitorResult::PushRefused);
             }
             LoopAction::Break
@@ -2816,7 +2853,7 @@ async fn handle_merge_conflict(
             // the remote head without it. A failure with nothing pending
             // locally (e.g. a transient fetch error) leaves the Minion wakeable.
             if e.downcast_ref::<DetachedAgentCommits>().is_some()
-                || local_work_pending(&ctx.wt_ctx.checkout_path).await
+                || local_work_pending(&ctx.wt_ctx.checkout_path, pr_branch.as_deref()).await
             {
                 state.terminal_result = Some(MonitorResult::PushRefused);
             }
@@ -4407,28 +4444,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         // Outside a repo: fail safe.
-        assert!(has_orphan_agent_commits(p, "main").await);
+        assert!(has_orphan_agent_commits(p, "main", Some(&[])).await);
         git(p, &["init", "-q", "-b", "main"]);
         std::fs::write(p.join("a.txt"), "a").unwrap();
         git(p, &["add", "a.txt"]);
         git(p, &["commit", "-q", "-m", "init"]);
+        let tips = snapshot_ref_tips(p).await.unwrap();
         // On the expected branch.
-        assert!(!has_orphan_agent_commits(p, "main").await);
-        // Detached at a commit another ref contains.
+        assert!(!has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        // Detached at a commit the refs already had.
         git(p, &["checkout", "-q", "--detach"]);
-        assert!(!has_orphan_agent_commits(p, "main").await);
+        assert!(!has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        // No snapshot: can't tell.
+        assert!(has_orphan_agent_commits(p, "main", None).await);
         // Detached with a new commit.
         std::fs::write(p.join("b.txt"), "b").unwrap();
         git(p, &["add", "b.txt"]);
         git(p, &["commit", "-q", "-m", "agent"]);
-        assert!(has_orphan_agent_commits(p, "main").await);
-        // Another named branch with a new commit.
-        git(p, &["checkout", "-q", "-b", "other"]);
-        assert!(has_orphan_agent_commits(p, "main").await);
+        assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        // A recovery branch created afterwards doesn't hide it.
+        git(p, &["branch", "recover", "HEAD"]);
+        assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        // Another named branch with that commit.
+        git(p, &["checkout", "-q", "recover"]);
+        assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
         // Another named branch with nothing new.
         git(p, &["checkout", "-q", "main"]);
         git(p, &["checkout", "-q", "-b", "same"]);
-        assert!(!has_orphan_agent_commits(p, "feature").await);
+        assert!(!has_orphan_agent_commits(p, "feature", Some(&tips)).await);
     }
 
     #[tokio::test]
@@ -4442,13 +4485,26 @@ mod tests {
         git(p, &["add", "a.txt"]);
         git(p, &["commit", "-q", "-m", "init"]);
         std::fs::write(p.join("new.rs"), "fn main() {}").unwrap();
-        assert!(local_work_pending(p).await);
+        assert!(local_work_pending(p, Some("main")).await);
+    }
+
+    #[tokio::test]
+    async fn test_local_work_pending_when_off_the_pr_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        std::fs::write(p.join("a.txt"), "a").unwrap();
+        git(p, &["add", "a.txt"]);
+        git(p, &["commit", "-q", "-m", "init"]);
+        git(p, &["checkout", "-q", "-b", "other"]);
+        assert!(local_work_pending(p, Some("main")).await);
+        assert!(local_work_pending(p, None).await);
     }
 
     #[tokio::test]
     async fn test_local_work_pending_fails_safe_outside_a_repo() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(local_work_pending(dir.path()).await);
+        assert!(local_work_pending(dir.path(), Some("main")).await);
     }
 
     /// Baseline must be advanced on the `Err(e)` path of `auto_rebase_pr` so
