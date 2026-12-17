@@ -438,15 +438,9 @@ impl AgentBackend for AntigravityBackend {
         github_host: &str,
     ) -> TokioCommand {
         self.command_is_resume.store(false, Ordering::SeqCst);
-        // The judge runs from the temp dir, so a relative path-containing
-        // override (`./agy-wrapper`) must be resolved against the worktree
-        // first; bare names keep PATH lookup.
-        let binary = Path::new(&self.binary);
-        let program = if binary.is_relative() && binary.components().count() > 1 {
-            worktree_path.join(binary)
-        } else {
-            binary.to_path_buf()
-        };
+        // The judge runs from a scratch dir, so lookups must be resolved
+        // against the worktree first; see `resolve_judge_binary`.
+        let program = resolve_judge_binary(&self.binary, worktree_path, std::env::var_os("PATH"));
         let mut cmd = TokioCommand::new(program);
         cmd.arg("--output-format")
             .arg("text")
@@ -509,6 +503,27 @@ impl AgentBackend for AntigravityBackend {
 }
 
 /// Applies the cwd/env settings shared by every command.
+/// Resolves the `agy` binary against the worktree, since the judge runs from a
+/// scratch dir. A relative path-containing override (`./agy-wrapper`) is joined
+/// to the worktree; a bare name is resolved via `path_var` with relative or
+/// empty PATH entries counting as the worktree, so a planted binary in the
+/// scratch/temp dir can never be found. An unresolvable bare name is returned
+/// as-is so the spawn error names it.
+fn resolve_judge_binary(
+    binary: &str,
+    worktree_path: &Path,
+    path_var: Option<std::ffi::OsString>,
+) -> std::path::PathBuf {
+    let binary = Path::new(binary);
+    if !binary.is_relative() {
+        binary.to_path_buf()
+    } else if binary.components().count() > 1 {
+        worktree_path.join(binary)
+    } else {
+        which::which_in(binary, path_var, worktree_path).unwrap_or_else(|_| binary.to_path_buf())
+    }
+}
+
 fn apply_common_env(cmd: &mut TokioCommand, worktree_path: &Path, github_host: &str) {
     cmd.current_dir(worktree_path)
         // Keep the gru->worker handshake vars from leaking into `agy` and its
@@ -941,13 +956,26 @@ mod tests {
             worktree().join("./agy-wrapper").as_os_str()
         );
 
-        let bare = AntigravityBackend::new(Some("agy".to_string()), None, None);
+        // A bare name that PATH can't resolve falls back to the bare name.
+        let bare = AntigravityBackend::new(Some("gru-no-such-agy".to_string()), None, None);
         let cmd = bare.build_judge_command(&worktree(), "-", "github.com");
-        assert_eq!(cmd.as_std().get_program(), "agy");
+        assert_eq!(cmd.as_std().get_program(), "gru-no-such-agy");
 
-        let abs = AntigravityBackend::new(Some("/opt/agy".to_string()), None, None);
-        let cmd = abs.build_judge_command(&worktree(), "-", "github.com");
-        assert_eq!(cmd.as_std().get_program(), "/opt/agy");
+        // A bare name found only via a relative PATH entry resolves into the
+        // worktree, never the scratch dir.
+        let wt = tempfile::tempdir().unwrap();
+        let exe = wt.path().join("gru-test-agy");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let prog = resolve_judge_binary("gru-test-agy", wt.path(), Some(".".into()));
+            assert!(
+                prog.is_absolute() && prog.starts_with(wt.path()),
+                "{prog:?}"
+            );
+        }
     }
 
     #[test]
