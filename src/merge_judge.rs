@@ -6695,6 +6695,47 @@ That's my verdict."#;
         );
     }
 
+    /// `get_pr_snapshot`: one cached GraphQL call and no REST when available;
+    /// REST fallback when unavailable or a page is truncated; other errors
+    /// propagate with no REST calls.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_get_pr_snapshot_graphql_fallback_and_errors() {
+        let test = "merge_judge::tests::test_get_pr_snapshot_graphql_fallback_and_errors";
+        let rest = "repos/o/r/pulls/9 ";
+        let run = |env: &[(&str, &str)]| {
+            let mut all = vec![("FAKE_PR", "9")];
+            all.extend_from_slice(env);
+            crate::github::fake_gh::run_in_child(test, &all).unwrap()
+        };
+        if let Some(calls) = crate::github::fake_gh::run_in_child(test, &[("FAKE_PR", "9")]) {
+            use crate::github::fake_gh::count;
+            assert_eq!(count(&calls, "PrSnapshot"), 1);
+            assert!(calls
+                .iter()
+                .any(|c| c.contains("PrSnapshot") && c.contains("--cache 20s")));
+            assert_eq!(count(&calls, rest), 0);
+            for env in [("FAKE_GRAPHQL", "fail"), ("FAKE_SNAP", "truncated")] {
+                let calls = run(&[env, ("FAKE_EXPECT", "ok")]);
+                assert_eq!(count(&calls, "PrSnapshot"), 1, "{calls:#?}");
+                assert_eq!(count(&calls, rest), 1, "{calls:#?}");
+            }
+            let calls = run(&[("FAKE_SNAP", "error"), ("FAKE_EXPECT", "error")]);
+            assert_eq!(count(&calls, "PrSnapshot"), 1, "{calls:#?}");
+            assert_eq!(count(&calls, rest), 0, "{calls:#?}");
+            return;
+        }
+        let result = get_pr_snapshot("github.com", "o", "r", "9").await;
+        if std::env::var("FAKE_EXPECT").as_deref() == Ok("error") {
+            assert!(result.is_err());
+            return;
+        }
+        let (fp, facts) = result.unwrap();
+        assert_eq!(fp.head_sha, "abc");
+        assert_eq!(facts.base_ref, "main");
+        assert_eq!(facts.labels, vec!["gru:auto-merge".to_string()]);
+    }
+
     #[test]
     fn test_graphql_gate_label_truncation_falls_back() {
         let g: GqlGate = parse_pr_graphql(&gate_json("OPEN", true), "1").unwrap();

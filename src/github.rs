@@ -4292,6 +4292,18 @@ case "$*" in
         gate_labels='{"name":"gru:auto-merge"}'
         [ "$FAKE_OPT_IN" = no ] && gate_labels=''
         printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_1","headRefOid":"abc","baseRefName":"main","state":"OPEN","labels":{"pageInfo":{"hasNextPage":false},"nodes":['"$gate_labels"']}}}}}' ;;
+    *PrSnapshot*)
+        if [ "$FAKE_GRAPHQL" = fail ]; then
+            echo 'HTTP 404: Not Found' >&2
+            exit 1
+        fi
+        if [ "$FAKE_SNAP" = error ]; then
+            echo "GraphQL: Field 'bogus' doesn't exist on type 'PullRequest'" >&2
+            exit 1
+        fi
+        next=false
+        [ "$FAKE_SNAP" = truncated ] && next=true
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","labels":{"pageInfo":{"hasNextPage":'"$next"'},"nodes":[{"name":"gru:auto-merge"}]},"comments":{"totalCount":0},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},"commits":{"nodes":[]}}}}}' ;;
     *PrCommentCounts*)
         if [ "$FAKE_GRAPHQL" = fail ]; then
             echo 'HTTP 404: Not Found' >&2
@@ -4323,6 +4335,8 @@ case "$*" in
     *pulls/"$FAKE_PR"/files*)
         [ "$FAKE_FILES" = fail ] && exit 1
         printf '%s\n' "$FAKE_FILES" ;;
+    *repos/o/r/pulls/"$FAKE_PR"" --cache"*)
+        printf '%s\n' '{"head":{"sha":"abc"},"base":{"ref":"main"},"mergeable":true,"labels":[{"name":"gru:auto-merge"}]}' ;;
     *repos/o/r/pulls/"$FAKE_PR"" "*)
         gate_labels='"gru:auto-merge"'
         [ "$FAKE_OPT_IN" = no ] && gate_labels=''
