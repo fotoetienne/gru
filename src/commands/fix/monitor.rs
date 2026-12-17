@@ -225,17 +225,26 @@ async fn discard_interrupted_rebase(
     crate::ci::reset_hard_and_clean(checkout_path, pre_rebase_head).await
 }
 
-/// Whether the checkout holds work the PR doesn't have: tracked edits or
-/// commits beyond the last pushed tip. Fails safe to `true` when the checkout
-/// can't be inspected.
-async fn local_work_pending(checkout_path: &Path) -> bool {
-    let status = TokioCommand::new("git")
+/// Runs `git -C path args` with the repository-selecting environment cleared,
+/// so `-C` is authoritative even if Gru inherited `GIT_DIR` and friends.
+async fn git_in(path: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    TokioCommand::new("git")
         .arg("-C")
-        .arg(checkout_path)
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .arg(path)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .output()
-        .await;
-    match status {
+        .await
+}
+
+/// Whether the checkout holds work the PR doesn't have: edits (tracked or
+/// untracked), or commits beyond the last pushed tip. Fails safe to `true`
+/// when the checkout can't be inspected.
+async fn local_work_pending(checkout_path: &Path) -> bool {
+    match git_in(checkout_path, &["status", "--porcelain"]).await {
         Ok(out) if out.status.success() => {
             if !out.stdout.is_empty() {
                 return true;
@@ -251,6 +260,38 @@ async fn local_work_pending(checkout_path: &Path) -> bool {
         .await
         .unwrap_or(true)
 }
+
+/// Whether HEAD is detached at commits that aren't on `branch`. Switching back
+/// to the branch would orphan them. Fails safe to `true` when it can't tell.
+async fn has_detached_orphan_commits(checkout_path: &Path, branch: &str) -> bool {
+    match git_in(checkout_path, &["symbolic-ref", "-q", "HEAD"]).await {
+        Ok(out) if out.status.success() => return false,
+        Ok(out) if out.status.code() == Some(1) => {}
+        _ => return true,
+    }
+    match git_in(
+        checkout_path,
+        &["merge-base", "--is-ancestor", "HEAD", branch],
+    )
+    .await
+    {
+        Ok(out) => !out.status.success() && out.status.code() != Some(0),
+        Err(_) => true,
+    }
+}
+
+/// A failed rebase agent left commits on a detached HEAD. The checkout is left
+/// untouched so they stay reachable; the PR is held until a human resolves it.
+#[derive(Debug)]
+struct DetachedAgentCommits;
+
+impl std::fmt::Display for DetachedAgentCommits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "rebase agent left commits on a detached HEAD")
+    }
+}
+
+impl std::error::Error for DetachedAgentCommits {}
 
 async fn auto_rebase_pr(
     checkout_path: &Path,
@@ -422,6 +463,11 @@ async fn auto_rebase_pr(
             // (e.g. `origin/<branch>`) leaving the worktree in detached HEAD.
             // Treat a recovery failure as ConflictUnresolved rather than an
             // unexpected error so the caller receives an actionable escalation.
+            // Commits the agent made on a detached HEAD would be orphaned by
+            // the checkout below. Leave them reachable and hold the PR.
+            if has_detached_orphan_commits(checkout_path, &local_branch).await {
+                return Err(anyhow::Error::new(DetachedAgentCommits));
+            }
             if let Err(err) = ensure_on_branch(checkout_path, &local_branch).await {
                 log::warn!(
                     "Agent rebase finished but failed to restore local branch '{}': {}",
@@ -2690,7 +2736,7 @@ async fn handle_merge_conflict(
             )
             .await
             {
-                Ok((_, _, Some(true))) => {
+                Ok((_, _, Some(true))) if !local_work_pending(&ctx.wt_ctx.checkout_path).await => {
                     log::info!(
                         "PR is already mergeable on GitHub — primary agent resolved the conflict"
                     );
@@ -2741,7 +2787,9 @@ async fn handle_merge_conflict(
             // local; hold the PR (Failed) so the auto-merge sweep doesn't merge
             // the remote head without it. A failure with nothing pending
             // locally (e.g. a transient fetch error) leaves the Minion wakeable.
-            if local_work_pending(&ctx.wt_ctx.checkout_path).await {
+            if e.downcast_ref::<DetachedAgentCommits>().is_some()
+                || local_work_pending(&ctx.wt_ctx.checkout_path).await
+            {
                 state.terminal_result = Some(MonitorResult::PushRefused);
             }
             LoopAction::Break
@@ -4324,6 +4372,26 @@ mod tests {
             Some(check_time),
             "baseline must be advanced to check_time even on max-attempts exit"
         );
+    }
+
+    #[tokio::test]
+    async fn test_has_detached_orphan_commits_fails_safe_outside_a_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(has_detached_orphan_commits(dir.path(), "main").await);
+    }
+
+    #[tokio::test]
+    async fn test_local_work_pending_sees_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        git(p, &["config", "user.email", "t@example.com"]);
+        git(p, &["config", "user.name", "t"]);
+        std::fs::write(p.join("a.txt"), "a").unwrap();
+        git(p, &["add", "a.txt"]);
+        git(p, &["commit", "-q", "-m", "init"]);
+        std::fs::write(p.join("new.rs"), "fn main() {}").unwrap();
+        assert!(local_work_pending(p).await);
     }
 
     #[tokio::test]
