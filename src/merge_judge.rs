@@ -3631,6 +3631,13 @@ pub(crate) async fn merge_pr(
         anyhow::bail!("Not merging PR #{pr_number}: {reason}");
     }
     if pending.direct {
+        // Gru's readiness check doesn't cover every branch-protection rule.
+        // GitHub's mergeStateStatus does, and unlike the merge API's own
+        // enforcement it still applies when the token can bypass rules.
+        let state = fetch_merge_state(host, owner, repo, pr_number).await?;
+        if let Some(reason) = merge_state_failure(&state) {
+            anyhow::bail!("Not merging PR #{pr_number}: {reason}");
+        }
         return direct_merge(host, &repo_full, pr_number, &pending.head_sha).await;
     }
     let args = auto_merge_command_args(pr_number, &repo_full, &pending.head_sha);
@@ -3663,6 +3670,74 @@ pub(crate) enum MergeOutcome {
     /// Not a failure: callers keep the approval and re-check later without
     /// counting it against the merge.
     Deferred,
+}
+
+/// GitHub's live merge state for a PR, as seen by a direct merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveMergeState {
+    /// `mergeStateStatus` (`CLEAN`, `BLOCKED`, `BEHIND`, ...).
+    status: String,
+    /// The PR's base branch has a merge queue.
+    merge_queue: bool,
+}
+
+const LIVE_MERGE_STATE_QUERY: &str = "query($owner: String!, $repo: String!, $n: Int!) { \
+     repository(owner: $owner, name: $repo) { pullRequest(number: $n) { \
+     mergeStateStatus mergeQueue { id } } } }";
+
+fn parse_live_merge_state(json: &str) -> Result<LiveMergeState> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).context("Failed to parse PR merge state status")?;
+    let pr = &val["data"]["repository"]["pullRequest"];
+    let status = pr["mergeStateStatus"]
+        .as_str()
+        .context("PR merge state status is missing")?
+        .to_string();
+    Ok(LiveMergeState {
+        status,
+        merge_queue: !pr["mergeQueue"].is_null(),
+    })
+}
+
+async fn fetch_merge_state(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<LiveMergeState> {
+    let query = format!("query={LIVE_MERGE_STATE_QUERY}");
+    let owner_arg = format!("owner={owner}");
+    let repo_arg = format!("repo={repo}");
+    let n_arg = format!("n={pr_number}");
+    let out = github::run_gh(
+        host,
+        &[
+            "api", "graphql", "-f", &query, "-f", &owner_arg, "-f", &repo_arg, "-F", &n_arg,
+        ],
+    )
+    .await
+    .context("Failed to read PR merge state status")?;
+    parse_live_merge_state(&out)
+}
+
+/// Decide whether GitHub's `mergeStateStatus` allows a direct merge. Returns
+/// the reason to hold off, if any. `CLEAN` and `HAS_HOOKS` pass. `BLOCKED`
+/// passes only when the base branch has a merge queue, since GitHub reports
+/// that status for a queue-only branch; the enqueue path is then taken and
+/// GitHub still enforces its rules on the queue entry. Anything else (`BEHIND`,
+/// `DIRTY`, `UNSTABLE`, `DRAFT`, `UNKNOWN`) holds the merge, and the caller
+/// retries while the head is unchanged.
+fn merge_state_failure(state: &LiveMergeState) -> Option<String> {
+    match state.status.as_str() {
+        "CLEAN" | "HAS_HOOKS" => None,
+        "BLOCKED" if state.merge_queue => None,
+        "BLOCKED" => Some(
+            "GitHub reports mergeStateStatus BLOCKED (a branch protection or ruleset \
+             requirement is unmet)"
+                .to_string(),
+        ),
+        other => Some(format!("GitHub reports mergeStateStatus {other}")),
+    }
 }
 
 async fn direct_merge(
@@ -3784,6 +3859,57 @@ mod tests {
     }
 
     const UNTRUSTED_WARNING: &str = "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted.";
+
+    fn live_state(status: &str, merge_queue: bool) -> LiveMergeState {
+        LiveMergeState {
+            status: status.to_string(),
+            merge_queue,
+        }
+    }
+
+    #[test]
+    fn test_merge_state_failure_allows_clean_and_has_hooks() {
+        assert_eq!(merge_state_failure(&live_state("CLEAN", false)), None);
+        assert_eq!(merge_state_failure(&live_state("CLEAN", true)), None);
+        assert_eq!(merge_state_failure(&live_state("HAS_HOOKS", false)), None);
+    }
+
+    #[test]
+    fn test_merge_state_failure_blocked_without_queue_holds() {
+        let reason = merge_state_failure(&live_state("BLOCKED", false)).unwrap();
+        assert!(reason.contains("BLOCKED"), "{reason}");
+    }
+
+    #[test]
+    fn test_merge_state_failure_blocked_with_queue_allowed() {
+        assert_eq!(merge_state_failure(&live_state("BLOCKED", true)), None);
+    }
+
+    #[test]
+    fn test_merge_state_failure_holds_other_states() {
+        for status in ["BEHIND", "DIRTY", "UNSTABLE", "DRAFT", "UNKNOWN"] {
+            for queue in [false, true] {
+                let reason = merge_state_failure(&live_state(status, queue))
+                    .unwrap_or_else(|| panic!("{status} (queue={queue}) should hold"));
+                assert!(reason.contains(status), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_live_merge_state() {
+        let with_queue = r#"{"data":{"repository":{"pullRequest":{"mergeStateStatus":"BLOCKED","mergeQueue":{"id":"MQ_1"}}}}}"#;
+        assert_eq!(
+            parse_live_merge_state(with_queue).unwrap(),
+            live_state("BLOCKED", true)
+        );
+        let no_queue = r#"{"data":{"repository":{"pullRequest":{"mergeStateStatus":"CLEAN","mergeQueue":null}}}}"#;
+        assert_eq!(
+            parse_live_merge_state(no_queue).unwrap(),
+            live_state("CLEAN", false)
+        );
+        assert!(parse_live_merge_state(r#"{"data":{}}"#).is_err());
+    }
 
     #[test]
     fn test_format_judge_failure_uses_stdout_when_stderr_only_has_warning() {
