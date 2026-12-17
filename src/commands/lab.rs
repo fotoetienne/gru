@@ -5027,24 +5027,26 @@ async fn finished_checkout_has_unpushed_work(
         Err(e) => Err(e),
     };
     let checkout = {
-        let sub = minion_dir.join("checkout");
-        match marker(&sub) {
+        // The legacy layout (the Minion directory is the checkout) can also
+        // have tracked files under `checkout/`, so check its marker first.
+        match marker(minion_dir) {
             Err(_) => return true,
-            Ok(true) => sub,
+            Ok(true) => minion_dir.to_path_buf(),
             Ok(false) => {
-                match std::fs::read_dir(&sub) {
-                    Ok(mut entries) => {
-                        if entries.next().is_some() {
-                            return true;
+                let sub = minion_dir.join("checkout");
+                match marker(&sub) {
+                    Err(_) => return true,
+                    Ok(true) => sub,
+                    Ok(false) => match std::fs::read_dir(&sub) {
+                        Ok(mut entries) => {
+                            if entries.next().is_some() {
+                                return true;
+                            }
+                            return false;
                         }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return true,
-                }
-                match marker(minion_dir) {
-                    Err(_) => return true,
-                    Ok(false) => return false,
-                    Ok(true) => minion_dir.to_path_buf(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+                        Err(_) => return true,
+                    },
                 }
             }
         }
@@ -5121,17 +5123,15 @@ async fn finished_checkout_has_unpushed_work(
             || synced.as_deref() == Some(local.as_str())
             || listed.as_deref() == Some(local.as_str());
         if !published {
-            if let Some(remote) = &remote {
-                // Commits the remote doesn't have.
-                match is_ancestor(local.clone(), remote.clone()).await {
+            // Prefer the listed PR head over the cached tracking ref, which
+            // the sweep never refreshes.
+            match listed.as_ref().or(remote.as_ref()) {
+                Some(target) => match is_ancestor(local.clone(), target.clone()).await {
                     Ok(false) | Err(()) => return true,
                     Ok(true) => {}
-                }
-            } else if synced.is_none() && listed.is_none() {
-                // Nothing to compare the branch with.
-            } else {
-                // No tracking ref: the branch differs from its checkpoint.
-                return true;
+                },
+                // Nothing to verify the branch's commits against.
+                None => return true,
             }
             // Rewound behind what Gru last integrated or pushed.
             if let Some(synced) = &synced {
@@ -6778,8 +6778,9 @@ esac
         assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         run(&["add", "a.txt"]);
         run(&["commit", "-q", "-m", "one"]);
-        // No remote-tracking ref: nothing to compare against.
-        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // No remote-tracking ref, checkpoint or listed head: publication can't
+        // be verified, so hold.
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
         assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
         // Gru's own legacy state file doesn't count.
@@ -6900,6 +6901,14 @@ esac
         assert!(finished_checkout_has_unpushed_work(dir.path(), "feature", "main", "").await);
         // The listed PR head already has it: published.
         assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "main", &two).await);
+        // Cached tracking at A, local tip B, listed PR head C (A -> B -> C):
+        // every local commit is published.
+        run(&["update-ref", "refs/remotes/origin/feature", &one]);
+        run(&["commit", "-q", "--allow-empty", "-m", "three"]);
+        let three = run(&["rev-parse", "HEAD"]);
+        run(&["reset", "-q", "--hard", &two]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "main", &three).await);
+        run(&["update-ref", "-d", "refs/remotes/origin/feature"]);
         // `origin/HEAD` pointing somewhere unrelated doesn't excuse a commit.
         run(&["update-ref", "refs/remotes/origin/main", &one]);
         run(&["update-ref", "refs/remotes/origin/other", &two]);

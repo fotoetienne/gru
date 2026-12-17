@@ -2868,10 +2868,14 @@ async fn handle_merge_conflict(
                 format!(
                     "Auto-rebase failed and the rebase agent left commits outside the PR branch \
                      (a detached HEAD or another branch). Gru left the checkout as it is and \
-                     will not push it. To recover: in the Minion checkout, preserve those \
-                     commits (`git branch recover HEAD`), check out `{}`, cherry-pick or merge \
-                     them, then run `gru resume`.",
-                    ctx.wt_ctx.branch_name
+                     will not push it, and this PR now has `gru:needs-human-review`. To recover, \
+                     in the Minion checkout: if a rebase is still in progress (`git status` says \
+                     so), run `git rebase --abort` first, since a partial replay isn't work to \
+                     keep. Otherwise preserve any commits you want with `git branch recover \
+                     HEAD`. Then check out `{}`, apply them (cherry-pick or merge), push, and run \
+                     `gru resume {}`. Remove `gru:needs-human-review` yourself once the PR is \
+                     in the state you want; resuming does not clear it.",
+                    ctx.wt_ctx.branch_name, ctx.wt_ctx.minion_id
                 )
             } else {
                 "Auto-rebase encountered an unexpected error. Check Minion logs for details."

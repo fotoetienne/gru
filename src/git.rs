@@ -1790,14 +1790,20 @@ pub(crate) async fn head_differs_from_pushed_tip(
     branch: &str,
 ) -> Result<bool> {
     validate_branch_name(branch)?;
+    let head = resolve_ref(worktree_path, "HEAD").await?;
+    let remote = resolve_ref(worktree_path, &format!("refs/remotes/origin/{branch}")).await?;
+    // HEAD at the remote-tracking tip is published, even when Gru's checkpoint
+    // lags a push made by the primary agent or a human.
+    if head.is_some() && head == remote {
+        return Ok(false);
+    }
     let base = match resolve_ref(worktree_path, &synced_ref(branch)).await? {
         Some(sha) => Some(sha),
-        None => resolve_ref(worktree_path, &format!("refs/remotes/origin/{branch}")).await?,
+        None => remote,
     };
     let Some(base) = base else {
         return Ok(true);
     };
-    let head = resolve_ref(worktree_path, "HEAD").await?;
     Ok(head.as_deref() != Some(base.as_str()))
 }
 
@@ -3616,6 +3622,22 @@ mod tests {
             b"?? .gru_pr_state.json\n?? new.rs\n",
             true
         ));
+    }
+
+    #[tokio::test]
+    async fn test_head_differs_from_pushed_tip_when_checkpoint_lags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        // A push made outside Gru's helpers moves the remote-tracking ref but
+        // not the checkpoint.
+        std::fs::write(mine.join("d.txt"), "d").unwrap();
+        git_ok(&mine, &["add", "."]);
+        git_ok(&mine, &["commit", "-m", "pushed elsewhere"]);
+        git_ok(&mine, &["push", "origin", "HEAD:refs/heads/feature"]);
+        assert!(!head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
