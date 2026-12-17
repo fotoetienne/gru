@@ -723,17 +723,28 @@ fn parse_graphql_check_runs(stdout: &str) -> Result<GraphqlCheckRuns> {
     Ok(GraphqlCheckRuns::Runs(checks))
 }
 
-/// Decides whether a failed GraphQL call should fall back to REST.
-/// `Ok(())` means fall back; `Err` propagates (rate limit, shutdown, other).
-fn graphql_error_fallback(err: anyhow::Error) -> Result<()> {
-    let msg = format!("{:#}", err);
-    if github::is_rate_limit_error(&msg) {
-        return Err(err);
+/// Interprets the raw result of the GraphQL call.
+///
+/// Rate-limit failures propagate (no REST fallback). An unavailable endpoint
+/// (GHES) or a nonzero exit whose stdout carries a partial response falls back
+/// to REST; other failures propagate.
+fn interpret_graphql_output(success: bool, stdout: &str, stderr: &str) -> Result<GraphqlCheckRuns> {
+    if success {
+        return parse_graphql_check_runs(stdout);
     }
-    if crate::graphql::is_graphql_unavailable(&msg) {
-        return Ok(());
+    if github::is_rate_limit_error(stderr) {
+        anyhow::bail!("GraphQL check-runs query rate limited: {}", stderr.trim());
     }
-    Err(err)
+    if crate::graphql::is_graphql_unavailable(stderr) {
+        return Ok(GraphqlCheckRuns::NeedsRest);
+    }
+    // Field errors: gh exits nonzero but stdout may hold a partial response.
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(stdout) {
+        if !json["data"]["repository"].is_null() {
+            return Ok(GraphqlCheckRuns::NeedsRest);
+        }
+    }
+    anyhow::bail!("GraphQL check-runs query failed: {}", stderr.trim())
 }
 
 /// Fetches check runs for a commit.
@@ -752,31 +763,33 @@ pub(crate) async fn fetch_check_runs(
     let repo_arg = format!("repo={repo}");
     let sha_arg = format!("sha={git_ref}");
     let query_arg = format!("query={CHECK_RUNS_GRAPHQL_QUERY}");
-    let result = github::run_gh_with_retry(
+    // Use the raw output: `gh api graphql` exits nonzero on field errors even
+    // when partial data is returned, and we need that stdout to decide on REST.
+    // `gh --cache` also covers `/graphql` POSTs (cache key includes the body).
+    let output = github::gh_api_with_retry(
         host,
         &[
             "api", "graphql", "--cache", "20s", "-f", &query_arg, "-f", &owner_arg, "-f",
             &repo_arg, "-f", &sha_arg,
         ],
+        github::DEFAULT_MAX_RETRIES,
     )
-    .await;
+    .await?;
 
-    match result {
-        Ok(stdout) => match parse_graphql_check_runs(&stdout)? {
-            GraphqlCheckRuns::Runs(runs) => return Ok(runs),
-            GraphqlCheckRuns::NoRollup => return Ok(Vec::new()),
-            GraphqlCheckRuns::NeedsRest => {
-                log::info!(
-                    "GraphQL check-runs for {}/{}@{} incomplete or unresolved; using REST",
-                    owner,
-                    repo,
-                    git_ref
-                );
-            }
-        },
-        Err(e) => {
-            graphql_error_fallback(e)?;
-            log::info!("GraphQL unavailable for check runs; using REST");
+    match interpret_graphql_output(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )? {
+        GraphqlCheckRuns::Runs(runs) => return Ok(runs),
+        GraphqlCheckRuns::NoRollup => return Ok(Vec::new()),
+        GraphqlCheckRuns::NeedsRest => {
+            log::info!(
+                "GraphQL check-runs for {}/{}@{} unavailable, incomplete or unresolved; using REST",
+                owner,
+                repo,
+                git_ref
+            );
         }
     }
 
@@ -2338,18 +2351,26 @@ mod tests {
     }
 
     #[test]
-    fn test_graphql_error_fallback_rules() {
-        // GHES without GraphQL -> fall back
-        assert!(
-            graphql_error_fallback(anyhow::anyhow!("gh api failed: HTTP 404 Not Found")).is_ok()
-        );
-        // Rate limit -> propagate, even if it looks like a 403
-        assert!(graphql_error_fallback(anyhow::anyhow!(
-            "gh api failed: HTTP 403 Forbidden: API rate limit exceeded"
-        ))
+    fn test_interpret_graphql_output_failure_paths() {
+        let partial = r#"{"data":{"repository":{"object":null}},"errors":[{"message":"x"}]}"#;
+        assert!(matches!(
+            interpret_graphql_output(false, partial, "gh: field error").unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+        assert!(matches!(
+            interpret_graphql_output(false, "", "HTTP 404 Not Found").unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+        assert!(interpret_graphql_output(
+            false,
+            partial,
+            "HTTP 403 Forbidden: API rate limit exceeded"
+        )
         .is_err());
-        // Shutdown / other errors -> propagate
-        assert!(graphql_error_fallback(anyhow::anyhow!("gh api not run: shutdown")).is_err());
+        assert!(interpret_graphql_output(false, "", "boom").is_err());
+        assert!(
+            interpret_graphql_output(false, r#"{"data":{"repository":null}}"#, "boom").is_err()
+        );
     }
 
     #[test]
