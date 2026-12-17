@@ -693,10 +693,23 @@ fn pr_query_args(owner: &str, repo: &str, pr_number: &str, query: &str) -> Vec<S
 }
 
 /// Parse `data.repository.pullRequest` out of a GraphQL response body.
-fn parse_pr_graphql<T: serde::de::DeserializeOwned>(stdout: &str, pr_number: &str) -> Result<T> {
+///
+/// `Ok(None)` means the response carried `errors` and no pull request (a
+/// partial failure or a permissions error): callers fall back to REST.
+fn parse_pr_graphql_opt<T: serde::de::DeserializeOwned>(
+    stdout: &str,
+    pr_number: &str,
+) -> Result<Option<T>> {
     #[derive(Deserialize)]
     struct Resp<T> {
         data: Option<Data<T>>,
+        #[serde(default)]
+        errors: Vec<ErrMsg>,
+    }
+    #[derive(Deserialize)]
+    struct ErrMsg {
+        #[serde(default)]
+        message: String,
     }
     #[derive(Deserialize)]
     struct Data<T> {
@@ -709,10 +722,31 @@ fn parse_pr_graphql<T: serde::de::DeserializeOwned>(stdout: &str, pr_number: &st
     }
     let resp: Resp<T> = serde_json::from_str(stdout.trim())
         .with_context(|| format!("Failed to parse GraphQL response for PR #{pr_number}"))?;
-    resp.data
+    let pr = resp
+        .data
         .and_then(|d| d.repository)
-        .and_then(|r| r.pull_request)
-        .with_context(|| format!("GraphQL response has no pullRequest for PR #{pr_number}"))
+        .and_then(|r| r.pull_request);
+    match pr {
+        Some(pr) => Ok(Some(pr)),
+        None if !resp.errors.is_empty() => {
+            let msgs: Vec<&str> = resp.errors.iter().map(|e| e.message.as_str()).collect();
+            log::warn!(
+                "GraphQL returned errors and no pullRequest for PR #{pr_number}: {}; falling back to REST",
+                msgs.join("; ")
+            );
+            Ok(None)
+        }
+        None => anyhow::bail!("GraphQL response has no pullRequest for PR #{pr_number}"),
+    }
+}
+
+/// Like [`parse_pr_graphql_opt`], but a response with errors and no pull
+/// request is an error carrying the messages.
+#[cfg(test)]
+fn parse_pr_graphql<T: serde::de::DeserializeOwned>(stdout: &str, pr_number: &str) -> Result<T> {
+    parse_pr_graphql_opt(stdout, pr_number)?.with_context(|| {
+        format!("GraphQL response has errors and no pullRequest for PR #{pr_number}")
+    })
 }
 
 /// Run a PR-scoped GraphQL query and deserialize `data.repository.pullRequest`.
@@ -737,7 +771,7 @@ async fn run_pr_graphql<T: serde::de::DeserializeOwned>(
         log::info!("GraphQL unavailable for PR #{pr_number}; falling back to REST");
         return Ok(None);
     };
-    parse_pr_graphql(&stdout, pr_number).map(Some)
+    parse_pr_graphql_opt(&stdout, pr_number)
 }
 
 #[derive(Deserialize)]
@@ -6581,6 +6615,46 @@ That's my verdict."#;
             assert_eq!(gate.pr_id.as_deref(), Some("PR_9"));
             assert_eq!(gate.labels, vec!["x".to_string()]);
         }
+    }
+
+    #[test]
+    fn test_graphql_errors_without_data_fall_back() {
+        let json = r#"{"data":null,"errors":[{"message":"Resource not accessible"}]}"#;
+        let r: Option<GqlGate> = parse_pr_graphql_opt(json, "1").unwrap();
+        assert!(r.is_none());
+        let missing = r#"{"data":{"repository":{"pullRequest":null}}}"#;
+        assert!(parse_pr_graphql_opt::<GqlGate>(missing, "1").is_err());
+    }
+
+    /// With GraphQL: one gate call, no REST, node ID captured. Without:
+    /// REST fallback with no node ID.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fetch_pr_gate_graphql_then_rest_fallback() {
+        let test = "merge_judge::tests::test_fetch_pr_gate_graphql_then_rest_fallback";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[("FAKE_PR", "9"), ("FAKE_EXPECT", "graphql")],
+        ) {
+            assert_eq!(crate::github::fake_gh::count(&calls, "PrGate"), 1);
+            assert_eq!(crate::github::fake_gh::count(&calls, "pulls/9"), 0);
+            let calls = crate::github::fake_gh::run_in_child(
+                test,
+                &[("FAKE_PR", "9"), ("FAKE_GRAPHQL", "fail")],
+            )
+            .unwrap();
+            assert_eq!(crate::github::fake_gh::count(&calls, "PrGate"), 1);
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "repos/o/r/pulls/9"),
+                1
+            );
+            return;
+        }
+        let gate = fetch_pr_gate("github.com", "o", "r", "9").await.unwrap();
+        let graphql = std::env::var("FAKE_EXPECT").as_deref() == Ok("graphql");
+        assert_eq!(gate.pr_id.is_some(), graphql);
+        assert_eq!(gate.state, "open");
+        assert!(gate.labels.iter().any(|l| l == labels::AUTO_MERGE));
     }
 
     #[test]
