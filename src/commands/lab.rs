@@ -4899,6 +4899,9 @@ fn has_pending_quota_response(info: &MinionInfo) -> bool {
 /// recorded quota pause, or an unfinished quota-interrupted response. Those
 /// Minions may have fixes that aren't pushed yet.
 ///
+/// Only PR-monitoring entries (`do`, `fix`, `adopt`) count when stopped: a
+/// failed one-shot `review` entry linked to the PR must not block the sweep.
+///
 /// A held per-Minion advisory lock also counts: a manually resumed `Completed`
 /// Minion may have no PID recorded while it handles feedback. Entries that have
 /// not reached a terminal phase (including `Setup`, where `gru adopt` registers
@@ -4924,11 +4927,12 @@ fn minion_has_pr_entry_with(
             && info.pr.as_deref() == Some(pr_number)
             && info.archived_at.is_none()
             && (info.is_running()
-                || info.orchestration_phase == OrchestrationPhase::Failed
-                || !info.orchestration_phase.is_terminal()
-                || info.quota_paused_until.is_some()
-                || has_pending_quota_response(info)
-                || lock_held(id))
+                || lock_held(id)
+                || (crate::minion_registry::is_pr_monitoring_command(&info.command)
+                    && (info.orchestration_phase == OrchestrationPhase::Failed
+                        || !info.orchestration_phase.is_terminal()
+                        || info.quota_paused_until.is_some()
+                        || has_pending_quota_response(info))))
     })
 }
 
@@ -6547,6 +6551,20 @@ esac
                 |_| false
             ));
         }
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_non_monitoring_command_does_not_block() {
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.command = "review".to_string();
+        info.orchestration_phase = OrchestrationPhase::Failed;
+        let minions = vec![("M001".to_string(), info)];
+        assert!(!minion_has_pr_entry_with(
+            &minions,
+            "owner/repo",
+            "42",
+            |_| false
+        ));
     }
 
     #[test]
