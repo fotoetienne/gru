@@ -432,6 +432,7 @@ mod tests {
     /// registry's `info.pid` is later overwritten with a short-lived agent PID.
     /// With an explicit worker, the registry is never consulted, so tail_follow
     /// must keep running while the worker is alive and stop once it exits.
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_tail_follow_watches_explicit_worker_pid() {
         let tmp = NamedTempFile::new().unwrap();
