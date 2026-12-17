@@ -97,7 +97,7 @@ fn next_steps(
         "  1. Start the Lab (polls this repo for gru:todo issues):\n     gru lab\n".to_string()
     } else {
         format!(
-            "  1. Add this repo to daemon.repos in {} (hosts without a dot need a [github_hosts.*] named entry), then start the Lab:\n     gru lab\n",
+            "  1. Add this repo to daemon.repos in {} (see the warning above), then start the Lab:\n     gru lab\n",
             config_path
         )
     };
@@ -462,14 +462,17 @@ async fn detect_current_repo() -> Result<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn next_steps_lab_first() {
         let out = next_steps("o", "r", "", true, "/c.toml");
         let lab = out.find("gru lab").unwrap();
         let label = out.find("--add-label").unwrap();
-        let run = out.find("gru do o/r#<number>").unwrap();
+        let run = out.find("\n     gru do o/r#<number>\n").unwrap();
         assert!(lab < label && label < run);
         assert!(!out.contains("Add this repo"));
+        let with_prefix = next_steps("o", "r", "GH_HOST=h ", true, "/c.toml");
+        assert!(with_prefix.contains("GH_HOST=h gh issue edit"));
     }
 
     #[test]
