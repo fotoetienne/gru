@@ -1330,6 +1330,11 @@ pub(crate) fn find_wake_candidates(
         if entry.1.pr_merged {
             merged.insert(key);
         }
+        // One-shot entries (e.g. a self-review's `gru review`) never own PR
+        // monitoring; they must not displace the do/fix owner as "newest".
+        if !entry.1.has_pr_monitoring_lifecycle() {
+            continue;
+        }
         match newest.get(&key) {
             Some(prev) if (prev.1.started_at, &prev.0) >= (entry.1.started_at, &entry.0) => {}
             Some(_) => {
@@ -1348,7 +1353,6 @@ pub(crate) fn find_wake_candidates(
         .filter(|(_id, info)| {
             info.orchestration_phase == OrchestrationPhase::Completed
                 && info.attempt_count < max_attempts
-                && info.has_pr_monitoring_lifecycle()
                 && !info.no_watch
                 && !matches!(info.quota_pause_end(), Some(until) if until > now)
         })
@@ -6122,6 +6126,27 @@ esac
         old.pr_merged = true;
         let new = make_completed_minion(Some("42"), 0);
         let minions = vec![("M001".to_string(), old), ("M002".to_string(), new)];
+        assert!(find_wake_candidates(&minions, 3).is_empty());
+    }
+
+    #[test]
+    fn test_find_wake_candidates_newer_review_sibling_does_not_displace_owner() {
+        let mut owner = make_completed_minion(Some("42"), 0);
+        owner.started_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        let mut review = make_completed_minion(Some("42"), 0);
+        review.command = "review".to_string();
+        let minions = vec![("M001".to_string(), owner), ("M002".to_string(), review)];
+        assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
+
+        // A merged flag on the review sibling still suppresses the PR.
+        let mut merged_review = make_completed_minion(Some("42"), 0);
+        merged_review.command = "review".to_string();
+        merged_review.pr_merged = true;
+        let owner = make_completed_minion(Some("42"), 0);
+        let minions = vec![
+            ("M001".to_string(), owner),
+            ("M002".to_string(), merged_review),
+        ];
         assert!(find_wake_candidates(&minions, 3).is_empty());
     }
 
