@@ -60,6 +60,44 @@ pub(crate) fn captured_inherited_fd() -> Option<std::os::unix::io::RawFd> {
     INHERITED_FD.get().copied()
 }
 
+/// Lockfile content written by `gru clean` while it holds the lock.
+const CLEANUP_TAG: &str = "cleanup";
+
+/// Who, if anyone, holds a minion's lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockState {
+    /// Nobody holds it.
+    Free,
+    /// A launcher, worker, resume or attach process holds it (live owner).
+    Owner,
+    /// `gru clean` holds it while deleting the minion.
+    Cleanup,
+}
+
+/// Classifies the holder of `minion_id`'s lock. Fails closed to `Owner`.
+pub(crate) fn lock_state(minion_id: &str) -> LockState {
+    match Workspace::global() {
+        Ok(ws) => lock_state_in_dir(ws.state(), minion_id),
+        Err(_) => LockState::Owner,
+    }
+}
+
+/// Test-friendly variant of [`lock_state`].
+pub(crate) fn lock_state_in_dir(state_dir: &Path, minion_id: &str) -> LockState {
+    if !is_held_in_dir(state_dir, minion_id) {
+        return LockState::Free;
+    }
+    let tagged = lock_path(state_dir, minion_id)
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|c| c.trim() == CLEANUP_TAG);
+    if tagged {
+        LockState::Cleanup
+    } else {
+        LockState::Owner
+    }
+}
+
 /// Subdirectory under `~/.gru/state/` holding per-minion lockfiles.
 const MINION_LOCKS_SUBDIR: &str = "minions";
 
@@ -160,6 +198,38 @@ impl MinionLock {
     /// directory rather than the global workspace. Used by unit tests to
     /// avoid clashing with the real `~/.gru/state/minions/`.
     pub(crate) fn try_acquire_in_dir(state_dir: &Path, minion_id: &str) -> Result<Self> {
+        Self::acquire_tagged(state_dir, minion_id, None)
+    }
+
+    /// Takes the lock on behalf of `gru clean` and tags the lockfile so probes
+    /// ([`lock_state_in_dir`]) can tell a cleanup claim from a live owner.
+    pub(crate) fn try_acquire_for_cleanup(minion_id: &str) -> Result<Self> {
+        let ws = Workspace::global().context("Failed to initialize workspace for minion lock")?;
+        Self::try_acquire_for_cleanup_in_dir(ws.state(), minion_id)
+    }
+
+    /// Test-friendly variant of [`Self::try_acquire_for_cleanup`].
+    pub(crate) fn try_acquire_for_cleanup_in_dir(
+        state_dir: &Path,
+        minion_id: &str,
+    ) -> Result<Self> {
+        Self::acquire_tagged(state_dir, minion_id, Some(CLEANUP_TAG))
+    }
+
+    /// Acquires the lock, then replaces the lockfile content with `tag` (or
+    /// clears it). Owners leave it empty, so a stale tag from an earlier
+    /// cleanup never makes a live owner look like a cleanup.
+    fn acquire_tagged(state_dir: &Path, minion_id: &str, tag: Option<&str>) -> Result<Self> {
+        let lock = Self::acquire_untagged(state_dir, minion_id)?;
+        use std::io::Write;
+        let _ = lock.file.set_len(0);
+        if let Some(tag) = tag {
+            let _ = (&lock.file).write_all(tag.as_bytes());
+        }
+        Ok(lock)
+    }
+
+    fn acquire_untagged(state_dir: &Path, minion_id: &str) -> Result<Self> {
         validate_minion_id(minion_id)
             .with_context(|| format!("Invalid minion ID for lock: {minion_id:?}"))?;
         let path = lock_path(state_dir, minion_id)
@@ -737,5 +807,23 @@ mod tests {
         let fd = File::open(&path).unwrap().into_raw_fd();
         assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M904", fd).is_err());
         unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn lock_state_distinguishes_owner_from_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Free);
+        {
+            let _o = MinionLock::try_acquire_in_dir(tmp.path(), "M910").unwrap();
+            assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Owner);
+        }
+        {
+            let _c = MinionLock::try_acquire_for_cleanup_in_dir(tmp.path(), "M910").unwrap();
+            assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Cleanup);
+        }
+        // A stale cleanup tag must not make a later owner look like cleanup.
+        assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Free);
+        let _o = MinionLock::try_acquire_in_dir(tmp.path(), "M910").unwrap();
+        assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Owner);
     }
 }
