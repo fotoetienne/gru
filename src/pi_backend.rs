@@ -303,7 +303,10 @@ impl AgentBackend for PiBackend {
             .arg("--no-approve")
             .arg("--no-tools")
             // Extensions can register their own shell/file tools, which
-            // `--no-tools` doesn't cover.
+            // `--no-tools` doesn't cover. This also drops extension-provided
+            // model providers, so a Pi install whose configured provider
+            // comes from an extension can't judge; such users should set a
+            // different `review_agent` (see docs/LAB.md).
             .arg("--no-extensions")
             .arg("--no-skills");
         self.finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
