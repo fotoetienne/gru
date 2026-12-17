@@ -89,7 +89,7 @@ The fallback has these limits:
 - Each issue needs a `#` prefix. Bare numbers are ignored.
 - Cross-repo references (`owner/repo#123`) are skipped.
 - When the native API answers, the body line is ignored, even if the API returns no blockers.
-- Gru doesn't check whether the listed issues are closed. Remove the line once the blockers are done.
+- Listed issues that are closed no longer block. If an issue's state can't be looked up, it still blocks.
 
 `gru do` warns about open blockers but runs anyway. Pass `--ignore-deps` to skip the warning.
 

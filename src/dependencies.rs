@@ -200,11 +200,35 @@ pub(crate) fn resolve_blockers(body: &str, api_result: Option<Vec<u64>>) -> Vec<
     }
 }
 
+/// Decide whether a listed body blocker still blocks, from the output of
+/// `gh api repos/{owner}/{repo}/issues/{n} --jq .state`.
+///
+/// Only a successful lookup reporting `closed` clears the blocker. Any
+/// failure or unexpected output keeps it blocking.
+pub(crate) fn state_output_is_blocking(success: bool, stdout: &str) -> bool {
+    !(success && stdout.trim().eq_ignore_ascii_case("closed"))
+}
+
+/// Look up one issue's state; returns true if it should still block.
+async fn issue_is_blocking(host: &str, owner: &str, repo: &str, number: u64) -> bool {
+    let endpoint = format!("repos/{}/{}/issues/{}", owner, repo, number);
+    match gh_cli_command(host)
+        .args(["api", &endpoint, "--cache", "60s", "--jq", ".state"])
+        .output()
+        .await
+    {
+        Ok(o) => state_output_is_blocking(o.status.success(), &String::from_utf8_lossy(&o.stdout)),
+        Err(_) => true,
+    }
+}
+
 /// Get all open blockers for an issue using both body parsing and the native API.
 ///
 /// Resolution policy:
 /// - Native API wins when it returns 200 (even if the list is empty)
-/// - Body text is the sole source when the API is unavailable (404/error)
+/// - Body text is the sole source when the API is unavailable (404/error);
+///   those issues are then checked and closed ones dropped. A failed state
+///   lookup keeps the issue as a blocker.
 /// - Results are never combined across sources
 pub(crate) async fn get_blockers(
     host: &str,
@@ -214,7 +238,18 @@ pub(crate) async fn get_blockers(
     body: &str,
 ) -> Vec<u64> {
     let api_result = get_blockers_via_api(host, owner, repo, issue_number).await;
-    resolve_blockers(body, api_result)
+    let from_api = api_result.is_some();
+    let candidates = resolve_blockers(body, api_result);
+    if from_api {
+        return candidates;
+    }
+    let mut open = Vec::new();
+    for n in candidates {
+        if issue_is_blocking(host, owner, repo, n).await {
+            open.push(n);
+        }
+    }
+    open
 }
 
 #[cfg(test)]
@@ -405,6 +440,16 @@ mod tests {
         let result = resolve_blockers(body, Some(vec![20]));
         assert_eq!(result, vec![20]);
         assert!(!result.contains(&10));
+    }
+
+    #[test]
+    fn test_state_output_is_blocking() {
+        assert!(!state_output_is_blocking(true, "closed\n"));
+        assert!(state_output_is_blocking(true, "open\n"));
+        assert!(state_output_is_blocking(true, ""));
+        // Failed lookup (even if stdout says closed) keeps blocking
+        assert!(state_output_is_blocking(false, "closed"));
+        assert!(state_output_is_blocking(false, ""));
     }
 
     // --- interpret_api_call tests ---
