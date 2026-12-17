@@ -458,6 +458,10 @@ pub(crate) struct PollBackoff {
     was_holding: bool,
     /// Reviews/comments already delivered but not yet behind the cursor.
     delivered: DeliveredIds,
+    /// Cursor returned with the last event, when it moved past the cursor the
+    /// call started from. The caller adopting exactly this value as the next
+    /// baseline is what makes `delivered` safe to keep.
+    handoff: Option<DateTime<Utc>>,
 }
 
 impl PollBackoff {
@@ -470,6 +474,23 @@ impl PollBackoff {
             POLL_INTERVAL_SECS.saturating_mul(multiplier),
             MAX_POLL_INTERVAL_SECS,
         ))
+    }
+
+    /// Start of a `monitor_pr` call with `baseline`. `delivered` survives only
+    /// when the caller adopted the cursor the previous call returned. Callers
+    /// that defer an event (quota pause, failed cancel, push refused) keep
+    /// their old baseline so the event must be reported again; keeping the
+    /// delivered set then would suppress it for good.
+    fn begin_entry(&mut self, baseline: Option<DateTime<Utc>>) {
+        let adopted = matches!((self.handoff.take(), baseline), (Some(r), Some(b)) if r == b);
+        if !adopted {
+            self.delivered = DeliveredIds::default();
+        }
+    }
+
+    /// An event is being returned; remember the cursor only if it advanced.
+    fn note_event_return(&mut self, entry_cursor: DateTime<Utc>, returned: DateTime<Utc>) {
+        self.handoff = (returned > entry_cursor).then_some(returned);
     }
 
     /// Forget idle history so the next poll runs immediately and the
@@ -533,6 +554,8 @@ pub(crate) async fn monitor_pr(
     let start_time = Instant::now();
 
     let mut last_check_time = baseline.unwrap_or_else(Utc::now);
+    let entry_cursor = last_check_time;
+    backoff.begin_entry(baseline);
 
     // Merge-readiness label state, used to detect transitions. Unknown until
     // the first non-holding poll seeds it from that poll's PR data (no
@@ -609,6 +632,7 @@ pub(crate) async fn monitor_pr(
                     backoff.reset();
                 }
                 if let Some(monitor_result) = event {
+                    backoff.note_event_return(entry_cursor, last_check_time);
                     return Ok((monitor_result, last_check_time));
                 }
             }
@@ -4932,6 +4956,40 @@ mod tests {
             cur,
             "2024-01-01T00:00:08Z".parse::<DateTime<Utc>>().unwrap()
         );
+    }
+
+    #[test]
+    fn delivered_kept_only_when_caller_adopts_returned_cursor() {
+        let t0: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
+        let t1: DateTime<Utc> = "2024-01-01T00:00:05Z".parse().unwrap();
+        let c = comment_at("2024-01-01T00:00:05Z", "hi");
+        let mark = |b: &mut PollBackoff| {
+            mark_comments_delivered(&mut b.delivered, std::slice::from_ref(&c));
+        };
+
+        // Adopted: next baseline == returned cursor -> dedup kept.
+        let mut b = PollBackoff::default();
+        b.begin_entry(Some(t0));
+        mark(&mut b);
+        b.note_event_return(t0, t1);
+        b.begin_entry(Some(t1));
+        assert_eq!(b.delivered.comments.len(), 1);
+
+        // Deferred: caller keeps its old baseline -> event must be re-reported.
+        let mut b = PollBackoff::default();
+        b.begin_entry(Some(t0));
+        mark(&mut b);
+        b.note_event_return(t0, t1);
+        b.begin_entry(Some(t0));
+        assert!(b.delivered.comments.is_empty());
+
+        // Cursor didn't advance during the call -> nothing is kept.
+        let mut b = PollBackoff::default();
+        b.begin_entry(Some(t0));
+        mark(&mut b);
+        b.note_event_return(t0, t0);
+        b.begin_entry(Some(t0));
+        assert!(b.delivered.comments.is_empty());
     }
 
     #[test]
