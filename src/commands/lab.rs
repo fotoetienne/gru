@@ -4880,17 +4880,21 @@ async fn judge_workdir() -> Result<tempfile::TempDir> {
 ///
 /// An entry is responsible when its process is alive (`is_running()`), or when
 /// it is `Failed` (its push was refused, so the PR needs a human and the sweep
-/// must not merge it). A stopped entry in any other phase has given up
+/// must not merge it), or it is paused for agent quota and will resume. A stopped entry in any other phase has given up
 /// monitoring without a label change (review-round cap, failed rebase, monitor
 /// timeout, repeated API errors) and no longer owns the PR, so the sweep may
-/// merge it once it is ready. A Minion that re-registers after a Lab restart
-/// sets its PID before monitoring, so a live one is always seen as running.
+/// merge it once it is ready. A Minion being woken has a brief window before it
+/// records its PID; the sweep can act on the PR in that window.
 fn minion_has_pr_entry(minions: &[(String, MinionInfo)], full_repo: &str, pr_number: &str) -> bool {
     minions.iter().any(|(_id, info)| {
         info.repo == full_repo
             && info.pr.as_deref() == Some(pr_number)
             && info.archived_at.is_none()
-            && (info.is_running() || info.orchestration_phase == OrchestrationPhase::Failed)
+            && (info.is_running()
+                || info.orchestration_phase == OrchestrationPhase::Failed
+                || info
+                    .quota_paused_until
+                    .is_some_and(|t| t > chrono::Utc::now()))
     })
 }
 
@@ -6487,6 +6491,24 @@ esac
         let info = make_pr_minion("owner/repo", Some("42"), false);
         let minions = vec![("M001".to_string(), info)];
         assert!(!minion_has_pr_entry(&minions, "owner/repo", "42"));
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_quota_paused_blocks() {
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        info.quota_paused_until = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        let minions = vec![("M001".to_string(), info)];
+        assert!(minion_has_pr_entry(&minions, "owner/repo", "42"));
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_any_responsible_entry_blocks() {
+        let stopped = make_pr_minion("owner/repo", Some("42"), false);
+        let mut failed = make_pr_minion("owner/repo", Some("42"), false);
+        failed.orchestration_phase = OrchestrationPhase::Failed;
+        let minions = vec![("M001".to_string(), stopped), ("M002".to_string(), failed)];
+        assert!(minion_has_pr_entry(&minions, "owner/repo", "42"));
     }
 
     #[test]
