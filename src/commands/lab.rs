@@ -6139,6 +6139,7 @@ esac
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let mut children = vec![SpawnedChild {
@@ -6178,6 +6179,14 @@ esac
             &children,
             "ghe.corp.com",
             "o",
+            "r",
+            7
+        ));
+        assert!(!candidate_already_tracked(
+            &fresh,
+            &children,
+            "github.com",
+            "other",
             "r",
             7
         ));
