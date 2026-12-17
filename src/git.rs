@@ -1739,6 +1739,27 @@ pub(crate) async fn has_unpushed_commits(worktree_path: &Path, branch: &str) -> 
     }
 }
 
+/// Runs `git -C path args` with the repository-selecting environment cleared
+/// (so `-C` is authoritative even if Gru inherited `GIT_DIR` and friends) and a
+/// timeout, so a hung checkout can't stall the caller.
+pub(crate) async fn git_output(
+    path: &Path,
+    args: &[&str],
+) -> std::io::Result<std::process::Output> {
+    let run = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .output();
+    tokio::time::timeout(std::time::Duration::from_secs(30), run)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "git timed out"))?
+}
+
 /// Whether `git status --porcelain` output lists changes that matter: tracked
 /// edits or untracked files. With `legacy_layout` (the Minion directory is the
 /// checkout), Gru's own untracked metadata files at the root don't count.

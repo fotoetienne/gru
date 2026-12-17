@@ -228,16 +228,7 @@ async fn discard_interrupted_rebase(
 /// Runs `git -C path args` with the repository-selecting environment cleared,
 /// so `-C` is authoritative even if Gru inherited `GIT_DIR` and friends.
 async fn git_in(path: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    TokioCommand::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .output()
-        .await
+    crate::git::git_output(path, args).await
 }
 
 /// Whether the checkout holds work the PR doesn't have: edits (tracked or
