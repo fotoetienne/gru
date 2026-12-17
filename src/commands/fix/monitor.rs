@@ -854,6 +854,13 @@ struct MonitorLoopState {
     /// The quota pause end for which GitHub's auto-merge was last cancelled
     /// (see [`cancel_native_merge_for_quota_hold`]).
     quota_hold_merge_cancelled: Option<DateTime<Utc>>,
+    /// Idle-poll schedule shared across `monitor_pr` re-entries.
+    poll_backoff: pr_monitor::PollBackoff,
+    /// Consecutive `ReadyToMerge` cycles that ended without an event or a
+    /// judge action; drives [`ready_to_merge_backoff`].
+    ready_to_merge_cycles: u32,
+    /// When the judge's last `Wait` verdict expires.
+    judge_wait_until: Option<tokio::time::Instant>,
 }
 
 /// How many poll cycles to suppress merge-conflict detection after a successful
@@ -878,6 +885,94 @@ const REBASE_COOLDOWN_SLEEP_SECS: u32 = 30;
 /// Sleep duration (seconds) after handling a ReadyToMerge that didn't end
 /// the loop. Matches the pr_monitor poll interval.
 const READY_TO_MERGE_SLEEP_SECS: u64 = 30;
+
+/// Sleeps (seconds) for consecutive unchanged `ReadyToMerge` cycles; the
+/// last step repeats. The first step is [`READY_TO_MERGE_SLEEP_SECS`].
+const READY_TO_MERGE_BACKOFF_SECS: [u64; 4] = [READY_TO_MERGE_SLEEP_SECS, 60, 120, 300];
+
+/// Cap on the `ReadyToMerge` sleep while the judge has consecutive failures.
+const READY_TO_MERGE_FAILURE_SLEEP_CAP: Duration = Duration::from_secs(120);
+
+/// Backoff for the `cycles`-th unchanged `ReadyToMerge` cycle (0-based).
+fn ready_to_merge_backoff(cycles: u32) -> Duration {
+    let last = READY_TO_MERGE_BACKOFF_SECS.len() - 1;
+    Duration::from_secs(READY_TO_MERGE_BACKOFF_SECS[(cycles as usize).min(last)])
+}
+
+/// The hold label's state if the lookup can be skipped: only when the poll
+/// read it uncached and no pending escalation was retried since (a retry may
+/// have just applied the label).
+fn skip_label_lookup(
+    has_needs_human_review: Option<bool>,
+    retried_pending_escalation: bool,
+) -> Option<bool> {
+    if retried_pending_escalation {
+        None
+    } else {
+        has_needs_human_review
+    }
+}
+
+/// What can shorten a `ReadyToMerge` sleep.
+#[derive(Default)]
+struct ReadySleepCaps {
+    /// A merge, escalation, or cancel is pending.
+    pending: bool,
+    /// Time left on the judge's `Wait` verdict.
+    judge_wait_remaining: Option<Duration>,
+    /// Time left on the judge backend's quota pause.
+    quota_remaining: Option<Duration>,
+    /// The judge has failed on this PR state and retries on its own backoff.
+    judge_failing: bool,
+    /// Time left in the overall monitor budget.
+    monitor_remaining: Option<Duration>,
+}
+
+/// Sleep before the next `ReadyToMerge` check: the backoff for `cycles`,
+/// capped by whatever will change sooner. The wake-up caps never go below one
+/// second (an expired timer must not spin), and the monitor budget wins.
+fn ready_to_merge_sleep(cycles: u32, caps: &ReadySleepCaps) -> Duration {
+    let mut sleep = ready_to_merge_backoff(cycles);
+    if caps.pending {
+        sleep = sleep.min(PENDING_MERGE_CHECK_INTERVAL);
+    }
+    if let Some(d) = caps.judge_wait_remaining {
+        sleep = sleep.min(d);
+    }
+    if let Some(d) = caps.quota_remaining {
+        sleep = sleep.min(d);
+    }
+    if caps.judge_failing {
+        sleep = sleep.min(READY_TO_MERGE_FAILURE_SLEEP_CAP);
+    }
+    sleep = sleep.max(Duration::from_secs(1));
+    if let Some(d) = caps.monitor_remaining {
+        sleep = sleep.min(d);
+    }
+    sleep
+}
+
+/// Gather the caps for the current state and return the next `ReadyToMerge`
+/// sleep.
+fn current_ready_to_merge_sleep(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> Duration {
+    let judge_backend = ctx.judge_backend.as_deref().unwrap_or(ctx.backend);
+    let quota_remaining = crate::agent_quota::paused_until(judge_backend.config_key())
+        .map(|p| (p.until - Utc::now()).to_std().unwrap_or(Duration::ZERO));
+    let caps = ReadySleepCaps {
+        pending: state.judge_state.has_pending_merge()
+            || state.judge_state.has_pending_escalation()
+            || state.judge_state.has_pending_cancel(),
+        judge_wait_remaining: state
+            .judge_wait_until
+            .map(|t| t.saturating_duration_since(tokio::time::Instant::now())),
+        quota_remaining,
+        judge_failing: state.judge_state.consecutive_failures() > 0,
+        monitor_remaining: ctx
+            .monitor_timeout
+            .checked_sub(state.monitor_start.elapsed()),
+    };
+    ready_to_merge_sleep(state.ready_to_merge_cycles, &caps)
+}
 
 /// How often to check authorization for a pending or queued merge when the
 /// PR is otherwise quiet.
@@ -934,7 +1029,17 @@ impl MonitorLoopState {
             replacement_session_id: None,
             checkpoint_continuations: 0,
             quota_hold_merge_cancelled: None,
+            poll_backoff: pr_monitor::PollBackoff::default(),
+            ready_to_merge_cycles: 0,
+            judge_wait_until: None,
         }
+    }
+
+    /// Restart the `ReadyToMerge` backoff (an event, judge action, or
+    /// approval withdrawal means the situation changed).
+    fn reset_ready_to_merge_backoff(&mut self) {
+        self.ready_to_merge_cycles = 0;
+        self.judge_wait_until = None;
     }
 
     /// Session ID and establishment state to use for the next agent
@@ -982,9 +1087,13 @@ fn handle_closed(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) -> Loop
     LoopAction::Break
 }
 
+/// `has_needs_human_review` is the hold label's state when the poll read it
+/// uncached; see [`skip_label_lookup`] for when the lookup is skipped.
 async fn handle_ready_to_merge(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
+    has_needs_human_review: Option<bool>,
+    retried_pending_escalation: bool,
 ) -> LoopAction {
     // Hold while a response cut off by the agent's quota is unfinished: the
     // PR may lack edits it still has to make. Merging waits for the
@@ -1050,14 +1159,19 @@ async fn handle_ready_to_merge(
     // Check if gru:needs-human-review was previously applied and
     // not yet cleared — skip judge until human removes it.
     // On API failure, be conservative and skip (don't proceed).
-    match merge_judge::has_needs_human_review_label(
-        &ctx.issue_ctx.host,
-        &ctx.issue_ctx.owner,
-        &ctx.issue_ctx.repo,
-        ctx.pr_number,
-    )
-    .await
-    {
+    let label_check = match skip_label_lookup(has_needs_human_review, retried_pending_escalation) {
+        Some(known) => Ok(known),
+        None => {
+            merge_judge::has_needs_human_review_label(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+            )
+            .await
+        }
+    };
+    match label_check {
         Ok(true) => {
             println!(
                 "⏸️  PR #{} has gru:needs-human-review — waiting for human to remove it",
@@ -1111,7 +1225,8 @@ async fn handle_ready_to_merge(
         return LoopAction::Continue;
     }
 
-    // Invoke the merge-readiness judge.
+    // Invoke the merge-readiness judge. Any verdict resets the backoff and
+    // supersedes an earlier `Wait`; a skipped invocation (`Ok(None)`) keeps it.
     match merge_judge::evaluate(
         judge_backend,
         &ctx.issue_ctx.host,
@@ -1131,6 +1246,7 @@ async fn handle_ready_to_merge(
         Ok(Some(response))
             if response.policy_applied && state.policy_mode == PolicyMode::Observe =>
         {
+            state.reset_ready_to_merge_backoff();
             println!(
                 "👁️  Observe mode: merge policy applies to PR #{} — reporting verdict without acting",
                 ctx.pr_number
@@ -1148,6 +1264,7 @@ async fn handle_ready_to_merge(
         }
         Ok(Some(response)) => match &response.action {
             JudgeAction::Merge => {
+                state.reset_ready_to_merge_backoff();
                 println!(
                     "🚀 Judge approved merge for PR #{} (confidence: {}/10)",
                     ctx.pr_number, response.confidence
@@ -1170,6 +1287,8 @@ async fn handle_ready_to_merge(
                 }
             }
             JudgeAction::Wait(duration) => {
+                state.reset_ready_to_merge_backoff();
+                state.judge_wait_until = Some(tokio::time::Instant::now() + *duration);
                 println!(
                     "⏳ Judge says wait {}m before re-evaluating PR #{}",
                     duration.as_secs() / 60,
@@ -1178,6 +1297,7 @@ async fn handle_ready_to_merge(
                 println!("🔄 Continuing to monitor PR...\n");
             }
             JudgeAction::Escalate => {
+                state.reset_ready_to_merge_backoff();
                 println!(
                     "🚨 Judge escalated PR #{} for human review (confidence: {}/10)",
                     ctx.pr_number, response.confidence
@@ -1378,6 +1498,7 @@ async fn try_judged_merge(
                 &mut state.judge_state,
             )
             .await;
+            state.reset_ready_to_merge_backoff();
             return false;
         }
     }
@@ -2855,6 +2976,13 @@ async fn handle_pr_event(
     if event.is_ok() {
         state.consecutive_errors = 0;
     }
+    // Anything but an unchanged ReadyToMerge restarts that backoff.
+    if !matches!(event, Ok((MonitorResult::ReadyToMerge { .. }, _))) {
+        state.reset_ready_to_merge_backoff();
+    }
+    // Whether the retry below has an escalation step to finish; it may apply
+    // the hold label, making a poll's label reading stale.
+    let retried_pending_escalation = state.judge_state.has_pending_escalation();
 
     // A queued merge keeps going on GitHub's side even if a human adds the
     // review hold or removes the opt-in (and pr_monitor stops reporting
@@ -2976,12 +3104,28 @@ async fn handle_pr_event(
     match event {
         Ok((MonitorResult::Merged, _)) => handle_merged(state, ctx),
         Ok((MonitorResult::Closed, _)) => handle_closed(state, ctx),
-        Ok((MonitorResult::ReadyToMerge, _)) => match handle_ready_to_merge(state, ctx).await {
+        Ok((
+            MonitorResult::ReadyToMerge {
+                has_needs_human_review,
+            },
+            _,
+        )) => match handle_ready_to_merge(
+            state,
+            ctx,
+            has_needs_human_review,
+            retried_pending_escalation,
+        )
+        .await
+        {
             // monitor_pr reports ReadyToMerge right away on every call while
             // the PR stays ready (held, observe mode, queued, judge wait or
-            // backoff), so wait a poll interval before checking again.
+            // backoff), so back off (30s -> 300s, capped by what can change
+            // sooner) before checking again. A judge action or approval
+            // withdrawal inside the handler restarts the backoff.
             LoopAction::Continue => {
-                sleep_with_timeout(Duration::from_secs(READY_TO_MERGE_SLEEP_SECS), state, ctx)
+                let sleep = current_ready_to_merge_sleep(state, ctx);
+                state.ready_to_merge_cycles = state.ready_to_merge_cycles.saturating_add(1);
+                sleep_with_timeout(sleep, state, ctx)
                     .await
                     .unwrap_or(LoopAction::Continue)
             }
@@ -3524,6 +3668,7 @@ pub(crate) async fn monitor_pr_lifecycle(
             state.review_baseline,
             &ctx.wt_ctx.minion_id,
             &hold_feedback,
+            &mut state.poll_backoff,
         );
         // monitor_pr keeps polling internally until an event, so a quiet PR
         // never reaches handle_pr_event. While a merge is pending or queued,
@@ -3719,6 +3864,131 @@ mod tests {
     use crate::agent::{AgentBackend, AgentEvent};
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    #[test]
+    fn ready_to_merge_backoff_steps_to_300s() {
+        let secs: Vec<u64> = (0..6)
+            .map(|c| ready_to_merge_backoff(c).as_secs())
+            .collect();
+        assert_eq!(secs, vec![30, 60, 120, 300, 300, 300]);
+        assert_eq!(ready_to_merge_backoff(u32::MAX).as_secs(), 300);
+    }
+
+    #[test]
+    fn ready_to_merge_sleep_applies_each_cap() {
+        let s = |cycles, caps: ReadySleepCaps| ready_to_merge_sleep(cycles, &caps).as_secs();
+        assert_eq!(s(5, ReadySleepCaps::default()), 300);
+        // Pending merge/escalation/cancel: 60s.
+        assert_eq!(
+            s(
+                5,
+                ReadySleepCaps {
+                    pending: true,
+                    ..Default::default()
+                }
+            ),
+            60
+        );
+        // Judge wait remaining.
+        let wait = Some(Duration::from_secs(45));
+        assert_eq!(
+            s(
+                5,
+                ReadySleepCaps {
+                    judge_wait_remaining: wait,
+                    ..Default::default()
+                }
+            ),
+            45
+        );
+        // Judge quota reset.
+        let quota = Some(Duration::from_secs(90));
+        assert_eq!(
+            s(
+                5,
+                ReadySleepCaps {
+                    quota_remaining: quota,
+                    ..Default::default()
+                }
+            ),
+            90
+        );
+        // Judge failure retry: 120s.
+        assert_eq!(
+            s(
+                5,
+                ReadySleepCaps {
+                    judge_failing: true,
+                    ..Default::default()
+                }
+            ),
+            120
+        );
+        assert_eq!(
+            s(
+                0,
+                ReadySleepCaps {
+                    judge_failing: true,
+                    ..Default::default()
+                }
+            ),
+            30
+        );
+        // Remaining monitor budget wins, even below the 1s floor.
+        let left = Some(Duration::from_secs(7));
+        assert_eq!(
+            s(
+                5,
+                ReadySleepCaps {
+                    monitor_remaining: left,
+                    ..Default::default()
+                }
+            ),
+            7
+        );
+        assert_eq!(
+            ready_to_merge_sleep(
+                5,
+                &ReadySleepCaps {
+                    monitor_remaining: Some(Duration::from_millis(200)),
+                    ..Default::default()
+                }
+            ),
+            Duration::from_millis(200)
+        );
+    }
+
+    #[test]
+    fn ready_to_merge_sleep_floors_expired_timers_at_one_second() {
+        let caps = ReadySleepCaps {
+            judge_wait_remaining: Some(Duration::ZERO),
+            quota_remaining: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert_eq!(ready_to_merge_sleep(3, &caps), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn reset_ready_to_merge_backoff_clears_counter_and_wait() {
+        let mut state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
+        state.ready_to_merge_cycles = 3;
+        state.judge_wait_until = Some(tokio::time::Instant::now());
+        state.reset_ready_to_merge_backoff();
+        assert_eq!(state.ready_to_merge_cycles, 0);
+        assert!(state.judge_wait_until.is_none());
+    }
+
+    #[test]
+    fn skip_label_lookup_requires_uncached_labels_and_no_retried_escalation() {
+        assert_eq!(skip_label_lookup(Some(false), false), Some(false));
+        assert_eq!(skip_label_lookup(Some(true), false), Some(true));
+        assert_eq!(skip_label_lookup(None, false), None, "cached poll");
+        assert_eq!(
+            skip_label_lookup(Some(false), true),
+            None,
+            "retried escalation"
+        );
+    }
 
     #[test]
     fn review_command_passes_agent_flag() {
