@@ -1847,10 +1847,12 @@ async fn handle_new_reviews(
     .await;
     checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
         .await;
-    if response_stopped_on_quota(&agent_result) {
+    if response_stopped_on_quota(&agent_result) && response_pending(ctx.wt_ctx) {
         // The pending-response marker now owns finishing this batch (it is
         // continued after the reset), so polling must not deliver it again
-        // while the quota pause holds `monitor_pr` re-entries.
+        // while the quota pause holds `monitor_pr` re-entries. Only once the
+        // marker exists: if writing it failed, nothing would continue the
+        // batch, so it must stay unconfirmed and be reported again.
         state.poll_backoff.acknowledge();
     }
 
@@ -2558,10 +2560,12 @@ async fn handle_new_issue_comments(
     .await;
     checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
         .await;
-    if response_stopped_on_quota(&agent_result) {
+    if response_stopped_on_quota(&agent_result) && response_pending(ctx.wt_ctx) {
         // The pending-response marker now owns finishing this batch (it is
         // continued after the reset), so polling must not deliver it again
-        // while the quota pause holds `monitor_pr` re-entries.
+        // while the quota pause holds `monitor_pr` re-entries. Only once the
+        // marker exists: if writing it failed, nothing would continue the
+        // batch, so it must stay unconfirmed and be reported again.
         state.poll_backoff.acknowledge();
     }
     // Push even if the agent run failed (e.g. timed out): its commits are
