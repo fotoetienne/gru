@@ -4936,8 +4936,9 @@ fn minion_has_pr_entry_with(
     })
 }
 
-/// Returns `true` if a live (or `Failed`) non-archived Minion in the registry
-/// is associated with the given PR. Fails-safe to `true` on registry errors to avoid
+/// Returns `true` if a non-archived Minion in the registry still owns the given
+/// PR (see [`minion_has_pr_entry_with`]: running, locked, `Failed`, unfinished,
+/// quota-paused or with a pending quota response). Fails-safe to `true` on registry errors to avoid
 /// double-queuing a merge.
 async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool {
     let pr_str = pr_number.to_string();
@@ -6525,18 +6526,6 @@ esac
     }
 
     #[test]
-    fn test_minion_has_pr_entry_stopped_completed_is_not_monitored() {
-        let info = make_pr_minion("owner/repo", Some("42"), false);
-        let minions = vec![("M001".to_string(), info)];
-        assert!(!minion_has_pr_entry_with(
-            &minions,
-            "owner/repo",
-            "42",
-            |_| false
-        ));
-    }
-
-    #[test]
     fn test_minion_has_pr_entry_quota_paused_blocks() {
         // Even an expired pause blocks: the Minion may still be waiting for a
         // Lab slot to continue.
@@ -6623,6 +6612,7 @@ esac
         let checkout = dir.path().join("checkout");
         std::fs::create_dir(&checkout).unwrap();
         let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::Completed;
         info.worktree = checkout;
         let minions = vec![("M001".to_string(), info.clone())];
         assert!(!minion_has_pr_entry_with(

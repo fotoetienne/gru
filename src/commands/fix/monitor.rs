@@ -2705,6 +2705,10 @@ async fn handle_merge_conflict(
                 &ctx.wt_ctx.minion_id,
             )
             .await;
+            // A refused or failed rebase push can leave the rebased branch only
+            // local; hold the PR (Failed) so the auto-merge sweep doesn't merge
+            // the remote head without it.
+            state.terminal_result = Some(MonitorResult::PushRefused);
             LoopAction::Break
         }
     }
