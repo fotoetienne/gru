@@ -174,9 +174,8 @@ impl AgentBackend for CodexBackend {
         self.finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
     }
 
-    /// Read-only sandbox, no bypass flag. Codex has no flag that removes its
-    /// shell tool outright, so the sandbox is what keeps untrusted PR content
-    /// from writing files or reaching the network.
+    /// Read-only sandbox, no bypass flag, shell tool and user MCP servers
+    /// disabled via `-c` overrides.
     fn build_judge_command(
         &self,
         worktree_path: &Path,
@@ -190,6 +189,18 @@ impl AgentBackend for CodexBackend {
             // Never pause to ask for (or escalate to) broader permissions.
             .arg("-c")
             .arg("approval_policy=\"never\"");
+        // Remove the shell tool (verified against the real CLI: the agent
+        // reports it can't run commands), so injected content can't read host
+        // secrets into a verdict. Also drop user-configured MCP servers and
+        // web search. A managed Codex install may still inject MCP tools
+        // that `-c` can't override.
+        for override_ in [
+            "features.shell_tool=false",
+            "mcp_servers={}",
+            "web_search=\"disabled\"",
+        ] {
+            cmd.arg("-c").arg(override_);
+        }
         self.finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
     }
 
@@ -798,6 +809,10 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w == ["-c", "approval_policy=\"never\""]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "features.shell_tool=false"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "mcp_servers={}"]));
         assert!(!args.iter().any(|a| a.contains("dangerously")));
         assert!(!args.contains(&"--full-auto".to_string()));
         assert!(!args.contains(&"-".to_string()));

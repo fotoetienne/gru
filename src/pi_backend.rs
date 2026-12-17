@@ -299,7 +299,13 @@ impl AgentBackend for PiBackend {
         github_host: &str,
     ) -> TokioCommand {
         let mut cmd = TokioCommand::new(&self.binary);
-        cmd.arg("-p").arg("--no-approve").arg("--no-tools");
+        cmd.arg("-p")
+            .arg("--no-approve")
+            .arg("--no-tools")
+            // Extensions can register their own shell/file tools, which
+            // `--no-tools` doesn't cover.
+            .arg("--no-extensions")
+            .arg("--no-skills");
         self.finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
     }
 
@@ -1029,6 +1035,8 @@ mod tests {
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"--no-approve".to_string()));
         assert!(args.contains(&"--no-tools".to_string()));
+        assert!(args.contains(&"--no-extensions".to_string()));
+        assert!(args.contains(&"--no-skills".to_string()));
         assert!(!args.contains(&"-".to_string()));
     }
 
