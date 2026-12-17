@@ -97,6 +97,7 @@ const POLL_QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!
       }
       comments(last: 100) {
         nodes {
+          id
           body
           createdAt
           author {
@@ -271,6 +272,9 @@ pub(crate) struct PollReview {
 /// An issue (conversation) comment from the poll query, oldest first.
 #[derive(Debug, Clone)]
 pub(crate) struct PollComment {
+    /// Global node ID; equals the REST `node_id`, so it is a stable dedup key
+    /// across both paths. Empty only if the server omitted it.
+    pub node_id: String,
     /// The author's profile name (users only), when set.
     pub author_name: Option<String>,
     pub body: String,
@@ -387,6 +391,11 @@ pub(crate) async fn fetch_pr_poll_data(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // Classify the raw failure before adding request metadata below.
+        // The body can carry a structured RATE_LIMITED error even when stderr
+        // is generic (or partial data is present).
+        if let Some(msg) = rate_limit_in_body(&output.stdout) {
+            return Err(GraphqlRateLimited(msg).into());
+        }
         if is_graphql_rate_limited(&stderr) {
             return Err(GraphqlRateLimited(stderr.trim().to_string()).into());
         }
@@ -430,16 +439,62 @@ impl std::fmt::Display for GraphqlRateLimited {
 impl std::error::Error for GraphqlRateLimited {}
 
 /// Strict rate-limit detection for raw GraphQL failure text. Unlike
-/// [`github::is_rate_limit_error`] it does not match a bare standalone `429`,
-/// which can be a PR or issue number echoed in an unrelated error.
+/// [`github::is_rate_limit_error`] it does not match a bare standalone `429`
+/// or a `rate-limit` embedded in a name, which can be a PR number or
+/// repository echoed in an unrelated error.
 fn is_graphql_rate_limited(text: &str) -> bool {
     let lower = text.to_lowercase();
-    // Deliberately no `rate-limit` / `rate_limited` substrings: a repository
-    // name such as `org/rate-limit` can appear in unrelated errors. The
-    // structured `RATE_LIMITED` error type is checked separately.
-    lower.contains("rate limit")
-        || lower.contains("too many requests")
-        || lower.contains("http 429")
+    const PHRASES: [&str; 9] = [
+        "rate limit",
+        "too many requests",
+        "http 429",
+        "http/1.1 429",
+        "http/2 429",
+        "http/2.0 429",
+        "status: 429",
+        "status 429",
+        "status code 429",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
+        || contains_standalone(&lower, "rate-limit")
+        || contains_standalone(&lower, "rate_limited")
+}
+
+/// `needle` appears as its own token: not glued to a path (`org/rate-limit`),
+/// an identifier, or a quote/`#` reference.
+fn contains_standalone(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(i, _)| {
+        let before = haystack[..i].chars().next_back();
+        let after = haystack[i + needle.len()..].chars().next();
+        let ok_before = before.is_none_or_ws_or(&['(', '[', ':', ',', ';']);
+        let ok_after = after.is_none_or_ws_or(&[')', ']', '.', ':', ',', ';', '!']);
+        ok_before && ok_after
+    })
+}
+
+trait BoundaryChar {
+    fn is_none_or_ws_or(&self, extra: &[char]) -> bool;
+}
+
+impl BoundaryChar for Option<char> {
+    fn is_none_or_ws_or(&self, extra: &[char]) -> bool {
+        match self {
+            None => true,
+            Some(c) => c.is_whitespace() || extra.contains(c),
+        }
+    }
+}
+
+/// Rate-limit marker in a `gh api graphql` JSON body (`errors[].type` or
+/// message). `gh` exits nonzero when the body carries errors, so the body must
+/// be inspected as well as stderr.
+fn rate_limit_in_body(stdout: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    v.get("errors")?.as_array()?.iter().find_map(|e| {
+        let message = e.get("message").and_then(|m| m.as_str()).unwrap_or("");
+        let is_type = e.get("type").and_then(|t| t.as_str()) == Some("RATE_LIMITED");
+        (is_type || is_graphql_rate_limited(message)).then(|| message.to_string())
+    })
 }
 
 /// Whether a failed poll call means GraphQL is unavailable (REST fallback).
@@ -525,6 +580,7 @@ fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
         .into_iter()
         .enumerate()
         .map(|(idx, c)| PollComment {
+            node_id: c.id.unwrap_or_default(),
             author_name: c.author.as_ref().and_then(|a| a.name.clone()),
             body: c.body,
             created_at: c.created_at,
@@ -933,6 +989,8 @@ struct PollPrevPageInfo {
 
 #[derive(Debug, Deserialize)]
 struct PollCommentNode {
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     body: String,
     #[serde(rename = "createdAt")]
@@ -1435,6 +1493,48 @@ mod tests {
         assert!(!is_graphql_rate_limited(
             "Could not resolve to a Repository with the name 'org/rate-limit'."
         ));
+    }
+
+    #[test]
+    fn rate_limit_phrases_and_lookalikes() {
+        for yes in [
+            "secondary rate-limit hit",
+            "You have exceeded a secondary rate limit",
+            "gh: request failed, status: 429",
+            "HTTP 429: too many requests",
+            "error: RATE_LIMITED",
+            "rate-limit",
+        ] {
+            assert!(is_graphql_rate_limited(yes), "{yes}");
+        }
+        for no in [
+            "HTTP 502 for PR #429",
+            "Could not resolve to a Repository with the name 'org/rate-limit'.",
+            "repos/org/rate-limit/pulls/1 failed",
+            "org/rate-limit#429",
+            "my-rate-limit-bot failed",
+        ] {
+            assert!(!is_graphql_rate_limited(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn rate_limit_found_in_stdout_body() {
+        let body = br#"{"data":{"repository":null},"errors":[{"type":"RATE_LIMITED","message":"Slow down"}]}"#;
+        assert_eq!(rate_limit_in_body(body).as_deref(), Some("Slow down"));
+        let body = br#"{"errors":[{"type":"NOT_FOUND","message":"nope"}]}"#;
+        assert!(rate_limit_in_body(body).is_none());
+        assert!(rate_limit_in_body(b"not json").is_none());
+    }
+
+    #[test]
+    fn poll_comment_node_id_is_captured() {
+        let comments = r#"{"nodes":[
+            {"id":"IC_abc","body":"a","createdAt":"2024-01-02T00:00:00Z","author":{"login":"u"}}
+        ],"pageInfo":{"hasPreviousPage":false}}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "comments", comments)).unwrap();
+        assert_eq!(d.comments[0].node_id, "IC_abc");
+        assert!(POLL_QUERY.contains("comments(last: 100) {\n        nodes {\n          id"));
     }
 
     #[test]

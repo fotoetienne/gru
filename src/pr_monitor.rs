@@ -151,6 +151,9 @@ pub(crate) struct IssueComment {
     pub(crate) body: String,
     pub(crate) user: User,
     pub(crate) created_at: DateTime<Utc>,
+    /// Global node ID (REST `node_id`, GraphQL `id`): the stable dedup key.
+    #[serde(default)]
+    pub(crate) node_id: Option<String>,
     /// The commenter's display name, or login fallback. Not from GitHub JSON;
     /// populated after deserialization during enrichment, either from a
     /// Minion signature via `extract_minion_id_from_signature` or from
@@ -482,8 +485,17 @@ impl PollBackoff {
     /// their old baseline so the event must be reported again; keeping the
     /// delivered set then would suppress it for good.
     fn begin_entry(&mut self, baseline: Option<DateTime<Utc>>) {
-        let adopted = matches!((self.handoff.take(), baseline), (Some(r), Some(b)) if r == b);
-        if !adopted {
+        // `handoff` is kept (not consumed) so a call cancelled by the caller's
+        // timeout and re-entered with the same baseline still dedups.
+        let adopted = matches!((self.handoff, baseline), (Some(r), Some(b)) if r == b);
+        if adopted {
+            // Prune only against the caller's committed baseline, never the
+            // cursor of a call that may yet be cancelled.
+            if let Some(b) = baseline {
+                self.delivered.prune(floor_to_second(b));
+            }
+        } else {
+            self.handoff = None;
             self.delivered = DeliveredIds::default();
         }
     }
@@ -553,7 +565,9 @@ pub(crate) async fn monitor_pr(
 ) -> Result<(MonitorResult, DateTime<Utc>)> {
     let start_time = Instant::now();
 
-    let mut last_check_time = baseline.unwrap_or_else(Utc::now);
+    // A supplied baseline can have fractional seconds; GitHub timestamps are
+    // whole seconds, so floor it or a same-second event would compare older.
+    let mut last_check_time = baseline.map_or_else(Utc::now, floor_to_second);
     let entry_cursor = last_check_time;
     backoff.begin_entry(baseline);
 
@@ -771,9 +785,15 @@ fn floor_to_second(t: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(t.timestamp(), 0).unwrap_or(t)
 }
 
-/// Path-independent dedup key (GraphQL and REST expose different comment IDs).
+/// Dedup key: the node ID, which is stable and identical on the GraphQL and
+/// REST paths. Only if a payload lacks it do we fall back to
+/// `created_at|login|body`, under which identical comments by one author in
+/// the same second collapse into one delivery (unlikely, and cheap to lose).
 fn comment_key(c: &IssueComment) -> String {
-    format!("{}|{}|{}", c.created_at.to_rfc3339(), c.user.login, c.body)
+    match c.node_id.as_deref() {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => format!("{}|{}|{}", c.created_at.to_rfc3339(), c.user.login, c.body),
+    }
 }
 
 /// New external comments at or after `since` that haven't been delivered.
@@ -817,6 +837,11 @@ fn cursor_after_reviews(
     Some(earliest.map_or(poll_time, |t| t.min(poll_time)))
 }
 
+/// Set while GraphQL polling is failing over to REST, so a persistent failure
+/// logs one `warn` per streak (later fallbacks log at debug).
+static GRAPHQL_FALLBACK_STREAK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Fetch the poll snapshot with one uncached GraphQL call.
 ///
 /// `Ok(None)` means GraphQL is unavailable (or `pr_number` isn't numeric) and
@@ -832,7 +857,10 @@ async fn fetch_poll_snapshot(
         return Ok(None);
     };
     match graphql::fetch_pr_poll_data(host, owner, repo, number).await {
-        Ok(graphql::FetchOutcome::Available(data)) => Ok(Some(data)),
+        Ok(graphql::FetchOutcome::Available(data)) => {
+            GRAPHQL_FALLBACK_STREAK.store(false, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(data))
+        }
         Ok(graphql::FetchOutcome::Unavailable) => {
             ensure_rest_fallback_allowed()?;
             Ok(None)
@@ -843,11 +871,20 @@ async fn fetch_poll_snapshot(
         // to REST unless shutdown was requested.
         Err(e) => {
             ensure_rest_fallback_allowed()?;
-            log::warn!(
-                "GraphQL poll for PR #{} failed: {:#}. Falling back to REST.",
-                pr_number,
-                e
-            );
+            if GRAPHQL_FALLBACK_STREAK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::debug!(
+                    "GraphQL poll for PR #{} failed again: {:#}. Using REST.",
+                    pr_number,
+                    e
+                );
+            } else {
+                log::warn!(
+                    "GraphQL poll for PR #{} failed: {:#}. Falling back to REST \
+                     (further failures in this streak log at debug).",
+                    pr_number,
+                    e
+                );
+            }
             Ok(None)
         }
     }
@@ -906,6 +943,7 @@ fn issue_comment_from_poll(c: &graphql::PollComment) -> IssueComment {
             login: c.author_login.clone(),
         },
         created_at: c.created_at,
+        node_id: Some(c.node_id.clone()).filter(|id| !id.is_empty()),
         display_name,
     }
 }
@@ -983,7 +1021,6 @@ async fn poll_once(
     hold_feedback: bool,
     delivered: &mut DeliveredIds,
 ) -> Result<(Option<MonitorResult>, bool)> {
-    delivered.prune(*last_check_time);
     if hold_feedback {
         let event =
             poll_holding_feedback(host, owner, repo, pr_number, *last_check_time, minion_id)
@@ -1196,17 +1233,24 @@ async fn poll_once_rest(
     // review delivery can leave the cursor before any pending comment.
     // Degrade gracefully on fetch failure and don't advance the baseline past
     // it: human comments posted in that window would never be retried.
-    let (all_issue_comments, issue_comments_fetch_failed) =
-        match fetch_issue_comments(host, owner, repo, pr_number, since).await {
-            Ok(c) => (c, false),
-            Err(e) => {
-                log::warn!(
-                    "Could not fetch issue comments (will retry next cycle): {:#}",
-                    e
-                );
-                (vec![], true)
-            }
-        };
+    let (all_issue_comments, issue_comments_fetch_failed) = match fetch_issue_comments(
+        host,
+        owner,
+        repo,
+        pr_number,
+        since - chrono::Duration::seconds(1),
+    )
+    .await
+    {
+        Ok(c) => (c, false),
+        Err(e) => {
+            log::warn!(
+                "Could not fetch issue comments (will retry next cycle): {:#}",
+                e
+            );
+            (vec![], true)
+        }
+    };
     let mut new_issue_comments = pending_comments(&all_issue_comments, since, minion_id, delivered);
 
     // Fetch all reviews once; the full list is reused for merge readiness.
@@ -4592,6 +4636,7 @@ mod tests {
                     login: "alice".to_string(),
                 },
                 created_at: "2024-06-15T09:00:00Z".parse().unwrap(),
+                node_id: None,
                 display_name: String::new(),
             },
             IssueComment {
@@ -4601,6 +4646,7 @@ mod tests {
                     login: "alice".to_string(),
                 },
                 created_at: "2024-06-15T11:00:00Z".parse().unwrap(),
+                node_id: None,
                 display_name: String::new(),
             },
             IssueComment {
@@ -4610,6 +4656,7 @@ mod tests {
                     login: "bot".to_string(),
                 },
                 created_at: "2024-06-15T11:30:00Z".parse().unwrap(),
+                node_id: None,
                 display_name: String::new(),
             },
         ];
@@ -4631,6 +4678,7 @@ mod tests {
                     login: "alice".to_string(),
                 },
                 created_at: since,
+                node_id: None,
                 display_name: String::new(),
             },
             IssueComment {
@@ -4640,6 +4688,7 @@ mod tests {
                     login: "bob".to_string(),
                 },
                 created_at: before,
+                node_id: None,
                 display_name: String::new(),
             },
         ];
@@ -4682,6 +4731,7 @@ mod tests {
                 login: "alice".to_string(),
             },
             created_at: since,
+            node_id: None,
             display_name: "alice".to_string(),
         }];
 
@@ -4713,6 +4763,7 @@ mod tests {
                 login: "bob".to_string(),
             },
             created_at: since,
+            node_id: None,
             display_name: "bob".to_string(),
         }];
 
@@ -4736,6 +4787,7 @@ mod tests {
                 login: "fotoetienne".to_string(),
             },
             created_at: since,
+            node_id: None,
             display_name: String::new(),
         }];
 
@@ -4887,6 +4939,7 @@ mod tests {
                 login: "bob".into(),
             },
             created_at: t.parse().unwrap(),
+            node_id: None,
             display_name: String::new(),
         }
     }
@@ -4990,6 +5043,92 @@ mod tests {
         b.note_event_return(t0, t0);
         b.begin_entry(Some(t0));
         assert!(b.delivered.comments.is_empty());
+    }
+
+    #[test]
+    fn comments_dedup_by_node_id_not_content() {
+        let mut a = comment_at("2024-01-01T00:00:05Z", "same");
+        let mut b = comment_at("2024-01-01T00:00:05Z", "same");
+        a.node_id = Some("IC_1".into());
+        b.node_id = Some("IC_2".into());
+        let since: DateTime<Utc> = "2024-01-01T00:00:05Z".parse().unwrap();
+        let mut delivered = DeliveredIds::default();
+        mark_comments_delivered(&mut delivered, std::slice::from_ref(&a));
+        // A distinct comment with identical author/body/time still gets through.
+        let pending = pending_comments(&[a, b], since, "M1", &delivered);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].node_id.as_deref(), Some("IC_2"));
+    }
+
+    #[test]
+    fn handoff_contract_requires_exact_cursor_and_survives_reentry() {
+        let t0: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
+        let t1: DateTime<Utc> = "2024-01-01T00:00:05Z".parse().unwrap();
+        let c = comment_at("2024-01-01T00:00:05Z", "hi");
+        let mut b = PollBackoff::default();
+        b.begin_entry(Some(t0));
+        mark_comments_delivered(&mut b.delivered, std::slice::from_ref(&c));
+        b.note_event_return(t0, t1);
+        // Re-entry after a caller-side timeout with the same adopted baseline
+        // (twice) keeps the set.
+        b.begin_entry(Some(t1));
+        b.begin_entry(Some(t1));
+        assert_eq!(b.delivered.comments.len(), 1);
+        // A transformed baseline (even a sub-second shift) is not adoption:
+        // the set is cleared (safe: events may re-deliver, never get lost).
+        b.begin_entry(Some(t1 + chrono::Duration::milliseconds(1)));
+        assert!(b.delivered.comments.is_empty());
+    }
+
+    #[test]
+    fn two_polls_overlap_second_delivered_review_and_pending_comment() {
+        let minion = "M1";
+        let t0: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
+        let poll1 = floor_to_second("2024-01-01T00:00:10.6Z".parse().unwrap());
+        let review = Review {
+            id: 7,
+            submitted_at: "2024-01-01T00:00:09Z".parse().unwrap(),
+            user: User {
+                login: "rev".into(),
+            },
+            body: "fix".into(),
+            state: "CHANGES_REQUESTED".into(),
+        };
+        let mut c = comment_at("2024-01-01T00:00:08Z", "also this");
+        c.node_id = Some("IC_9".into());
+        let mut delivered = DeliveredIds::default();
+
+        // Poll 1: review + pending comment are both new.
+        let pending = pending_comments(std::slice::from_ref(&c), t0, minion, &delivered);
+        let new_reviews: Vec<_> =
+            filter_new_external_reviews(std::slice::from_ref(&review), t0, minion);
+        assert_eq!((pending.len(), new_reviews.len()), (1, 1));
+        // The review is delivered; the cursor stops at the pending comment.
+        delivered.reviews.insert(review.id, review.submitted_at);
+        let mut cursor = t0;
+        advance_cursor(
+            &mut cursor,
+            cursor_after_reviews(poll1, true, &pending).unwrap(),
+        );
+        assert_eq!(
+            cursor,
+            "2024-01-01T00:00:08Z".parse::<DateTime<Utc>>().unwrap()
+        );
+
+        // Poll 2: the delivered review is suppressed, the comment is not.
+        let again: Vec<_> =
+            filter_new_external_reviews(std::slice::from_ref(&review), cursor, minion)
+                .into_iter()
+                .filter(|r| !delivered.reviews.contains_key(&r.id))
+                .collect();
+        assert!(again.is_empty());
+        let pending = pending_comments(std::slice::from_ref(&c), cursor, minion, &delivered);
+        assert_eq!(pending.len(), 1);
+        mark_comments_delivered(&mut delivered, &pending);
+        advance_cursor(&mut cursor, poll1);
+
+        // Poll 3 (overlap second still visible): nothing re-delivers.
+        assert!(pending_comments(std::slice::from_ref(&c), cursor, minion, &delivered).is_empty());
     }
 
     #[test]
