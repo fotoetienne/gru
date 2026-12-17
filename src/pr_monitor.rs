@@ -565,6 +565,8 @@ pub(crate) async fn monitor_pr(
                 // While feedback is held, wake periodically to recheck the
                 // hold (a local check) so a quota reset ends the held backoff
                 // promptly instead of after the full interval.
+                // `was_holding` was just refreshed by `observe_hold` above, so
+                // this reflects the current hold (intentional).
                 let wake = if backoff.was_holding {
                     next.min(Instant::now() + HOLD_RECHECK_INTERVAL)
                 } else {
