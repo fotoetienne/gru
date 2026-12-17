@@ -245,32 +245,32 @@ impl MinionLock {
         if fd <= 2 {
             anyhow::bail!("Inherited lock fd {fd} is out of range");
         }
-        // Never let the inherited fd leak into agent subprocesses, even if we
-        // go on to reject it: a leaked copy would hold the flock past the worker.
-        // SAFETY: plain fcntl; an invalid fd makes F_GETFD return -1.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags < 0 {
-                return Err(io::Error::last_os_error())
-                    .with_context(|| format!("Inherited lock fd {fd} is not open"));
-            }
-            if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == -1 {
-                return Err(io::Error::last_os_error())
-                    .with_context(|| format!("Failed to set CLOEXEC on lock fd {fd}"));
-            }
+        // SAFETY: `ManuallyDrop` below means we never close `fd`, so a stale or
+        // foreign fd number is left untouched. `F_GETFD` is read-only and an
+        // invalid fd just makes it return -1.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("Inherited lock fd {fd} is not open"));
         }
         let expected = std::fs::metadata(&path)
             .with_context(|| format!("Failed to stat lock file {}", path.display()))?;
-
-        // SAFETY: the caller hands us ownership of `fd`. If it is not an open
-        // fd, `metadata()` below fails; if it is an unrelated file, the
-        // dev/inode check fails and we leak it (never close a foreign fd).
         let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
         let actual = file
             .metadata()
             .context("Inherited lock fd is not a valid open file")?;
         if actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+            // Foreign fd: leave it exactly as we found it.
             anyhow::bail!("Inherited fd {fd} is not the lock file {}", path.display());
+        }
+
+        // It is this minion's lockfile. Make it close-on-exec now, before any
+        // further check, so even if we reject it below it can't leak the flock
+        // into agent subprocesses.
+        // SAFETY: plain fcntl on an fd we just confirmed is the lockfile.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("Failed to set CLOEXEC on lock fd {fd}"));
         }
         // Matching dev/inode only shows this is the same file. Re-taking the
         // exclusive lock succeeds on the genuinely inherited open file
@@ -669,7 +669,14 @@ mod tests {
         let other = tmp.path().join("other");
         std::fs::write(&other, "x").unwrap();
         let fd = File::open(&other).unwrap().into_raw_fd();
+        // Foreign fds must be left exactly as found (still inheritable here).
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+        }
         assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M901", fd).is_err());
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, 0, "foreign fd must be untouched");
         unsafe { libc::close(fd) };
     }
 

@@ -138,7 +138,9 @@ async fn spawn_worker(
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                // Runs in the child only: let the lock fd survive exec.
+                // Runs in the child only: let the lock fd survive exec. Only
+                // `setsid` and `fcntl` are called here, both async-signal-safe
+                // (required between fork and exec).
                 if let Some(fd) = lock_fd {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
