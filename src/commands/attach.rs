@@ -82,11 +82,19 @@ pub(crate) async fn handle_attach(
     // refuse up front instead (issue #977).
     let mid = minion.minion_id.clone();
     let starting_up = with_registry(move |reg| {
-        Ok(reg
-            .get(&mid)
-            // Any live PID (even a legacy one without a start time) goes
-            // through the normal claim / auto-stop path below.
-            .is_some_and(|info| !info.is_running()))
+        Ok(match reg.get(&mid) {
+            // Not registered (yet): an owner holding the lock may be about to
+            // register, so treat it as potentially starting.
+            None => true,
+            Some(info) => match info.pid {
+                None => true,
+                // Any live PID (even a legacy one without a start time) goes
+                // through the normal claim / auto-stop path below. On non-Unix
+                // `is_running()` is always false, so, like
+                // `check_and_claim_session`, trust a recorded PID there.
+                Some(_) => cfg!(unix) && !info.is_running(),
+            },
+        })
     })
     .await
     .with_context(|| {
