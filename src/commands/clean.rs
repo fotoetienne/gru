@@ -1715,7 +1715,7 @@ fn orphan_container_reason(dir: &Path) -> Option<String> {
 }
 
 /// Files Gru itself writes into a minion dir; safe to discard.
-fn is_gru_metadata_file(name: &str) -> bool {
+pub(crate) fn is_gru_metadata_file(name: &str) -> bool {
     use crate::commands::fix::{EXTRA_CONTEXT_FILENAME, PROMPT_FILENAME};
     matches!(
         name,

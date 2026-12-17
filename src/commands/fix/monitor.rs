@@ -257,7 +257,10 @@ async fn local_work_pending(checkout_path: &Path, expected_branch: Option<&str>)
     .await
     {
         Ok(out) if out.status.success() => {
-            if crate::git::status_has_pending_changes(&out.stdout) {
+            if crate::git::status_has_pending_changes(
+                &out.stdout,
+                crate::git::is_legacy_checkout(checkout_path),
+            ) {
                 return true;
             }
         }

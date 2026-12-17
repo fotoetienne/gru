@@ -5010,45 +5010,89 @@ async fn finished_checkout_has_unpushed_work(minion_dir: &std::path::Path, branc
         .output()
         .await;
     if matches!(&status, Ok(out) if out.status.success()
-        && crate::git::status_has_pending_changes(&out.stdout))
-    {
+    && crate::git::status_has_pending_changes(
+        &out.stdout,
+        crate::git::is_legacy_checkout(&checkout),
+    )) {
         return true;
     }
-    // Compare the registered branch with its remote-tracking tip, not Gru's
-    // checkpoint: a fix pushed by hand leaves the checkpoint stale, while a
-    // rewind or unpushed commit makes the two differ. A missing ref counts as
-    // nothing pending.
-    let rev = |refname: String| {
+    // Anything below compares commits. The remote-tracking tip, not Gru's
+    // checkpoint, says what is published, so a fix pushed by hand or a remote
+    // that advanced after a fetch doesn't count as pending work.
+    let git = |args: Vec<String>| {
         let checkout = checkout.clone();
         async move {
-            let out = tokio::process::Command::new("git")
+            tokio::process::Command::new("git")
                 .arg("-C")
                 .arg(&checkout)
-                .args([
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{refname}^{{commit}}"),
-                ])
+                .args(&args)
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
                 .env_remove("GIT_INDEX_FILE")
                 .env_remove("GIT_COMMON_DIR")
                 .output()
                 .await
-                .ok()?;
+                .ok()
+        }
+    };
+    let rev = |refname: String| {
+        let run = git(vec![
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            format!("{refname}^{{commit}}"),
+        ]);
+        async move {
+            let out = run.await?;
             out.status
                 .success()
                 .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
         }
     };
-    match (
-        rev(format!("refs/heads/{branch}")).await,
-        rev(format!("refs/remotes/origin/{branch}")).await,
-    ) {
-        (Some(local), Some(remote)) => local != remote,
-        _ => false,
+    let is_ancestor = |a: String, b: String| {
+        let run = git(vec!["merge-base".into(), "--is-ancestor".into(), a, b]);
+        async move { run.await.map(|o| o.status.code() == Some(0)) }
+    };
+    let remote = rev(format!("refs/remotes/origin/{branch}")).await;
+    if let (Some(local), Some(remote)) = (rev(format!("refs/heads/{branch}")).await, &remote) {
+        // Commits the remote doesn't have.
+        if is_ancestor(local.clone(), remote.clone()).await == Some(false) {
+            return true;
+        }
+        // Rewound behind what Gru last integrated or pushed.
+        if let Some(synced) = rev(crate::git::synced_ref(branch)).await {
+            if synced != local && is_ancestor(local, synced).await == Some(true) {
+                return true;
+            }
+        }
     }
+    // A HEAD that is detached or on another branch with commits no
+    // remote-tracking ref has (e.g. an agent's unpublished rebase). Checkouts
+    // of published commits, such as the base branch, don't count.
+    let any_remote = git(vec![
+        "for-each-ref".into(),
+        "--count=1".into(),
+        "refs/remotes".into(),
+    ])
+    .await
+    .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+    if any_remote {
+        if let Some(out) = git(vec![
+            "rev-list".into(),
+            "-n".into(),
+            "1".into(),
+            "HEAD".into(),
+            "--not".into(),
+            "--remotes".into(),
+        ])
+        .await
+        {
+            if out.status.success() && !out.stdout.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` if a non-archived Minion attached to the PR has a live
@@ -6672,9 +6716,29 @@ esac
         run(&["add", "b.txt"]);
         run(&["commit", "-q", "-m", "two"]);
         assert!(finished_checkout_has_unpushed_work(dir.path(), "main").await);
-        // So does a rewind behind the remote tip.
+        // The remote advancing past an unchanged local branch is not pending
+        // work, even with a stale checkpoint (a fetch after someone else's push).
         run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&["update-ref", "refs/worktree/gru-synced/main", "HEAD"]);
+        run(&["tag", "tip"]);
+        std::fs::write(dir.path().join("c.txt"), "c").unwrap();
+        run(&["add", "c.txt"]);
+        run(&["commit", "-q", "-m", "three"]);
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&["update-ref", "refs/heads/main", "tip"]);
+        run(&["reset", "-q", "--hard", "tip"]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main").await);
+        // A rewind behind the checkpoint is.
         run(&["reset", "-q", "--hard", "HEAD~1"]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main").await);
+        // A detached HEAD at a published commit is harmless; at a new commit it
+        // is pending work.
+        run(&["reset", "-q", "--hard", "tip"]);
+        run(&["checkout", "-q", "--detach", "origin/main"]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main").await);
+        std::fs::write(dir.path().join("d.txt"), "d").unwrap();
+        run(&["add", "d.txt"]);
+        run(&["commit", "-q", "-m", "agent"]);
         assert!(finished_checkout_has_unpushed_work(dir.path(), "main").await);
     }
 

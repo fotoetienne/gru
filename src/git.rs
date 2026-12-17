@@ -1622,7 +1622,7 @@ pub(crate) fn is_remote_fetch_error(err: &anyhow::Error) -> bool {
 ///
 /// Keyed by branch, so a record made while one branch was checked out is
 /// never compared with another branch's remote tip.
-fn synced_ref(branch: &str) -> String {
+pub(crate) fn synced_ref(branch: &str) -> String {
     format!("refs/worktree/gru-synced/{branch}")
 }
 
@@ -1740,12 +1740,22 @@ pub(crate) async fn has_unpushed_commits(worktree_path: &Path, branch: &str) -> 
 }
 
 /// Whether `git status --porcelain` output lists changes that matter: tracked
-/// edits or untracked files other than Gru's own legacy-layout state file
-/// (`.gru_pr_state.json` at the checkout root).
-pub(crate) fn status_has_pending_changes(porcelain: &[u8]) -> bool {
-    String::from_utf8_lossy(porcelain)
-        .lines()
-        .any(|line| line.trim_end() != "?? .gru_pr_state.json")
+/// edits or untracked files. With `legacy_layout` (the Minion directory is the
+/// checkout), Gru's own untracked metadata files at the root don't count.
+pub(crate) fn status_has_pending_changes(porcelain: &[u8], legacy_layout: bool) -> bool {
+    String::from_utf8_lossy(porcelain).lines().any(|line| {
+        let ignorable = legacy_layout
+            && line
+                .strip_prefix("?? ")
+                .is_some_and(crate::commands::clean::is_gru_metadata_file);
+        !ignorable
+    })
+}
+
+/// Whether a checkout is the legacy layout, where the Minion directory itself
+/// is the checkout rather than its `checkout/` subdirectory.
+pub(crate) fn is_legacy_checkout(checkout_path: &Path) -> bool {
+    checkout_path.file_name().map_or(true, |n| n != "checkout")
 }
 
 /// Whether HEAD differs from the last tip this worktree integrated or pushed
@@ -3571,11 +3581,17 @@ mod tests {
 
     #[test]
     fn test_status_has_pending_changes() {
-        assert!(!status_has_pending_changes(b""));
-        assert!(!status_has_pending_changes(b"?? .gru_pr_state.json\n"));
-        assert!(status_has_pending_changes(b" M src/a.rs\n"));
+        assert!(!status_has_pending_changes(b"", true));
+        assert!(!status_has_pending_changes(
+            b"?? .gru_pr_state.json\n?? events.jsonl\n?? PR_DESCRIPTION.md\n",
+            true
+        ));
+        // Not the legacy layout: they are ordinary untracked files.
+        assert!(status_has_pending_changes(b"?? events.jsonl\n", false));
+        assert!(status_has_pending_changes(b" M src/a.rs\n", true));
         assert!(status_has_pending_changes(
-            b"?? .gru_pr_state.json\n?? new.rs\n"
+            b"?? .gru_pr_state.json\n?? new.rs\n",
+            true
         ));
     }
 
