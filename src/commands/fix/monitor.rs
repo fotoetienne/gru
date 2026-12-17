@@ -1847,6 +1847,12 @@ async fn handle_new_reviews(
     .await;
     checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
         .await;
+    if response_stopped_on_quota(&agent_result) {
+        // The pending-response marker now owns finishing this batch (it is
+        // continued after the reset), so polling must not deliver it again
+        // while the quota pause holds `monitor_pr` re-entries.
+        state.poll_backoff.acknowledge();
+    }
 
     // Post-hoc backstop for #805: even with the prompt-level constraint
     // added in #804, the agent may post duplicate inline replies. Run the
@@ -1936,15 +1942,18 @@ async fn handle_new_reviews(
 ///
 /// Whatever the checkout holds, this records the response as unfinished
 /// ([`mark_response_pending`]) so it is continued after the reset.
+/// Whether the response run was cut off by the agent's quota pause.
+fn response_stopped_on_quota(agent_result: &Result<Option<Uuid>>) -> bool {
+    matches!(agent_result, Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some())
+}
+
 async fn checkpoint_quota_interrupted_edits(
     ctx: &MonitorContext<'_>,
     agent_result: &Result<Option<Uuid>>,
     pre_run: Option<&crate::ci::PreRunState>,
     feedback_through: Option<DateTime<Utc>>,
 ) {
-    let stopped_on_quota =
-        matches!(agent_result, Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some());
-    if !stopped_on_quota {
+    if !response_stopped_on_quota(agent_result) {
         return;
     }
     // Recorded first and whatever the checkout looks like: the run may have
@@ -2549,6 +2558,12 @@ async fn handle_new_issue_comments(
     .await;
     checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
         .await;
+    if response_stopped_on_quota(&agent_result) {
+        // The pending-response marker now owns finishing this batch (it is
+        // continued after the reset), so polling must not deliver it again
+        // while the quota pause holds `monitor_pr` re-entries.
+        state.poll_backoff.acknowledge();
+    }
     // Push even if the agent run failed (e.g. timed out): its commits are
     // complete units it chose to make, and before Gru took over pushing the
     // agent would already have pushed them itself. Holding them back would
@@ -3979,6 +3994,16 @@ pub(crate) async fn monitor_ci_after_fix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_stopped_on_quota_only_for_quota_pause() {
+        let paused: Result<Option<Uuid>> =
+            Err(anyhow::Error::new(ResponseQuotaPaused { captured: None }));
+        assert!(response_stopped_on_quota(&paused));
+        let other: Result<Option<Uuid>> = Err(anyhow::anyhow!("boom"));
+        assert!(!response_stopped_on_quota(&other));
+        assert!(!response_stopped_on_quota(&Ok(None)));
+    }
     use crate::agent::{AgentBackend, AgentEvent};
     use std::path::PathBuf;
     use uuid::Uuid;

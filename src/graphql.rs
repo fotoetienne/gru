@@ -444,7 +444,7 @@ impl std::error::Error for GraphqlRateLimited {}
 /// repository echoed in an unrelated error.
 fn is_graphql_rate_limited(text: &str) -> bool {
     let lower = text.to_lowercase();
-    const PHRASES: [&str; 9] = [
+    const PHRASES: [&str; 17] = [
         "rate limit",
         "too many requests",
         "http 429",
@@ -453,7 +453,15 @@ fn is_graphql_rate_limited(text: &str) -> bool {
         "http/2.0 429",
         "status: 429",
         "status 429",
+        "status=429",
         "status code 429",
+        "status code: 429",
+        "status_code: 429",
+        "status_code 429",
+        "\"status\":\"429\"",
+        "\"status\":429",
+        "\"status\": \"429\"",
+        "\"status\": 429",
     ];
     PHRASES.iter().any(|p| lower.contains(p))
         || contains_standalone(&lower, "rate-limit")
@@ -1501,6 +1509,9 @@ mod tests {
             "secondary rate-limit hit",
             "You have exceeded a secondary rate limit",
             "gh: request failed, status: 429",
+            "status=429",
+            "{\"message\":\"slow down\",\"status\":\"429\"}",
+            "status code: 429",
             "HTTP 429: too many requests",
             "error: RATE_LIMITED",
             "rate-limit",
