@@ -3708,28 +3708,19 @@ const LIVE_MERGE_STATE_QUERY_NO_QUEUE: &str = "query($owner: String!, $repo: Str
 /// (it computes the value lazily after a push).
 const MERGE_STATE_UNKNOWN_ATTEMPTS: u32 = 3;
 
-async fn fetch_merge_state_once(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-) -> Result<LiveMergeState> {
-    let owner_arg = format!("owner={owner}");
-    let repo_arg = format!("repo={repo}");
-    let n_arg = format!("n={pr_number}");
-    let run = |q: &str| {
-        let query = format!("query={q}");
-        let (owner_arg, repo_arg, n_arg) = (owner_arg.clone(), repo_arg.clone(), n_arg.clone());
-        async move {
-            github::run_gh(
-                host,
-                &[
-                    "api", "graphql", "-f", &query, "-f", &owner_arg, "-f", &repo_arg, "-F", &n_arg,
-                ],
-            )
-            .await
-        }
-    };
+/// Read the merge state through `run`, which executes a GraphQL query string
+/// and returns the raw response. Falls back to the query without `mergeQueue`
+/// when the first one fails.
+///
+/// The fallback is detected by looking for `mergeQueue` in the error text,
+/// which depends on how `gh` words a schema error. If that wording changes,
+/// the fallback stops triggering and the original error propagates, so the
+/// merge fails closed rather than going through unchecked.
+async fn read_merge_state_once<F, Fut>(run: &mut F) -> Result<LiveMergeState>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
     let out = match run(LIVE_MERGE_STATE_QUERY).await {
         Ok(out) => out,
         Err(e) if format!("{e:#}").contains("mergeQueue") => run(LIVE_MERGE_STATE_QUERY_NO_QUEUE)
@@ -3740,21 +3731,50 @@ async fn fetch_merge_state_once(
     parse_live_merge_state(&out)
 }
 
+/// [`read_merge_state_once`], re-read while GitHub reports `UNKNOWN`.
+async fn read_merge_state_with<F, Fut>(mut run: F, retry_delay: Duration) -> Result<LiveMergeState>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let mut state = read_merge_state_once(&mut run).await?;
+    for _ in 1..MERGE_STATE_UNKNOWN_ATTEMPTS {
+        if state.status != "UNKNOWN" {
+            break;
+        }
+        tokio::time::sleep(retry_delay).await;
+        state = read_merge_state_once(&mut run).await?;
+    }
+    Ok(state)
+}
+
 async fn fetch_merge_state(
     host: &str,
     owner: &str,
     repo: &str,
     pr_number: &str,
 ) -> Result<LiveMergeState> {
-    let mut state = fetch_merge_state_once(host, owner, repo, pr_number).await?;
-    for _ in 1..MERGE_STATE_UNKNOWN_ATTEMPTS {
-        if state.status != "UNKNOWN" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        state = fetch_merge_state_once(host, owner, repo, pr_number).await?;
-    }
-    Ok(state)
+    let owner_arg = format!("owner={owner}");
+    let repo_arg = format!("repo={repo}");
+    let n_arg = format!("n={pr_number}");
+    read_merge_state_with(
+        |q: &'static str| {
+            let query = format!("query={q}");
+            let (owner_arg, repo_arg, n_arg) = (owner_arg.clone(), repo_arg.clone(), n_arg.clone());
+            async move {
+                github::run_gh(
+                    host,
+                    &[
+                        "api", "graphql", "-f", &query, "-f", &owner_arg, "-f", &repo_arg, "-F",
+                        &n_arg,
+                    ],
+                )
+                .await
+            }
+        },
+        Duration::from_secs(2),
+    )
+    .await
 }
 
 /// Decide whether GitHub's `mergeStateStatus` allows a direct merge. Returns
@@ -3931,6 +3951,89 @@ mod tests {
                 assert!(reason.contains(status), "{reason}");
             }
         }
+    }
+
+    fn state_json(status: &str, queue: bool) -> String {
+        let q = if queue { r#"{"id":"MQ"}"# } else { "null" };
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"mergeStateStatus":"{status}","mergeQueue":{q}}}}}}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_falls_back_without_merge_queue_field() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let state = read_merge_state_with(
+            |q: &'static str| {
+                calls.borrow_mut().push(q);
+                async move {
+                    if q == LIVE_MERGE_STATE_QUERY {
+                        Err(anyhow::anyhow!("Field 'mergeQueue' doesn't exist on type"))
+                    } else {
+                        Ok(r#"{"data":{"repository":{"pullRequest":{"mergeStateStatus":"CLEAN"}}}}"#
+                            .to_string())
+                    }
+                }
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state, live_state("CLEAN", false));
+        assert_eq!(
+            *calls.borrow(),
+            vec![LIVE_MERGE_STATE_QUERY, LIVE_MERGE_STATE_QUERY_NO_QUEUE]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_other_errors_do_not_fall_back() {
+        let calls = std::cell::Cell::new(0);
+        let err = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                async { Err(anyhow::anyhow!("HTTP 502")) }
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert!(format!("{err:#}").contains("502"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_retries_unknown_then_settles() {
+        let calls = std::cell::Cell::new(0);
+        let state = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                let status = if calls.get() < 3 { "UNKNOWN" } else { "CLEAN" };
+                async move { Ok(state_json(status, false)) }
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.status, "CLEAN");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_gives_up_on_persistent_unknown() {
+        let calls = std::cell::Cell::new(0);
+        let state = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                async { Ok(state_json("UNKNOWN", false)) }
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.status, "UNKNOWN");
+        assert_eq!(calls.get(), MERGE_STATE_UNKNOWN_ATTEMPTS);
+        assert!(merge_state_failure(&state).is_some());
     }
 
     #[test]
