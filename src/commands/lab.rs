@@ -4278,6 +4278,10 @@ async fn sweep_orphaned_auto_merge_prs(
                     );
                     judge_state.set_queued_merge(pending);
                 }
+                Ok(merge_judge::MergeOutcome::Deferred) => {
+                    // Nothing was attempted: keep the approval (not a failure).
+                    judge_state.set_queued_merge(pending);
+                }
                 Ok(outcome) => {
                     judge_state.clear_pending_merge();
                     // A cancel that failed before this approval is obsolete:

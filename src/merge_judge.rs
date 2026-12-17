@@ -851,6 +851,9 @@ pub(crate) async fn get_pr_snapshot(
 /// (ignoring Gru's own comments). Uncached. A reviewer can comment, or
 /// leave a COMMENTED review that doesn't clear an approval, while the judge
 /// runs; that feedback must be judged before merging.
+/// Budget for reading all comment counts in [`comments_unchanged_since_verdict`].
+const COMMENT_COUNT_BUDGET_SECS: u64 = 60;
+
 pub(crate) async fn comments_unchanged_since_verdict(
     host: &str,
     owner: &str,
@@ -867,22 +870,30 @@ pub(crate) async fn comments_unchanged_since_verdict(
         format!("repos/{repo_full}/pulls/{pr_number}/reviews"),
         format!("repos/{repo_full}/pulls/{pr_number}/comments"),
     ];
-    let outputs = run_gh_parallel(
-        host,
-        endpoints
-            .iter()
-            .map(|e| {
-                vec![
-                    "api".into(),
-                    e.clone(),
-                    "--paginate".into(),
-                    "--jq".into(),
-                    "length".into(),
-                ]
-            })
-            .collect(),
+    // The three counts must be read close together: one waiting out a
+    // rate-limit reset while the others finished would miss feedback added in
+    // between. Bound the whole comparison; on expiry callers treat it as
+    // changed and re-judge.
+    let outputs = tokio::time::timeout(
+        Duration::from_secs(COMMENT_COUNT_BUDGET_SECS),
+        run_gh_parallel(
+            host,
+            endpoints
+                .iter()
+                .map(|e| {
+                    vec![
+                        "api".into(),
+                        e.clone(),
+                        "--paginate".into(),
+                        "--jq".into(),
+                        "length".into(),
+                    ]
+                })
+                .collect(),
+        ),
     )
-    .await?;
+    .await
+    .context("Timed out reading comment counts; treating feedback as changed")??;
     let count: usize = outputs
         .iter()
         .map(|o| parse_paginated_lengths(o.as_bytes()))
@@ -2170,71 +2181,39 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
     if !state.has_pending_merge() {
         return;
     }
-    // The checks below can wait out a shared rate-limit pause. Bound them so a
-    // paused host can't stall the serial reconcile loop for other hosts; the
-    // pending merge is simply re-checked on the next pass.
-    let budget = Duration::from_secs(REVOKE_CHECK_BUDGET_SECS);
-    if tokio::time::timeout(
-        budget,
-        revoke_pending_merge_inner(host, owner, repo, pr_number, state),
+    // Verification can wait out a shared rate-limit pause. Bound it so a
+    // paused host can't stall the serial reconcile loop, and fail closed:
+    // if authorization can't be verified in time, cancel (with its own
+    // budget) rather than leave a queued merge active.
+    let verdict = match tokio::time::timeout(
+        Duration::from_secs(REVOKE_VERIFY_BUDGET_SECS),
+        pending_merge_authorization(host, owner, repo, pr_number, state),
     )
     .await
-    .is_err()
     {
-        log::warn!(
-            "Timed out after {REVOKE_CHECK_BUDGET_SECS}s checking PR #{pr_number} for a withdrawn merge; will retry"
-        );
-    }
-}
-
-/// Upper bound on one withdrawn-authorization check (see above).
-const REVOKE_CHECK_BUDGET_SECS: u64 = 120;
-
-async fn revoke_pending_merge_inner(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    state: &mut JudgeState,
-) {
-    let gate = match fetch_pr_gate(host, owner, repo, pr_number).await {
-        Ok(g) => g,
-        Err(e) => {
-            log::warn!("Could not check PR #{pr_number} labels for a pending merge: {e:#}");
-            return;
+        Ok(v) => v,
+        Err(_) => {
+            log::warn!(
+                "Could not verify PR #{pr_number}'s pending merge within {REVOKE_VERIFY_BUDGET_SECS}s; cancelling it"
+            );
+            PendingAuthorization::Withdrawn
         }
     };
-    if gate.state != "open" {
-        // Merged or closed: nothing left to cancel.
-        state.clear_pending_merge();
-        return;
+    match verdict {
+        PendingAuthorization::Unknown | PendingAuthorization::Authorized => return,
+        PendingAuthorization::Closed => {
+            state.clear_pending_merge();
+            return;
+        }
+        PendingAuthorization::Withdrawn => {}
     }
-    // A push or retarget supersedes the approval: what GitHub would merge
-    // now was never judged (and the normal loop may not see this PR, e.g.
-    // past the sweep's listing limit).
-    let superseded = state
-        .pending_merge
-        .as_ref()
-        .is_some_and(|p| p.head_sha != gate.head || p.base_ref != gate.base);
-    // Feedback last: a comment or COMMENTED review doesn't clear an
-    // approval, and a PR past the sweep's listing limit (or one whose
-    // monitor is between polls) isn't re-judged, so the merge it queued
-    // would take feedback nobody judged. Unreadable counts as changed.
-    if !superseded
-        && !merge_authorization_withdrawn(&gate.labels)
-        && !approval_lost(host, owner, repo, pr_number).await
-        && comments_unchanged_since_verdict(host, owner, repo, pr_number, state)
-            .await
-            .unwrap_or_else(|e| {
-                log::warn!(
-                    "Could not re-check PR #{pr_number} feedback for a pending merge: {e:#}"
-                );
-                false
-            })
-    {
-        return;
-    }
-    match cancel_github_merge(host, owner, repo, pr_number).await {
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(REVOKE_CANCEL_BUDGET_SECS),
+        cancel_github_merge(host, owner, repo, pr_number),
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out cancelling the queued merge")));
+    match cancelled {
         Ok(()) => {
             log::info!(
                 "PR #{pr_number}: merge authorization withdrawn (hold added, opt-in removed, \
@@ -2248,6 +2227,62 @@ async fn revoke_pending_merge_inner(
         }
         Err(e) => log::warn!("Failed to cancel queued merge for PR #{pr_number}: {e:#}"),
     }
+}
+
+/// Budget for verifying a pending merge is still authorized.
+const REVOKE_VERIFY_BUDGET_SECS: u64 = 90;
+/// Separate budget reserved for cancelling it.
+const REVOKE_CANCEL_BUDGET_SECS: u64 = 60;
+
+enum PendingAuthorization {
+    /// Couldn't read the PR; keep the merge and retry next pass.
+    Unknown,
+    Closed,
+    Authorized,
+    Withdrawn,
+}
+
+async fn pending_merge_authorization(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    state: &JudgeState,
+) -> PendingAuthorization {
+    let gate = match fetch_pr_gate(host, owner, repo, pr_number).await {
+        Ok(g) => g,
+        Err(e) => {
+            log::warn!("Could not check PR #{pr_number} labels for a pending merge: {e:#}");
+            return PendingAuthorization::Unknown;
+        }
+    };
+    if gate.state != "open" {
+        // Merged or closed: nothing left to cancel.
+        return PendingAuthorization::Closed;
+    }
+    // A push or retarget supersedes the approval: what GitHub would merge
+    // now was never judged.
+    let superseded = state
+        .pending_merge
+        .as_ref()
+        .is_some_and(|p| p.head_sha != gate.head || p.base_ref != gate.base);
+    // Feedback last: a comment or COMMENTED review doesn't clear an
+    // approval. Unreadable counts as changed.
+    if !superseded
+        && !merge_authorization_withdrawn(&gate.labels)
+        && !approval_lost(host, owner, repo, pr_number).await
+        && comments_unchanged_since_verdict(host, owner, repo, pr_number, state)
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!(
+                    "Could not re-check PR #{pr_number} feedback for a pending merge: {e:#}"
+                );
+                false
+            })
+    {
+        return PendingAuthorization::Authorized;
+    }
+    PendingAuthorization::Withdrawn
 }
 
 /// The PR is held (`gru:needs-human-review`) or no longer ready to merge
@@ -2281,7 +2316,7 @@ pub(crate) async fn cancel_unapproved_merge(
     // exist to spare merges a maintainer requested, not Gru's own. E.g. a
     // human removed `gru:auto-merge` from a PR Gru had queued.
     let gru_owns = state.has_pending_merge();
-    let todo = match read_merge_cancellations(host, owner, repo, pr_number).await {
+    let mut todo = match read_merge_cancellations(host, owner, repo, pr_number).await {
         Ok(t) => t,
         Err(e) => {
             log::warn!("Failed to read GitHub merge state for PR #{pr_number}: {e:#}");
@@ -2303,7 +2338,7 @@ pub(crate) async fn cancel_unapproved_merge(
             return false;
         }
     };
-    let nothing_to_cancel =
+    let mut nothing_to_cancel =
         !(todo.disable_auto_merge || todo.dequeue) || (!todo.opted_in && !gru_owns);
     if !nothing_to_cancel && !gru_owns {
         let applies = match policy_applies {
@@ -2329,6 +2364,18 @@ pub(crate) async fn cancel_unapproved_merge(
             }
             return true;
         }
+        // The lookups above can retry or wait out a rate-limit pause. A
+        // maintainer may have requested a merge after the hold meanwhile, so
+        // re-read the merge state and recompute before cancelling.
+        todo = match read_merge_cancellations(host, owner, repo, pr_number).await {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("Failed to re-read GitHub merge state for PR #{pr_number}: {e:#}");
+                state.note_unapproved_cancel_failed();
+                return false;
+            }
+        };
+        nothing_to_cancel = !(todo.disable_auto_merge || todo.dequeue) || !todo.opted_in;
     }
     // A merge on a PR without the opt-in is left alone by this check, but
     // an unconditional cancel already pending (e.g. withdrawing Gru's own
@@ -3546,7 +3593,8 @@ pub(crate) async fn merge_pr(
     // would sleep through it and then act on pre-wait results. Defer instead;
     // the caller retries while the head is unchanged.
     if crate::shared_rate_limit::read_rate_limit_until(host).is_some() {
-        anyhow::bail!("Not merging PR #{pr_number}: GitHub rate limit pause active; will retry");
+        log::info!("Deferring merge of PR #{pr_number}: GitHub rate limit pause active");
+        return Ok(MergeOutcome::Deferred);
     }
     let validation_started = std::time::Instant::now();
     let crate::merge_readiness::ReadinessAtHead {
@@ -3562,9 +3610,8 @@ pub(crate) async fn merge_pr(
     // The validation straddled a rate-limit wait or slow retries: the CI and
     // approval results may be stale. Re-validate on the next attempt.
     if validation_started.elapsed() > Duration::from_secs(60) {
-        anyhow::bail!(
-            "Not merging PR #{pr_number}: validation took too long and may be stale; will retry"
-        );
+        log::info!("Deferring merge of PR #{pr_number}: validation went stale");
+        return Ok(MergeOutcome::Deferred);
     }
     if let Some(reason) = merge_gate_failure(pending, &gate, &readiness_head, readiness.is_ready())
     {
@@ -3599,6 +3646,10 @@ pub(crate) enum MergeOutcome {
     Queued,
     /// GitHub auto-merge was enabled (repos without a merge policy).
     AutoMergeQueued,
+    /// No merge was attempted (rate-limit pause, or validation went stale).
+    /// Not a failure: callers keep the approval and re-check later without
+    /// counting it against the merge.
+    Deferred,
 }
 
 async fn direct_merge(
@@ -3644,7 +3695,9 @@ const ENQUEUE_MUTATION: &str = "mutation($id: ID!, $oid: GitObjectID!) { \
      mergeQueueEntry { id } } }";
 
 async fn enqueue_pr(host: &str, repo_full: &str, pr_number: &str, head_sha: &str) -> Result<()> {
-    let node_id = github::run_gh_with_retry(
+    // Fail-fast: a retrying lookup (waiting out a core pause) would delay the
+    // enqueue past `merge_pr`'s final validation.
+    let node_id = github::run_gh(
         host,
         &[
             "api",

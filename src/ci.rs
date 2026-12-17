@@ -821,7 +821,12 @@ pub(crate) async fn wait_for_ci(
                 .await
             {
                 Ok(res) => res?,
-                Err(_) => continue,
+                // Expired before observing CI: report a timeout, never NoChecks
+                // (callers treat NoChecks as "nothing to wait for").
+                Err(_) => {
+                    eprintln!("⏱️  CI check fetch did not finish before the CI deadline");
+                    return Ok(CiResult::Timeout);
+                }
             };
 
         if checks.is_empty() {
