@@ -1754,6 +1754,7 @@ pub(crate) async fn git_output(
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
+        .kill_on_drop(true)
         .output();
     tokio::time::timeout(std::time::Duration::from_secs(30), run)
         .await
