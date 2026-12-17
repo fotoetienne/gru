@@ -3609,6 +3609,17 @@ pub(crate) async fn merge_pr(
         log::info!("Deferring merge of PR #{pr_number}: GitHub rate limit pause active");
         return Ok(MergeOutcome::Deferred);
     }
+    // Gru's readiness check doesn't cover every branch-protection rule.
+    // GitHub's mergeStateStatus does, and unlike the merge API's own
+    // enforcement it still applies when the token can bypass rules. Read it
+    // first: it can retry for several seconds, and the readiness and PR gate
+    // checks below must be the last things checked so feedback, approvals, a
+    // retarget or a hold added meanwhile are seen.
+    let merge_state = if pending.direct {
+        Some(fetch_merge_state(host, owner, repo, pr_number).await?)
+    } else {
+        None
+    };
     let validation_started = std::time::Instant::now();
     let crate::merge_readiness::ReadinessAtHead {
         readiness,
@@ -3616,18 +3627,8 @@ pub(crate) async fn merge_pr(
     } = crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num)
         .await
         .context("Failed to re-check merge readiness")?;
-    // Gru's readiness check doesn't cover every branch-protection rule.
-    // GitHub's mergeStateStatus does, and unlike the merge API's own
-    // enforcement it still applies when the token can bypass rules. Read it
-    // before the PR gate: it can retry for several seconds, and the gate must
-    // be the last thing checked so a retarget or hold added meanwhile is seen.
-    let merge_state = if pending.direct {
-        Some(fetch_merge_state(host, owner, repo, pr_number).await?)
-    } else {
-        None
-    };
     // Fetched after readiness (which can retry and fall back to several REST
-    // calls) and the merge state, immediately before validating.
+    // calls), immediately before validating.
     let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
     // The validation straddled a rate-limit wait or slow retries: the CI and
     // approval results may be stale. Re-validate on the next attempt.
@@ -3719,12 +3720,22 @@ const LIVE_MERGE_STATE_QUERY_NO_QUEUE: &str = "query($owner: String!, $repo: Str
 /// (it computes the value lazily after a push).
 const MERGE_STATE_UNKNOWN_ATTEMPTS: u32 = 3;
 
+/// True if a GraphQL error says the `mergeQueue` field doesn't exist in the
+/// schema. Matches the GraphQL message itself, not just the field name: `gh`
+/// errors also echo the command's arguments (query text, repo name), so an
+/// unrelated failure could otherwise mention `mergeQueue`.
+fn is_missing_merge_queue_field(error: &str) -> bool {
+    error
+        .to_ascii_lowercase()
+        .contains("field 'mergequeue' doesn't exist")
+}
+
 /// Read the merge state through `run`, which executes a GraphQL query string
 /// and returns the raw response. Falls back to the query without `mergeQueue`
 /// when the first one fails.
 ///
-/// The fallback is detected by looking for `mergeQueue` in the error text,
-/// which depends on how `gh` words a schema error. If that wording changes,
+/// The fallback is detected from GraphQL's missing-field message, which
+/// depends on how `gh` words a schema error. If that wording changes,
 /// the fallback stops triggering and the original error propagates, so the
 /// merge fails closed rather than going through unchecked.
 async fn read_merge_state_once<F, Fut>(run: &mut F) -> Result<LiveMergeState>
@@ -3734,9 +3745,11 @@ where
 {
     let out = match run(LIVE_MERGE_STATE_QUERY).await {
         Ok(out) => out,
-        Err(e) if format!("{e:#}").contains("mergeQueue") => run(LIVE_MERGE_STATE_QUERY_NO_QUEUE)
-            .await
-            .context("Failed to read PR merge state status")?,
+        Err(e) if is_missing_merge_queue_field(&format!("{e:#}")) => {
+            run(LIVE_MERGE_STATE_QUERY_NO_QUEUE)
+                .await
+                .context("Failed to read PR merge state status")?
+        }
         Err(e) => return Err(e.context("Failed to read PR merge state status")),
     };
     parse_live_merge_state(&out)
@@ -3979,7 +3992,9 @@ mod tests {
                 calls.borrow_mut().push(q);
                 async move {
                     if q == LIVE_MERGE_STATE_QUERY {
-                        Err(anyhow::anyhow!("Field 'mergeQueue' doesn't exist on type"))
+                        Err(anyhow::anyhow!(
+                            "Field 'mergeQueue' doesn't exist on type 'PullRequest'"
+                        ))
                     } else {
                         Ok(r#"{"data":{"repository":{"pullRequest":{"mergeStateStatus":"CLEAN"}}}}"#
                             .to_string())
@@ -4045,6 +4060,35 @@ mod tests {
         assert_eq!(state.status, "UNKNOWN");
         assert_eq!(calls.get(), MERGE_STATE_UNKNOWN_ATTEMPTS);
         assert!(merge_state_failure(&state).is_some());
+    }
+
+    #[test]
+    fn test_is_missing_merge_queue_field() {
+        assert!(is_missing_merge_queue_field(
+            "gh api failed: Field 'mergeQueue' doesn't exist on type 'PullRequest'"
+        ));
+        assert!(!is_missing_merge_queue_field(
+            "gh api graphql -f query=... mergeQueue { id } ... (HTTP 502)"
+        ));
+        assert!(!is_missing_merge_queue_field(
+            "gh api graphql -f repo=mergeQueue-demo failed: HTTP 502"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_unrelated_mergequeue_error_does_not_fall_back() {
+        let calls = std::cell::Cell::new(0);
+        let err = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                async { Err(anyhow::anyhow!("repo=mergeQueue-demo: HTTP 502")) }
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert!(format!("{err:#}").contains("502"), "{err:#}");
     }
 
     #[test]
