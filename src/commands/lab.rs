@@ -4875,23 +4875,27 @@ async fn judge_workdir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-/// Pure predicate: returns `true` if any non-archived entry in `minions`
-/// matches the given repo and PR number.
+/// Pure predicate: returns `true` if a non-archived entry in `minions` matches
+/// the given repo and PR number and is still responsible for the PR.
 ///
-/// Intentionally does not require `is_running()` — a Minion whose process just
-/// died but hasn't been archived yet is still "responsible" from the sweeper's
-/// perspective. The archive machinery will clean it up; we don't want to race
-/// against it by queueing a merge prematurely.
+/// An entry is responsible when its process is alive (`is_running()`), or when
+/// it is `Failed` (its push was refused, so the PR needs a human and the sweep
+/// must not merge it). A stopped entry in any other phase has given up
+/// monitoring without a label change (review-round cap, failed rebase, monitor
+/// timeout, repeated API errors) and no longer owns the PR, so the sweep may
+/// merge it once it is ready. A Minion that re-registers after a Lab restart
+/// sets its PID before monitoring, so a live one is always seen as running.
 fn minion_has_pr_entry(minions: &[(String, MinionInfo)], full_repo: &str, pr_number: &str) -> bool {
     minions.iter().any(|(_id, info)| {
         info.repo == full_repo
             && info.pr.as_deref() == Some(pr_number)
             && info.archived_at.is_none()
+            && (info.is_running() || info.orchestration_phase == OrchestrationPhase::Failed)
     })
 }
 
-/// Returns `true` if a non-archived Minion entry in the registry is associated
-/// with the given PR. Fails-safe to `true` on registry errors to avoid
+/// Returns `true` if a live (or `Failed`) non-archived Minion in the registry
+/// is associated with the given PR. Fails-safe to `true` on registry errors to avoid
 /// double-queuing a merge.
 async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool {
     let pr_str = pr_number.to_string();
@@ -6456,17 +6460,50 @@ esac
 
     #[test]
     fn test_minion_has_pr_entry_matches() {
-        let info = make_pr_minion("owner/repo", Some("42"), false);
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        info.pid = Some(std::process::id());
+        info.pid_start_time = None;
         let minions = vec![("M001".to_string(), info)];
         assert!(
             minion_has_pr_entry(&minions, "owner/repo", "42"),
-            "Non-archived entry with matching repo+PR must return true"
+            "Running entry with matching repo+PR must return true"
+        );
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_stopped_monitoring_is_not_monitored() {
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        let minions = vec![("M001".to_string(), info)];
+        assert!(
+            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            "Stopped Minion that quit monitoring must not block the sweep"
+        );
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_stopped_completed_is_not_monitored() {
+        let info = make_pr_minion("owner/repo", Some("42"), false);
+        let minions = vec![("M001".to_string(), info)];
+        assert!(!minion_has_pr_entry(&minions, "owner/repo", "42"));
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_failed_still_blocks() {
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::Failed;
+        let minions = vec![("M001".to_string(), info)];
+        assert!(
+            minion_has_pr_entry(&minions, "owner/repo", "42"),
+            "Failed (push refused) Minion must keep blocking the sweep"
         );
     }
 
     #[test]
     fn test_minion_has_pr_entry_archived_is_excluded() {
-        let info = make_pr_minion("owner/repo", Some("42"), true);
+        let mut info = make_pr_minion("owner/repo", Some("42"), true);
+        info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
             !minion_has_pr_entry(&minions, "owner/repo", "42"),
@@ -6476,7 +6513,8 @@ esac
 
     #[test]
     fn test_minion_has_pr_entry_wrong_pr() {
-        let info = make_pr_minion("owner/repo", Some("99"), false);
+        let mut info = make_pr_minion("owner/repo", Some("99"), false);
+        info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
             !minion_has_pr_entry(&minions, "owner/repo", "42"),
@@ -6486,7 +6524,8 @@ esac
 
     #[test]
     fn test_minion_has_pr_entry_wrong_repo() {
-        let info = make_pr_minion("other/repo", Some("42"), false);
+        let mut info = make_pr_minion("other/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
             !minion_has_pr_entry(&minions, "owner/repo", "42"),
@@ -6496,7 +6535,8 @@ esac
 
     #[test]
     fn test_minion_has_pr_entry_no_pr_field() {
-        let info = make_pr_minion("owner/repo", None, false);
+        let mut info = make_pr_minion("owner/repo", None, false);
+        info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
             !minion_has_pr_entry(&minions, "owner/repo", "42"),
