@@ -3594,7 +3594,6 @@ pub(crate) async fn merge_pr(
     pr_number: &str,
     pending: &PendingMerge,
 ) -> Result<MergeOutcome> {
-    let repo_full = github::repo_slug(owner, repo);
     // Final gate, right before merging or enqueueing. The judge can run for
     // minutes after the caller's readiness check, so re-check everything
     // live: the SHA pin covers the head but not the base; a human may have
@@ -3609,6 +3608,18 @@ pub(crate) async fn merge_pr(
         log::info!("Deferring merge of PR #{pr_number}: GitHub rate limit pause active");
         return Ok(MergeOutcome::Deferred);
     }
+    // Gru's readiness check doesn't cover every branch-protection rule.
+    // GitHub's mergeStateStatus does, and unlike the merge API's own
+    // enforcement it still applies when the token can bypass rules. Read it
+    // once up front, retrying while it's `UNKNOWN` (GitHub computes it lazily
+    // after a push), so a held PR bails before the slower readiness checks.
+    if pending.direct {
+        let state =
+            fetch_merge_state(host, owner, repo, pr_number, MERGE_STATE_UNKNOWN_ATTEMPTS).await?;
+        if let Some(reason) = merge_state_failure(&state) {
+            anyhow::bail!("Not merging PR #{pr_number}: {reason}");
+        }
+    }
     let validation_started = std::time::Instant::now();
     let crate::merge_readiness::ReadinessAtHead {
         readiness,
@@ -3616,21 +3627,66 @@ pub(crate) async fn merge_pr(
     } = crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num)
         .await
         .context("Failed to re-check merge readiness")?;
-    // Fetched after readiness (which can retry and fall back to several REST
-    // calls), immediately before validating, so a retarget or hold added in
-    // the meantime is seen.
-    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
     // The validation straddled a rate-limit wait or slow retries: the CI and
     // approval results may be stale. Re-validate on the next attempt.
     if validation_started.elapsed() > Duration::from_secs(60) {
         log::info!("Deferring merge of PR #{pr_number}: validation went stale");
         return Ok(MergeOutcome::Deferred);
     }
-    if let Some(reason) = merge_gate_failure(pending, &gate, &readiness_head, readiness.is_ready())
-    {
+    finish_merge(
+        host,
+        owner,
+        repo,
+        pr_number,
+        pending,
+        &readiness_head,
+        readiness.is_ready(),
+    )
+    .await
+}
+
+/// The last steps of [`merge_pr`], after the readiness check: re-read the
+/// merge state, validate the PR gate, then merge or enqueue.
+///
+/// The gate is fetched last, after the final merge-state read, so a base
+/// change or hold label that lands during that request is still seen. Only a
+/// head change after the gate is left to the SHA pin on the merge itself.
+async fn finish_merge(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    pending: &PendingMerge,
+    readiness_head: &str,
+    ready: bool,
+) -> Result<MergeOutcome> {
+    let repo_full = github::repo_slug(owner, repo);
+    // Read the merge state again before acting: the readiness check can
+    // wait minutes (retries, rate limits), and a required conversation
+    // reopened meanwhile must still block the merge. A single read, so no
+    // retry loop sits ahead of the action; `UNKNOWN` holds the merge and the
+    // caller retries.
+    let merge_state = if pending.direct {
+        let state = fetch_merge_state(host, owner, repo, pr_number, 1).await?;
+        if let Some(reason) = merge_state_failure(&state) {
+            anyhow::bail!("Not merging PR #{pr_number}: {reason}");
+        }
+        Some(state)
+    } else {
+        None
+    };
+    // Fetched last, immediately before acting.
+    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
+    if let Some(reason) = merge_gate_failure(pending, &gate, readiness_head, ready) {
         anyhow::bail!("Not merging PR #{pr_number}: {reason}");
     }
-    if pending.direct {
+    if let Some(state) = merge_state {
+        if state.merge_queue {
+            // Enqueue directly: a REST merge from a bypass-capable token
+            // could succeed and skip the queue (and any rule behind BLOCKED).
+            enqueue_pr(host, &repo_full, pr_number, &pending.head_sha).await?;
+            return Ok(MergeOutcome::Queued);
+        }
         return direct_merge(host, &repo_full, pr_number, &pending.head_sha).await;
     }
     let args = auto_merge_command_args(pr_number, &repo_full, &pending.head_sha);
@@ -3663,6 +3719,154 @@ pub(crate) enum MergeOutcome {
     /// Not a failure: callers keep the approval and re-check later without
     /// counting it against the merge.
     Deferred,
+}
+
+/// GitHub's live merge state for a PR, as seen by a direct merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveMergeState {
+    /// `mergeStateStatus` (`CLEAN`, `BLOCKED`, `BEHIND`, ...).
+    status: String,
+    /// The PR's base branch has a merge queue.
+    merge_queue: bool,
+}
+
+const LIVE_MERGE_STATE_QUERY: &str = "query($owner: String!, $repo: String!, $n: Int!) { \
+     repository(owner: $owner, name: $repo) { pullRequest(number: $n) { \
+     mergeStateStatus mergeQueue { id } } } }";
+
+fn parse_live_merge_state(json: &str) -> Result<LiveMergeState> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).context("Failed to parse PR merge state status")?;
+    let pr = &val["data"]["repository"]["pullRequest"];
+    let status = pr["mergeStateStatus"]
+        .as_str()
+        .context("PR merge state status is missing")?
+        .to_string();
+    Ok(LiveMergeState {
+        status,
+        merge_queue: !pr["mergeQueue"].is_null(),
+    })
+}
+
+/// Query without `mergeQueue`, for GitHub Enterprise Server versions whose
+/// schema lacks that field.
+const LIVE_MERGE_STATE_QUERY_NO_QUEUE: &str = "query($owner: String!, $repo: String!, $n: Int!) { \
+     repository(owner: $owner, name: $repo) { pullRequest(number: $n) { mergeStateStatus } } }";
+
+/// How many times to read `mergeStateStatus` while GitHub reports `UNKNOWN`
+/// (it computes the value lazily after a push).
+const MERGE_STATE_UNKNOWN_ATTEMPTS: u32 = 3;
+
+/// True if a GraphQL error says the `mergeQueue` field doesn't exist in the
+/// schema. Matches the GraphQL message itself, not just the field name: `gh`
+/// errors also echo the command's arguments (query text, repo name), so an
+/// unrelated failure could otherwise mention `mergeQueue`.
+///
+/// This is GitHub's standard GraphQL validation wording. If a GHES release
+/// words it differently the fallback never fires and the original error
+/// propagates, so the merge fails closed instead of going through unchecked.
+fn is_missing_merge_queue_field(error: &str) -> bool {
+    error
+        .to_ascii_lowercase()
+        .contains("field 'mergequeue' doesn't exist")
+}
+
+/// Read the merge state through `run`, which executes a GraphQL query string
+/// and returns the raw response. Falls back to the query without `mergeQueue`
+/// when the first one fails.
+///
+/// The fallback is detected from GraphQL's missing-field message, which
+/// depends on how `gh` words a schema error. If that wording changes,
+/// the fallback stops triggering and the original error propagates, so the
+/// merge fails closed rather than going through unchecked.
+async fn read_merge_state_once<F, Fut>(run: &mut F) -> Result<LiveMergeState>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let out = match run(LIVE_MERGE_STATE_QUERY).await {
+        Ok(out) => out,
+        Err(e) if is_missing_merge_queue_field(&format!("{e:#}")) => {
+            run(LIVE_MERGE_STATE_QUERY_NO_QUEUE)
+                .await
+                .context("Failed to read PR merge state status")?
+        }
+        Err(e) => return Err(e.context("Failed to read PR merge state status")),
+    };
+    parse_live_merge_state(&out)
+}
+
+/// [`read_merge_state_once`], re-read (up to `attempts` reads in total) while
+/// GitHub reports `UNKNOWN`.
+async fn read_merge_state_with<F, Fut>(
+    mut run: F,
+    retry_delay: Duration,
+    attempts: u32,
+) -> Result<LiveMergeState>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let mut state = read_merge_state_once(&mut run).await?;
+    for _ in 1..attempts {
+        if state.status != "UNKNOWN" {
+            break;
+        }
+        tokio::time::sleep(retry_delay).await;
+        state = read_merge_state_once(&mut run).await?;
+    }
+    Ok(state)
+}
+
+async fn fetch_merge_state(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    attempts: u32,
+) -> Result<LiveMergeState> {
+    let owner_arg = format!("owner={owner}");
+    let repo_arg = format!("repo={repo}");
+    let n_arg = format!("n={pr_number}");
+    read_merge_state_with(
+        |q: &'static str| {
+            let query = format!("query={q}");
+            let (owner_arg, repo_arg, n_arg) = (owner_arg.clone(), repo_arg.clone(), n_arg.clone());
+            async move {
+                github::run_gh(
+                    host,
+                    &[
+                        "api", "graphql", "-f", &query, "-f", &owner_arg, "-f", &repo_arg, "-F",
+                        &n_arg,
+                    ],
+                )
+                .await
+            }
+        },
+        Duration::from_secs(2),
+        attempts,
+    )
+    .await
+}
+
+/// Decide whether GitHub's `mergeStateStatus` allows a direct merge. Returns
+/// the reason to hold off, if any. `CLEAN` and `HAS_HOOKS` pass. `BLOCKED`
+/// passes only when the base branch has a merge queue, since GitHub reports
+/// that status for a queue-only branch; the enqueue path is then taken and
+/// GitHub still enforces its rules on the queue entry. Anything else (`BEHIND`,
+/// `DIRTY`, `UNSTABLE`, `DRAFT`, `UNKNOWN`) holds the merge, and the caller
+/// retries while the head is unchanged.
+fn merge_state_failure(state: &LiveMergeState) -> Option<String> {
+    match state.status.as_str() {
+        "CLEAN" | "HAS_HOOKS" => None,
+        "BLOCKED" if state.merge_queue => None,
+        "BLOCKED" => Some(
+            "GitHub reports mergeStateStatus BLOCKED (a branch protection or ruleset \
+             requirement is unmet)"
+                .to_string(),
+        ),
+        other => Some(format!("GitHub reports mergeStateStatus {other}")),
+    }
 }
 
 async fn direct_merge(
@@ -3784,6 +3988,327 @@ mod tests {
     }
 
     const UNTRUSTED_WARNING: &str = "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted.";
+
+    fn live_state(status: &str, merge_queue: bool) -> LiveMergeState {
+        LiveMergeState {
+            status: status.to_string(),
+            merge_queue,
+        }
+    }
+
+    #[test]
+    fn test_merge_state_failure_allows_clean_and_has_hooks() {
+        assert_eq!(merge_state_failure(&live_state("CLEAN", false)), None);
+        assert_eq!(merge_state_failure(&live_state("CLEAN", true)), None);
+        assert_eq!(merge_state_failure(&live_state("HAS_HOOKS", false)), None);
+    }
+
+    #[test]
+    fn test_merge_state_failure_blocked_without_queue_holds() {
+        let reason = merge_state_failure(&live_state("BLOCKED", false)).unwrap();
+        assert!(reason.contains("BLOCKED"), "{reason}");
+    }
+
+    #[test]
+    fn test_merge_state_failure_blocked_with_queue_allowed() {
+        assert_eq!(merge_state_failure(&live_state("BLOCKED", true)), None);
+    }
+
+    #[test]
+    fn test_merge_state_failure_holds_other_states() {
+        for status in ["BEHIND", "DIRTY", "UNSTABLE", "DRAFT", "UNKNOWN"] {
+            for queue in [false, true] {
+                let reason = merge_state_failure(&live_state(status, queue))
+                    .unwrap_or_else(|| panic!("{status} (queue={queue}) should hold"));
+                assert!(reason.contains(status), "{reason}");
+            }
+        }
+    }
+
+    fn state_json(status: &str, queue: bool) -> String {
+        let q = if queue { r#"{"id":"MQ"}"# } else { "null" };
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"mergeStateStatus":"{status}","mergeQueue":{q}}}}}}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_falls_back_without_merge_queue_field() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let state = read_merge_state_with(
+            |q: &'static str| {
+                calls.borrow_mut().push(q);
+                async move {
+                    if q == LIVE_MERGE_STATE_QUERY {
+                        Err(anyhow::anyhow!(
+                            "Field 'mergeQueue' doesn't exist on type 'PullRequest'"
+                        ))
+                    } else {
+                        Ok(r#"{"data":{"repository":{"pullRequest":{"mergeStateStatus":"CLEAN"}}}}"#
+                            .to_string())
+                    }
+                }
+            },
+            Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state, live_state("CLEAN", false));
+        assert_eq!(
+            *calls.borrow(),
+            vec![LIVE_MERGE_STATE_QUERY, LIVE_MERGE_STATE_QUERY_NO_QUEUE]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_other_errors_do_not_fall_back() {
+        let calls = std::cell::Cell::new(0);
+        let err = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                async { Err(anyhow::anyhow!("HTTP 502")) }
+            },
+            Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert!(format!("{err:#}").contains("502"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_retries_unknown_then_settles() {
+        let calls = std::cell::Cell::new(0);
+        let state = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                let status = if calls.get() < 3 { "UNKNOWN" } else { "CLEAN" };
+                async move { Ok(state_json(status, false)) }
+            },
+            Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.status, "CLEAN");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_gives_up_on_persistent_unknown() {
+        let calls = std::cell::Cell::new(0);
+        let state = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                async { Ok(state_json("UNKNOWN", false)) }
+            },
+            Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.status, "UNKNOWN");
+        assert_eq!(calls.get(), MERGE_STATE_UNKNOWN_ATTEMPTS);
+        assert!(merge_state_failure(&state).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_single_attempt_does_not_retry_unknown() {
+        let calls = std::cell::Cell::new(0);
+        let state = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                async { Ok(state_json("UNKNOWN", false)) }
+            },
+            Duration::ZERO,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.status, "UNKNOWN");
+        assert_eq!(calls.get(), 1);
+    }
+
+    fn direct_pending() -> PendingMerge {
+        PendingMerge {
+            head_sha: "abc".to_string(),
+            base_ref: "main".to_string(),
+            direct: true,
+        }
+    }
+
+    /// A direct merge on a `BLOCKED` PR with no merge queue is held before
+    /// any merge or enqueue request goes out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_finish_merge_holds_blocked_without_queue() {
+        let test = "merge_judge::tests::test_finish_merge_holds_blocked_without_queue";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[("FAKE_PR", "9"), ("FAKE_MERGE_STATE", "BLOCKED")],
+        ) {
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "/merge"),
+                0,
+                "{calls:#?}"
+            );
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "enqueue"),
+                0,
+                "{calls:#?}"
+            );
+            return;
+        }
+        let err = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("BLOCKED"), "{err:#}");
+    }
+
+    /// A queue-backed PR is enqueued without calling the REST merge
+    /// endpoint, so a bypass-capable token can't skip the queue.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_finish_merge_enqueues_queue_backed_pr_without_rest() {
+        let test = "merge_judge::tests::test_finish_merge_enqueues_queue_backed_pr_without_rest";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[
+                ("FAKE_PR", "9"),
+                ("FAKE_MERGE_STATE", "BLOCKED"),
+                ("FAKE_MERGE_QUEUE", "yes"),
+            ],
+        ) {
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "pulls/9/merge"),
+                0,
+                "{calls:#?}"
+            );
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "enqueuePullRequest"),
+                1,
+                "{calls:#?}"
+            );
+            return;
+        }
+        let outcome = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
+            .await
+            .unwrap();
+        assert_eq!(outcome, MergeOutcome::Queued);
+    }
+
+    /// A `CLEAN` PR on a branch without a queue merges over REST, pinned to
+    /// the approved head.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_finish_merge_merges_clean_pr_over_rest() {
+        let test = "merge_judge::tests::test_finish_merge_merges_clean_pr_over_rest";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[("FAKE_PR", "9"), ("FAKE_MERGE_STATE", "CLEAN")],
+        ) {
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "pulls/9/merge"),
+                1,
+                "{calls:#?}"
+            );
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "sha=abc"),
+                1,
+                "{calls:#?}"
+            );
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "enqueuePullRequest"),
+                0,
+                "{calls:#?}"
+            );
+            return;
+        }
+        let outcome = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
+            .await
+            .unwrap();
+        assert_eq!(outcome, MergeOutcome::Merged);
+    }
+
+    /// The merge state is re-read right before acting: a PR that was `CLEAN`
+    /// at the first read but is `BLOCKED` now is not merged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_finish_merge_rereads_state_clean_to_blocked() {
+        let test = "merge_judge::tests::test_finish_merge_rereads_state_clean_to_blocked";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[
+                ("FAKE_PR", "9"),
+                ("FAKE_MERGE_STATE", "CLEAN"),
+                ("FAKE_MERGE_STATE_2", "BLOCKED"),
+            ],
+        ) {
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "pulls/9/merge"),
+                0,
+                "{calls:#?}"
+            );
+            return;
+        }
+        // The early read in `merge_pr` sees CLEAN (first fake read); the
+        // final read in `finish_merge` then sees BLOCKED.
+        let early = fetch_merge_state("github.com", "o", "r", "9", 1)
+            .await
+            .unwrap();
+        assert_eq!(merge_state_failure(&early), None);
+        let err = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("BLOCKED"), "{err:#}");
+    }
+
+    #[test]
+    fn test_is_missing_merge_queue_field() {
+        assert!(is_missing_merge_queue_field(
+            "gh api failed: Field 'mergeQueue' doesn't exist on type 'PullRequest'"
+        ));
+        assert!(!is_missing_merge_queue_field(
+            "gh api graphql -f query=... mergeQueue { id } ... (HTTP 502)"
+        ));
+        assert!(!is_missing_merge_queue_field(
+            "gh api graphql -f repo=mergeQueue-demo failed: HTTP 502"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_unrelated_mergequeue_error_does_not_fall_back() {
+        let calls = std::cell::Cell::new(0);
+        let err = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                async { Err(anyhow::anyhow!("repo=mergeQueue-demo: HTTP 502")) }
+            },
+            Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert!(format!("{err:#}").contains("502"), "{err:#}");
+    }
+
+    #[test]
+    fn test_parse_live_merge_state() {
+        let with_queue = r#"{"data":{"repository":{"pullRequest":{"mergeStateStatus":"BLOCKED","mergeQueue":{"id":"MQ_1"}}}}}"#;
+        assert_eq!(
+            parse_live_merge_state(with_queue).unwrap(),
+            live_state("BLOCKED", true)
+        );
+        let no_queue = r#"{"data":{"repository":{"pullRequest":{"mergeStateStatus":"CLEAN","mergeQueue":null}}}}"#;
+        assert_eq!(
+            parse_live_merge_state(no_queue).unwrap(),
+            live_state("CLEAN", false)
+        );
+        assert!(parse_live_merge_state(r#"{"data":{}}"#).is_err());
+    }
 
     #[test]
     fn test_format_judge_failure_uses_stdout_when_stderr_only_has_warning() {
