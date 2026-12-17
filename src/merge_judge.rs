@@ -1414,6 +1414,8 @@ async fn fetch_pr_context(
 ) -> Result<PrContext> {
     let repo_full = github::repo_slug(owner, repo);
 
+    // Uncached: the snapshot is now a separate GraphQL read, so a cached REST
+    // response here could miss a comment the fresh snapshot already counted.
     let results = run_gh_parallel(
         host,
         vec![
@@ -1427,8 +1429,6 @@ async fn fetch_pr_context(
             vec![
                 "api".into(),
                 format!("repos/{repo_full}/issues/{pr_number}/comments"),
-                "--cache".into(),
-                "20s".into(),
                 "--paginate".into(),
                 "--jq".into(),
                 ".[]".into(),
@@ -1436,8 +1436,6 @@ async fn fetch_pr_context(
             vec![
                 "api".into(),
                 format!("repos/{repo_full}/pulls/{pr_number}/reviews"),
-                "--cache".into(),
-                "20s".into(),
                 "--paginate".into(),
                 "--jq".into(),
                 ".[]".into(),
@@ -1445,8 +1443,6 @@ async fn fetch_pr_context(
             vec![
                 "api".into(),
                 format!("repos/{repo_full}/pulls/{pr_number}/comments"),
-                "--cache".into(),
-                "20s".into(),
                 "--paginate".into(),
                 "--jq".into(),
                 ".[]".into(),
