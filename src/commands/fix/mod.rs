@@ -48,7 +48,7 @@ async fn spawn_worker(
     minion_id: &str,
     minion_dir: &Path,
     opts: &FixOptions,
-    handoff_lock: Option<&MinionLock>,
+    handoff_lock: Option<MinionLock>,
 ) -> Result<crate::log_viewer::WorkerProcess> {
     let gru_exe = std::env::current_exe().context("Failed to determine gru executable path")?;
 
@@ -114,9 +114,9 @@ async fn spawn_worker(
     // protected after the launcher drops its copy.
     cmd.env_remove(crate::minion_lock::INHERITED_LOCK_FD_ENV);
     #[cfg(unix)]
-    let lock_fd = handoff_lock.map(|l| l.raw_fd());
+    let lock_fd = handoff_lock.as_ref().map(|l| l.raw_fd());
     #[cfg(not(unix))]
-    let _ = handoff_lock;
+    let _ = &handoff_lock;
     #[cfg(unix)]
     if let Some(fd) = lock_fd {
         cmd.env(crate::minion_lock::INHERITED_LOCK_FD_ENV, fd.to_string());
@@ -147,6 +147,10 @@ async fn spawn_worker(
     let child = cmd
         .spawn()
         .context("Failed to spawn background worker process")?;
+    // The worker now holds its own copy of the lock (or, if adoption fails,
+    // will acquire it itself). Release the launcher's guard right away so the
+    // fallback acquire doesn't contend with us during the registry update below.
+    drop(handoff_lock);
     let pid = child.id();
     let start_time = crate::minion_registry::get_process_start_time(pid);
 
@@ -757,11 +761,9 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
         &wt_ctx.minion_id,
         &wt_ctx.minion_dir,
         &opts,
-        launch_lock.as_ref(),
+        launch_lock.take(),
     )
     .await?;
-    // The worker now owns the lock via the inherited fd.
-    drop(launch_lock);
 
     println!(
         "Minion {} spawned for issue #{} (PID: {})",

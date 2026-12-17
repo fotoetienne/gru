@@ -42,12 +42,12 @@ pub(crate) const INHERITED_LOCK_FD_ENV: &str = "GRU_MINION_LOCK_FD";
 #[cfg(unix)]
 static INHERITED_FD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
 
-/// Reads and clears [`INHERITED_LOCK_FD_ENV`]. Call at the top of `main`,
-/// before any threads exist, so agent subprocesses never see the fd number.
+/// Reads [`INHERITED_LOCK_FD_ENV`] once at startup. The environment is not
+/// mutated; the fd is CLOEXEC after adoption and `spawn_worker` scrubs the
+/// variable from child environments.
 pub(crate) fn capture_inherited_fd_from_env() {
     #[cfg(unix)]
     if let Some(v) = std::env::var_os(INHERITED_LOCK_FD_ENV) {
-        std::env::remove_var(INHERITED_LOCK_FD_ENV);
         if let Some(fd) = v.to_str().and_then(|s| s.parse().ok()) {
             let _ = INHERITED_FD.set(fd);
         }
@@ -240,13 +240,23 @@ impl MinionLock {
             .with_context(|| format!("Invalid minion ID for lock: {minion_id:?}"))?;
         let path = lock_path(state_dir, minion_id)
             .with_context(|| format!("Failed to resolve lock path for {minion_id:?}"))?;
+        // Reject anything that can't be a lock fd inherited from the launcher
+        // (stdio fds, negatives, closed fds) before touching it.
+        if fd <= 2 {
+            anyhow::bail!("Inherited lock fd {fd} is out of range");
+        }
         // Never let the inherited fd leak into agent subprocesses, even if we
         // go on to reject it: a leaked copy would hold the flock past the worker.
-        // SAFETY: plain fcntl; an invalid fd just makes F_GETFD return -1.
+        // SAFETY: plain fcntl; an invalid fd makes F_GETFD return -1.
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            if flags < 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("Inherited lock fd {fd} is not open"));
+            }
+            if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == -1 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("Failed to set CLOEXEC on lock fd {fd}"));
             }
         }
         let expected = std::fs::metadata(&path)
@@ -261,6 +271,14 @@ impl MinionLock {
             .context("Inherited lock fd is not a valid open file")?;
         if actual.dev() != expected.dev() || actual.ino() != expected.ino() {
             anyhow::bail!("Inherited fd {fd} is not the lock file {}", path.display());
+        }
+        // Matching dev/inode only shows this is the same file. Re-taking the
+        // exclusive lock succeeds on the genuinely inherited open file
+        // description (it already owns the lock) and fails if another owner
+        // holds the flock through a separately opened fd.
+        if let Err(e) = file.try_lock_exclusive() {
+            return Err(anyhow::Error::new(e)
+                .context(format!("Inherited fd {fd} does not own {}", path.display())));
         }
         let file = std::mem::ManuallyDrop::into_inner(file);
 
@@ -690,5 +708,27 @@ mod tests {
             !is_held_in_dir(tmp.path(), "M902"),
             "released on child exit"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_rejects_invalid_fds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _real = MinionLock::try_acquire_in_dir(tmp.path(), "M903").unwrap();
+        for fd in [-1, 1, 987_654] {
+            assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M903", fd).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_rejects_separately_opened_fd_while_lock_held_elsewhere() {
+        use std::os::unix::io::IntoRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let _owner = MinionLock::try_acquire_in_dir(tmp.path(), "M904").unwrap();
+        let path = lock_path(tmp.path(), "M904").unwrap();
+        let fd = File::open(&path).unwrap().into_raw_fd();
+        assert!(MinionLock::adopt_inherited_in_dir(tmp.path(), "M904", fd).is_err());
+        unsafe { libc::close(fd) };
     }
 }

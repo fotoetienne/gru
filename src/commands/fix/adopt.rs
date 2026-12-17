@@ -608,10 +608,9 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         &minion_id,
         &minion_dir,
         &fix_opts,
-        Some(&minion_lock),
+        Some(minion_lock),
     )
     .await?;
-    drop(minion_lock);
     let worker_pid = worker.pid;
     println!(
         "Minion {} adopted PR #{} (issue #{}, PID: {})",
