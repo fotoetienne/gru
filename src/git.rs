@@ -1670,18 +1670,22 @@ pub(crate) async fn sync_and_push(worktree_path: &Path, branch: &str) -> Result<
     // Pushing HEAD to `branch` is only right when `branch` is checked out. After
     // a failed rebase agent leaves the checkout detached or on another branch,
     // refuse rather than publish that work to the PR.
-    let current = run_git_in(worktree_path, &["symbolic-ref", "-q", "--short", "HEAD"]).await?;
-    let current = String::from_utf8_lossy(&current.stdout).trim().to_string();
-    if current != branch {
-        anyhow::bail!(
-            "refusing to push: checkout is on '{}', not '{}'",
-            if current.is_empty() {
-                "a detached HEAD"
-            } else {
-                &current
-            },
-            branch
-        );
+    let head_ref = run_git_in(worktree_path, &["symbolic-ref", "-q", "HEAD"]).await?;
+    match head_ref.status.code() {
+        Some(0) => {
+            let current = String::from_utf8_lossy(&head_ref.stdout).trim().to_string();
+            if current != format!("refs/heads/{branch}") {
+                anyhow::bail!("refusing to push: checkout is on '{current}', not '{branch}'");
+            }
+        }
+        // Exit 1 with `-q` means HEAD is detached.
+        Some(1) => {
+            anyhow::bail!("refusing to push: checkout is on a detached HEAD, not '{branch}'")
+        }
+        _ => anyhow::bail!(
+            "could not read the checked-out branch: {}",
+            String::from_utf8_lossy(&head_ref.stderr).trim()
+        ),
     }
     if sync_with_remote_branch(worktree_path, branch).await? == RemoteSync::NoRemoteBranch {
         return Ok(SyncedPush::RemoteBranchMissing);
@@ -3593,6 +3597,10 @@ mod tests {
         assert!(err.to_string().contains("refusing to push"));
         git_ok(&mine, &["checkout", "-q", "-b", "other"]);
         assert!(sync_and_push(&mine, "feature").await.is_err());
+        // A tag with the branch's name doesn't confuse the check.
+        git_ok(&mine, &["checkout", "-q", "feature"]);
+        git_ok(&mine, &["tag", "feature"]);
+        assert!(sync_and_push(&mine, "feature").await.is_ok());
     }
 
     #[tokio::test]
