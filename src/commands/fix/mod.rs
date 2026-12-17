@@ -48,7 +48,7 @@ async fn spawn_worker(
     minion_id: &str,
     minion_dir: &Path,
     opts: &FixOptions,
-) -> Result<u32> {
+) -> Result<crate::log_viewer::WorkerProcess> {
     let gru_exe = std::env::current_exe().context("Failed to determine gru executable path")?;
 
     let log_path = minion_dir.join("gru.log");
@@ -126,6 +126,7 @@ async fn spawn_worker(
         .spawn()
         .context("Failed to spawn background worker process")?;
     let pid = child.id();
+    let start_time = crate::minion_registry::get_process_start_time(pid);
 
     // Reap child in background to prevent zombie processes
     std::thread::spawn(move || {
@@ -137,7 +138,7 @@ async fn spawn_worker(
     if let Err(e) = with_registry(move |reg| {
         reg.update(&mid, |info| {
             info.pid = Some(pid);
-            info.pid_start_time = crate::minion_registry::get_process_start_time(pid);
+            info.pid_start_time = start_time;
             info.mode = MinionMode::Autonomous;
             info.last_activity = Utc::now();
         })
@@ -147,7 +148,7 @@ async fn spawn_worker(
         log::warn!("Failed to record worker PID in registry: {:#}", e);
     }
 
-    Ok(pid)
+    Ok(crate::log_viewer::WorkerProcess { pid, start_time })
 }
 
 /// Worker entry point: runs phases 3-5 for a previously-registered minion.
@@ -699,7 +700,7 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     }
 
     // Phase 3: Spawn background worker
-    let worker_pid = spawn_worker(issue, &wt_ctx.minion_id, &wt_ctx.minion_dir, &opts).await?;
+    let worker = spawn_worker(issue, &wt_ctx.minion_id, &wt_ctx.minion_dir, &opts).await?;
 
     println!(
         "Minion {} spawned for issue #{} (PID: {})",
@@ -707,7 +708,7 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
         issue_ctx
             .issue_num
             .map_or("?".to_string(), |n| n.to_string()),
-        worker_pid
+        worker.pid
     );
 
     if detach {
@@ -728,8 +729,16 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     let issue_str = issue_ctx
         .issue_num
         .map_or("?".to_string(), |n| n.to_string());
-    let tail_end =
-        crate::log_viewer::tail_events(events_path, &wt_ctx.minion_id, &issue_str, quiet).await?;
+    // Watch the worker PID we spawned; the registry's `info.pid` may be
+    // overwritten with the agent PID once the worker starts the agent.
+    let tail_end = crate::log_viewer::tail_events(
+        events_path,
+        &wt_ctx.minion_id,
+        &issue_str,
+        quiet,
+        Some(worker),
+    )
+    .await?;
     if matches!(tail_end, crate::log_viewer::TailEnd::Detached) {
         return Ok(0);
     }

@@ -5,7 +5,7 @@
 //! `gru tail`, and the auto-tail feature of `gru do`.
 
 use crate::agent::TimestampedEvent;
-use crate::minion_registry::{is_process_alive_with_start_time, with_registry};
+use crate::minion_registry::is_process_alive_with_start_time;
 use crate::progress::{ProgressConfig, ProgressDisplay};
 use anyhow::{Context, Result};
 use std::io::{BufRead, Seek, SeekFrom, Write};
@@ -64,26 +64,53 @@ impl TailOutput<'_> {
     }
 }
 
+/// A worker process to watch, identified by PID and (optionally) start time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorkerProcess {
+    pub pid: u32,
+    pub start_time: Option<i64>,
+}
+
+/// Resolves which `(pid, start_time)` to watch: an explicit `worker` always
+/// wins; otherwise the registry entry is used (`state_dir` overrides the
+/// registry location for tests).
+async fn resolve_worker(
+    minion_id: &str,
+    worker: Option<WorkerProcess>,
+    state_dir: Option<PathBuf>,
+) -> (Option<u32>, Option<i64>) {
+    if let Some(w) = worker {
+        return (Some(w.pid), w.start_time);
+    }
+    let mid = minion_id.to_string();
+    let lookup = move || -> Result<(Option<u32>, Option<i64>)> {
+        let reg = crate::minion_registry::MinionRegistry::load(state_dir.as_deref())?;
+        Ok(reg
+            .get(&mid)
+            .map(|info| (info.pid, info.pid_start_time))
+            .unwrap_or((None, None)))
+    };
+    tokio::task::spawn_blocking(lookup)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or((None, None))
+}
+
 /// Core follow loop shared by all tail variants.
 ///
-/// Looks up the worker PID, waits for the events file to appear (up to 30s),
-/// replays existing events, then polls for new events until the worker exits
+/// Uses `worker` if given; otherwise looks up the PID in the registry (which
+/// may later be overwritten with the agent PID). Waits for the events file to
+/// appear (up to 30s), replays existing events, then polls for new events until the worker exits
 /// or Ctrl+C is pressed.
 async fn tail_follow(
     events_path: &Path,
     minion_id: &str,
     last_n: Option<usize>,
     output: &TailOutput<'_>,
+    worker: Option<WorkerProcess>,
 ) -> Result<TailEnd> {
-    let mid = minion_id.to_string();
-    let (worker_pid, worker_start_time) = with_registry(move |reg| {
-        Ok(reg
-            .get(&mid)
-            .map(|info| (info.pid, info.pid_start_time))
-            .unwrap_or((None, None)))
-    })
-    .await
-    .unwrap_or((None, None));
+    let (worker_pid, worker_start_time) = resolve_worker(minion_id, worker, None).await;
 
     // Wait for events file to be created (worker may not have written yet)
     let mut waited = Duration::ZERO;
@@ -162,7 +189,8 @@ pub(crate) fn replay_events(events_path: &Path, progress: &ProgressDisplay) -> R
 /// Tails an events.jsonl file, replaying all history then following live events.
 ///
 /// Exits when:
-/// - The minion process is no longer alive (checked via PID in registry)
+/// - The worker process is no longer alive (`worker` if given, else the PID in
+///   the registry)
 /// - Ctrl+C is pressed (clean exit, does not affect the worker)
 /// - The events file is fully consumed and the minion is done
 pub(crate) async fn tail_events(
@@ -170,6 +198,7 @@ pub(crate) async fn tail_events(
     minion_id: &str,
     issue_num: &str,
     quiet: bool,
+    worker: Option<WorkerProcess>,
 ) -> Result<TailEnd> {
     let config = ProgressConfig {
         minion_id: minion_id.to_string(),
@@ -180,7 +209,7 @@ pub(crate) async fn tail_events(
     let output = TailOutput::Formatted {
         progress: &progress,
     };
-    tail_follow(&events_path, minion_id, None, &output).await
+    tail_follow(&events_path, minion_id, None, &output, worker).await
 }
 
 /// Reads new events from a file starting at the given byte position.
@@ -337,7 +366,7 @@ pub(crate) async fn tail_events_raw(
     last_n: Option<usize>,
 ) -> Result<()> {
     let output = TailOutput::Raw;
-    tail_follow(&events_path, minion_id, last_n, &output).await?;
+    tail_follow(&events_path, minion_id, last_n, &output, None).await?;
     Ok(())
 }
 
@@ -393,7 +422,7 @@ pub(crate) async fn tail_events_last_n(
     let output = TailOutput::Formatted {
         progress: &progress,
     };
-    tail_follow(&events_path, minion_id, last_n, &output).await?;
+    tail_follow(&events_path, minion_id, last_n, &output, None).await?;
     Ok(())
 }
 
@@ -411,6 +440,92 @@ mod tests {
     use crate::agent::AgentEvent;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// Regression (#998): an explicit worker PID must be watched even if the
+    /// registry's `info.pid` is later overwritten with a short-lived agent PID.
+    /// With an explicit worker, the registry is never consulted, so tail_follow
+    /// must keep running while the worker is alive and stop once it exits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_tail_follow_watches_explicit_worker_pid() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let worker = WorkerProcess {
+            pid: child.id(),
+            start_time: crate::minion_registry::get_process_start_time(child.id()),
+        };
+        let progress = ProgressDisplay::new(ProgressConfig {
+            minion_id: "M-nonexistent-998".to_string(),
+            issue: "998".to_string(),
+            quiet: true,
+        });
+        let output = TailOutput::Formatted {
+            progress: &progress,
+        };
+
+        let mut fut = Box::pin(tail_follow(
+            tmp.path(),
+            "M-nonexistent-998",
+            None,
+            &output,
+            Some(worker),
+        ));
+        // Still running while the worker is alive.
+        assert!(tokio::time::timeout(Duration::from_millis(1500), &mut fut)
+            .await
+            .is_err());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), &mut fut)
+            .await
+            .expect("tail_follow should stop after worker exits")
+            .unwrap();
+        assert!(matches!(end, TailEnd::WorkerExited));
+    }
+
+    /// Regression (#998): the registry holds a short-lived agent PID that has
+    /// already exited; the explicit worker PID must still be the one watched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_resolve_worker_prefers_explicit_over_registry_agent_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = std::process::Command::new("true").spawn().unwrap();
+        let agent_pid = agent.id();
+        let agent_start = crate::minion_registry::get_process_start_time(agent_pid);
+        agent.wait().unwrap();
+
+        {
+            let mut reg = crate::minion_registry::MinionRegistry::load(Some(dir.path())).unwrap();
+            let mut info = crate::minion_registry::test_support::minion_info();
+            info.pid = Some(agent_pid);
+            info.pid_start_time = agent_start;
+            reg.register("M998".to_string(), info).unwrap();
+        }
+
+        // Without an explicit worker, the (dead) registry agent PID is used.
+        let (pid, _) = resolve_worker("M998", None, Some(dir.path().to_path_buf())).await;
+        assert_eq!(pid, Some(agent_pid));
+        assert!(!is_pid_alive(pid, agent_start));
+
+        // With an explicit live worker, the registry entry is ignored.
+        let mut worker = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let w = WorkerProcess {
+            pid: worker.id(),
+            start_time: crate::minion_registry::get_process_start_time(worker.id()),
+        };
+        let (pid, start) = resolve_worker("M998", Some(w), Some(dir.path().to_path_buf())).await;
+        assert_eq!(pid, Some(w.pid));
+        assert!(is_pid_alive(pid, start));
+        worker.kill().unwrap();
+        worker.wait().unwrap();
+    }
 
     #[test]
     fn test_replay_events_empty_file() {
