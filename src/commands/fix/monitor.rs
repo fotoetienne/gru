@@ -1772,6 +1772,9 @@ async fn handle_new_reviews(
         PostFilterAction::SkipAdvance => {
             println!("✅ All review threads already have a bot reply; nothing to address");
             state.review_baseline = Some(check_time);
+            // Handled: keep these deliveries deduplicated even if the cursor
+            // could not move past them.
+            state.poll_backoff.acknowledge();
             save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
             reset_attempt_count(&ctx.wt_ctx.minion_id).await;
             return LoopAction::Continue;
@@ -1889,6 +1892,7 @@ async fn handle_new_reviews(
             // those reviews aren't re-fetched while still catching
             // any new reviews posted during handling.
             state.review_baseline = Some(check_time);
+            state.poll_backoff.acknowledge();
             // Persist updated baseline after successfully handling reviews.
             save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
             // Reset attempt_count so the cap only triggers on consecutive
@@ -2231,6 +2235,7 @@ async fn continue_quota_checkpoint(
             // skipping anything newer than that poll.
             let through = read_pending_response(ctx.wt_ctx).feedback_through;
             clear_response_pending(ctx.wt_ctx);
+            state.poll_backoff.acknowledge();
             if let Some(through) = through {
                 if state.review_baseline < Some(through) {
                     state.review_baseline = Some(through);
@@ -2564,6 +2569,9 @@ async fn handle_new_issue_comments(
             println!("\n✅ Finished addressing PR comments");
             println!("🔄 Continuing to monitor PR...\n");
             state.review_baseline = Some(check_time);
+            // Handled: keep these deliveries deduplicated even if the cursor
+            // could not move past them.
+            state.poll_backoff.acknowledge();
             save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
             reset_attempt_count(&ctx.wt_ctx.minion_id).await;
             LoopAction::Continue

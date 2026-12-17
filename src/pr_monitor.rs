@@ -461,10 +461,6 @@ pub(crate) struct PollBackoff {
     was_holding: bool,
     /// Reviews/comments already delivered but not yet behind the cursor.
     delivered: DeliveredIds,
-    /// Cursor returned with the last event, when it moved past the cursor the
-    /// call started from. The caller adopting exactly this value as the next
-    /// baseline is what makes `delivered` safe to keep.
-    handoff: Option<DateTime<Utc>>,
 }
 
 impl PollBackoff {
@@ -479,30 +475,21 @@ impl PollBackoff {
         ))
     }
 
-    /// Start of a `monitor_pr` call with `baseline`. `delivered` survives only
-    /// when the caller adopted the cursor the previous call returned. Callers
-    /// that defer an event (quota pause, failed cancel, push refused) keep
-    /// their old baseline so the event must be reported again; keeping the
-    /// delivered set then would suppress it for good.
+    /// Start of a `monitor_pr` call with `baseline`. Deliveries the caller
+    /// never acknowledged (it deferred the event: quota pause, failed cancel,
+    /// push refused, ...) are forgotten so the event is reported again;
+    /// acknowledged ones are kept and pruned only against the caller's
+    /// committed baseline, so a call cancelled by the lifecycle timeout and
+    /// re-entered keeps its dedup.
     fn begin_entry(&mut self, baseline: Option<DateTime<Utc>>) {
-        // `handoff` is kept (not consumed) so a call cancelled by the caller's
-        // timeout and re-entered with the same baseline still dedups.
-        let adopted = matches!((self.handoff, baseline), (Some(r), Some(b)) if r == b);
-        if adopted {
-            // Prune only against the caller's committed baseline, never the
-            // cursor of a call that may yet be cancelled.
-            if let Some(b) = baseline {
-                self.delivered.prune(floor_to_second(b));
-            }
-        } else {
-            self.handoff = None;
-            self.delivered = DeliveredIds::default();
-        }
+        self.delivered.settle(baseline.map(floor_to_second));
     }
 
-    /// An event is being returned; remember the cursor only if it advanced.
-    fn note_event_return(&mut self, entry_cursor: DateTime<Utc>, returned: DateTime<Utc>) {
-        self.handoff = (returned > entry_cursor).then_some(returned);
+    /// The caller finished handling the event(s) returned by the last
+    /// `monitor_pr` call: their IDs stay suppressed even if the cursor cannot
+    /// advance past them (e.g. a pending comment pins it).
+    pub(crate) fn acknowledge(&mut self) {
+        self.delivered.acknowledge();
     }
 
     /// Forget idle history so the next poll runs immediately and the
@@ -568,7 +555,6 @@ pub(crate) async fn monitor_pr(
     // A supplied baseline can have fractional seconds; GitHub timestamps are
     // whole seconds, so floor it or a same-second event would compare older.
     let mut last_check_time = baseline.map_or_else(Utc::now, floor_to_second);
-    let entry_cursor = last_check_time;
     backoff.begin_entry(baseline);
 
     // Merge-readiness label state, used to detect transitions. Unknown until
@@ -646,7 +632,6 @@ pub(crate) async fn monitor_pr(
                     backoff.reset();
                 }
                 if let Some(monitor_result) = event {
-                    backoff.note_event_return(entry_cursor, last_check_time);
                     return Ok((monitor_result, last_check_time));
                 }
             }
@@ -769,14 +754,63 @@ pub(crate) fn filter_new_external_reviews(
 /// cursor can never match the `>= cursor` filters and are pruned.
 #[derive(Debug, Default)]
 pub(crate) struct DeliveredIds {
-    reviews: std::collections::HashMap<u64, DateTime<Utc>>,
-    comments: std::collections::HashMap<String, DateTime<Utc>>,
+    reviews: std::collections::HashMap<u64, Delivery>,
+    comments: std::collections::HashMap<String, Delivery>,
+}
+
+/// A delivered item. `confirmed` is set once the caller acknowledged
+/// handling it (or there was nothing to handle); unconfirmed deliveries are
+/// dropped at the next entry so a deferred event is reported again.
+#[derive(Debug, Clone, Copy)]
+struct Delivery {
+    at: DateTime<Utc>,
+    confirmed: bool,
 }
 
 impl DeliveredIds {
-    fn prune(&mut self, cursor: DateTime<Utc>) {
-        self.reviews.retain(|_, t| *t >= cursor);
-        self.comments.retain(|_, t| *t >= cursor);
+    fn has_review(&self, id: u64) -> bool {
+        self.reviews.contains_key(&id)
+    }
+
+    fn has_comment(&self, key: &str) -> bool {
+        self.comments.contains_key(key)
+    }
+
+    fn record_review(&mut self, id: u64, at: DateTime<Utc>, confirmed: bool) {
+        self.reviews.insert(id, Delivery { at, confirmed });
+    }
+
+    fn record_comment(&mut self, key: String, at: DateTime<Utc>) {
+        self.comments.insert(
+            key,
+            Delivery {
+                at,
+                confirmed: false,
+            },
+        );
+    }
+
+    fn acknowledge(&mut self) {
+        self.reviews.values_mut().for_each(|d| d.confirmed = true);
+        self.comments.values_mut().for_each(|d| d.confirmed = true);
+    }
+
+    /// Drop unconfirmed deliveries; prune confirmed ones older than `cursor`
+    /// (they can no longer match the `>= cursor` filters).
+    fn settle(&mut self, cursor: Option<DateTime<Utc>>) {
+        let keep = |d: &Delivery| d.confirmed && cursor.is_none_or_older_than(d.at);
+        self.reviews.retain(|_, d| keep(d));
+        self.comments.retain(|_, d| keep(d));
+    }
+}
+
+trait CursorBound {
+    fn is_none_or_older_than(&self, at: DateTime<Utc>) -> bool;
+}
+
+impl CursorBound for Option<DateTime<Utc>> {
+    fn is_none_or_older_than(&self, at: DateTime<Utc>) -> bool {
+        self.map_or(true, |c| at >= c)
     }
 }
 
@@ -805,13 +839,13 @@ fn pending_comments(
 ) -> Vec<IssueComment> {
     filter_new_issue_comments(all, since, minion_id)
         .into_iter()
-        .filter(|c| !delivered.comments.contains_key(&comment_key(c)))
+        .filter(|c| !delivered.has_comment(&comment_key(c)))
         .collect()
 }
 
 fn mark_comments_delivered(delivered: &mut DeliveredIds, comments: &[IssueComment]) {
     for c in comments {
-        delivered.comments.insert(comment_key(c), c.created_at);
+        delivered.record_comment(comment_key(c), c.created_at);
     }
 }
 
@@ -1132,15 +1166,17 @@ async fn poll_once_graphql(
     let all_reviews: Vec<Review> = data.reviews.iter().map(review_from_poll).collect();
     let new_reviews: Vec<Review> = filter_new_external_reviews(&all_reviews, since, minion_id)
         .into_iter()
-        .filter(|r| !delivered.reviews.contains_key(&r.id))
+        .filter(|r| !delivered.has_review(r.id))
         .collect();
     let mut review_fetch_failed = false;
     if !new_reviews.is_empty() {
         let feedback =
             get_review_feedback(host, owner, repo, pr_number, &new_reviews, minion_id).await?;
         if !feedback.had_fetch_failures {
+            // Empty feedback has nothing for the caller to handle, so it is
+            // confirmed at once; real feedback waits for `acknowledge`.
             for r in &new_reviews {
-                delivered.reviews.insert(r.id, r.submitted_at);
+                delivered.record_review(r.id, r.submitted_at, feedback.is_empty());
             }
             if let Some(t) = cursor_after_reviews(poll_time, true, &new_issue_comments) {
                 advance_cursor(last_check_time, t);
@@ -1259,7 +1295,7 @@ async fn poll_once_rest(
     let all_reviews = get_all_reviews(host, owner, repo, pr_number).await?;
     let new_reviews: Vec<Review> = filter_new_external_reviews(&all_reviews, since, minion_id)
         .into_iter()
-        .filter(|r| !delivered.reviews.contains_key(&r.id))
+        .filter(|r| !delivered.has_review(r.id))
         .collect();
     // When feedback fetching had partial failures the baseline must not
     // advance, or the unfetched inline comments would be lost.
@@ -1268,8 +1304,10 @@ async fn poll_once_rest(
         let feedback =
             get_review_feedback(host, owner, repo, pr_number, &new_reviews, minion_id).await?;
         if !feedback.had_fetch_failures {
+            // Empty feedback has nothing for the caller to handle, so it is
+            // confirmed at once; real feedback waits for `acknowledge`.
             for r in &new_reviews {
-                delivered.reviews.insert(r.id, r.submitted_at);
+                delivered.record_review(r.id, r.submitted_at, feedback.is_empty());
             }
             if let Some(t) =
                 cursor_after_reviews(poll_time, !issue_comments_fetch_failed, &new_issue_comments)
@@ -4990,7 +5028,8 @@ mod tests {
         );
         mark_comments_delivered(&mut delivered, std::slice::from_ref(&c));
         assert!(pending_comments(&[c], since, "M1", &delivered).is_empty());
-        delivered.prune("2024-01-01T00:00:06Z".parse().unwrap());
+        delivered.acknowledge();
+        delivered.settle(Some("2024-01-01T00:00:06Z".parse().unwrap()));
         assert!(delivered.comments.is_empty());
     }
 
@@ -5012,37 +5051,48 @@ mod tests {
     }
 
     #[test]
-    fn delivered_kept_only_when_caller_adopts_returned_cursor() {
+    fn unacknowledged_deliveries_are_reported_again_on_reentry() {
         let t0: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
-        let t1: DateTime<Utc> = "2024-01-01T00:00:05Z".parse().unwrap();
         let c = comment_at("2024-01-01T00:00:05Z", "hi");
-        let mark = |b: &mut PollBackoff| {
-            mark_comments_delivered(&mut b.delivered, std::slice::from_ref(&c));
-        };
-
-        // Adopted: next baseline == returned cursor -> dedup kept.
         let mut b = PollBackoff::default();
         b.begin_entry(Some(t0));
-        mark(&mut b);
-        b.note_event_return(t0, t1);
-        b.begin_entry(Some(t1));
-        assert_eq!(b.delivered.comments.len(), 1);
-
-        // Deferred: caller keeps its old baseline -> event must be re-reported.
-        let mut b = PollBackoff::default();
-        b.begin_entry(Some(t0));
-        mark(&mut b);
-        b.note_event_return(t0, t1);
+        mark_comments_delivered(&mut b.delivered, std::slice::from_ref(&c));
+        b.delivered.record_review(7, t0, false);
+        // Caller deferred (no acknowledge): both come back.
         b.begin_entry(Some(t0));
         assert!(b.delivered.comments.is_empty());
+        assert!(!b.delivered.has_review(7));
+    }
 
-        // Cursor didn't advance during the call -> nothing is kept.
+    #[test]
+    fn acknowledged_deliveries_survive_reentry_even_if_cursor_cannot_advance() {
+        // A pending comment pins the cursor, so the baseline is unchanged
+        // after the review is handled; the acknowledgment alone keeps the
+        // review suppressed.
+        let t0: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
+        let review_at: DateTime<Utc> = "2024-01-01T00:00:03Z".parse().unwrap();
         let mut b = PollBackoff::default();
         b.begin_entry(Some(t0));
-        mark(&mut b);
-        b.note_event_return(t0, t0);
+        b.delivered.record_review(7, review_at, false);
+        b.acknowledge();
+        // Re-entered several times (including after lifecycle timeouts) with
+        // the same retained baseline.
+        for _ in 0..3 {
+            b.begin_entry(Some(t0));
+            assert!(b.delivered.has_review(7));
+        }
+        // Pruned only once the caller's baseline moves past it.
+        b.begin_entry(Some(review_at + chrono::Duration::seconds(1)));
+        assert!(!b.delivered.has_review(7));
+    }
+
+    #[test]
+    fn empty_feedback_reviews_are_confirmed_immediately() {
+        let t0: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
+        let mut b = PollBackoff::default();
+        b.delivered.record_review(9, t0, true);
         b.begin_entry(Some(t0));
-        assert!(b.delivered.comments.is_empty());
+        assert!(b.delivered.has_review(9));
     }
 
     #[test]
@@ -5058,26 +5108,6 @@ mod tests {
         let pending = pending_comments(&[a, b], since, "M1", &delivered);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].node_id.as_deref(), Some("IC_2"));
-    }
-
-    #[test]
-    fn handoff_contract_requires_exact_cursor_and_survives_reentry() {
-        let t0: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
-        let t1: DateTime<Utc> = "2024-01-01T00:00:05Z".parse().unwrap();
-        let c = comment_at("2024-01-01T00:00:05Z", "hi");
-        let mut b = PollBackoff::default();
-        b.begin_entry(Some(t0));
-        mark_comments_delivered(&mut b.delivered, std::slice::from_ref(&c));
-        b.note_event_return(t0, t1);
-        // Re-entry after a caller-side timeout with the same adopted baseline
-        // (twice) keeps the set.
-        b.begin_entry(Some(t1));
-        b.begin_entry(Some(t1));
-        assert_eq!(b.delivered.comments.len(), 1);
-        // A transformed baseline (even a sub-second shift) is not adoption:
-        // the set is cleared (safe: events may re-deliver, never get lost).
-        b.begin_entry(Some(t1 + chrono::Duration::milliseconds(1)));
-        assert!(b.delivered.comments.is_empty());
     }
 
     #[test]
@@ -5104,7 +5134,7 @@ mod tests {
             filter_new_external_reviews(std::slice::from_ref(&review), t0, minion);
         assert_eq!((pending.len(), new_reviews.len()), (1, 1));
         // The review is delivered; the cursor stops at the pending comment.
-        delivered.reviews.insert(review.id, review.submitted_at);
+        delivered.record_review(review.id, review.submitted_at, false);
         let mut cursor = t0;
         advance_cursor(
             &mut cursor,
@@ -5119,7 +5149,7 @@ mod tests {
         let again: Vec<_> =
             filter_new_external_reviews(std::slice::from_ref(&review), cursor, minion)
                 .into_iter()
-                .filter(|r| !delivered.reviews.contains_key(&r.id))
+                .filter(|r| !delivered.has_review(r.id))
                 .collect();
         assert!(again.is_empty());
         let pending = pending_comments(std::slice::from_ref(&c), cursor, minion, &delivered);
