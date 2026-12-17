@@ -217,9 +217,42 @@ async fn issue_is_blocking(host: &str, owner: &str, repo: &str, number: u64) -> 
         .output()
         .await
     {
-        Ok(o) => state_output_is_blocking(o.status.success(), &String::from_utf8_lossy(&o.stdout)),
-        Err(_) => true,
+        Ok(o) => {
+            let blocking =
+                state_output_is_blocking(o.status.success(), &String::from_utf8_lossy(&o.stdout));
+            if blocking && !o.status.success() {
+                log::warn!(
+                    "⚠️  Couldn't look up state of blocker #{}; treating it as blocking: {}",
+                    number,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+            }
+            blocking
+        }
+        Err(e) => {
+            log::warn!(
+                "⚠️  Couldn't look up state of blocker #{}; treating it as blocking: {}",
+                number,
+                e
+            );
+            true
+        }
     }
+}
+
+/// Keep only candidates for which `is_blocking` returns true, preserving order.
+async fn retain_blocking<F, Fut>(candidates: Vec<u64>, mut is_blocking: F) -> Vec<u64>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut open = Vec::new();
+    for n in candidates {
+        if is_blocking(n).await {
+            open.push(n);
+        }
+    }
+    open
 }
 
 /// Get all open blockers for an issue using both body parsing and the native API.
@@ -243,13 +276,8 @@ pub(crate) async fn get_blockers(
     if from_api {
         return candidates;
     }
-    let mut open = Vec::new();
-    for n in candidates {
-        if issue_is_blocking(host, owner, repo, n).await {
-            open.push(n);
-        }
-    }
-    open
+    // Listed numbers may be PRs; `/issues/{n}` covers both (merged PRs report closed).
+    retain_blocking(candidates, |n| issue_is_blocking(host, owner, repo, n)).await
 }
 
 #[cfg(test)]
@@ -450,6 +478,14 @@ mod tests {
         // Failed lookup (even if stdout says closed) keeps blocking
         assert!(state_output_is_blocking(false, "closed"));
         assert!(state_output_is_blocking(false, ""));
+    }
+
+    #[tokio::test]
+    async fn test_retain_blocking_filters_and_keeps_order() {
+        let out = retain_blocking(vec![1, 2, 3, 4], |n| async move { n % 2 == 0 }).await;
+        assert_eq!(out, vec![2, 4]);
+        let all_closed = retain_blocking(vec![1, 2], |_| async { false }).await;
+        assert!(all_closed.is_empty());
     }
 
     // --- interpret_api_call tests ---
