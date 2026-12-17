@@ -1405,6 +1405,12 @@ async fn try_judged_merge(
             state.judge_state.set_queued_merge(pending);
             false
         }
+        Ok(merge_judge::MergeOutcome::Deferred) => {
+            // No merge attempted (rate-limit pause or stale validation): keep
+            // the approval and retry with backoff, without counting a failure.
+            state.judge_state.set_queued_merge(pending);
+            false
+        }
         Ok(outcome) => {
             state.judge_state.clear_pending_merge();
             if outcome == merge_judge::MergeOutcome::Merged {

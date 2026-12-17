@@ -578,11 +578,22 @@ pub(crate) async fn fetch_check_runs(
 ) -> Result<Vec<CheckRun>> {
     let repo_full = github::repo_slug(owner, repo);
 
-    let endpoint = format!("repos/{}/commits/{}/check-runs", repo_full, git_ref);
+    let endpoint = format!(
+        "repos/{}/commits/{}/check-runs?per_page=100",
+        repo_full, git_ref
+    );
     let jq_filter = ".check_runs[] | {name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, output_title: .output.title, output_summary: .output.summary, output_text: .output.text}";
-    let stdout = github::run_gh(
+    let stdout = github::run_gh_with_retry(
         host,
-        &["api", &endpoint, "--cache", "20s", "--jq", jq_filter],
+        &[
+            "api",
+            &endpoint,
+            "--paginate",
+            "--cache",
+            "20s",
+            "--jq",
+            jq_filter,
+        ],
     )
     .await?;
     let mut checks = Vec::new();
@@ -794,7 +805,29 @@ pub(crate) async fn wait_for_ci(
             return Ok(CiResult::Timeout);
         }
 
-        let checks = fetch_check_runs(host, owner, repo, head_sha).await?;
+        // The shared rate-limit gate can make the fetch sleep; bound it by the
+        // time left in the current phase and let the deadline checks above
+        // report NoChecks/Timeout on the next iteration.
+        let deadline = if checks_found {
+            completion_timeout
+        } else {
+            wait_timeout.min(completion_timeout)
+        };
+        let remaining = deadline
+            .saturating_sub(start.elapsed())
+            .max(Duration::from_millis(1));
+        let checks =
+            match tokio::time::timeout(remaining, fetch_check_runs(host, owner, repo, head_sha))
+                .await
+            {
+                Ok(res) => res?,
+                // Expired before observing CI: report a timeout, never NoChecks
+                // (callers treat NoChecks as "nothing to wait for").
+                Err(_) => {
+                    eprintln!("⏱️  CI check fetch did not finish before the CI deadline");
+                    return Ok(CiResult::Timeout);
+                }
+            };
 
         if checks.is_empty() {
             sleep(poll_interval).await;

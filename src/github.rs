@@ -16,6 +16,8 @@ const MAX_DELAY_SECS: u64 = 60;
 /// Prevents `gru status` and other commands from hanging indefinitely
 /// when `gh` calls fail slowly (e.g., querying non-existent issues).
 pub(crate) const GH_TIMEOUT_SECS: u64 = 30;
+/// Per-attempt timeout for `--paginate` calls (many requests per process).
+pub(crate) const GH_PAGINATE_TIMEOUT_SECS: u64 = 180;
 
 /// Build a `"owner/repo"` slug from separate components.
 pub(crate) fn repo_slug(owner: &str, repo: &str) -> String {
@@ -300,12 +302,7 @@ pub(crate) async fn output_unless_shutdown(mut cmd: Command) -> Result<Output> {
 /// # Errors
 /// Returns an error if the command fails to execute or exits with a non-zero status.
 pub(crate) async fn run_gh(host: &str, args: &[&str]) -> Result<String> {
-    // Truncate long args (e.g., --body content) to keep error messages readable
-    let args_display: String = args
-        .iter()
-        .map(|a| if a.len() > 80 { &a[..80] } else { a })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let args_display = truncated_args_display(args);
     // `output()` spawns synchronously, so defer it into the async block.
     let child = async {
         gh_cli_command(host)
@@ -328,6 +325,54 @@ pub(crate) async fn run_gh(host: &str, args: &[&str]) -> Result<String> {
         anyhow::bail!("gh {} failed: {}", args_display, stderr.trim());
     }
 
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Join `args` for log/error display, truncating any argument longer than 80
+/// bytes (on a char boundary) so bodies and GraphQL queries aren't logged verbatim.
+pub(crate) fn truncated_args_display(args: &[&str]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.len() > 80 {
+                let mut end = 80;
+                while !a.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &a[..end]
+            } else {
+                a
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Like [`run_gh`] but routed through [`gh_api_with_retry`]: honors the shared
+/// rate-limit gate and retries transient failures. For autonomous callers;
+/// interactive commands should keep the fail-fast [`run_gh`].
+pub(crate) async fn run_gh_with_retry(host: &str, args: &[&str]) -> Result<String> {
+    run_gh_with_max_retries(host, args, DEFAULT_MAX_RETRIES).await
+}
+
+/// [`run_gh_with_retry`] with an explicit transient-retry budget. Use `0` for
+/// non-idempotent mutations: a timeout or 5xx is then reported to the caller,
+/// who must re-read state and recompute the action instead of blindly
+/// replaying it. (A rate-limit rejection is still retried once; the call was
+/// not applied.)
+pub(crate) async fn run_gh_with_max_retries(
+    host: &str,
+    args: &[&str],
+    max_retries: u32,
+) -> Result<String> {
+    let output = gh_api_with_retry(host, args, max_retries).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "gh {} failed: {}",
+            truncated_args_display(args),
+            stderr.trim()
+        );
+    }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
@@ -410,7 +455,7 @@ pub(crate) async fn gh_api_with_retry(
     args: &[&str],
     max_retries: u32,
 ) -> Result<Output> {
-    let args_str = args.join(" ");
+    let args_str = truncated_args_display(args);
     let mut env = GhRetryEnv { host, args };
     retry_gh_call(&mut env, &args_str, max_retries).await
 }
@@ -461,10 +506,26 @@ impl RetryEnv for GhRetryEnv<'_> {
                 .output()
                 .await
         };
-        unless_shutdown(crate::shutdown::global(), call)
+        let display = truncated_args_display(self.args);
+        // `--paginate` runs many requests under one process; give it a longer
+        // budget so a large but healthy listing isn't timed out every attempt.
+        let secs = if self.args.contains(&"--paginate") {
+            GH_PAGINATE_TIMEOUT_SECS
+        } else {
+            GH_TIMEOUT_SECS
+        };
+        let timed = tokio::time::timeout(Duration::from_secs(secs), call);
+        match unless_shutdown(crate::shutdown::global(), timed)
             .await
-            .with_context(|| format!("gh {} not run", self.args.join(" ")))?
-            .with_context(|| format!("Failed to execute: gh {}", self.args.join(" ")))
+            .with_context(|| format!("gh {} not run", display))?
+        {
+            Ok(res) => res.with_context(|| format!("Failed to execute: gh {}", display)),
+            // Per-attempt timeout: surface as a retryable transient failure.
+            Err(_) => {
+                log::warn!("gh {} timed out after {}s", display, secs);
+                Ok(timeout_output(secs))
+            }
+        }
     }
 
     async fn sleep_rate_limit(&mut self) -> SleepOutcome {
@@ -484,6 +545,28 @@ impl RetryEnv for GhRetryEnv<'_> {
         if gh_call_kind(self.args) == GhCallKind::Rest {
             crate::shared_rate_limit::clear_rate_limit(self.host);
         }
+    }
+}
+
+/// Synthetic failed `Output` for a per-attempt timeout. The stderr text matches
+/// [`is_retryable_error`] so the retry loop treats it as transient.
+fn timeout_output(secs: u64) -> Output {
+    #[cfg(unix)]
+    let status = {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(1 << 8)
+    };
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(1)
+    };
+    Output {
+        status,
+        stdout: Vec::new(),
+        // No command arguments here: stderr is pattern-matched by the retry
+        // classifier, and args (e.g. a PR number like 429) could match it.
+        stderr: format!("gh timed out after {secs}s").into_bytes(),
     }
 }
 
@@ -3765,6 +3848,71 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn test_retry_per_attempt_timeout_is_retried_as_transient() {
+        let mut env = FakeRetryEnv::new(vec![timeout_output(30), fake_output(0, "")]);
+        let out = retry_gh_call(&mut env, "api x", 3).await.unwrap();
+        assert!(out.status.success());
+        assert_eq!(env.runs, 2, "timeout must be retried, not bailed on");
+    }
+
+    #[test]
+    fn test_timeout_output_is_retryable() {
+        let out = timeout_output(30);
+        assert!(!out.status.success());
+        assert!(is_retryable_error(&String::from_utf8_lossy(&out.stderr)));
+    }
+
+    #[test]
+    fn test_truncated_args_display_truncates_long_args() {
+        let long = "q".repeat(200);
+        let shown = truncated_args_display(&["api", "graphql", &long]);
+        assert_eq!(shown, format!("api graphql {}", "q".repeat(80)));
+        // Multi-byte chars: never split a code point.
+        let multi = "é".repeat(100);
+        let shown = truncated_args_display(&[&multi]);
+        assert!(shown.len() <= 80 && shown.chars().all(|c| c == 'é'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_fake_gh_child_home_is_isolated() {
+        if crate::github::fake_gh::run_in_child(
+            "github::tests::test_fake_gh_child_home_is_isolated",
+            &[],
+        )
+        .is_some()
+        {
+            return;
+        }
+        let home = std::env::var("HOME").expect("HOME must be set in child");
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(home, path, "HOME must be the fixture dir");
+        assert_eq!(dirs::home_dir().unwrap(), std::path::PathBuf::from(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_gh_with_retry_returns_stdout() {
+        if crate::github::fake_gh::run_in_child(
+            "github::tests::test_run_gh_with_retry_returns_stdout",
+            &[],
+        )
+        .is_some()
+        {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt
+            .block_on(run_gh_with_retry("github.com", &["api", "user"]))
+            .unwrap();
+        assert_eq!(out.trim(), "gru-bot");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn test_retry_rate_limit_retries_once_when_not_cancelled() {
         let mut env = FakeRetryEnv::new(vec![
             fake_output(1, "HTTP 403: API rate limit exceeded"),
@@ -4172,6 +4320,7 @@ esac
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.env_clear()
             .env("PATH", fixture.path())
+            .env("HOME", fixture.path())
             .env(LOG_VAR, &log)
             .args(["--exact", test]);
         for (k, v) in env {

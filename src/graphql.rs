@@ -193,10 +193,36 @@ pub(crate) async fn fetch_pr_merge_data(
     parse_response(parsed).map(FetchOutcome::Available)
 }
 
+/// Run a GraphQL `gh api graphql` call through [`github::gh_api_with_retry`]
+/// (per-attempt timeout, transient retry). `args` are the arguments after
+/// `api graphql`, e.g. `["-f", "query=...", "-F", "n=1"]`.
+///
+/// Returns `Ok(Some(stdout))` on success, `Ok(None)` when the GraphQL endpoint
+/// is unavailable (see [`is_graphql_unavailable`]; caller should fall back to
+/// REST), and `Err` for any other failure.
+#[allow(dead_code)] // shared helper for follow-up GraphQL migrations
+pub(crate) async fn run_graphql_query(host: &str, args: &[&str]) -> Result<Option<String>> {
+    let mut full = vec!["api", "graphql"];
+    full.extend_from_slice(args);
+    let output = github::gh_api_with_retry(host, &full, DEFAULT_MAX_RETRIES).await?;
+    interpret_graphql_output(&output)
+}
+
+fn interpret_graphql_output(output: &std::process::Output) -> Result<Option<String>> {
+    if output.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if is_graphql_unavailable(&stderr) {
+        return Ok(None);
+    }
+    anyhow::bail!("GraphQL query failed: {}", stderr.trim())
+}
+
 /// Returns `true` when `stderr` suggests the GraphQL endpoint itself is not
 /// available (as opposed to a per-query error). This is how GHES installs
 /// without GraphQL typically present themselves.
-fn is_graphql_unavailable(stderr: &str) -> bool {
+pub(crate) fn is_graphql_unavailable(stderr: &str) -> bool {
     let lower = stderr.to_lowercase();
     // 404/403 on the /graphql endpoint itself, or "not supported" messaging.
     (lower.contains("404") && lower.contains("not found"))
@@ -440,6 +466,26 @@ struct GqlContext {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn test_interpret_graphql_output() {
+        use std::os::unix::process::ExitStatusExt;
+        let mk = |code: i32, out: &str, err: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: out.as_bytes().to_vec(),
+            stderr: err.as_bytes().to_vec(),
+        };
+        assert_eq!(
+            super::interpret_graphql_output(&mk(0, "{}", "")).unwrap(),
+            Some("{}".to_string())
+        );
+        assert_eq!(
+            super::interpret_graphql_output(&mk(1, "", "HTTP 404: Not Found")).unwrap(),
+            None
+        );
+        assert!(super::interpret_graphql_output(&mk(1, "", "boom")).is_err());
+    }
+
     use super::*;
 
     fn parse(json: &str) -> Result<MergeReadinessData> {

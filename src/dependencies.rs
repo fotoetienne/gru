@@ -161,24 +161,41 @@ pub(crate) async fn get_blockers_via_api(
         owner, repo, issue_number
     );
 
-    let result = match gh_cli_command(host)
-        .args([
-            "api",
-            &endpoint,
-            "--cache",
-            "60s",
-            "--jq",
-            "[.[] | select(.state == \"open\") | .number]",
-        ])
-        .output()
-        .await
+    // A peer Minion has signalled core rate-limit exhaustion: skip the doomed
+    // REST call and let the caller fall back to body parsing.
+    if crate::shared_rate_limit::read_rate_limit_until(host).is_some() {
+        log::debug!(
+            "Skipping dependencies API for #{issue_number}: core rate limit active; using body parsing"
+        );
+        return None;
+    }
+
+    let mut cmd = gh_cli_command(host);
+    cmd.args([
+        "api",
+        &endpoint,
+        "--cache",
+        "60s",
+        "--jq",
+        "[.[] | select(.state == \"open\") | .number]",
+    ]);
+    let call = crate::github::output_unless_shutdown(cmd);
+    let result = match tokio::time::timeout(
+        std::time::Duration::from_secs(crate::github::GH_TIMEOUT_SECS),
+        call,
+    )
+    .await
     {
-        Ok(o) => Ok((
+        Ok(Ok(o)) => Ok((
             o.status.success(),
             String::from_utf8_lossy(&o.stdout).into_owned(),
             String::from_utf8_lossy(&o.stderr).into_owned(),
         )),
-        Err(e) => Err(e.to_string()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "timed out after {}s",
+            crate::github::GH_TIMEOUT_SECS
+        )),
     };
 
     interpret_api_call(result, issue_number)
