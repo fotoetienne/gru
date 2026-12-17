@@ -195,8 +195,11 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         status: "active".to_string(),
         pr: Some(pr_num.clone()),
         session_id: session_id.to_string(),
-        pid: None,
-        pid_start_time: None,
+        // These commands run the agent in-process, so record our own PID at
+        // registration: an entry with no PID looks stopped (and resumable) to
+        // `gru do`, and Lab could stamp an unrelated launcher's PID onto it.
+        pid: Some(std::process::id()),
+        pid_start_time: crate::minion_registry::get_process_start_time(std::process::id()),
         mode: MinionMode::Autonomous,
         last_activity: now,
         orchestration_phase: OrchestrationPhase::RunningAgent,
