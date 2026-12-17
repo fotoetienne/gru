@@ -335,7 +335,8 @@ pub(crate) async fn handle_init(repo_arg: String, host_override: Option<String>)
             // host/owner/repo format (config parser requires a dot). Skip and advise.
             log::warn!(
                 "  ⚠️  Cannot add {}/{}/{} to daemon.repos: host {:?} has no dot. \
-                 Add the repo manually using a [github_hosts.*] named entry.",
+                 `gru lab` cannot poll hosts without a dot (config parsing rejects them); \
+                 use a dotted hostname alias for this host, or run issues one at a time with `gru do`.",
                 host,
                 owner,
                 repo,
