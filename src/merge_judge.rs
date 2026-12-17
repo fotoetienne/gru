@@ -748,7 +748,7 @@ struct GqlPageInfo {
 
 #[derive(Deserialize)]
 struct GqlTotalCount {
-    #[serde(rename = "totalCount", default)]
+    #[serde(rename = "totalCount")]
     total_count: usize,
 }
 
@@ -6526,6 +6526,14 @@ That's my verdict."#;
             parse_snapshot(&only_status).unwrap().1.ci_conclusion,
             "NONE"
         );
+    }
+
+    #[test]
+    fn test_graphql_snapshot_empty_head_is_error() {
+        let json = snapshot_json(false, false, false)
+            .replace(r#""headRefOid":"abc""#, r#""headRefOid":"""#);
+        let snap: GqlSnapshot = parse_pr_graphql(&json, "1").unwrap();
+        assert!(snap.into_snapshot("1").is_err());
     }
 
     #[test]
