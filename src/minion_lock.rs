@@ -60,8 +60,10 @@ pub(crate) fn captured_inherited_fd() -> Option<std::os::unix::io::RawFd> {
     INHERITED_FD.get().copied()
 }
 
-/// Lockfile content written by `gru clean` while it holds the lock.
-const CLEANUP_TAG: &str = "cleanup";
+/// Path of the cleanup-marker lockfile that sits beside `<id>.lock`.
+fn cleanup_marker_path(lock_file: &Path) -> PathBuf {
+    lock_file.with_extension("cleanup")
+}
 
 /// Who, if anyone, holds a minion's lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,10 +89,23 @@ pub(crate) fn lock_state_in_dir(state_dir: &Path, minion_id: &str) -> LockState 
     if !is_held_in_dir(state_dir, minion_id) {
         return LockState::Free;
     }
-    let tagged = lock_path(state_dir, minion_id)
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .is_some_and(|c| c.trim() == CLEANUP_TAG);
+    // `gru clean` holds a second flock on `<id>.cleanup` alongside the main
+    // lock. Probe it with a shared lock; never read file contents (a held
+    // exclusive lock blocks reads on Windows). Fail closed to `Owner`.
+    let tagged = match lock_path(state_dir, minion_id)
+        .map(|p| cleanup_marker_path(&p))
+        .map(|p| OpenOptions::new().read(true).open(p))
+    {
+        Ok(Ok(f)) => match FileExt::try_lock_shared(&f) {
+            Ok(()) => {
+                let _ = FileExt::unlock(&f);
+                false
+            }
+            Err(_) => true,
+        },
+        // Missing or unreadable marker: no cleanup in progress.
+        Ok(Err(_)) | Err(_) => false,
+    };
     if tagged {
         LockState::Cleanup
     } else {
@@ -161,6 +176,10 @@ fn lock_path(state_dir: &Path, minion_id: &str) -> io::Result<PathBuf> {
 /// Holding the fd is what enforces the lock — callers should keep this guard
 /// alive for as long as they own the minion's agent process.
 pub(crate) struct MinionLock {
+    // Declared first so it is released *before* `file`: a new owner must never
+    // see the main lock free while a stale cleanup marker is still held.
+    #[allow(dead_code)]
+    cleanup_marker: Option<File>,
     // Held only for its Drop impl / underlying fd; not otherwise accessed.
     #[allow(dead_code)]
     file: File,
@@ -198,11 +217,16 @@ impl MinionLock {
     /// directory rather than the global workspace. Used by unit tests to
     /// avoid clashing with the real `~/.gru/state/minions/`.
     pub(crate) fn try_acquire_in_dir(state_dir: &Path, minion_id: &str) -> Result<Self> {
-        Self::acquire_tagged(state_dir, minion_id, None)
+        Self::acquire_untagged(state_dir, minion_id)
     }
 
-    /// Takes the lock on behalf of `gru clean` and tags the lockfile so probes
-    /// ([`lock_state_in_dir`]) can tell a cleanup claim from a live owner.
+    /// Takes the lock on behalf of `gru clean`, plus a second "cleanup marker"
+    /// lock on `<id>.cleanup`, so probes ([`lock_state_in_dir`]) can tell a
+    /// cleanup claim from a live owner. The marker is a separate file held with
+    /// its own flock: it is never stale (released on drop or process exit),
+    /// readable on every platform, and published atomically with respect to
+    /// the lock itself. Fails (releasing the main lock) if the marker can't be
+    /// taken.
     pub(crate) fn try_acquire_for_cleanup(minion_id: &str) -> Result<Self> {
         let ws = Workspace::global().context("Failed to initialize workspace for minion lock")?;
         Self::try_acquire_for_cleanup_in_dir(ws.state(), minion_id)
@@ -213,19 +237,19 @@ impl MinionLock {
         state_dir: &Path,
         minion_id: &str,
     ) -> Result<Self> {
-        Self::acquire_tagged(state_dir, minion_id, Some(CLEANUP_TAG))
-    }
-
-    /// Acquires the lock, then replaces the lockfile content with `tag` (or
-    /// clears it). Owners leave it empty, so a stale tag from an earlier
-    /// cleanup never makes a live owner look like a cleanup.
-    fn acquire_tagged(state_dir: &Path, minion_id: &str, tag: Option<&str>) -> Result<Self> {
-        let lock = Self::acquire_untagged(state_dir, minion_id)?;
-        use std::io::Write;
-        let _ = lock.file.set_len(0);
-        if let Some(tag) = tag {
-            let _ = (&lock.file).write_all(tag.as_bytes());
-        }
+        let mut lock = Self::try_acquire_in_dir(state_dir, minion_id)?;
+        let marker_path = cleanup_marker_path(&lock.path);
+        let marker = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&marker_path)
+            .with_context(|| format!("Failed to open cleanup marker {}", marker_path.display()))?;
+        marker
+            .try_lock_exclusive()
+            .with_context(|| format!("Failed to lock cleanup marker {}", marker_path.display()))?;
+        lock.cleanup_marker = Some(marker);
         Ok(lock)
     }
 
@@ -257,6 +281,7 @@ impl MinionLock {
             match file.try_lock_exclusive() {
                 Ok(()) => {
                     return Ok(MinionLock {
+                        cleanup_marker: None,
                         file,
                         minion_id: minion_id.to_string(),
                         path,
@@ -353,6 +378,7 @@ impl MinionLock {
         let file = std::mem::ManuallyDrop::into_inner(file);
 
         Ok(MinionLock {
+            cleanup_marker: None,
             file,
             minion_id: minion_id.to_string(),
             path,

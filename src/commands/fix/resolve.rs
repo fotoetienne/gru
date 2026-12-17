@@ -92,7 +92,17 @@ fn evaluate_existing_minions(
     // Minion. A lock held by `gru clean` (tagged in the lockfile) is not a live
     // owner: it must not look like one, or Lab would leave the issue in
     // progress with no worker.
-    let lock_live = |id: &str| lock_state(id) == LockState::Owner;
+    //
+    // Probe each entry's lock exactly once and reuse the snapshot for sorting,
+    // the running check and the resumable search. Re-probing could see `Free`
+    // then `Owner` (a resume starting between the checks) and wrongly allow a
+    // second Minion for the same issue.
+    let states: std::collections::HashMap<String, LockState> = existing
+        .iter()
+        .map(|(id, _)| (id.clone(), lock_state(id)))
+        .collect();
+    let state_of = |id: &str| states.get(id).copied().unwrap_or(LockState::Free);
+    let lock_live = |id: &str| state_of(id) == LockState::Owner;
     let is_validated_running = |id: &str, info: &MinionInfo| {
         !info.orchestration_phase.is_terminal()
             && ((info.is_running()
@@ -162,7 +172,7 @@ fn evaluate_existing_minions(
     let resumable = existing.iter().find(|(id, info)| {
         !info.orchestration_phase.is_terminal()
             && info.worktree.exists()
-            && lock_state(id) == LockState::Free
+            && state_of(id) == LockState::Free
     });
 
     if let Some((minion_id, info)) = resumable {
@@ -375,6 +385,34 @@ mod tests {
             });
         assert!(
             matches!(result, ExistingMinionCheck::None),
+            "got: {:?}",
+            result
+        );
+    }
+
+    /// The lock is probed once per entry; a later flip from Free to Owner (a
+    /// resume starting mid-evaluation) must not yield an inconsistent answer.
+    #[test]
+    fn lock_state_is_snapshotted_once_per_entry() {
+        let tmp = tempdir().unwrap();
+        let info = make_info(
+            OrchestrationPhase::RunningAgent,
+            None,
+            tmp.path().to_path_buf(),
+        );
+        let calls = std::cell::Cell::new(0);
+        let result =
+            evaluate_existing_minions("owner", "repo", 329, vec![("M1ku".into(), info)], &|_| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    LockState::Free
+                } else {
+                    LockState::Owner
+                }
+            });
+        assert_eq!(calls.get(), 1, "probe must run once per entry");
+        assert!(
+            matches!(result, ExistingMinionCheck::Resumable(..)),
             "got: {:?}",
             result
         );
