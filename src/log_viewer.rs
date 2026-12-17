@@ -74,8 +74,8 @@ pub(crate) struct WorkerProcess {
 /// Core follow loop shared by all tail variants.
 ///
 /// Uses `worker` if given; otherwise looks up the PID in the registry (which
-/// may later be overwritten with the agent PID). Waits for the events file to appear (up to 30s),
-/// replays existing events, then polls for new events until the worker exits
+/// may later be overwritten with the agent PID). Waits for the events file to
+/// appear (up to 30s), replays existing events, then polls for new events until the worker exits
 /// or Ctrl+C is pressed.
 async fn tail_follow(
     events_path: &Path,

@@ -600,7 +600,9 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         ignore_deps: true,
         worker: None,
     };
-    let worker_pid = spawn_worker(&issue_url, &minion_id, &minion_dir, &fix_opts).await?;
+    let worker_pid = spawn_worker(&issue_url, &minion_id, &minion_dir, &fix_opts)
+        .await?
+        .pid;
     println!(
         "Minion {} adopted PR #{} (issue #{}, PID: {})",
         minion_id, pr, issue_num, worker_pid
