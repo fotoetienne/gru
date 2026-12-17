@@ -3964,7 +3964,14 @@ async fn sweep_orphaned_auto_merge_prs(
             }
 
             // Skip if a live Minion is already monitoring this PR.
-            if is_pr_monitored_by_live_minion(&full_repo, pr.number).await {
+            if is_pr_monitored_by_live_minion(
+                &full_repo,
+                pr.number,
+                &pr.base_ref_name,
+                &pr.head_ref_oid,
+            )
+            .await
+            {
                 log::debug!(
                     "Auto-merge sweep: skipping PR #{} in {} — live Minion is monitoring it",
                     pr.number,
@@ -4251,7 +4258,14 @@ async fn sweep_orphaned_auto_merge_prs(
             // minutes. A Minion that adopted or resumed the PR meanwhile owns
             // it now and may have fixes that aren't pushed yet (which the
             // head-SHA pin can't see): leave the merge to its monitor.
-            if is_pr_monitored_by_live_minion(&full_repo, pr.number).await {
+            if is_pr_monitored_by_live_minion(
+                &full_repo,
+                pr.number,
+                &pr.base_ref_name,
+                &pr.head_ref_oid,
+            )
+            .await
+            {
                 log::info!(
                     "Auto-merge sweep: PR #{} in {} was adopted by a Minion during judging; not merging",
                     pr.number,
@@ -4941,31 +4955,111 @@ async fn judge_workdir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-/// Pure predicate: returns `true` if any non-archived entry in `minions`
-/// matches the given repo and PR number.
+/// Returns `true` if the Minion has an unfinished quota-interrupted response.
+/// `MinionInfo.worktree` is the Minion directory, where the marker lives. A
+/// lookup error counts as pending, so a PR isn't released on a failed check.
+fn has_pending_quota_response(info: &MinionInfo) -> bool {
+    info.worktree
+        .join(crate::commands::fix::monitor::QUOTA_PENDING_MARKER)
+        .try_exists()
+        .unwrap_or(true)
+}
+
+/// Predicate: returns `true` if a non-archived entry in `minions` matches the
+/// given repo and PR number and is still responsible for the PR.
 ///
-/// Intentionally does not require `is_running()` — a Minion whose process just
-/// died but hasn't been archived yet is still "responsible" from the sweeper's
-/// perspective. The archive machinery will clean it up; we don't want to race
-/// against it by queueing a merge prematurely.
+/// An entry is responsible when its process is alive (`is_running()`), or when
+/// it is `Failed` (its push was refused, so the PR needs a human and the sweep
+/// must not merge it). It is also responsible while it still has work to do:
+/// an active phase (interrupted or waiting for a Lab slot to be resumed), a
+/// recorded quota pause, or an unfinished quota-interrupted response. Those
+/// Minions may have fixes that aren't pushed yet.
+///
+/// Only PR-monitoring entries (`do`, `fix`, `adopt`) count when stopped: a
+/// failed one-shot `review` entry linked to the PR must not block the sweep.
+///
+/// A held per-Minion advisory lock also counts: a manually resumed `Completed`
+/// Minion may have no PID recorded while it handles feedback. Entries that have
+/// not reached a terminal phase (including `Setup`, where `gru adopt` registers
+/// a PR before its worker starts) are owned too.
+///
+/// A stopped entry that finished (`Completed`) has given up monitoring without
+/// a label change (review-round cap, failed rebase, monitor timeout, repeated
+/// API errors) and no longer owns the PR, so the sweep may merge it once it is
+/// ready. A Minion being woken has a brief window before it records its PID;
+/// the sweep can act on the PR in that window.
 fn minion_has_pr_entry(minions: &[(String, MinionInfo)], full_repo: &str, pr_number: &str) -> bool {
-    minions.iter().any(|(_id, info)| {
+    minion_has_pr_entry_with(minions, full_repo, pr_number, crate::minion_lock::is_held)
+}
+
+fn minion_has_pr_entry_with(
+    minions: &[(String, MinionInfo)],
+    full_repo: &str,
+    pr_number: &str,
+    lock_held: impl Fn(&str) -> bool,
+) -> bool {
+    minions.iter().any(|(id, info)| {
         info.repo == full_repo
             && info.pr.as_deref() == Some(pr_number)
             && info.archived_at.is_none()
+            && (info.is_running()
+                || (crate::minion_registry::is_pr_monitoring_command(&info.command)
+                    && (info.orchestration_phase == OrchestrationPhase::Failed
+                        || !info.orchestration_phase.is_terminal()
+                        || info.quota_paused_until.is_some()
+                        || has_pending_quota_response(info)))
+                || lock_held(id))
     })
 }
 
-/// Returns `true` if a non-archived Minion entry in the registry is associated
-/// with the given PR. Fails-safe to `true` on registry errors to avoid
+/// Returns `true` if a non-archived Minion in the registry still owns the given
+/// PR (see [`minion_has_pr_entry_with`]: running, locked, `Failed`, unfinished,
+/// quota-paused or with a pending quota response). Fails-safe to `true` on registry errors to avoid
 /// double-queuing a merge.
-async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool {
+async fn is_pr_monitored_by_live_minion(
+    full_repo: &str,
+    pr_number: u64,
+    base_branch: &str,
+    head_oid: &str,
+) -> bool {
     let pr_str = pr_number.to_string();
     let repo = full_repo.to_string();
-    match with_registry(move |registry| Ok(minion_has_pr_entry(&registry.list(), &repo, &pr_str)))
-        .await
-    {
-        Ok(result) => result,
+    let lookup = with_registry(move |registry| {
+        let minions = registry.list();
+        if minion_has_pr_entry(&minions, &repo, &pr_str) {
+            return Ok((true, Vec::new()));
+        }
+        // Stopped monitoring Minions that look finished: entries recorded
+        // `Completed` before rebase failures were held can still have unpushed
+        // work in their checkout.
+        let finished: Vec<(std::path::PathBuf, String)> = minions
+            .iter()
+            .filter(|(_, info)| {
+                info.repo == repo
+                    && info.pr.as_deref() == Some(pr_str.as_str())
+                    && info.archived_at.is_none()
+                    && crate::minion_registry::is_pr_monitoring_command(&info.command)
+            })
+            .map(|(_, info)| (info.worktree.clone(), info.branch.clone()))
+            .collect();
+        Ok((false, finished))
+    })
+    .await;
+    match lookup {
+        Ok((true, _)) => true,
+        Ok((false, finished)) => {
+            for (worktree, branch) in finished {
+                if finished_checkout_has_unpushed_work(&worktree, &branch, base_branch, head_oid)
+                    .await
+                {
+                    log::warn!(
+                        "PR #{pr_number} in {full_repo}: a stopped Minion's checkout has unpushed or uncommitted work, so the sweep is holding the PR. Resolve or remove it, or see docs/LAB.md on holding and releasing PRs"
+                    );
+                    return true;
+                }
+            }
+            false
+        }
         Err(e) => {
             log::warn!(
                 "Failed to check registry for PR #{}: {} — assuming monitored (fail-safe)",
@@ -4975,6 +5069,170 @@ async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool
             true
         }
     }
+}
+
+/// Best-effort check of a finished Minion's checkout for work the PR lacks:
+/// edits, or commits that aren't published. A missing checkout, or a missing
+/// ref to compare against, counts as nothing pending, since a finished
+/// Minion's checkout is often cleaned up and holding the PR forever would
+/// defeat the sweep. A checkout that exists but can't be inspected counts as
+/// pending.
+async fn finished_checkout_has_unpushed_work(
+    minion_dir: &std::path::Path,
+    branch: &str,
+    base_branch: &str,
+    head_oid: &str,
+) -> bool {
+    use crate::git::git_output;
+    // Find the checkout. Markers are read with `symlink_metadata` so a
+    // dangling `.git` still counts. A lookup error is not a missing checkout:
+    // hold the PR. So is a `checkout/` directory with contents but no marker.
+    let marker = |dir: &std::path::Path| match dir.join(".git").symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let checkout = {
+        // The legacy layout (the Minion directory is the checkout) can also
+        // have tracked files under `checkout/`, so check its marker first.
+        match marker(minion_dir) {
+            Err(_) => return true,
+            Ok(true) => minion_dir.to_path_buf(),
+            Ok(false) => {
+                let sub = minion_dir.join("checkout");
+                match marker(&sub) {
+                    Err(_) => return true,
+                    Ok(true) => sub,
+                    Ok(false) => match std::fs::read_dir(&sub) {
+                        Ok(mut entries) => {
+                            if entries.next().is_some() {
+                                return true;
+                            }
+                            return false;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+                        Err(_) => return true,
+                    },
+                }
+            }
+        }
+    };
+    match git_output(
+        &checkout,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => {
+            if crate::git::status_has_pending_changes(
+                &out.stdout,
+                crate::git::is_legacy_checkout(&checkout),
+            ) {
+                return true;
+            }
+        }
+        _ => return true,
+    }
+    // `Ok(None)` is a genuinely missing ref; `Err` is an inspection failure.
+    let rev = |refname: String| {
+        let checkout = checkout.clone();
+        async move {
+            let spec = format!("{refname}^{{commit}}");
+            let out = git_output(&checkout, &["rev-parse", "--verify", "--quiet", &spec])
+                .await
+                .map_err(|_| ())?;
+            match out.status.code() {
+                Some(0) => Ok(Some(
+                    String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                )),
+                Some(1) => Ok(None),
+                _ => Err(()),
+            }
+        }
+    };
+    let is_ancestor = |a: String, b: String| {
+        let checkout = checkout.clone();
+        async move {
+            let out = git_output(&checkout, &["merge-base", "--is-ancestor", &a, &b])
+                .await
+                .map_err(|_| ())?;
+            match out.status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err(()),
+            }
+        }
+    };
+    let Ok(remote) = rev(format!("refs/remotes/origin/{branch}")).await else {
+        return true;
+    };
+    let Ok(synced) = rev(crate::git::synced_ref(branch)).await else {
+        return true;
+    };
+    let Ok(local) = rev(format!("refs/heads/{branch}")).await else {
+        return true;
+    };
+    // The listed PR head, if it's a commit we have, counts as published.
+    let listed = match rev(head_oid.to_string()).await {
+        Ok(v) => v,
+        Err(()) => return true,
+    };
+    if let Some(local) = &local {
+        // Published: equal to the remote tip, Gru's checkpoint, or the listed
+        // PR head (any of them may have been force-pushed or rewritten since).
+        let published = remote.as_deref() == Some(local.as_str())
+            || synced.as_deref() == Some(local.as_str())
+            || listed.as_deref() == Some(local.as_str());
+        if !published {
+            // Prefer the listed PR head over the cached tracking ref, which
+            // the sweep never refreshes.
+            match listed.as_ref().or(remote.as_ref()) {
+                Some(target) => match is_ancestor(local.clone(), target.clone()).await {
+                    Ok(false) | Err(()) => return true,
+                    Ok(true) => {}
+                },
+                // Nothing to verify the branch's commits against.
+                None => return true,
+            }
+            // Rewound behind what Gru last integrated or pushed.
+            if let Some(synced) = &synced {
+                match is_ancestor(local.clone(), synced.clone()).await {
+                    Ok(true) | Err(()) => return true,
+                    Ok(false) => {}
+                }
+            }
+        }
+    }
+    // A HEAD that is detached or on another branch with commits that aren't
+    // on the PR branch, its checkpoint, the listed PR head, or the PR's base (e.g. an agent's
+    // unpublished rebase). Commits only some unrelated remote branch has
+    // still count. Checkouts of published commits don't.
+    let mut known: Vec<String> = Vec::new();
+    known.extend(remote);
+    known.extend(synced);
+    known.extend(listed);
+    match rev(format!("refs/remotes/origin/{base_branch}")).await {
+        Ok(tip) => known.extend(tip),
+        Err(()) => return true,
+    }
+    if !known.is_empty() {
+        let mut args: Vec<&str> = vec!["rev-list", "-n", "1", "HEAD", "--not"];
+        args.extend(known.iter().map(String::as_str));
+        match git_output(&checkout, &args).await {
+            Ok(out) if out.status.success() => {
+                if !out.stdout.is_empty() {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// Returns `true` if a non-archived Minion attached to the PR has a live
@@ -6596,50 +6854,370 @@ esac
 
     #[test]
     fn test_minion_has_pr_entry_matches() {
-        let info = make_pr_minion("owner/repo", Some("42"), false);
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        info.pid = Some(std::process::id());
+        info.pid_start_time = None;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            minion_has_pr_entry(&minions, "owner/repo", "42"),
-            "Non-archived entry with matching repo+PR must return true"
+            minion_has_pr_entry_with(&minions, "owner/repo", "42", |_| false),
+            "Running entry with matching repo+PR must return true"
+        );
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_stopped_monitoring_is_not_monitored() {
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::Completed;
+        let minions = vec![("M001".to_string(), info)];
+        assert!(
+            !minion_has_pr_entry_with(&minions, "owner/repo", "42", |_| false),
+            "Stopped Minion that quit monitoring must not block the sweep"
+        );
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_quota_paused_blocks() {
+        // Even an expired pause blocks: the Minion may still be waiting for a
+        // Lab slot to continue.
+        for offset in [chrono::Duration::hours(1), chrono::Duration::hours(-1)] {
+            let mut info = make_pr_minion("owner/repo", Some("42"), false);
+            info.quota_paused_until = Some(chrono::Utc::now() + offset);
+            let minions = vec![("M001".to_string(), info)];
+            assert!(minion_has_pr_entry_with(
+                &minions,
+                "owner/repo",
+                "42",
+                |_| false
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_finished_checkout_unpushed_work() {
+        let dir = tempfile::tempdir().unwrap();
+        // No checkout: nothing pending.
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // Legacy layout: the Minion dir is the checkout. Uncommitted edits count.
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "one"]);
+        // No remote-tracking ref, checkpoint or listed head: publication can't
+        // be verified, so hold.
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // Gru's own legacy state file doesn't count.
+        std::fs::write(dir.path().join(".gru_pr_state.json"), "{}").unwrap();
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // An unpushed commit does.
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        run(&["add", "b.txt"]);
+        run(&["commit", "-q", "-m", "two"]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // The remote advancing past an unchanged local branch is not pending
+        // work, even with a stale checkpoint (a fetch after someone else's push).
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&["update-ref", "refs/worktree/gru-synced/main", "HEAD"]);
+        run(&["tag", "tip"]);
+        std::fs::write(dir.path().join("c.txt"), "c").unwrap();
+        run(&["add", "c.txt"]);
+        run(&["commit", "-q", "-m", "three"]);
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&["update-ref", "refs/heads/main", "tip"]);
+        run(&["reset", "-q", "--hard", "tip"]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // A rewind behind the checkpoint is.
+        run(&["reset", "-q", "--hard", "HEAD~1"]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // A detached HEAD at a published commit is harmless; at a new commit it
+        // is pending work.
+        run(&["reset", "-q", "--hard", "tip"]);
+        run(&["checkout", "-q", "--detach", "origin/main"]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        std::fs::write(dir.path().join("d.txt"), "d").unwrap();
+        run(&["add", "d.txt"]);
+        run(&["commit", "-q", "-m", "agent"]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // Published only to an unrelated remote branch: still pending.
+        run(&["update-ref", "refs/remotes/origin/recovery", "HEAD"]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // A remote that was force-pushed (rebased) past an unchanged,
+        // checkpointed local branch is not pending work.
+        run(&["checkout", "-q", "main"]);
+        run(&["update-ref", "refs/worktree/gru-synced/main", "main"]);
+        run(&["checkout", "-q", "--orphan", "rebased"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "rebased"]);
+        run(&["update-ref", "refs/remotes/origin/main", "rebased"]);
+        run(&["checkout", "-q", "main"]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        // A local branch rewound and force-pushed (equal to the remote) isn't
+        // pending either.
+        run(&["update-ref", "refs/remotes/origin/main", "main"]);
+        run(&["update-ref", "refs/worktree/gru-synced/main", "HEAD~1"]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+    }
+
+    #[tokio::test]
+    async fn test_finished_checkout_excludes_the_prs_base_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        run(&["init", "-q", "-b", "feature"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        run(&["update-ref", "refs/remotes/origin/feature", "HEAD"]);
+        run(&["checkout", "-q", "-b", "rel"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "newer base"]);
+        run(&["update-ref", "refs/remotes/origin/release", "HEAD"]);
+        run(&["checkout", "-q", "--detach", "origin/release"]);
+        // The PR targets `release`, whose tip is published: not pending.
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "release", "").await);
+        // Against another base it would look like unpublished work.
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "feature", "main", "").await);
+    }
+
+    #[tokio::test]
+    async fn test_finished_checkout_marker_checkpoint_and_listed_head() {
+        // A `checkout/` directory with contents but no `.git` marker is held.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("checkout")).unwrap();
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+        std::fs::write(dir.path().join("checkout/x.rs"), "x").unwrap();
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main", "main", "").await);
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-q", "-b", "feature"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let one = run(&["rev-parse", "HEAD"]);
+        run(&["update-ref", "refs/worktree/gru-synced/feature", "HEAD"]);
+        // No tracking ref, branch equals its checkpoint: nothing pending.
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "main", "").await);
+        // No tracking ref and the branch moved past its checkpoint: pending.
+        run(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        let two = run(&["rev-parse", "HEAD"]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "feature", "main", "").await);
+        // The listed PR head already has it: published.
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "main", &two).await);
+        // Cached tracking at A, local tip B, listed PR head C (A -> B -> C):
+        // every local commit is published.
+        run(&["update-ref", "refs/remotes/origin/feature", &one]);
+        run(&["commit", "-q", "--allow-empty", "-m", "three"]);
+        let three = run(&["rev-parse", "HEAD"]);
+        run(&["reset", "-q", "--hard", &two]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "feature", "main", &three).await);
+        run(&["update-ref", "-d", "refs/remotes/origin/feature"]);
+        // `origin/HEAD` pointing somewhere unrelated doesn't excuse a commit.
+        run(&["update-ref", "refs/remotes/origin/main", &one]);
+        run(&["update-ref", "refs/remotes/origin/other", &two]);
+        run(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/other",
+        ]);
+        run(&["update-ref", "refs/remotes/origin/feature", &one]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "feature", "main", "").await);
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_non_monitoring_command_does_not_block() {
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.command = "review".to_string();
+        info.orchestration_phase = OrchestrationPhase::Failed;
+        let minions = vec![("M001".to_string(), info)];
+        assert!(!minion_has_pr_entry_with(
+            &minions,
+            "owner/repo",
+            "42",
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_held_lock_blocks() {
+        let info = make_pr_minion("owner/repo", Some("42"), false);
+        let minions = vec![("M001".to_string(), info)];
+        assert!(minion_has_pr_entry_with(
+            &minions,
+            "owner/repo",
+            "42",
+            |id| id == "M001"
+        ));
+        assert!(!minion_has_pr_entry_with(
+            &minions,
+            "owner/repo",
+            "42",
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_setup_phase_blocks() {
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::Setup;
+        let minions = vec![("M001".to_string(), info)];
+        assert!(minion_has_pr_entry_with(
+            &minions,
+            "owner/repo",
+            "42",
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_active_phase_blocks() {
+        for phase in [
+            OrchestrationPhase::RunningAgent,
+            OrchestrationPhase::CreatingPr,
+            OrchestrationPhase::MonitoringPr,
+        ] {
+            let mut info = make_pr_minion("owner/repo", Some("42"), false);
+            info.orchestration_phase = phase;
+            let minions = vec![("M001".to_string(), info)];
+            assert!(minion_has_pr_entry_with(
+                &minions,
+                "owner/repo",
+                "42",
+                |_| false
+            ));
+        }
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_pending_quota_response_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::Completed;
+        info.worktree = dir.path().to_path_buf();
+        let minions = vec![("M001".to_string(), info.clone())];
+        assert!(!minion_has_pr_entry_with(
+            &minions,
+            "owner/repo",
+            "42",
+            |_| false
+        ));
+        std::fs::write(
+            dir.path()
+                .join(crate::commands::fix::monitor::QUOTA_PENDING_MARKER),
+            "{}",
+        )
+        .unwrap();
+        let minions = vec![("M001".to_string(), info)];
+        assert!(minion_has_pr_entry_with(
+            &minions,
+            "owner/repo",
+            "42",
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_any_responsible_entry_blocks() {
+        let stopped = make_pr_minion("owner/repo", Some("42"), false);
+        let mut failed = make_pr_minion("owner/repo", Some("42"), false);
+        failed.orchestration_phase = OrchestrationPhase::Failed;
+        let minions = vec![("M001".to_string(), stopped), ("M002".to_string(), failed)];
+        assert!(minion_has_pr_entry_with(
+            &minions,
+            "owner/repo",
+            "42",
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn test_minion_has_pr_entry_failed_still_blocks() {
+        let mut info = make_pr_minion("owner/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::Failed;
+        let minions = vec![("M001".to_string(), info)];
+        assert!(
+            minion_has_pr_entry_with(&minions, "owner/repo", "42", |_| false),
+            "Failed (push refused) Minion must keep blocking the sweep"
         );
     }
 
     #[test]
     fn test_minion_has_pr_entry_archived_is_excluded() {
-        let info = make_pr_minion("owner/repo", Some("42"), true);
+        let mut info = make_pr_minion("owner/repo", Some("42"), true);
+        info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry_with(&minions, "owner/repo", "42", |_| false),
             "Archived entry must not block the sweeper"
         );
     }
 
     #[test]
     fn test_minion_has_pr_entry_wrong_pr() {
-        let info = make_pr_minion("owner/repo", Some("99"), false);
+        let mut info = make_pr_minion("owner/repo", Some("99"), false);
+        info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry_with(&minions, "owner/repo", "42", |_| false),
             "Entry with a different PR number must not match"
         );
     }
 
     #[test]
     fn test_minion_has_pr_entry_wrong_repo() {
-        let info = make_pr_minion("other/repo", Some("42"), false);
+        let mut info = make_pr_minion("other/repo", Some("42"), false);
+        info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry_with(&minions, "owner/repo", "42", |_| false),
             "Entry for a different repo must not match"
         );
     }
 
     #[test]
     fn test_minion_has_pr_entry_no_pr_field() {
-        let info = make_pr_minion("owner/repo", None, false);
+        let mut info = make_pr_minion("owner/repo", None, false);
+        info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry_with(&minions, "owner/repo", "42", |_| false),
             "Entry with no PR field must not match"
         );
     }
@@ -6648,7 +7226,7 @@ esac
     fn test_minion_has_pr_entry_empty_registry() {
         let minions: Vec<(String, MinionInfo)> = vec![];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry_with(&minions, "owner/repo", "42", |_| false),
             "Empty registry yields no match"
         );
     }

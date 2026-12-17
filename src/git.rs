@@ -1622,7 +1622,7 @@ pub(crate) fn is_remote_fetch_error(err: &anyhow::Error) -> bool {
 ///
 /// Keyed by branch, so a record made while one branch was checked out is
 /// never compared with another branch's remote tip.
-fn synced_ref(branch: &str) -> String {
+pub(crate) fn synced_ref(branch: &str) -> String {
     format!("refs/worktree/gru-synced/{branch}")
 }
 
@@ -1667,6 +1667,26 @@ pub(crate) enum SyncedPush {
 /// nothing is pushed. A missing remote branch is never created
 /// ([`SyncedPush::RemoteBranchMissing`]).
 pub(crate) async fn sync_and_push(worktree_path: &Path, branch: &str) -> Result<SyncedPush> {
+    // Pushing HEAD to `branch` is only right when `branch` is checked out. After
+    // a failed rebase agent leaves the checkout detached or on another branch,
+    // refuse rather than publish that work to the PR.
+    let head_ref = run_git_in(worktree_path, &["symbolic-ref", "-q", "HEAD"]).await?;
+    match head_ref.status.code() {
+        Some(0) => {
+            let current = String::from_utf8_lossy(&head_ref.stdout).trim().to_string();
+            if current != format!("refs/heads/{branch}") {
+                anyhow::bail!("refusing to push: checkout is on '{current}', not '{branch}'");
+            }
+        }
+        // Exit 1 with `-q` means HEAD is detached.
+        Some(1) => {
+            anyhow::bail!("refusing to push: checkout is on a detached HEAD, not '{branch}'")
+        }
+        _ => anyhow::bail!(
+            "could not read the checked-out branch: {}",
+            String::from_utf8_lossy(&head_ref.stderr).trim()
+        ),
+    }
     if sync_with_remote_branch(worktree_path, branch).await? == RemoteSync::NoRemoteBranch {
         return Ok(SyncedPush::RemoteBranchMissing);
     }
@@ -1717,6 +1737,74 @@ pub(crate) async fn has_unpushed_commits(worktree_path: &Path, branch: &str) -> 
         Some(b) => Ok(!is_ancestor(worktree_path, "HEAD", &b).await?),
         None => Ok(true),
     }
+}
+
+/// Runs `git -C path args` with the repository-selecting environment cleared
+/// (so `-C` is authoritative even if Gru inherited `GIT_DIR` and friends) and a
+/// timeout, so a hung checkout can't stall the caller.
+pub(crate) async fn git_output(
+    path: &Path,
+    args: &[&str],
+) -> std::io::Result<std::process::Output> {
+    let run = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(std::time::Duration::from_secs(30), run)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "git timed out"))?
+}
+
+/// Whether `git status --porcelain` output lists changes that matter: tracked
+/// edits or untracked files. With `legacy_layout` (the Minion directory is the
+/// checkout), Gru's own untracked metadata files at the root don't count.
+pub(crate) fn status_has_pending_changes(porcelain: &[u8], legacy_layout: bool) -> bool {
+    String::from_utf8_lossy(porcelain).lines().any(|line| {
+        let ignorable = legacy_layout
+            && line.strip_prefix("?? ").is_some_and(|name| {
+                name == "gru.log" || crate::commands::clean::is_gru_metadata_file(name)
+            });
+        !ignorable
+    })
+}
+
+/// Whether a checkout is the legacy layout, where the Minion directory itself
+/// is the checkout rather than its `checkout/` subdirectory.
+pub(crate) fn is_legacy_checkout(checkout_path: &Path) -> bool {
+    checkout_path.file_name().map_or(true, |n| n != "checkout")
+}
+
+/// Whether HEAD differs from the last tip this worktree integrated or pushed
+/// for `branch`, in either direction: unpublished commits, or a rewind behind
+/// the tip. Without a checkpoint it falls back to the remote-tracking ref, and
+/// to `true` (assume different) when neither exists.
+pub(crate) async fn head_differs_from_pushed_tip(
+    worktree_path: &Path,
+    branch: &str,
+) -> Result<bool> {
+    validate_branch_name(branch)?;
+    let head = resolve_ref(worktree_path, "HEAD").await?;
+    let remote = resolve_ref(worktree_path, &format!("refs/remotes/origin/{branch}")).await?;
+    // HEAD at the remote-tracking tip is published, even when Gru's checkpoint
+    // lags a push made by the primary agent or a human.
+    if head.is_some() && head == remote {
+        return Ok(false);
+    }
+    let base = match resolve_ref(worktree_path, &synced_ref(branch)).await? {
+        Some(sha) => Some(sha),
+        None => remote,
+    };
+    let Some(base) = base else {
+        return Ok(true);
+    };
+    Ok(head.as_deref() != Some(base.as_str()))
 }
 
 /// Paths changed by the commits [`has_unpushed_commits`] would publish
@@ -3518,6 +3606,81 @@ mod tests {
         assert!(has_unpushed_commits(&mine, "feature").await.unwrap());
         sync_and_push(&mine, "feature").await.unwrap();
         assert!(!has_unpushed_commits(&mine, "feature").await.unwrap());
+    }
+
+    #[test]
+    fn test_status_has_pending_changes() {
+        assert!(!status_has_pending_changes(b"", true));
+        assert!(!status_has_pending_changes(
+            b"?? .gru_pr_state.json\n?? events.jsonl\n?? PR_DESCRIPTION.md\n?? gru.log\n",
+            true
+        ));
+        // Not the legacy layout: they are ordinary untracked files.
+        assert!(status_has_pending_changes(b"?? events.jsonl\n", false));
+        assert!(status_has_pending_changes(b" M src/a.rs\n", true));
+        assert!(status_has_pending_changes(
+            b"?? .gru_pr_state.json\n?? new.rs\n",
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_head_differs_from_pushed_tip_when_checkpoint_lags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        // A push made outside Gru's helpers moves the remote-tracking ref but
+        // not the checkpoint.
+        std::fs::write(mine.join("d.txt"), "d").unwrap();
+        git_ok(&mine, &["add", "."]);
+        git_ok(&mine, &["commit", "-m", "pushed elsewhere"]);
+        git_ok(&mine, &["push", "origin", "HEAD:refs/heads/feature"]);
+        assert!(!head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_head_differs_from_pushed_tip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        assert!(!head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
+        // Unpublished commit.
+        std::fs::write(mine.join("c.txt"), "c").unwrap();
+        git_ok(&mine, &["add", "."]);
+        git_ok(&mine, &["commit", "-m", "local"]);
+        assert!(head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
+        sync_and_push(&mine, "feature").await.unwrap();
+        assert!(!head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
+        // Rewind behind the pushed tip.
+        git_ok(&mine, &["reset", "--hard", "HEAD~1"]);
+        assert!(!has_unpushed_commits(&mine, "feature").await.unwrap());
+        assert!(head_differs_from_pushed_tip(&mine, "feature")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_sync_and_push_refuses_off_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
+        git_ok(&mine, &["checkout", "-q", "--detach"]);
+        let err = sync_and_push(&mine, "feature").await.unwrap_err();
+        assert!(err.to_string().contains("refusing to push"));
+        git_ok(&mine, &["checkout", "-q", "-b", "other"]);
+        assert!(sync_and_push(&mine, "feature").await.is_err());
+        // A tag with the branch's name doesn't confuse the check.
+        git_ok(&mine, &["checkout", "-q", "feature"]);
+        git_ok(&mine, &["tag", "feature"]);
+        assert!(sync_and_push(&mine, "feature").await.is_ok());
     }
 
     #[tokio::test]

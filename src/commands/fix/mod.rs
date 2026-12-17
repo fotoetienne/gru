@@ -1,7 +1,7 @@
 mod adopt;
 mod agent;
 mod helpers;
-mod monitor;
+pub(crate) mod monitor;
 mod pr;
 mod resolve;
 mod types;
