@@ -225,6 +225,33 @@ async fn discard_interrupted_rebase(
     crate::ci::reset_hard_and_clean(checkout_path, pre_rebase_head).await
 }
 
+/// Whether the checkout holds work the PR doesn't have: tracked edits or
+/// commits beyond the last pushed tip. Fails safe to `true` when the checkout
+/// can't be inspected.
+async fn local_work_pending(checkout_path: &Path) -> bool {
+    let status = TokioCommand::new("git")
+        .arg("-C")
+        .arg(checkout_path)
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .output()
+        .await;
+    match status {
+        Ok(out) if out.status.success() => {
+            if !out.stdout.is_empty() {
+                return true;
+            }
+        }
+        _ => return true,
+    }
+    let branch = match super::super::rebase::get_current_branch(checkout_path).await {
+        Ok(b) => b,
+        Err(_) => return true,
+    };
+    crate::git::has_unpushed_commits(checkout_path, &branch)
+        .await
+        .unwrap_or(true)
+}
+
 async fn auto_rebase_pr(
     checkout_path: &Path,
     minion_dir: &Path,
@@ -2692,6 +2719,11 @@ async fn handle_merge_conflict(
                 &ctx.wt_ctx.minion_id,
             )
             .await;
+            // The agent may have left commits or edits behind; hold the PR
+            // until they are resolved.
+            if local_work_pending(&ctx.wt_ctx.checkout_path).await {
+                state.terminal_result = Some(MonitorResult::PushRefused);
+            }
             LoopAction::Break
         }
         Err(e) => {
@@ -2707,8 +2739,11 @@ async fn handle_merge_conflict(
             .await;
             // A refused or failed rebase push can leave the rebased branch only
             // local; hold the PR (Failed) so the auto-merge sweep doesn't merge
-            // the remote head without it.
-            state.terminal_result = Some(MonitorResult::PushRefused);
+            // the remote head without it. A failure with nothing pending
+            // locally (e.g. a transient fetch error) leaves the Minion wakeable.
+            if local_work_pending(&ctx.wt_ctx.checkout_path).await {
+                state.terminal_result = Some(MonitorResult::PushRefused);
+            }
             LoopAction::Break
         }
     }
@@ -4289,6 +4324,12 @@ mod tests {
             Some(check_time),
             "baseline must be advanced to check_time even on max-attempts exit"
         );
+    }
+
+    #[tokio::test]
+    async fn test_local_work_pending_fails_safe_outside_a_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(local_work_pending(dir.path()).await);
     }
 
     /// Baseline must be advanced on the `Err(e)` path of `auto_rebase_pr` so
