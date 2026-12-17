@@ -456,6 +456,8 @@ pub(crate) struct PollBackoff {
     next_poll_at: Option<Instant>,
     /// Whether feedback was held (agent quota) at the last poll check.
     was_holding: bool,
+    /// Reviews/comments already delivered but not yet behind the cursor.
+    delivered: DeliveredIds,
 }
 
 impl PollBackoff {
@@ -601,7 +603,7 @@ pub(crate) async fn monitor_pr(
 
         // Race the polling iteration against Ctrl+C and the deadline
         tokio::select! {
-            result = poll_once(host, owner, repo, pr_number, &mut last_check_time, &mut was_ready, minion_id, hold) => {
+            result = poll_once(host, owner, repo, pr_number, &mut last_check_time, &mut was_ready, minion_id, hold, &mut backoff.delivered) => {
                 let (event, ready_changed) = result?;
                 if resets_backoff(event.as_ref(), ready_changed) {
                     backoff.reset();
@@ -718,6 +720,77 @@ pub(crate) fn filter_new_external_reviews(
         .filter(|r| r.submitted_at >= since && !has_minion_signature_for(&r.body, minion_id))
         .cloned()
         .collect()
+}
+
+/// Reviews and comments already handed to the caller whose timestamps are
+/// still at or after the cursor.
+///
+/// GitHub timestamps have whole-second precision, so the cursor is floored to
+/// a second ([`floor_to_second`]) and the window overlaps the last second;
+/// this set keeps the overlap from re-delivering. Entries older than the
+/// cursor can never match the `>= cursor` filters and are pruned.
+#[derive(Debug, Default)]
+pub(crate) struct DeliveredIds {
+    reviews: std::collections::HashMap<u64, DateTime<Utc>>,
+    comments: std::collections::HashMap<String, DateTime<Utc>>,
+}
+
+impl DeliveredIds {
+    fn prune(&mut self, cursor: DateTime<Utc>) {
+        self.reviews.retain(|_, t| *t >= cursor);
+        self.comments.retain(|_, t| *t >= cursor);
+    }
+}
+
+/// Truncate to a whole second (GitHub's timestamp precision).
+fn floor_to_second(t: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp(t.timestamp(), 0).unwrap_or(t)
+}
+
+/// Path-independent dedup key (GraphQL and REST expose different comment IDs).
+fn comment_key(c: &IssueComment) -> String {
+    format!("{}|{}|{}", c.created_at.to_rfc3339(), c.user.login, c.body)
+}
+
+/// New external comments at or after `since` that haven't been delivered.
+fn pending_comments(
+    all: &[IssueComment],
+    since: DateTime<Utc>,
+    minion_id: &str,
+    delivered: &DeliveredIds,
+) -> Vec<IssueComment> {
+    filter_new_issue_comments(all, since, minion_id)
+        .into_iter()
+        .filter(|c| !delivered.comments.contains_key(&comment_key(c)))
+        .collect()
+}
+
+fn mark_comments_delivered(delivered: &mut DeliveredIds, comments: &[IssueComment]) {
+    for c in comments {
+        delivered.comments.insert(comment_key(c), c.created_at);
+    }
+}
+
+fn advance_cursor(cursor: &mut DateTime<Utc>, to: DateTime<Utc>) {
+    if to > *cursor {
+        *cursor = to;
+    }
+}
+
+/// Where the cursor may move after review feedback was fetched. Pending
+/// conversation comments are not delivered by the same event, so the cursor
+/// stops at the earliest of them; with an unknown comment set (fetch failed)
+/// it doesn't move at all. Delivered reviews are deduplicated separately.
+fn cursor_after_reviews(
+    poll_time: DateTime<Utc>,
+    comments_known: bool,
+    pending: &[IssueComment],
+) -> Option<DateTime<Utc>> {
+    if !comments_known {
+        return None;
+    }
+    let earliest = pending.iter().map(|c| floor_to_second(c.created_at)).min();
+    Some(earliest.map_or(poll_time, |t| t.min(poll_time)))
 }
 
 /// Fetch the poll snapshot with one uncached GraphQL call.
@@ -884,7 +957,9 @@ async fn poll_once(
     was_ready: &mut Option<bool>,
     minion_id: &str,
     hold_feedback: bool,
+    delivered: &mut DeliveredIds,
 ) -> Result<(Option<MonitorResult>, bool)> {
+    delivered.prune(*last_check_time);
     if hold_feedback {
         let event =
             poll_holding_feedback(host, owner, repo, pr_number, *last_check_time, minion_id)
@@ -895,7 +970,9 @@ async fn poll_once(
     // Capture the poll time before any API calls so that any event submitted
     // while the calls are in flight is not silently dropped: its timestamp
     // will be >= `poll_time` and will therefore be visible on the next poll cycle.
-    let poll_time = Utc::now();
+    // Floored to a whole second to match GitHub's timestamp precision: an
+    // event landing later in the same second still compares `>=` the cursor.
+    let poll_time = floor_to_second(Utc::now());
 
     if let Some(data) = fetch_poll_snapshot(host, owner, repo, pr_number).await? {
         if let Some(result) = determine_pr_terminal_state(&data.state, data.merged) {
@@ -912,6 +989,7 @@ async fn poll_once(
                 last_check_time,
                 was_ready,
                 minion_id,
+                delivered,
             )
             .await;
         }
@@ -931,6 +1009,7 @@ async fn poll_once(
         last_check_time,
         was_ready,
         minion_id,
+        delivered,
     )
     .await
 }
@@ -974,6 +1053,7 @@ async fn poll_once_graphql(
     last_check_time: &mut DateTime<Utc>,
     was_ready: &mut Option<bool>,
     minion_id: &str,
+    delivered: &mut DeliveredIds,
 ) -> Result<(Option<MonitorResult>, bool)> {
     let has_label = |name: &str| data.labels.iter().any(|l| l == name);
     let ready_before = seed_was_ready(was_ready, has_label(READY_TO_MERGE_LABEL));
@@ -984,14 +1064,26 @@ async fn poll_once_graphql(
     // an empty-feedback review advances `last_check_time` below, which must
     // not hide comments posted between the old cursor and `poll_time`.
     let since = *last_check_time;
+    let all_issue_comments: Vec<IssueComment> =
+        data.comments.iter().map(issue_comment_from_poll).collect();
+    let new_issue_comments = pending_comments(&all_issue_comments, since, minion_id, delivered);
+
     let all_reviews: Vec<Review> = data.reviews.iter().map(review_from_poll).collect();
-    let new_reviews = filter_new_external_reviews(&all_reviews, since, minion_id);
+    let new_reviews: Vec<Review> = filter_new_external_reviews(&all_reviews, since, minion_id)
+        .into_iter()
+        .filter(|r| !delivered.reviews.contains_key(&r.id))
+        .collect();
     let mut review_fetch_failed = false;
     if !new_reviews.is_empty() {
         let feedback =
             get_review_feedback(host, owner, repo, pr_number, &new_reviews, minion_id).await?;
         if !feedback.had_fetch_failures {
-            *last_check_time = poll_time;
+            for r in &new_reviews {
+                delivered.reviews.insert(r.id, r.submitted_at);
+            }
+            if let Some(t) = cursor_after_reviews(poll_time, true, &new_issue_comments) {
+                advance_cursor(last_check_time, t);
+            }
         } else {
             review_fetch_failed = true;
         }
@@ -1000,12 +1092,10 @@ async fn poll_once_graphql(
         }
     }
 
-    let all_issue_comments: Vec<IssueComment> =
-        data.comments.iter().map(issue_comment_from_poll).collect();
-    let new_issue_comments = filter_new_issue_comments(&all_issue_comments, since, minion_id);
     if !new_issue_comments.is_empty() {
+        mark_comments_delivered(delivered, &new_issue_comments);
         if !review_fetch_failed {
-            *last_check_time = poll_time;
+            advance_cursor(last_check_time, poll_time);
         }
         return Ok((
             Some(MonitorResult::NewIssueComments(new_issue_comments)),
@@ -1019,7 +1109,9 @@ async fn poll_once_graphql(
 
     let check_runs = check_runs_from_poll(&data);
     if let Some(failed_checks) = count_completed_failures(&check_runs) {
-        *last_check_time = poll_time;
+        if !review_fetch_failed {
+            advance_cursor(last_check_time, poll_time);
+        }
         return Ok((Some(MonitorResult::FailedChecks(failed_checks)), false));
     }
 
@@ -1029,8 +1121,9 @@ async fn poll_once_graphql(
         apply_readiness_transition(host, owner, repo, pr_number, &mut ready_now, readiness).await;
     *was_ready = Some(ready_now);
     let ready_changed = ready_now != ready_before;
-    if readiness.is_some() && has_label(AUTO_MERGE_LABEL) {
-        *last_check_time = poll_time;
+    // Not while a review's inline comments are unfetched: retry them first.
+    if readiness.is_some() && has_label(AUTO_MERGE_LABEL) && !review_fetch_failed {
+        advance_cursor(last_check_time, poll_time);
         // The snapshot is uncached, so the label state is fresh.
         return Ok((
             Some(MonitorResult::ReadyToMerge {
@@ -1041,7 +1134,7 @@ async fn poll_once_graphql(
     }
 
     if !review_fetch_failed {
-        *last_check_time = poll_time;
+        advance_cursor(last_check_time, poll_time);
     }
     Ok((None, ready_changed))
 }
@@ -1058,6 +1151,7 @@ async fn poll_once_rest(
     last_check_time: &mut DateTime<Utc>,
     was_ready: &mut Option<bool>,
     minion_id: &str,
+    delivered: &mut DeliveredIds,
 ) -> Result<(Option<MonitorResult>, bool)> {
     // Fetch PR state
     let pr = get_pr(host, owner, repo, pr_number).await?;
@@ -1071,44 +1165,13 @@ async fn poll_once_rest(
         return Ok((Some(result), false));
     }
 
-    // Fetch all reviews once, then filter for new ones to avoid a double API call.
-    // The full list is reused below for merge-readiness evaluation.
-    // Check for new reviews BEFORE merge conflicts so that reviewer feedback
-    // is never silently dropped when conflicts and reviews overlap.
-    let all_reviews = get_all_reviews(host, owner, repo, pr_number).await?;
     // Use the entry cursor for both filters (see `poll_once_graphql`).
     let since = *last_check_time;
-    let new_reviews = filter_new_external_reviews(&all_reviews, since, minion_id);
-    // Track whether review feedback fetch had partial failures. When true, the
-    // baseline must not advance — otherwise the unfetched inline comments in this
-    // window would be permanently lost (same intent as the issue_comments_fetch_failed
-    // guard below).
-    let mut review_fetch_failed = false;
-    if !new_reviews.is_empty() {
-        let feedback =
-            get_review_feedback(host, owner, repo, pr_number, &new_reviews, minion_id).await?;
-        // Only advance the baseline when we successfully fetched all reviews.
-        // If some fetches failed we leave last_check_time unchanged so the
-        // reviews are retried on the next poll cycle.
-        if !feedback.had_fetch_failures {
-            *last_check_time = poll_time;
-        } else {
-            review_fetch_failed = true;
-        }
-        // Only emit NewReviews if there is actual feedback to act on.
-        // DISMISSED reviews or reviews with empty bodies and no inline
-        // comments can produce an empty ReviewFeedback.
-        if !feedback.is_empty() {
-            return Ok((Some(MonitorResult::NewReviews(feedback)), false));
-        }
-    }
 
-    // Check for new general PR conversation comments (issue comments).
-    // These are distinct from formal reviews and are invisible to the review polling path.
-    // Degrade gracefully on fetch failure — a secondary signal should not kill a healthy session.
-    // Track the failure so we can skip the baseline advance below: advancing past a failed
-    // fetch would permanently lose any human comments posted in that window (they would
-    // never be retried), undermining the monitor's ability to respond to PR conversation.
+    // Conversation comments (distinct from formal reviews). Fetched first so a
+    // review delivery can leave the cursor before any pending comment.
+    // Degrade gracefully on fetch failure and don't advance the baseline past
+    // it: human comments posted in that window would never be retried.
     let (all_issue_comments, issue_comments_fetch_failed) =
         match fetch_issue_comments(host, owner, repo, pr_number, since).await {
             Ok(c) => (c, false),
@@ -1120,14 +1183,47 @@ async fn poll_once_rest(
                 (vec![], true)
             }
         };
-    let mut new_issue_comments = filter_new_issue_comments(&all_issue_comments, since, minion_id);
+    let mut new_issue_comments = pending_comments(&all_issue_comments, since, minion_id, delivered);
+
+    // Fetch all reviews once; the full list is reused for merge readiness.
+    // Reviews are checked BEFORE merge conflicts so reviewer feedback is never
+    // silently dropped when conflicts and reviews overlap.
+    let all_reviews = get_all_reviews(host, owner, repo, pr_number).await?;
+    let new_reviews: Vec<Review> = filter_new_external_reviews(&all_reviews, since, minion_id)
+        .into_iter()
+        .filter(|r| !delivered.reviews.contains_key(&r.id))
+        .collect();
+    // When feedback fetching had partial failures the baseline must not
+    // advance, or the unfetched inline comments would be lost.
+    let mut review_fetch_failed = false;
+    if !new_reviews.is_empty() {
+        let feedback =
+            get_review_feedback(host, owner, repo, pr_number, &new_reviews, minion_id).await?;
+        if !feedback.had_fetch_failures {
+            for r in &new_reviews {
+                delivered.reviews.insert(r.id, r.submitted_at);
+            }
+            if let Some(t) =
+                cursor_after_reviews(poll_time, !issue_comments_fetch_failed, &new_issue_comments)
+            {
+                advance_cursor(last_check_time, t);
+            }
+        } else {
+            review_fetch_failed = true;
+        }
+        // DISMISSED reviews or empty bodies without inline comments can
+        // produce an empty ReviewFeedback; only emit real feedback.
+        if !feedback.is_empty() {
+            return Ok((Some(MonitorResult::NewReviews(feedback)), false));
+        }
+    }
+
     if !new_issue_comments.is_empty() {
         enrich_issue_comments(host, &mut new_issue_comments).await;
-
-        // Only advance if review fetches also succeeded: if review_fetch_failed is true,
-        // the review inline-comment window must not be skipped by this advance.
+        mark_comments_delivered(delivered, &new_issue_comments);
+        // If review_fetch_failed, the review window must not be skipped.
         if !review_fetch_failed {
-            *last_check_time = poll_time;
+            advance_cursor(last_check_time, poll_time);
         }
         return Ok((
             Some(MonitorResult::NewIssueComments(new_issue_comments)),
@@ -1156,7 +1252,9 @@ async fn poll_once_rest(
     if let Some(failed_checks) = count_completed_failures(&check_runs) {
         // Advance the baseline so reviews are not missed when monitor_pr
         // is re-entered after CI handling in the lifecycle loop.
-        *last_check_time = poll_time;
+        if !review_fetch_failed && !issue_comments_fetch_failed {
+            advance_cursor(last_check_time, poll_time);
+        }
         return Ok((Some(MonitorResult::FailedChecks(failed_checks)), false));
     }
 
@@ -1170,7 +1268,7 @@ async fn poll_once_rest(
                 "Could not parse PR number '{}', skipping readiness check",
                 pr_number
             );
-            *last_check_time = poll_time;
+            advance_cursor(last_check_time, poll_time);
             return Ok((None, false));
         }
     };
@@ -1221,8 +1319,11 @@ async fn poll_once_rest(
     let ready_changed = ready_now != ready_before;
     if readiness.is_some() {
         // PR is ready — check if gru:auto-merge label is present (from PR data already fetched)
-        if pr.has_label(AUTO_MERGE_LABEL) {
-            *last_check_time = poll_time;
+        // Not while a review's inline comments are unfetched: retry them first.
+        if pr.has_label(AUTO_MERGE_LABEL) && !review_fetch_failed {
+            if !issue_comments_fetch_failed {
+                advance_cursor(last_check_time, poll_time);
+            }
             // Labels come from the cached PR fetch, so the hold label's
             // state isn't known fresh here.
             // TODO(#1010 follow-up): report `Some(..)` once labels can be read
@@ -1242,7 +1343,7 @@ async fn poll_once_rest(
     // leave last_check_time unchanged so this window is retried on the next cycle
     // instead of being permanently skipped.
     if !issue_comments_fetch_failed && !review_fetch_failed {
-        *last_check_time = poll_time;
+        advance_cursor(last_check_time, poll_time);
     }
     Ok((None, ready_changed))
 }
@@ -2101,6 +2202,8 @@ pub(crate) fn count_unaddressed_reviews(
     minion_id: &str,
     since: DateTime<Utc>,
 ) -> usize {
+    // Same whole-second boundary as the poll cursor (see `floor_to_second`).
+    let since = floor_to_second(since);
     reviews
         .iter()
         .filter(|r| r.submitted_at > since && !has_minion_signature_for(&r.body, minion_id))
@@ -4749,6 +4852,85 @@ mod tests {
         assert_eq!(
             wake_state_from_poll(&snapshot(|p| p["state"] = "CLOSED".into())),
             PrWakeState::Closed
+        );
+    }
+
+    fn comment_at(t: &str, body: &str) -> IssueComment {
+        IssueComment {
+            id: 0,
+            body: body.into(),
+            user: User {
+                login: "bob".into(),
+            },
+            created_at: t.parse().unwrap(),
+            display_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn floor_to_second_drops_fraction() {
+        let t: DateTime<Utc> = "2024-01-01T00:00:05.789Z".parse().unwrap();
+        assert_eq!(
+            floor_to_second(t),
+            "2024-01-01T00:00:05Z".parse::<DateTime<Utc>>().unwrap()
+        );
+    }
+
+    #[test]
+    fn same_second_event_after_fractional_poll_is_not_lost() {
+        // Poll at 00:00:05.4 -> cursor floors to :05, so a review stamped :05
+        // (truncated from :05.7, absent from the snapshot) is still `>=`.
+        let cursor = floor_to_second("2024-01-01T00:00:05.4Z".parse().unwrap());
+        let late = Review {
+            id: 1,
+            submitted_at: "2024-01-01T00:00:05Z".parse().unwrap(),
+            user: User {
+                login: "bob".into(),
+            },
+            body: "x".into(),
+            state: "COMMENTED".into(),
+        };
+        assert_eq!(
+            filter_new_external_reviews(std::slice::from_ref(&late), cursor, "M1").len(),
+            1
+        );
+        // And the boundary used by the lab wake count agrees: not counted at
+        // the cursor second, counted a second later.
+        assert_eq!(
+            count_unaddressed_reviews(&[late], "M1", "2024-01-01T00:00:05.4Z".parse().unwrap()),
+            0
+        );
+    }
+
+    #[test]
+    fn delivered_comments_are_not_redelivered_in_overlap() {
+        let c = comment_at("2024-01-01T00:00:05Z", "hello");
+        let since: DateTime<Utc> = "2024-01-01T00:00:05Z".parse().unwrap();
+        let mut delivered = DeliveredIds::default();
+        assert_eq!(
+            pending_comments(std::slice::from_ref(&c), since, "M1", &delivered).len(),
+            1
+        );
+        mark_comments_delivered(&mut delivered, std::slice::from_ref(&c));
+        assert!(pending_comments(&[c], since, "M1", &delivered).is_empty());
+        delivered.prune("2024-01-01T00:00:06Z".parse().unwrap());
+        assert!(delivered.comments.is_empty());
+    }
+
+    #[test]
+    fn review_delivery_does_not_advance_past_pending_comments() {
+        let poll: DateTime<Utc> = "2024-01-01T00:00:10Z".parse().unwrap();
+        let c = comment_at("2024-01-01T00:00:07.5Z", "hi");
+        let sec7: DateTime<Utc> = "2024-01-01T00:00:07Z".parse().unwrap();
+        assert_eq!(cursor_after_reviews(poll, true, &[c]), Some(sec7));
+        assert_eq!(cursor_after_reviews(poll, true, &[]), Some(poll));
+        // Unknown comment set: stay put.
+        assert_eq!(cursor_after_reviews(poll, false, &[]), None);
+        let mut cur: DateTime<Utc> = "2024-01-01T00:00:08Z".parse().unwrap();
+        advance_cursor(&mut cur, sec7);
+        assert_eq!(
+            cur,
+            "2024-01-01T00:00:08Z".parse::<DateTime<Utc>>().unwrap()
         );
     }
 
