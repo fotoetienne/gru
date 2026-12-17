@@ -3612,14 +3612,15 @@ pub(crate) async fn merge_pr(
     // Gru's readiness check doesn't cover every branch-protection rule.
     // GitHub's mergeStateStatus does, and unlike the merge API's own
     // enforcement it still applies when the token can bypass rules. Read it
-    // first: it can retry for several seconds, and the readiness and PR gate
-    // checks below must be the last things checked so feedback, approvals, a
-    // retarget or a hold added meanwhile are seen.
-    let merge_state = if pending.direct {
-        Some(fetch_merge_state(host, owner, repo, pr_number).await?)
-    } else {
-        None
-    };
+    // once up front, retrying while it's `UNKNOWN` (GitHub computes it lazily
+    // after a push), so a held PR bails before the slower readiness checks.
+    if pending.direct {
+        let state =
+            fetch_merge_state(host, owner, repo, pr_number, MERGE_STATE_UNKNOWN_ATTEMPTS).await?;
+        if let Some(reason) = merge_state_failure(&state) {
+            anyhow::bail!("Not merging PR #{pr_number}: {reason}");
+        }
+    }
     let validation_started = std::time::Instant::now();
     let crate::merge_readiness::ReadinessAtHead {
         readiness,
@@ -3640,7 +3641,13 @@ pub(crate) async fn merge_pr(
     {
         anyhow::bail!("Not merging PR #{pr_number}: {reason}");
     }
-    if let Some(state) = merge_state {
+    if pending.direct {
+        // Read the merge state again right before acting: the readiness
+        // check can wait minutes (retries, rate limits), and a required
+        // conversation reopened meanwhile must still block the merge. A
+        // single read, so a stale-prone retry loop isn't ahead of the action;
+        // `UNKNOWN` holds the merge and the caller retries.
+        let state = fetch_merge_state(host, owner, repo, pr_number, 1).await?;
         if let Some(reason) = merge_state_failure(&state) {
             anyhow::bail!("Not merging PR #{pr_number}: {reason}");
         }
@@ -3755,14 +3762,19 @@ where
     parse_live_merge_state(&out)
 }
 
-/// [`read_merge_state_once`], re-read while GitHub reports `UNKNOWN`.
-async fn read_merge_state_with<F, Fut>(mut run: F, retry_delay: Duration) -> Result<LiveMergeState>
+/// [`read_merge_state_once`], re-read (up to `attempts` reads in total) while
+/// GitHub reports `UNKNOWN`.
+async fn read_merge_state_with<F, Fut>(
+    mut run: F,
+    retry_delay: Duration,
+    attempts: u32,
+) -> Result<LiveMergeState>
 where
     F: FnMut(&'static str) -> Fut,
     Fut: std::future::Future<Output = Result<String>>,
 {
     let mut state = read_merge_state_once(&mut run).await?;
-    for _ in 1..MERGE_STATE_UNKNOWN_ATTEMPTS {
+    for _ in 1..attempts {
         if state.status != "UNKNOWN" {
             break;
         }
@@ -3777,6 +3789,7 @@ async fn fetch_merge_state(
     owner: &str,
     repo: &str,
     pr_number: &str,
+    attempts: u32,
 ) -> Result<LiveMergeState> {
     let owner_arg = format!("owner={owner}");
     let repo_arg = format!("repo={repo}");
@@ -3797,6 +3810,7 @@ async fn fetch_merge_state(
             }
         },
         Duration::from_secs(2),
+        attempts,
     )
     .await
 }
@@ -4002,6 +4016,7 @@ mod tests {
                 }
             },
             Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
         )
         .await
         .unwrap();
@@ -4021,6 +4036,7 @@ mod tests {
                 async { Err(anyhow::anyhow!("HTTP 502")) }
             },
             Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
         )
         .await
         .unwrap_err();
@@ -4038,6 +4054,7 @@ mod tests {
                 async move { Ok(state_json(status, false)) }
             },
             Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
         )
         .await
         .unwrap();
@@ -4054,12 +4071,30 @@ mod tests {
                 async { Ok(state_json("UNKNOWN", false)) }
             },
             Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
         )
         .await
         .unwrap();
         assert_eq!(state.status, "UNKNOWN");
         assert_eq!(calls.get(), MERGE_STATE_UNKNOWN_ATTEMPTS);
         assert!(merge_state_failure(&state).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_read_merge_state_single_attempt_does_not_retry_unknown() {
+        let calls = std::cell::Cell::new(0);
+        let state = read_merge_state_with(
+            |_q: &'static str| {
+                calls.set(calls.get() + 1);
+                async { Ok(state_json("UNKNOWN", false)) }
+            },
+            Duration::ZERO,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.status, "UNKNOWN");
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
@@ -4084,6 +4119,7 @@ mod tests {
                 async { Err(anyhow::anyhow!("repo=mergeQueue-demo: HTTP 502")) }
             },
             Duration::ZERO,
+            MERGE_STATE_UNKNOWN_ATTEMPTS,
         )
         .await
         .unwrap_err();
