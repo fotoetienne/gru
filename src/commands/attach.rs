@@ -89,7 +89,12 @@ pub(crate) async fn handle_attach(
             .is_some_and(|info| !info.is_running()))
     })
     .await
-    .unwrap_or(false);
+    .with_context(|| {
+        format!(
+            "Could not read Minion {} from the registry to check whether it is still starting up",
+            minion.minion_id
+        )
+    })?;
     if starting_up && crate::minion_lock::lock_state(&minion.minion_id) == LockState::Owner {
         anyhow::bail!(
             "Minion {} is still starting up (it holds its lock but has no running agent yet). \
