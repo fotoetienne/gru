@@ -307,7 +307,8 @@ async fn snapshot_ref_tips(checkout_path: &Path) -> Option<Vec<String>> {
 /// commits that weren't reachable from any ref in `tips_before` (captured
 /// before the agent ran): detached, or on another branch. Switching back to
 /// the expected branch would orphan them, even if the agent has since created
-/// a ref for them. A HEAD those refs already contained (e.g. a clean checkout
+/// a ref for them. Commits already on a remote-tracking ref or on the
+/// expected branch don't count. A HEAD those refs already contained (e.g. a clean checkout
 /// of `origin/<base>`) holds no new work. Fails safe to `true` when it can't
 /// tell.
 async fn has_orphan_agent_commits(
@@ -328,8 +329,15 @@ async fn has_orphan_agent_commits(
     let Some(tips) = tips_before else {
         return true;
     };
+    // Commits the refs held before the agent ran, or that are now on a
+    // remote-tracking ref (another Minion's fetch) or on the PR branch
+    // itself (already preserved), are not orphaned. New local refs the agent
+    // created are deliberately not excluded.
+    let expected_ref = format!("refs/heads/{expected_branch}");
     let mut args: Vec<&str> = vec!["rev-list", "-n", "1", "HEAD", "--not"];
     args.extend(tips.iter().map(String::as_str));
+    args.push("--remotes");
+    args.push(&expected_ref);
     match git_in(checkout_path, &args).await {
         Ok(out) if out.status.success() => !out.stdout.is_empty(),
         _ => true,
@@ -2735,10 +2743,8 @@ async fn handle_merge_conflict(
         ctx.pr_number, state.rebase_attempts, MAX_REBASE_ATTEMPTS
     );
 
-    // The PR branch, read before the agent can move off it.
-    let pr_branch = super::super::rebase::get_current_branch(&ctx.wt_ctx.checkout_path)
-        .await
-        .ok();
+    // The registered PR branch, not whatever the checkout is on now.
+    let pr_branch = Some(ctx.wt_ctx.branch_name.clone());
     match auto_rebase_pr(
         &ctx.wt_ctx.checkout_path,
         &ctx.wt_ctx.minion_dir,
@@ -4465,11 +4471,18 @@ mod tests {
         // A recovery branch created afterwards doesn't hide it.
         git(p, &["branch", "recover", "HEAD"]);
         assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        // The same commit, now on a remote-tracking ref (fetched by someone
+        // else), is published rather than orphaned.
+        git(p, &["update-ref", "refs/remotes/origin/feature", "HEAD"]);
+        assert!(!has_orphan_agent_commits(p, "main", Some(&tips)).await);
+        git(p, &["update-ref", "-d", "refs/remotes/origin/feature"]);
+        assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
         // Another named branch with that commit.
         git(p, &["checkout", "-q", "recover"]);
         assert!(has_orphan_agent_commits(p, "main", Some(&tips)).await);
         // Another named branch with nothing new.
         git(p, &["checkout", "-q", "main"]);
+        git(p, &["branch", "feature"]);
         git(p, &["checkout", "-q", "-b", "same"]);
         assert!(!has_orphan_agent_commits(p, "feature", Some(&tips)).await);
     }
