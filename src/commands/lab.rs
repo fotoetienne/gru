@@ -1303,6 +1303,7 @@ type WakeCheckTimes = HashMap<(String, String), (DateTime<Utc>, Duration)>;
 /// - Be in the `Completed` phase (this also implicitly prevents double-flip: a minion
 ///   already flipped to `MonitoringPr` will no longer match `== Completed`)
 /// - Have a PR number (no point polling if there's no PR)
+/// - Be the newest entry for its `(repo, pr_number)` and not have `pr_merged` set on any entry
 /// - Not exceed `max_attempts` (bounded autonomy)
 /// - Have a PR monitoring lifecycle (only "do"/"fix" commands; see `MinionInfo::has_pr_monitoring_lifecycle`)
 /// - Not be a `--no-watch` minion (fire-and-forget minions skip PR monitoring on resume)
@@ -1314,19 +1315,20 @@ pub(crate) fn find_wake_candidates(
     max_attempts: u32,
 ) -> Vec<String> {
     let now = Utc::now();
-    // One candidate per (repo, pr_number): the newest entry (by started_at).
+    // Group every entry with a PR by (repo, pr_number) and take the newest, so an
+    // older sibling is never woken in place of a newest entry that is ineligible
+    // (no_watch, live phase, quota pause, ...). A merged flag on any entry wins.
     let mut newest: HashMap<(&str, &str), &(String, MinionInfo)> = HashMap::new();
+    let mut merged: HashSet<(&str, &str)> = HashSet::new();
     let mut order: Vec<(&str, &str)> = Vec::new();
-    for entry in minions.iter().filter(|(_id, info)| {
-        info.orchestration_phase == OrchestrationPhase::Completed
-            && info.pr.is_some()
-            && !info.pr_merged
-            && info.attempt_count < max_attempts
-            && info.has_pr_monitoring_lifecycle()
-            && !info.no_watch
-            && !matches!(info.quota_pause_end(), Some(until) if until > now)
-    }) {
-        let key = (entry.1.repo.as_str(), entry.1.pr.as_deref().unwrap_or(""));
+    for entry in minions {
+        let Some(pr) = entry.1.pr.as_deref() else {
+            continue;
+        };
+        let key = (entry.1.repo.as_str(), pr);
+        if entry.1.pr_merged {
+            merged.insert(key);
+        }
         match newest.get(&key) {
             Some(prev) if prev.1.started_at >= entry.1.started_at => {}
             Some(_) => {
@@ -1338,7 +1340,19 @@ pub(crate) fn find_wake_candidates(
             }
         }
     }
-    order.iter().map(|k| newest[k].0.clone()).collect()
+    order
+        .iter()
+        .filter(|k| !merged.contains(*k))
+        .map(|k| newest[k])
+        .filter(|(_id, info)| {
+            info.orchestration_phase == OrchestrationPhase::Completed
+                && info.attempt_count < max_attempts
+                && info.has_pr_monitoring_lifecycle()
+                && !info.no_watch
+                && !matches!(info.quota_pause_end(), Some(until) if until > now)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// Whether a Completed Minion's monitor exited during a quota pause that has
@@ -6090,6 +6104,26 @@ esac
         ];
         let c = find_wake_candidates(&minions, 3);
         assert_eq!(c, vec!["M002".to_string(), "M003".to_string()]);
+    }
+
+    #[test]
+    fn test_find_wake_candidates_newest_ineligible_blocks_older() {
+        let mut old = make_completed_minion(Some("42"), 0);
+        old.started_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        let mut new = make_completed_minion(Some("42"), 0);
+        new.no_watch = true;
+        let minions = vec![("M001".to_string(), old), ("M002".to_string(), new)];
+        assert!(find_wake_candidates(&minions, 3).is_empty());
+    }
+
+    #[test]
+    fn test_find_wake_candidates_merged_sibling_blocks_pr() {
+        let mut old = make_completed_minion(Some("42"), 0);
+        old.started_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        old.pr_merged = true;
+        let new = make_completed_minion(Some("42"), 0);
+        let minions = vec![("M001".to_string(), old), ("M002".to_string(), new)];
+        assert!(find_wake_candidates(&minions, 3).is_empty());
     }
 
     #[test]
