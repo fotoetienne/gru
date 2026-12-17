@@ -854,6 +854,9 @@ struct MonitorLoopState {
     /// The quota pause end for which GitHub's auto-merge was last cancelled
     /// (see [`cancel_native_merge_for_quota_hold`]).
     quota_hold_merge_cancelled: Option<DateTime<Utc>>,
+    /// The pause end for which a `ReadyToMerge` sleep already returned early
+    /// so the loop could act on it (limits retries if the cancel fails).
+    quota_wake_taken: Option<DateTime<Utc>>,
     /// Idle-poll schedule shared across `monitor_pr` re-entries.
     poll_backoff: pr_monitor::PollBackoff,
     /// Consecutive `ReadyToMerge` cycles that ended without an event or a
@@ -1046,6 +1049,7 @@ impl MonitorLoopState {
             replacement_session_id: None,
             checkpoint_continuations: 0,
             quota_hold_merge_cancelled: None,
+            quota_wake_taken: None,
             poll_backoff: pr_monitor::PollBackoff::default(),
             ready_to_merge_cycles: 0,
             judge_wait_until: None,
@@ -2918,24 +2922,67 @@ fn monitor_deadline_passed(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -
 /// How often a long `ReadyToMerge` sleep rechecks for a new quota pause.
 const QUOTA_PAUSE_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// [`sleep_with_timeout`] that also returns when the Minion's backend becomes
-/// quota-paused during the sleep, so the lifecycle loop can cancel a GitHub
-/// auto-merge (`cancel_native_merge_for_quota_hold`) while feedback is held
-/// instead of up to 300s later. A pause already active at the start was
-/// handled by the loop, so it doesn't cut the sleep short.
+/// What a `ReadyToMerge` sleep should do about the Minion backend's quota
+/// pause (see [`quota_sleep_plan`]).
+#[derive(Debug, PartialEq, Eq)]
+enum QuotaSleepPlan {
+    /// No unhandled pause: sleep, waking if one starts.
+    WatchForPause,
+    /// A pause the lifecycle hasn't acted on yet (it began after the loop's
+    /// check): return now so it can cancel GitHub's merge.
+    WakeNow,
+    /// The lifecycle already woke for this pause but still hasn't recorded a
+    /// cancel (it failed): retry on the pending-merge cadence, not in a loop.
+    RetryLater,
+}
+
+/// Decide how to sleep given the backend's pause end, the end the merge was
+/// last cancelled for, and the end the loop was last woken for.
+fn quota_sleep_plan(
+    pause_until: Option<DateTime<Utc>>,
+    cancelled_for: Option<DateTime<Utc>>,
+    woken_for: Option<DateTime<Utc>>,
+) -> QuotaSleepPlan {
+    match pause_until {
+        None => QuotaSleepPlan::WatchForPause,
+        Some(until) if cancelled_for == Some(until) => QuotaSleepPlan::WatchForPause,
+        Some(until) if woken_for == Some(until) => QuotaSleepPlan::RetryLater,
+        Some(_) => QuotaSleepPlan::WakeNow,
+    }
+}
+
+/// [`sleep_with_timeout`] that also returns when the Minion's backend gets a
+/// quota pause the lifecycle hasn't handled, whether it began before this
+/// call (during the poll or ready handler) or during the sleep, so the loop
+/// can cancel a GitHub auto-merge (`cancel_native_merge_for_quota_hold`)
+/// while feedback is held instead of up to 300s later.
 async fn sleep_until_quota_pause(
     backoff: Duration,
-    state: &MonitorLoopState,
+    state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
 ) -> Option<LoopAction> {
     let key = ctx.backend.config_key();
-    if crate::agent_quota::paused_until(key).is_some() {
-        return sleep_with_timeout(backoff, state, ctx).await;
+    let pause = crate::agent_quota::paused_until(key).map(|p| p.until);
+    match quota_sleep_plan(
+        pause,
+        state.quota_hold_merge_cancelled,
+        state.quota_wake_taken,
+    ) {
+        QuotaSleepPlan::WakeNow => {
+            state.quota_wake_taken = pause;
+            return None;
+        }
+        QuotaSleepPlan::RetryLater => {
+            return sleep_with_timeout(backoff.min(PENDING_MERGE_CHECK_INTERVAL), state, ctx).await;
+        }
+        QuotaSleepPlan::WatchForPause => {}
     }
+    // A pause already handled for its end doesn't wake the sleep again.
+    let handled = pause;
     tokio::select! {
         action = sleep_with_timeout(backoff, state, ctx) => action,
         _ = async {
-            while crate::agent_quota::paused_until(key).is_none() {
+            while crate::agent_quota::paused_until(key).map(|p| p.until) == handled {
                 tokio::time::sleep(QUOTA_PAUSE_RECHECK_INTERVAL).await;
             }
         } => None,
@@ -4023,6 +4070,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ready_to_merge_sleep(3, &caps), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn quota_sleep_plan_wakes_for_unhandled_pause_once() {
+        let t = Utc::now() + chrono::Duration::hours(1);
+        let other = t + chrono::Duration::hours(1);
+        use QuotaSleepPlan::*;
+        assert_eq!(quota_sleep_plan(None, None, None), WatchForPause);
+        assert_eq!(quota_sleep_plan(Some(t), None, None), WakeNow);
+        assert_eq!(quota_sleep_plan(Some(t), Some(other), None), WakeNow);
+        assert_eq!(quota_sleep_plan(Some(t), Some(t), None), WatchForPause);
+        // Woke already but the cancel never succeeded: don't spin.
+        assert_eq!(quota_sleep_plan(Some(t), None, Some(t)), RetryLater);
+        // A later pause is new again.
+        assert_eq!(quota_sleep_plan(Some(other), None, Some(t)), WakeNow);
     }
 
     #[test]
