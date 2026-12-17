@@ -366,6 +366,9 @@ impl AgentBackend for ClaudeBackend {
             // aren't "tools" and would still load; only user settings apply.
             .arg("--setting-sources")
             .arg("user")
+            // User-level hooks run independently of `--tools`.
+            .arg("--settings")
+            .arg(r#"{"disableAllHooks":true}"#)
             .arg("--strict-mcp-config")
             .arg("--disable-slash-commands");
         if let Some(model) = &self.model {
@@ -712,6 +715,9 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
         assert!(args.windows(2).any(|w| w == ["--setting-sources", "user"]));
         assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--settings", r#"{"disableAllHooks":true}"#]));
         assert!(args.windows(2).any(|w| w == ["--max-turns", "1"]));
         assert_eq!(args.last().unwrap(), "-");
         assert!(cmd

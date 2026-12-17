@@ -446,7 +446,12 @@ impl AgentBackend for AntigravityBackend {
             .arg("--mode")
             .arg("plan");
         self.add_model_args(&mut cmd);
-        Self::finish_oneshot(cmd, worktree_path, prompt_arg, github_host)
+        let mut cmd = Self::finish_oneshot(cmd, worktree_path, prompt_arg, github_host);
+        // `agy` keeps file-read tools, so don't start it in the judged
+        // checkout: injected PR text could otherwise ask for local secrets
+        // there. The judge prompt is self-contained and needs no worktree.
+        cmd.current_dir(std::env::temp_dir());
+        cmd
     }
 
     /// Identical to `build_command`: fresh `agy` runs never share
@@ -897,7 +902,15 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(a.contains(&"--disable-slash-commands".to_string()));
         assert_eq!(&a[a.len() - 2..], ["--input-format", "text"]);
-        assert_common_env(&cmd, "github.com");
+        assert_eq!(
+            cmd.as_std().get_current_dir(),
+            Some(std::env::temp_dir().as_path()),
+            "judge must not run in the judged checkout"
+        );
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "GH_HOST" && v.is_some()));
 
         let literal = b.build_judge_command(&worktree(), "judge this", "github.com");
         assert_eq!(args(&literal).last().unwrap(), "--print=judge this");
