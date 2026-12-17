@@ -5,7 +5,7 @@
 //! `gru tail`, and the auto-tail feature of `gru do`.
 
 use crate::agent::TimestampedEvent;
-use crate::minion_registry::{is_process_alive_with_start_time, with_registry};
+use crate::minion_registry::is_process_alive_with_start_time;
 use crate::progress::{ProgressConfig, ProgressDisplay};
 use anyhow::{Context, Result};
 use std::io::{BufRead, Seek, SeekFrom, Write};
@@ -71,6 +71,32 @@ pub(crate) struct WorkerProcess {
     pub start_time: Option<i64>,
 }
 
+/// Resolves which `(pid, start_time)` to watch: an explicit `worker` always
+/// wins; otherwise the registry entry is used (`state_dir` overrides the
+/// registry location for tests).
+async fn resolve_worker(
+    minion_id: &str,
+    worker: Option<WorkerProcess>,
+    state_dir: Option<PathBuf>,
+) -> (Option<u32>, Option<i64>) {
+    if let Some(w) = worker {
+        return (Some(w.pid), w.start_time);
+    }
+    let mid = minion_id.to_string();
+    let lookup = move || -> Result<(Option<u32>, Option<i64>)> {
+        let reg = crate::minion_registry::MinionRegistry::load(state_dir.as_deref())?;
+        Ok(reg
+            .get(&mid)
+            .map(|info| (info.pid, info.pid_start_time))
+            .unwrap_or((None, None)))
+    };
+    tokio::task::spawn_blocking(lookup)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or((None, None))
+}
+
 /// Core follow loop shared by all tail variants.
 ///
 /// Uses `worker` if given; otherwise looks up the PID in the registry (which
@@ -84,20 +110,7 @@ async fn tail_follow(
     output: &TailOutput<'_>,
     worker: Option<WorkerProcess>,
 ) -> Result<TailEnd> {
-    let (worker_pid, worker_start_time) = match worker {
-        Some(w) => (Some(w.pid), w.start_time),
-        None => {
-            let mid = minion_id.to_string();
-            with_registry(move |reg| {
-                Ok(reg
-                    .get(&mid)
-                    .map(|info| (info.pid, info.pid_start_time))
-                    .unwrap_or((None, None)))
-            })
-            .await
-            .unwrap_or((None, None))
-        }
-    };
+    let (worker_pid, worker_start_time) = resolve_worker(minion_id, worker, None).await;
 
     // Wait for events file to be created (worker may not have written yet)
     let mut waited = Duration::ZERO;
@@ -472,6 +485,46 @@ mod tests {
             .expect("tail_follow should stop after worker exits")
             .unwrap();
         assert!(matches!(end, TailEnd::WorkerExited));
+    }
+
+    /// Regression (#998): the registry holds a short-lived agent PID that has
+    /// already exited; the explicit worker PID must still be the one watched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_resolve_worker_prefers_explicit_over_registry_agent_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = std::process::Command::new("true").spawn().unwrap();
+        let agent_pid = agent.id();
+        let agent_start = crate::minion_registry::get_process_start_time(agent_pid);
+        agent.wait().unwrap();
+
+        {
+            let mut reg = crate::minion_registry::MinionRegistry::load(Some(dir.path())).unwrap();
+            let mut info = crate::minion_registry::test_support::minion_info();
+            info.pid = Some(agent_pid);
+            info.pid_start_time = agent_start;
+            reg.register("M998".to_string(), info).unwrap();
+        }
+
+        // Without an explicit worker, the (dead) registry agent PID is used.
+        let (pid, _) = resolve_worker("M998", None, Some(dir.path().to_path_buf())).await;
+        assert_eq!(pid, Some(agent_pid));
+        assert!(!is_pid_alive(pid, agent_start));
+
+        // With an explicit live worker, the registry entry is ignored.
+        let mut worker = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let w = WorkerProcess {
+            pid: worker.id(),
+            start_time: crate::minion_registry::get_process_start_time(worker.id()),
+        };
+        let (pid, start) = resolve_worker("M998", Some(w), Some(dir.path().to_path_buf())).await;
+        assert_eq!(pid, Some(w.pid));
+        assert!(is_pid_alive(pid, start));
+        worker.kill().unwrap();
+        worker.wait().unwrap();
     }
 
     #[test]
