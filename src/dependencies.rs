@@ -111,13 +111,18 @@ pub(crate) fn parse_api_output(
         return ApiResult::Supported(vec![]);
     }
 
-    match serde_json::from_str::<Vec<u64>>(trimmed) {
-        Ok(numbers) => ApiResult::Supported(numbers),
-        Err(e) => {
-            log::warn!("Failed to parse dependencies API response: {}", e);
-            ApiResult::Unavailable
+    // `--paginate --jq` emits one JSON array per page; concatenate them all.
+    let mut numbers = Vec::new();
+    for page in serde_json::Deserializer::from_str(trimmed).into_iter::<Vec<u64>>() {
+        match page {
+            Ok(n) => numbers.extend(n),
+            Err(e) => {
+                log::warn!("Failed to parse dependencies API response: {}", e);
+                return ApiResult::Unavailable;
+            }
         }
     }
+    ApiResult::Supported(numbers)
 }
 
 /// Process the result of running the `gh api` dependencies command.
@@ -366,6 +371,7 @@ async fn blockers_via_rest(
     cmd.args([
         "api",
         &endpoint,
+        "--paginate",
         "--cache",
         "60s",
         "--jq",
@@ -373,7 +379,7 @@ async fn blockers_via_rest(
     ]);
     let call = crate::github::output_unless_shutdown(cmd);
     let result = match tokio::time::timeout(
-        std::time::Duration::from_secs(crate::github::GH_TIMEOUT_SECS),
+        std::time::Duration::from_secs(crate::github::GH_PAGINATE_TIMEOUT_SECS),
         call,
     )
     .await
@@ -386,7 +392,7 @@ async fn blockers_via_rest(
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!(
             "timed out after {}s",
-            crate::github::GH_TIMEOUT_SECS
+            crate::github::GH_PAGINATE_TIMEOUT_SECS
         )),
     };
 
@@ -989,6 +995,22 @@ mod tests {
         assert_eq!(
             parse_graphql_blockers("h", true, out, "", 9),
             GraphqlBlockers::Failed
+        );
+    }
+
+    #[test]
+    fn test_api_paginated_output_concatenates_pages() {
+        assert_eq!(
+            parse_api_output(true, "[1,2]\n[]\n[3]\n", "", 9),
+            ApiResult::Supported(vec![1, 2, 3])
+        );
+    }
+
+    #[test]
+    fn test_api_paginated_output_bad_page_is_unavailable() {
+        assert_eq!(
+            parse_api_output(true, "[1]\nnot json", "", 9),
+            ApiResult::Unavailable
         );
     }
 }
