@@ -4292,6 +4292,12 @@ case "$*" in
         gate_labels='{"name":"gru:auto-merge"}'
         [ "$FAKE_OPT_IN" = no ] && gate_labels=''
         printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_1","headRefOid":"abc","baseRefName":"main","state":"OPEN","labels":{"pageInfo":{"hasNextPage":false},"nodes":['"$gate_labels"']}}}}}' ;;
+    *PrCommentCounts*)
+        if [ "$FAKE_GRAPHQL" = fail ]; then
+            echo 'HTTP 404: Not Found' >&2
+            exit 1
+        fi
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"comments":{"totalCount":0},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
     *disablePullRequestAutoMerge*|*dequeuePullRequest*)
         [ "$FAKE_CANCEL" = fail ] && exit 1
         printf '{}\n' ;;

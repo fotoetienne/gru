@@ -750,12 +750,6 @@ fn parse_pr_graphql<T: serde::de::DeserializeOwned>(stdout: &str, pr_number: &st
     })
 }
 
-/// True for GraphQL failures that must not fall back to REST: rate limits
-/// (REST would only burn more quota) and process shutdown.
-fn graphql_error_propagates(message: &str) -> bool {
-    github::is_rate_limit_error(message) || crate::shutdown::global().is_triggered()
-}
-
 /// Run a PR-scoped GraphQL query and deserialize `data.repository.pullRequest`.
 ///
 /// `Ok(None)` means GraphQL is unavailable (caller falls back to REST). Rate
@@ -774,19 +768,12 @@ async fn run_pr_graphql<T: serde::de::DeserializeOwned>(
         owned.push("20s".into());
     }
     let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let stdout = match crate::graphql::run_graphql_query(host, &args).await {
-        Ok(Some(stdout)) => stdout,
-        Ok(None) => {
-            log::info!("GraphQL unavailable for PR #{pr_number}; falling back to REST");
-            return Ok(None);
-        }
-        Err(e) if graphql_error_propagates(&format!("{e:#}")) => return Err(e),
-        // Other query failures (e.g. a permission error on part of the
-        // query) shouldn't block reads that REST can serve.
-        Err(e) => {
-            log::warn!("GraphQL read for PR #{pr_number} failed: {e:#}; falling back to REST");
-            return Ok(None);
-        }
+    // Only "unavailable" falls back (`Ok(None)`); every other failure, including
+    // rate limits, shutdown, and query errors, propagates so a broken query
+    // is visible instead of silently restoring the REST reads.
+    let Some(stdout) = crate::graphql::run_graphql_query(host, &args).await? else {
+        log::info!("GraphQL unavailable for PR #{pr_number}; falling back to REST");
+        return Ok(None);
     };
     parse_pr_graphql_opt(&stdout, pr_number)
 }
@@ -6631,16 +6618,6 @@ That's my verdict."#;
     }
 
     #[test]
-    fn test_graphql_error_propagation_policy() {
-        assert!(graphql_error_propagates(
-            "GraphQL query failed: HTTP 403: API rate limit exceeded"
-        ));
-        assert!(!graphql_error_propagates(
-            "GraphQL query failed: Resource not accessible by integration"
-        ));
-    }
-
-    #[test]
     fn test_graphql_errors_without_data_fall_back() {
         let json = r#"{"data":null,"errors":[{"message":"Resource not accessible"}]}"#;
         let r: Option<GqlGate> = parse_pr_graphql_opt(json, "1").unwrap();
@@ -6678,6 +6655,44 @@ That's my verdict."#;
         assert_eq!(gate.pr_id.is_some(), graphql);
         assert_eq!(gate.state, "open");
         assert!(gate.labels.iter().any(|l| l == labels::AUTO_MERGE));
+    }
+
+    /// `comments_unchanged_since_verdict`: one GraphQL call and no REST when
+    /// available; the three REST count calls only when GraphQL is unavailable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_comments_unchanged_graphql_then_rest_fallback() {
+        let test = "merge_judge::tests::test_comments_unchanged_graphql_then_rest_fallback";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(test, &[("FAKE_PR", "9")]) {
+            assert_eq!(crate::github::fake_gh::count(&calls, "PrCommentCounts"), 1);
+            assert_eq!(crate::github::fake_gh::count(&calls, "/comments"), 0);
+            let calls = crate::github::fake_gh::run_in_child(
+                test,
+                &[("FAKE_PR", "9"), ("FAKE_GRAPHQL", "fail")],
+            )
+            .unwrap();
+            assert_eq!(crate::github::fake_gh::count(&calls, "PrCommentCounts"), 1);
+            assert_eq!(crate::github::fake_gh::count(&calls, "pulls/9/reviews"), 1);
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "issues/9/comments"),
+                1
+            );
+            assert_eq!(crate::github::fake_gh::count(&calls, "pulls/9/comments"), 1);
+            return;
+        }
+        let state = JudgeState {
+            last_fingerprint: Some(PrStateFingerprint {
+                head_sha: "abc".to_string(),
+                comment_count: 0,
+                ci_label_hash: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(
+            comments_unchanged_since_verdict("github.com", "o", "r", "9", &state)
+                .await
+                .unwrap()
+        );
     }
 
     #[test]
