@@ -672,8 +672,8 @@ fn parse_graphql_check_runs(stdout: &str) -> Result<GraphqlCheckRuns> {
     let json: serde_json::Value =
         serde_json::from_str(stdout).context("Failed to parse GraphQL check-runs response")?;
 
-    if let Some(errors) = json["errors"].as_array() {
-        if !errors.is_empty() && json["data"]["repository"].is_null() {
+    if let Some(errors) = json["errors"].as_array().filter(|e| !e.is_empty()) {
+        if json["data"]["repository"].is_null() {
             let msgs: Vec<&str> = errors
                 .iter()
                 .map(|e| e["message"].as_str().unwrap_or("unknown error"))
@@ -683,6 +683,8 @@ fn parse_graphql_check_runs(stdout: &str) -> Result<GraphqlCheckRuns> {
                 msgs.join("; ")
             );
         }
+        // Partial errors may have nulled the rollup; don't trust the data.
+        return Ok(GraphqlCheckRuns::NeedsRest);
     }
 
     let object = &json["data"]["repository"]["object"];
@@ -2311,6 +2313,26 @@ mod tests {
             assert_eq!(runs[0].status, CheckStatus::Unknown, "{s}");
             assert!(!all_checks_completed(&runs));
         }
+    }
+
+    #[test]
+    fn test_graphql_errors_in_body() {
+        let fatal = r#"{"data":{"repository":null},"errors":[{"message":"boom"}]}"#;
+        assert!(parse_graphql_check_runs(fatal).is_err());
+        let partial = r#"{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":null}}},"errors":[{"message":"partial"}]}"#;
+        assert!(matches!(
+            parse_graphql_check_runs(partial).unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
+    }
+
+    #[test]
+    fn test_graphql_missing_page_info_needs_rest() {
+        let json = r#"{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":{"contexts":{"nodes":[]}}}}}}"#;
+        assert!(matches!(
+            parse_graphql_check_runs(json).unwrap(),
+            GraphqlCheckRuns::NeedsRest
+        ));
     }
 
     #[test]
