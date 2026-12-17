@@ -683,9 +683,10 @@ fn pr_query_args(owner: &str, repo: &str, pr_number: &str, query: &str) -> Vec<S
     vec![
         "-f".into(),
         format!("query={query}"),
-        "-F".into(),
+        // `-f` (raw string): `-F` would turn a numeric-looking name into a number.
+        "-f".into(),
         format!("owner={owner}"),
-        "-F".into(),
+        "-f".into(),
         format!("repo={repo}"),
         "-F".into(),
         format!("number={pr_number}"),
