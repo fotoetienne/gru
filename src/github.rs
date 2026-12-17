@@ -4276,7 +4276,9 @@ pub(crate) mod fake_gh {
     /// auto-merge enabled. `FAKE_FILES`
     /// is the changed-files output (or `fail`); `FAKE_POLICY=fail` and
     /// `FAKE_CANCEL=fail` make those calls fail, and `FAKE_GRAPHQL=fail` the
-    /// merge-state query (as on a GHES without GraphQL). No repo has a merge policy.
+    /// merge-state query (as on a GHES without GraphQL). `FAKE_MERGE_STATE`
+    /// (and `FAKE_MERGE_STATE_2` for later reads) and `FAKE_MERGE_QUEUE=yes`
+    /// script the `mergeStateStatus` query. No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
@@ -4284,6 +4286,17 @@ case "$*" in
     *disablePullRequestAutoMerge*|*dequeuePullRequest*)
         [ "$FAKE_CANCEL" = fail ] && exit 1
         printf '{}\n' ;;
+    *mergeStateStatus*)
+        # `FAKE_MERGE_STATE` for the first read, `FAKE_MERGE_STATE_2` after.
+        # Builtins only: the fake's PATH holds nothing but itself.
+        n=0
+        [ -f "$GRU_FAKE_GH_LOG.n" ] && read -r n < "$GRU_FAKE_GH_LOG.n"
+        echo $((n + 1)) > "$GRU_FAKE_GH_LOG.n"
+        st="$FAKE_MERGE_STATE"
+        [ "$n" -ge 1 ] && [ -n "$FAKE_MERGE_STATE_2" ] && st="$FAKE_MERGE_STATE_2"
+        mq=null
+        [ "$FAKE_MERGE_QUEUE" = yes ] && mq='{"id":"MQ_1"}'
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"mergeStateStatus":"'"$st"'","mergeQueue":'"$mq"'}}}}' ;;
     *autoMergeRequest*)
         [ "$FAKE_GRAPHQL" = fail ] && exit 1
         labels='{"name":"gru:auto-merge"}'

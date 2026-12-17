@@ -3594,7 +3594,6 @@ pub(crate) async fn merge_pr(
     pr_number: &str,
     pending: &PendingMerge,
 ) -> Result<MergeOutcome> {
-    let repo_full = github::repo_slug(owner, repo);
     // Final gate, right before merging or enqueueing. The judge can run for
     // minutes after the caller's readiness check, so re-check everything
     // live: the SHA pin covers the head but not the base; a human may have
@@ -3628,29 +3627,60 @@ pub(crate) async fn merge_pr(
     } = crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num)
         .await
         .context("Failed to re-check merge readiness")?;
-    // Fetched after readiness (which can retry and fall back to several REST
-    // calls), immediately before validating.
-    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
     // The validation straddled a rate-limit wait or slow retries: the CI and
     // approval results may be stale. Re-validate on the next attempt.
     if validation_started.elapsed() > Duration::from_secs(60) {
         log::info!("Deferring merge of PR #{pr_number}: validation went stale");
         return Ok(MergeOutcome::Deferred);
     }
-    if let Some(reason) = merge_gate_failure(pending, &gate, &readiness_head, readiness.is_ready())
-    {
-        anyhow::bail!("Not merging PR #{pr_number}: {reason}");
-    }
-    if pending.direct {
-        // Read the merge state again right before acting: the readiness
-        // check can wait minutes (retries, rate limits), and a required
-        // conversation reopened meanwhile must still block the merge. A
-        // single read, so a stale-prone retry loop isn't ahead of the action;
-        // `UNKNOWN` holds the merge and the caller retries.
+    finish_merge(
+        host,
+        owner,
+        repo,
+        pr_number,
+        pending,
+        &readiness_head,
+        readiness.is_ready(),
+    )
+    .await
+}
+
+/// The last steps of [`merge_pr`], after the readiness check: re-read the
+/// merge state, validate the PR gate, then merge or enqueue.
+///
+/// The gate is fetched last, after the final merge-state read, so a base
+/// change or hold label that lands during that request is still seen. Only a
+/// head change after the gate is left to the SHA pin on the merge itself.
+async fn finish_merge(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    pending: &PendingMerge,
+    readiness_head: &str,
+    ready: bool,
+) -> Result<MergeOutcome> {
+    let repo_full = github::repo_slug(owner, repo);
+    // Read the merge state again before acting: the readiness check can
+    // wait minutes (retries, rate limits), and a required conversation
+    // reopened meanwhile must still block the merge. A single read, so no
+    // retry loop sits ahead of the action; `UNKNOWN` holds the merge and the
+    // caller retries.
+    let merge_state = if pending.direct {
         let state = fetch_merge_state(host, owner, repo, pr_number, 1).await?;
         if let Some(reason) = merge_state_failure(&state) {
             anyhow::bail!("Not merging PR #{pr_number}: {reason}");
         }
+        Some(state)
+    } else {
+        None
+    };
+    // Fetched last, immediately before acting.
+    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
+    if let Some(reason) = merge_gate_failure(pending, &gate, readiness_head, ready) {
+        anyhow::bail!("Not merging PR #{pr_number}: {reason}");
+    }
+    if let Some(state) = merge_state {
         if state.merge_queue {
             // Enqueue directly: a REST merge from a bypass-capable token
             // could succeed and skip the queue (and any rule behind BLOCKED).
@@ -3731,6 +3761,10 @@ const MERGE_STATE_UNKNOWN_ATTEMPTS: u32 = 3;
 /// schema. Matches the GraphQL message itself, not just the field name: `gh`
 /// errors also echo the command's arguments (query text, repo name), so an
 /// unrelated failure could otherwise mention `mergeQueue`.
+///
+/// This is GitHub's standard GraphQL validation wording. If a GHES release
+/// words it differently the fallback never fires and the original error
+/// propagates, so the merge fails closed instead of going through unchecked.
 fn is_missing_merge_queue_field(error: &str) -> bool {
     error
         .to_ascii_lowercase()
@@ -4095,6 +4129,140 @@ mod tests {
         .unwrap();
         assert_eq!(state.status, "UNKNOWN");
         assert_eq!(calls.get(), 1);
+    }
+
+    fn direct_pending() -> PendingMerge {
+        PendingMerge {
+            head_sha: "abc".to_string(),
+            base_ref: "main".to_string(),
+            direct: true,
+        }
+    }
+
+    /// A direct merge on a `BLOCKED` PR with no merge queue is held before
+    /// any merge or enqueue request goes out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_finish_merge_holds_blocked_without_queue() {
+        let test = "merge_judge::tests::test_finish_merge_holds_blocked_without_queue";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[("FAKE_PR", "9"), ("FAKE_MERGE_STATE", "BLOCKED")],
+        ) {
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "/merge"),
+                0,
+                "{calls:#?}"
+            );
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "enqueue"),
+                0,
+                "{calls:#?}"
+            );
+            return;
+        }
+        let err = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("BLOCKED"), "{err:#}");
+    }
+
+    /// A queue-backed PR is enqueued without calling the REST merge
+    /// endpoint, so a bypass-capable token can't skip the queue.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_finish_merge_enqueues_queue_backed_pr_without_rest() {
+        let test = "merge_judge::tests::test_finish_merge_enqueues_queue_backed_pr_without_rest";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[
+                ("FAKE_PR", "9"),
+                ("FAKE_MERGE_STATE", "BLOCKED"),
+                ("FAKE_MERGE_QUEUE", "yes"),
+            ],
+        ) {
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "pulls/9/merge"),
+                0,
+                "{calls:#?}"
+            );
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "enqueuePullRequest"),
+                1,
+                "{calls:#?}"
+            );
+            return;
+        }
+        let outcome = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
+            .await
+            .unwrap();
+        assert_eq!(outcome, MergeOutcome::Queued);
+    }
+
+    /// A `CLEAN` PR on a branch without a queue merges over REST, pinned to
+    /// the approved head.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_finish_merge_merges_clean_pr_over_rest() {
+        let test = "merge_judge::tests::test_finish_merge_merges_clean_pr_over_rest";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[("FAKE_PR", "9"), ("FAKE_MERGE_STATE", "CLEAN")],
+        ) {
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "pulls/9/merge"),
+                1,
+                "{calls:#?}"
+            );
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "sha=abc"),
+                1,
+                "{calls:#?}"
+            );
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "enqueuePullRequest"),
+                0,
+                "{calls:#?}"
+            );
+            return;
+        }
+        let outcome = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
+            .await
+            .unwrap();
+        assert_eq!(outcome, MergeOutcome::Merged);
+    }
+
+    /// The merge state is re-read right before acting: a PR that was `CLEAN`
+    /// at the first read but is `BLOCKED` now is not merged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_finish_merge_rereads_state_clean_to_blocked() {
+        let test = "merge_judge::tests::test_finish_merge_rereads_state_clean_to_blocked";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[
+                ("FAKE_PR", "9"),
+                ("FAKE_MERGE_STATE", "CLEAN"),
+                ("FAKE_MERGE_STATE_2", "BLOCKED"),
+            ],
+        ) {
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "pulls/9/merge"),
+                0,
+                "{calls:#?}"
+            );
+            return;
+        }
+        // The early read in `merge_pr` sees CLEAN (first fake read); the
+        // final read in `finish_merge` then sees BLOCKED.
+        let early = fetch_merge_state("github.com", "o", "r", "9", 1)
+            .await
+            .unwrap();
+        assert_eq!(merge_state_failure(&early), None);
+        let err = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("BLOCKED"), "{err:#}");
     }
 
     #[test]
