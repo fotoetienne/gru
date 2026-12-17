@@ -87,7 +87,7 @@ const POLL_QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!
       }
       reviews(first: 100) {
         nodes {
-          databaseId
+          fullDatabaseId
           state
           submittedAt
           body
@@ -97,7 +97,6 @@ const POLL_QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!
       }
       comments(last: 100) {
         nodes {
-          databaseId
           body
           createdAt
           author {
@@ -272,7 +271,6 @@ pub(crate) struct PollReview {
 /// An issue (conversation) comment from the poll query, oldest first.
 #[derive(Debug, Clone)]
 pub(crate) struct PollComment {
-    pub id: u64,
     /// The author's profile name (users only), when set.
     pub author_name: Option<String>,
     pub body: String,
@@ -436,9 +434,10 @@ impl std::error::Error for GraphqlRateLimited {}
 /// which can be a PR or issue number echoed in an unrelated error.
 fn is_graphql_rate_limited(text: &str) -> bool {
     let lower = text.to_lowercase();
+    // Deliberately no `rate-limit` / `rate_limited` substrings: a repository
+    // name such as `org/rate-limit` can appear in unrelated errors. The
+    // structured `RATE_LIMITED` error type is checked separately.
     lower.contains("rate limit")
-        || lower.contains("rate-limit")
-        || lower.contains("rate_limited")
         || lower.contains("too many requests")
         || lower.contains("http 429")
 }
@@ -500,7 +499,11 @@ fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
         let Some(submitted_at) = r.submitted_at else {
             continue;
         };
-        let Some(id) = r.database_id else {
+        let Some(id) = r
+            .full_database_id
+            .as_deref()
+            .and_then(|v| v.parse::<u64>().ok())
+        else {
             reviews_missing_id = true;
             continue;
         };
@@ -522,7 +525,6 @@ fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
         .into_iter()
         .enumerate()
         .map(|(idx, c)| PollComment {
-            id: c.database_id.unwrap_or(0),
             author_name: c.author.as_ref().and_then(|a| a.name.clone()),
             body: c.body,
             created_at: c.created_at,
@@ -903,8 +905,10 @@ struct PollReviewConnection {
 
 #[derive(Debug, Deserialize)]
 struct PollReviewNode {
-    #[serde(rename = "databaseId", default)]
-    database_id: Option<u64>,
+    /// `BigInt` serialized as a string; the 32-bit `databaseId` Int can't
+    /// represent large review IDs.
+    #[serde(rename = "fullDatabaseId", default)]
+    full_database_id: Option<String>,
     state: String,
     #[serde(rename = "submittedAt", default)]
     submitted_at: Option<DateTime<Utc>>,
@@ -929,8 +933,6 @@ struct PollPrevPageInfo {
 
 #[derive(Debug, Deserialize)]
 struct PollCommentNode {
-    #[serde(rename = "databaseId", default)]
-    database_id: Option<u64>,
     #[serde(default)]
     body: String,
     #[serde(rename = "createdAt")]
@@ -1281,9 +1283,9 @@ mod tests {
     #[test]
     fn poll_skips_pending_and_unsubmitted_before_id_check() {
         let reviews = r#"{"nodes":[
-            {"databaseId":null,"state":"PENDING","submittedAt":null,"body":"","author":{"login":"bob"}},
-            {"databaseId":null,"state":"COMMENTED","submittedAt":null,"body":"","author":{"login":"bob"}},
-            {"databaseId":7,"state":"APPROVED","submittedAt":"2024-01-02T00:00:00Z","body":"ok","author":{"login":"carol"}}
+            {"fullDatabaseId":null,"state":"PENDING","submittedAt":null,"body":"","author":{"login":"bob"}},
+            {"fullDatabaseId":null,"state":"COMMENTED","submittedAt":null,"body":"","author":{"login":"bob"}},
+            {"fullDatabaseId":"7","state":"APPROVED","submittedAt":"2024-01-02T00:00:00Z","body":"ok","author":{"login":"carol"}}
         ],"pageInfo":{"hasNextPage":false}}"#;
         let d = parse_poll(&with_field(&poll_json(""), "reviews", reviews)).unwrap();
         assert_eq!(d.reviews.len(), 1);
@@ -1296,7 +1298,7 @@ mod tests {
     #[test]
     fn poll_flags_submitted_review_missing_database_id() {
         let reviews = r#"{"nodes":[
-            {"databaseId":null,"state":"APPROVED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":{"login":"carol"}}
+            {"fullDatabaseId":null,"state":"APPROVED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":{"login":"carol"}}
         ],"pageInfo":{"hasNextPage":false}}"#;
         let d = parse_poll(&with_field(&poll_json(""), "reviews", reviews)).unwrap();
         assert!(d.reviews.is_empty());
@@ -1307,8 +1309,8 @@ mod tests {
     #[test]
     fn poll_ghost_authors_get_distinct_sentinels() {
         let reviews = r#"{"nodes":[
-            {"databaseId":1,"state":"COMMENTED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":null},
-            {"databaseId":2,"state":"COMMENTED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":null}
+            {"fullDatabaseId":"1","state":"COMMENTED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":null},
+            {"fullDatabaseId":"2","state":"COMMENTED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":null}
         ],"pageInfo":{"hasNextPage":false}}"#;
         let comments = r#"{"nodes":[
             {"databaseId":3,"body":"a","createdAt":"2024-01-02T00:00:00Z","author":null},
@@ -1338,7 +1340,7 @@ mod tests {
               {"__typename":"StatusContext","context":"ci","state":"SUCCESS"}
             ],"pageInfo":{"hasNextPage":false}}}}}]}"#;
         let reviews = r#"{"nodes":[
-            {"databaseId":1,"state":"CHANGES_REQUESTED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":{"login":"x"}}
+            {"fullDatabaseId":"1","state":"CHANGES_REQUESTED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":{"login":"x"}}
         ],"pageInfo":{"hasNextPage":false}}"#;
         let json = with_field(&poll_json(""), "commits", commits);
         let json = with_field(&json, "reviews", reviews);
@@ -1404,6 +1406,35 @@ mod tests {
             !comment_data(true, &["2024-01-04T00:00:00Z", "2024-01-06T00:00:00Z"])
                 .comments_need_rest(since)
         );
+    }
+
+    #[test]
+    fn poll_review_id_above_i32_max_is_parsed() {
+        let reviews = r#"{"nodes":[
+            {"fullDatabaseId":"4294967296123","state":"APPROVED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":{"login":"c"}}
+        ],"pageInfo":{"hasNextPage":false}}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "reviews", reviews)).unwrap();
+        assert_eq!(d.reviews[0].id, 4_294_967_296_123);
+        assert!(POLL_QUERY.contains("fullDatabaseId"));
+    }
+
+    #[test]
+    fn poll_unparseable_review_id_triggers_fallback() {
+        let reviews = r#"{"nodes":[
+            {"fullDatabaseId":"abc","state":"APPROVED","submittedAt":"2024-01-02T00:00:00Z","body":"","author":{"login":"c"}}
+        ],"pageInfo":{"hasNextPage":false}}"#;
+        let d = parse_poll(&with_field(&poll_json(""), "reviews", reviews)).unwrap();
+        assert!(d.reviews_need_rest());
+    }
+
+    #[test]
+    fn rate_limit_classifier_ignores_repo_and_pr_names() {
+        assert!(!is_graphql_rate_limited(
+            "HTTP 502 for PR #429 in org/rate-limit"
+        ));
+        assert!(!is_graphql_rate_limited(
+            "Could not resolve to a Repository with the name 'org/rate-limit'."
+        ));
     }
 
     #[test]

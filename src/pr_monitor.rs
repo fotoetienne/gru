@@ -802,7 +802,8 @@ fn issue_comment_from_poll(c: &graphql::PollComment) -> IssueComment {
             )
         });
     IssueComment {
-        id: c.id,
+        // Not fetched (the 32-bit `databaseId` can error on large IDs); unused.
+        id: 0,
         body: c.body.clone(),
         user: User {
             login: c.author_login.clone(),
@@ -4658,7 +4659,7 @@ mod tests {
     fn poll_snapshot_converts_to_rest_types() {
         let d = snapshot(|p| {
             p["reviews"]["nodes"] = serde_json::json!([
-                {"databaseId":5,"state":"COMMENTED","submittedAt":"2024-01-02T00:00:00Z",
+                {"fullDatabaseId":"5","state":"COMMENTED","submittedAt":"2024-01-02T00:00:00Z",
                  "body":"hi","author":{"login":"bob"}}]);
             p["comments"]["nodes"] = serde_json::json!([
                 {"databaseId":9,"body":"yo","createdAt":"2024-01-03T00:00:00Z","author":{"login":"bob"}}]);
@@ -4674,7 +4675,7 @@ mod tests {
             (5, "COMMENTED", "bob")
         );
         let c = issue_comment_from_poll(&d.comments[0]);
-        assert_eq!((c.id, c.body.as_str()), (9, "yo"));
+        assert_eq!(c.body.as_str(), "yo");
         assert_eq!(count_completed_failures(&check_runs_from_poll(&d)), Some(1));
     }
 
