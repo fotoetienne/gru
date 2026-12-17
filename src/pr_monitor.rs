@@ -576,20 +576,10 @@ pub(crate) async fn monitor_pr(
         tokio::select! {
             result = poll_once(host, owner, repo, pr_number, &mut last_check_time, &mut was_ready, minion_id, hold) => {
                 let (event, ready_changed) = result?;
+                if resets_backoff(event.as_ref(), ready_changed) {
+                    backoff.reset();
+                }
                 if let Some(monitor_result) = event {
-                    // Real events restart the backoff; a ReadyToMerge that
-                    // repeats unchanged does not (its caller paces re-entry).
-                    let real_event = match &monitor_result {
-                        MonitorResult::NewReviews(_)
-                        | MonitorResult::NewIssueComments(_)
-                        | MonitorResult::FailedChecks(_)
-                        | MonitorResult::MergeConflict => true,
-                        MonitorResult::ReadyToMerge { .. } => ready_changed,
-                        _ => false,
-                    };
-                    if real_event {
-                        backoff.reset();
-                    }
                     return Ok((monitor_result, last_check_time));
                 }
             }
@@ -613,6 +603,30 @@ pub(crate) async fn monitor_pr(
             },
         );
     }
+}
+
+/// Whether a poll outcome restarts the idle backoff: a real event, or a
+/// readiness flip in either direction (even one that reports no event, e.g.
+/// ready -> not ready). A `ReadyToMerge` that repeats unchanged does not
+/// (its caller paces re-entry).
+fn resets_backoff(event: Option<&MonitorResult>, ready_changed: bool) -> bool {
+    match event {
+        Some(
+            MonitorResult::NewReviews(_)
+            | MonitorResult::NewIssueComments(_)
+            | MonitorResult::FailedChecks(_)
+            | MonitorResult::MergeConflict,
+        ) => true,
+        Some(MonitorResult::ReadyToMerge { .. }) | None => ready_changed,
+        Some(_) => false,
+    }
+}
+
+/// Seed the readiness-label state from the first poll's own PR data (so the
+/// label isn't added/removed on that poll) and return the state before this
+/// poll's readiness update.
+fn seed_was_ready(was_ready: &mut Option<bool>, label_present: bool) -> bool {
+    *was_ready.get_or_insert(label_present)
 }
 
 /// Resolve at `deadline`, or never when there is none.
@@ -706,7 +720,7 @@ async fn poll_once(
     let pr = get_pr(host, owner, repo, pr_number).await?;
     // Seed the readiness-label state from the first poll's own PR data so we
     // don't add/remove the label on the first poll.
-    let ready_before = *was_ready.get_or_insert_with(|| pr.has_label(READY_TO_MERGE_LABEL));
+    let ready_before = seed_was_ready(was_ready, pr.has_label(READY_TO_MERGE_LABEL));
 
     // Check terminal states - merged PRs are also in "closed" state
     // Must check merged flag first to distinguish merged from just closed
@@ -894,6 +908,9 @@ async fn poll_once(
             *last_check_time = poll_time;
             // Labels come from the cached PR fetch, so the hold label's
             // state isn't known fresh here.
+            // TODO(#1010 follow-up): report `Some(..)` once labels can be read
+            // uncached without an extra call; until then the consumer's
+            // label-lookup skip never triggers.
             return Ok((
                 Some(MonitorResult::ReadyToMerge {
                     has_needs_human_review: None,
@@ -1811,6 +1828,33 @@ mod tests {
     use tokio::time::sleep;
 
     // --- poll backoff tests ---
+
+    #[test]
+    fn test_seed_was_ready_uses_first_poll_label_then_keeps_state() {
+        let mut was_ready = None;
+        assert!(seed_was_ready(&mut was_ready, true));
+        assert_eq!(was_ready, Some(true));
+        // Already seeded: the label reading no longer matters.
+        assert!(seed_was_ready(&mut was_ready, false));
+        let mut unlabeled = None;
+        assert!(!seed_was_ready(&mut unlabeled, false));
+        assert_eq!(unlabeled, Some(false));
+    }
+
+    #[test]
+    fn test_resets_backoff_on_events_and_readiness_flips() {
+        let rtm = MonitorResult::ReadyToMerge {
+            has_needs_human_review: None,
+        };
+        assert!(resets_backoff(Some(&MonitorResult::MergeConflict), false));
+        assert!(resets_backoff(Some(&MonitorResult::FailedChecks(1)), false));
+        assert!(resets_backoff(Some(&rtm), true));
+        assert!(!resets_backoff(Some(&rtm), false));
+        // Ready -> not ready reports no event but still flips state.
+        assert!(resets_backoff(None, true));
+        assert!(!resets_backoff(None, false));
+        assert!(!resets_backoff(Some(&MonitorResult::Merged), false));
+    }
 
     #[test]
     fn test_poll_backoff_interval_doubles_to_cap() {
