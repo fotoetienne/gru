@@ -209,6 +209,14 @@ pub(crate) fn state_output_is_blocking(success: bool, stdout: &str) -> bool {
     !(success && stdout.trim().eq_ignore_ascii_case("closed"))
 }
 
+fn warn_lookup_failed(number: u64, reason: impl std::fmt::Display) {
+    log::warn!(
+        "⚠️  Couldn't look up state of blocker #{}; treating it as blocking: {}",
+        number,
+        reason
+    );
+}
+
 /// Look up one issue's state; returns true if it should still block.
 async fn issue_is_blocking(host: &str, owner: &str, repo: &str, number: u64) -> bool {
     let endpoint = format!("repos/{}/{}/issues/{}", owner, repo, number);
@@ -221,20 +229,12 @@ async fn issue_is_blocking(host: &str, owner: &str, repo: &str, number: u64) -> 
             let blocking =
                 state_output_is_blocking(o.status.success(), &String::from_utf8_lossy(&o.stdout));
             if blocking && !o.status.success() {
-                log::warn!(
-                    "⚠️  Couldn't look up state of blocker #{}; treating it as blocking: {}",
-                    number,
-                    String::from_utf8_lossy(&o.stderr).trim()
-                );
+                warn_lookup_failed(number, String::from_utf8_lossy(&o.stderr).trim());
             }
             blocking
         }
         Err(e) => {
-            log::warn!(
-                "⚠️  Couldn't look up state of blocker #{}; treating it as blocking: {}",
-                number,
-                e
-            );
+            warn_lookup_failed(number, e);
             true
         }
     }
