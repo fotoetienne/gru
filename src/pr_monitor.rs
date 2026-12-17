@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::process::Output;
-use tokio::time::{sleep, Duration, Instant};
+use tokio::time::{Duration, Instant};
 
 const POLL_INTERVAL_SECS: u64 = 30;
 const MAX_POLL_INTERVAL_SECS: u64 = 300; // 5 minutes
@@ -426,6 +426,62 @@ impl From<RawCheckRun> for CheckRun {
 struct CheckRunsResponse {
     check_runs: Vec<RawCheckRun>,
 }
+/// How often a sleeping `monitor_pr` rechecks `hold_feedback` while held.
+const HOLD_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Idle-poll backoff that survives `monitor_pr` re-entries.
+///
+/// The caller wraps `monitor_pr` in a timeout and re-enters it, so a counter
+/// local to `monitor_pr` would restart at zero on every wake-up and an idle PR
+/// would never settle at the maximum interval.
+#[derive(Debug, Default)]
+pub(crate) struct PollBackoff {
+    /// Consecutive polls that found nothing to report.
+    consecutive_idle_cycles: u32,
+    /// Earliest time of the next poll; `None` means poll right away.
+    next_poll_at: Option<Instant>,
+    /// Whether feedback was held (agent quota) at the last poll check.
+    was_holding: bool,
+}
+
+impl PollBackoff {
+    /// Poll interval after `cycles` consecutive idle cycles: doubles per
+    /// cycle from the base interval (the first poll ran without delay, so the
+    /// first idle sleep is 2x), capped at the maximum.
+    fn interval_for(cycles: u32) -> Duration {
+        let multiplier = 2u64.saturating_pow(cycles);
+        Duration::from_secs(std::cmp::min(
+            POLL_INTERVAL_SECS.saturating_mul(multiplier),
+            MAX_POLL_INTERVAL_SECS,
+        ))
+    }
+
+    /// Forget idle history so the next poll runs immediately and the
+    /// backoff restarts from the base interval.
+    pub(crate) fn reset(&mut self) {
+        self.consecutive_idle_cycles = 0;
+        self.next_poll_at = None;
+    }
+
+    /// Record the current hold state; a `true` -> `false` transition resets
+    /// the backoff so feedback held during the pause is picked up at once.
+    fn observe_hold(&mut self, hold: bool) {
+        if self.was_holding && !hold {
+            self.reset();
+        }
+        self.was_holding = hold;
+    }
+
+    /// Record an idle poll finished at `now` and schedule the next one.
+    /// Returns the chosen interval.
+    fn note_idle(&mut self, now: Instant) -> Duration {
+        self.consecutive_idle_cycles = self.consecutive_idle_cycles.saturating_add(1);
+        let interval = Self::interval_for(self.consecutive_idle_cycles);
+        self.next_poll_at = Some(now + interval);
+        interval
+    }
+}
+
 /// Monitor a PR for actionable events (reviews, CI failures, merge conflicts, etc.).
 ///
 /// `baseline` optionally provides a timestamp to seed the review tracker.
@@ -442,6 +498,10 @@ struct CheckRunsResponse {
 ///
 /// `hold_feedback` is checked before each poll; while it returns `true`, new
 /// reviews and comments are held (see [`poll_holding_feedback`]).
+///
+/// `backoff` carries the idle-poll schedule across calls: on entry, any time
+/// left until `next_poll_at` is slept before polling. It is reset on real
+/// events and when `hold_feedback` goes from `true` to `false`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn monitor_pr(
     host: &str,
@@ -452,44 +512,29 @@ pub(crate) async fn monitor_pr(
     baseline: Option<DateTime<Utc>>,
     minion_id: &str,
     hold_feedback: &(dyn Fn() -> bool + Send + Sync),
+    backoff: &mut PollBackoff,
 ) -> Result<(MonitorResult, DateTime<Utc>)> {
     let start_time = Instant::now();
 
     let mut last_check_time = baseline.unwrap_or_else(Utc::now);
 
-    // Track merge-readiness state across polls to detect transitions.
-    // Seed from the current label state so we don't add/remove on first poll.
-    // Uses get_pr (which has retry logic) rather than a separate labels endpoint;
-    // poll_once will re-fetch the PR on its first iteration, but the one-time
-    // startup cost is negligible compared to simplifying poll_once's interface.
+    // Merge-readiness label state, used to detect transitions. Unknown until
+    // the first non-holding poll seeds it from that poll's PR data (no
+    // separate lookup).
     //
-    // The seed lookup and each poll are raced against the deadline and
-    // Ctrl+C: a GitHub call can sit in a rate-limit sleep for up to a full
-    // window (~1h), which would otherwise overrun `max_duration` by that much
-    // or swallow Ctrl+C (once a previous monitor_pr call has installed
-    // Tokio's SIGINT handler, the default terminate-on-SIGINT no longer
-    // applies). Dropping the call kills `gh` (kill_on_drop) and leaves any
-    // shared rate-limit signal in place, since that signal is written before
-    // the sleep starts.
+    // Each poll and sleep is raced against the deadline and Ctrl+C: a GitHub
+    // call can sit in a rate-limit sleep for up to a full window (~1h), which
+    // would otherwise overrun `max_duration` by that much or swallow Ctrl+C
+    // (once a previous monitor_pr call has installed Tokio's SIGINT handler,
+    // the default terminate-on-SIGINT no longer applies). Dropping the call
+    // kills `gh` (kill_on_drop) and leaves any shared rate-limit signal in
+    // place, since that signal is written before the sleep starts.
+    let mut was_ready: Option<bool> = None;
     let deadline = max_duration.map(|max| start_time + max);
 
-    // Register the Ctrl+C listener once, before the seed lookup, to avoid
-    // signal loss between iterations.
+    // Register the Ctrl+C listener once to avoid signal loss between iterations.
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
-
-    let seed_pr = tokio::select! {
-        seed = race_deadline(deadline, get_pr(host, owner, repo, pr_number)) => match seed {
-            Some(pr) => pr?,
-            None => return Ok((MonitorResult::Timeout, last_check_time)),
-        },
-        _ = &mut ctrl_c => {
-            return Ok((MonitorResult::Interrupted, last_check_time));
-        }
-    };
-    let mut was_ready = seed_pr.has_label(READY_TO_MERGE_LABEL);
-
-    let mut consecutive_idle_cycles: u32 = 0;
 
     loop {
         // Check if we've exceeded the maximum duration
@@ -500,11 +545,54 @@ pub(crate) async fn monitor_pr(
             }
         }
 
-        // Race the polling iteration against Ctrl+C and the deadline
         let hold = hold_feedback();
+        backoff.observe_hold(hold);
+
+        // Sleep out whatever remains of the previous idle interval (this
+        // call may be a re-entry), still responding to Ctrl+C.
+        if let Some(next) = backoff.next_poll_at {
+            if next > Instant::now() {
+                log::debug!(
+                    "PR poll interval: {}s remaining ({} idle cycle{})",
+                    next.saturating_duration_since(Instant::now()).as_secs(),
+                    backoff.consecutive_idle_cycles,
+                    if backoff.consecutive_idle_cycles == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                );
+                // While feedback is held, wake periodically to recheck the
+                // hold (a local check) so a quota reset ends the held backoff
+                // promptly instead of after the full interval.
+                // `was_holding` was just refreshed by `observe_hold` above, so
+                // this reflects the current hold (intentional).
+                let wake = if backoff.was_holding {
+                    next.min(Instant::now() + HOLD_RECHECK_INTERVAL)
+                } else {
+                    next
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep_until(wake) => {}
+                    _ = &mut ctrl_c => {
+                        return Ok((MonitorResult::Interrupted, last_check_time));
+                    }
+                    _ = until_deadline(deadline) => {
+                        return Ok((MonitorResult::Timeout, last_check_time));
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Race the polling iteration against Ctrl+C and the deadline
         tokio::select! {
             result = poll_once(host, owner, repo, pr_number, &mut last_check_time, &mut was_ready, minion_id, hold) => {
-                if let Some(monitor_result) = result? {
+                let (event, ready_changed) = result?;
+                if resets_backoff(event.as_ref(), ready_changed) {
+                    backoff.reset();
+                }
+                if let Some(monitor_result) = event {
                     return Ok((monitor_result, last_check_time));
                 }
             }
@@ -516,37 +604,42 @@ pub(crate) async fn monitor_pr(
             }
         }
 
-        // Adaptive backoff: double interval for each idle cycle, capped at max.
-        // Increment first so the first idle sleep is 2x base (the initial poll
-        // already ran without delay, so the base interval is "free").
-        consecutive_idle_cycles = consecutive_idle_cycles.saturating_add(1);
-        let multiplier = 2u64.saturating_pow(consecutive_idle_cycles);
-        let current_interval = std::cmp::min(
-            POLL_INTERVAL_SECS.saturating_mul(multiplier),
-            MAX_POLL_INTERVAL_SECS,
-        );
+        let interval = backoff.note_idle(Instant::now());
         log::debug!(
             "PR poll interval: {}s (idle for {} cycle{})",
-            current_interval,
-            consecutive_idle_cycles,
-            if consecutive_idle_cycles == 1 {
+            interval.as_secs(),
+            backoff.consecutive_idle_cycles,
+            if backoff.consecutive_idle_cycles == 1 {
                 ""
             } else {
                 "s"
             },
         );
-
-        // Sleep between polls, still responding to Ctrl+C
-        tokio::select! {
-            _ = sleep(Duration::from_secs(current_interval)) => {}
-            _ = &mut ctrl_c => {
-                return Ok((MonitorResult::Interrupted, last_check_time));
-            }
-            _ = until_deadline(deadline) => {
-                return Ok((MonitorResult::Timeout, last_check_time));
-            }
-        }
     }
+}
+
+/// Whether a poll outcome restarts the idle backoff: a real event, or a
+/// readiness flip in either direction (even one that reports no event, e.g.
+/// ready -> not ready). A `ReadyToMerge` that repeats unchanged does not
+/// (its caller paces re-entry).
+fn resets_backoff(event: Option<&MonitorResult>, ready_changed: bool) -> bool {
+    match event {
+        Some(
+            MonitorResult::NewReviews(_)
+            | MonitorResult::NewIssueComments(_)
+            | MonitorResult::FailedChecks(_)
+            | MonitorResult::MergeConflict,
+        ) => true,
+        Some(MonitorResult::ReadyToMerge { .. }) | None => ready_changed,
+        Some(_) => false,
+    }
+}
+
+/// Seed the readiness-label state from the first poll's own PR data (so the
+/// label isn't added/removed on that poll) and return the state before this
+/// poll's readiness update.
+fn seed_was_ready(was_ready: &mut Option<bool>, label_present: bool) -> bool {
+    *was_ready.get_or_insert(label_present)
 }
 
 /// Resolve at `deadline`, or never when there is none.
@@ -558,6 +651,7 @@ async fn until_deadline(deadline: Option<Instant>) {
 }
 
 /// Run `fut` unless `deadline` passes first; `None` means the deadline won.
+#[cfg(test)]
 async fn race_deadline<T>(
     deadline: Option<Instant>,
     fut: impl std::future::Future<Output = T>,
@@ -614,8 +708,9 @@ pub(crate) fn filter_new_external_reviews(
 
 /// Perform a single polling iteration: check PR state, reviews, CI, and merge readiness.
 ///
-/// Returns `Ok(Some(result))` if an actionable event was detected,
-/// or `Ok(None)` if nothing happened and the caller should sleep and retry.
+/// Returns `(Some(result), _)` if an actionable event was detected,
+/// or `(None, _)` if nothing happened and the caller should sleep and retry.
+/// The bool is true when this poll flipped the merge-readiness state.
 #[allow(clippy::too_many_arguments)]
 async fn poll_once(
     host: &str,
@@ -623,22 +718,27 @@ async fn poll_once(
     repo: &str,
     pr_number: &str,
     last_check_time: &mut DateTime<Utc>,
-    was_ready: &mut bool,
+    was_ready: &mut Option<bool>,
     minion_id: &str,
     hold_feedback: bool,
-) -> Result<Option<MonitorResult>> {
+) -> Result<(Option<MonitorResult>, bool)> {
     if hold_feedback {
-        return poll_holding_feedback(host, owner, repo, pr_number, *last_check_time, minion_id)
-            .await;
+        let event =
+            poll_holding_feedback(host, owner, repo, pr_number, *last_check_time, minion_id)
+                .await?;
+        return Ok((event, false));
     }
 
     // Fetch PR state
     let pr = get_pr(host, owner, repo, pr_number).await?;
+    // Seed the readiness-label state from the first poll's own PR data so we
+    // don't add/remove the label on the first poll.
+    let ready_before = seed_was_ready(was_ready, pr.has_label(READY_TO_MERGE_LABEL));
 
     // Check terminal states - merged PRs are also in "closed" state
     // Must check merged flag first to distinguish merged from just closed
     if let Some(result) = determine_pr_terminal_state(&pr.state, pr.merged) {
-        return Ok(Some(result));
+        return Ok((Some(result), false));
     }
 
     // Capture the poll time before any API calls so that any event submitted
@@ -671,7 +771,7 @@ async fn poll_once(
         // DISMISSED reviews or reviews with empty bodies and no inline
         // comments can produce an empty ReviewFeedback.
         if !feedback.is_empty() {
-            return Ok(Some(MonitorResult::NewReviews(feedback)));
+            return Ok((Some(MonitorResult::NewReviews(feedback)), false));
         }
     }
 
@@ -725,7 +825,10 @@ async fn poll_once(
         if !review_fetch_failed {
             *last_check_time = poll_time;
         }
-        return Ok(Some(MonitorResult::NewIssueComments(new_issue_comments)));
+        return Ok((
+            Some(MonitorResult::NewIssueComments(new_issue_comments)),
+            false,
+        ));
     }
 
     // Check merge conflict status.
@@ -740,7 +843,7 @@ async fn poll_once(
     // so review events are retried on the next cycle; in that case this advance is not
     // guaranteed before returning MergeConflict.
     if pr.mergeable == Some(false) {
-        return Ok(Some(MonitorResult::MergeConflict));
+        return Ok((Some(MonitorResult::MergeConflict), false));
     }
 
     // Check for failed CI runs - only report failures when all checks have completed.
@@ -750,7 +853,7 @@ async fn poll_once(
         // Advance the baseline so reviews are not missed when monitor_pr
         // is re-entered after CI handling in the lifecycle loop.
         *last_check_time = poll_time;
-        return Ok(Some(MonitorResult::FailedChecks(failed_checks)));
+        return Ok((Some(MonitorResult::FailedChecks(failed_checks)), false));
     }
 
     // Check merge readiness (via unified module) and update label on transitions.
@@ -764,7 +867,7 @@ async fn poll_once(
                 pr_number
             );
             *last_check_time = poll_time;
-            return Ok(None);
+            return Ok((None, false));
         }
     };
 
@@ -799,22 +902,34 @@ async fn poll_once(
             .collect(),
     };
 
-    if update_readiness_label(
+    let mut ready_now = ready_before;
+    let readiness = update_readiness_label(
         host,
         owner,
         repo,
         pr_number,
         pr_number_u64,
-        was_ready,
+        &mut ready_now,
         Some(&prefetched),
     )
-    .await
-    .is_some()
-    {
+    .await;
+    *was_ready = Some(ready_now);
+    let ready_changed = ready_now != ready_before;
+    if readiness.is_some() {
         // PR is ready — check if gru:auto-merge label is present (from PR data already fetched)
         if pr.has_label(AUTO_MERGE_LABEL) {
             *last_check_time = poll_time;
-            return Ok(Some(MonitorResult::ReadyToMerge));
+            // Labels come from the cached PR fetch, so the hold label's
+            // state isn't known fresh here.
+            // TODO(#1010 follow-up): report `Some(..)` once labels can be read
+            // uncached without an extra call; until then the consumer's
+            // label-lookup skip never triggers.
+            return Ok((
+                Some(MonitorResult::ReadyToMerge {
+                    has_needs_human_review: None,
+                }),
+                ready_changed,
+            ));
         }
     }
 
@@ -825,7 +940,7 @@ async fn poll_once(
     if !issue_comments_fetch_failed && !review_fetch_failed {
         *last_check_time = poll_time;
     }
-    Ok(None)
+    Ok((None, ready_changed))
 }
 
 /// A poll while review and comment responses can't run (the Minion's agent
@@ -875,7 +990,12 @@ pub(crate) enum MonitorResult {
     /// PR has merge conflicts (mergeable: false)
     MergeConflict,
     /// All readiness checks pass and `gru:auto-merge` label is present
-    ReadyToMerge,
+    ReadyToMerge {
+        /// Whether `gru:needs-human-review` is set, `Some` only when the poll
+        /// read labels uncached; `None` for cached (`--cache 20s`) polls,
+        /// which can lag a just-applied label.
+        has_needs_human_review: Option<bool>,
+    },
     /// New general PR conversation comments (issue comments) detected
     NewIssueComments(Vec<IssueComment>),
     /// Monitoring timed out after the configured duration
@@ -1718,6 +1838,103 @@ pub(crate) async fn get_pr_created_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::sleep;
+
+    // --- poll backoff tests ---
+
+    #[test]
+    fn test_seed_was_ready_uses_first_poll_label_then_keeps_state() {
+        let mut was_ready = None;
+        assert!(seed_was_ready(&mut was_ready, true));
+        assert_eq!(was_ready, Some(true));
+        // Already seeded: the label reading no longer matters.
+        assert!(seed_was_ready(&mut was_ready, false));
+        let mut unlabeled = None;
+        assert!(!seed_was_ready(&mut unlabeled, false));
+        assert_eq!(unlabeled, Some(false));
+    }
+
+    #[test]
+    fn test_resets_backoff_on_events_and_readiness_flips() {
+        let rtm = MonitorResult::ReadyToMerge {
+            has_needs_human_review: None,
+        };
+        assert!(resets_backoff(Some(&MonitorResult::MergeConflict), false));
+        assert!(resets_backoff(Some(&MonitorResult::FailedChecks(1)), false));
+        assert!(resets_backoff(Some(&rtm), true));
+        assert!(!resets_backoff(Some(&rtm), false));
+        // Ready -> not ready reports no event but still flips state.
+        assert!(resets_backoff(None, true));
+        assert!(!resets_backoff(None, false));
+        assert!(!resets_backoff(Some(&MonitorResult::Merged), false));
+    }
+
+    #[test]
+    fn test_poll_backoff_interval_doubles_to_cap() {
+        let secs: Vec<u64> = (1..=6)
+            .map(|c| PollBackoff::interval_for(c).as_secs())
+            .collect();
+        assert_eq!(secs, vec![60, 120, 240, 300, 300, 300]);
+        assert_eq!(PollBackoff::interval_for(u32::MAX).as_secs(), 300);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_poll_backoff_persists_idle_cycles_and_next_poll() {
+        let mut b = PollBackoff::default();
+        let now = Instant::now();
+        assert_eq!(b.note_idle(now).as_secs(), 60);
+        assert_eq!(b.note_idle(now).as_secs(), 120);
+        assert_eq!(b.consecutive_idle_cycles, 2);
+        assert_eq!(b.next_poll_at, Some(now + Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn test_poll_backoff_reset_clears_state() {
+        let mut b = PollBackoff::default();
+        b.note_idle(Instant::now());
+        b.reset();
+        assert_eq!(b.consecutive_idle_cycles, 0);
+        assert!(b.next_poll_at.is_none());
+    }
+
+    #[test]
+    fn test_poll_backoff_resets_only_when_hold_clears() {
+        let mut b = PollBackoff::default();
+        b.note_idle(Instant::now());
+        b.observe_hold(false);
+        assert_eq!(b.consecutive_idle_cycles, 1, "no hold: untouched");
+        b.observe_hold(true);
+        assert_eq!(b.consecutive_idle_cycles, 1, "hold starting: untouched");
+        b.observe_hold(false);
+        assert_eq!(b.consecutive_idle_cycles, 0, "hold cleared: reset");
+        assert!(b.next_poll_at.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_monitor_pr_reentry_sleeps_remaining_interval_without_polling() {
+        // A pending next_poll_at must be slept out before any GitHub call:
+        // the deadline fires first, so no `gh` call is ever made.
+        let mut b = PollBackoff::default();
+        b.note_idle(Instant::now());
+        let before = (b.consecutive_idle_cycles, b.next_poll_at);
+        let start = Instant::now();
+        let (result, _) = monitor_pr(
+            "github.com",
+            "o",
+            "r",
+            "1",
+            Some(Duration::from_secs(10)),
+            None,
+            "M000",
+            &|| false,
+            &mut b,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, MonitorResult::Timeout));
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert_eq!((b.consecutive_idle_cycles, b.next_poll_at), before);
+    }
 
     // --- deadline racing tests ---
 
