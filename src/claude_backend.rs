@@ -361,7 +361,13 @@ impl AgentBackend for ClaudeBackend {
             .arg("--output-format")
             .arg("text")
             .arg("--tools")
-            .arg("");
+            .arg("")
+            // Hooks, MCP servers, and skills from the judged repo's checkout
+            // aren't "tools" and would still load; only user settings apply.
+            .arg("--setting-sources")
+            .arg("user")
+            .arg("--strict-mcp-config")
+            .arg("--disable-slash-commands");
         if let Some(model) = &self.model {
             cmd.arg("--model").arg(model);
         }
@@ -704,6 +710,8 @@ mod tests {
             "--tools must be empty to disable all tools"
         );
         assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(args.windows(2).any(|w| w == ["--setting-sources", "user"]));
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
         assert!(args.windows(2).any(|w| w == ["--max-turns", "1"]));
         assert_eq!(args.last().unwrap(), "-");
         assert!(cmd

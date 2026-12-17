@@ -93,10 +93,6 @@ impl PiBackend {
         }
     }
 
-    /// Appends `--model`/`--thinking` flags (in that order) to `cmd` when
-    /// configured. Must be called *before* the prompt argument is added —
-    /// Pi's `-p <prompt>` positional could otherwise swallow trailing flags
-    /// as part of the prompt text.
     /// Shared tail of the one-shot commands: model flags, prompt/stdin, cwd, env.
     ///
     /// When `prompt_arg` is `"-"`, the prompt argument is omitted and stdin is
@@ -127,6 +123,10 @@ impl PiBackend {
         cmd
     }
 
+    /// Appends `--model`/`--thinking` flags (in that order) to `cmd` when
+    /// configured. Must be called *before* the prompt argument is added —
+    /// Pi's `-p <prompt>` positional could otherwise swallow trailing flags
+    /// as part of the prompt text.
     fn apply_model_flags(&self, cmd: &mut TokioCommand) {
         if let Some(model) = &self.model {
             cmd.arg("--model").arg(model);
