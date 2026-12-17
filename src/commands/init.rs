@@ -83,6 +83,30 @@ fn validate_host(host: &str) -> Result<()> {
     Ok(())
 }
 
+/// Render the "Next steps" block, Lab-first. `in_daemon_repos` is false when
+/// the repo could not be added to `daemon.repos`, in which case the Lab step
+/// tells the user to add it by hand.
+fn next_steps(
+    owner: &str,
+    repo: &str,
+    gh_host_prefix: &str,
+    in_daemon_repos: bool,
+    config_path: &str,
+) -> String {
+    let lab_step = if in_daemon_repos {
+        "  1. Start the Lab (polls this repo for gru:todo issues):\n     gru lab\n".to_string()
+    } else {
+        format!(
+            "  1. Add this repo to daemon.repos in {} (see the warning above), then start the Lab:\n     gru lab\n",
+            config_path
+        )
+    };
+    format!(
+        "Next steps:\n{lab_step}  2. Label an issue for Gru to work on (or have an agent file one):\n     {gh_host_prefix}gh issue edit <number> --add-label {todo} -R {owner}/{repo}\n  3. Watch progress:\n     gru status\n     gru logs <id>\n  4. To run a single issue without the Lab:\n     gru do {owner}/{repo}#<number>\n",
+        todo = labels::TODO,
+    )
+}
+
 /// Build the `daemon.repos` entry for a repository.
 ///
 /// Resolution order:
@@ -287,9 +311,11 @@ pub(crate) async fn handle_init(repo_arg: String, host_override: Option<String>)
             HashMap::new()
         }
     };
+    let mut in_daemon_repos = false;
     match build_repo_entry(&host, &owner, &repo, &github_hosts) {
         Some(repo_entry) => match LabConfig::add_repo_to_config(&config_path, &repo_entry) {
             Ok(true) => {
+                in_daemon_repos = true;
                 println!(
                     "✓ Added {} to daemon.repos in {}",
                     repo_entry,
@@ -297,6 +323,7 @@ pub(crate) async fn handle_init(repo_arg: String, host_override: Option<String>)
                 );
             }
             Ok(false) => {
+                in_daemon_repos = true;
                 println!("  ℹ {} already in daemon.repos", repo_entry);
             }
             Err(e) => {
@@ -308,7 +335,8 @@ pub(crate) async fn handle_init(repo_arg: String, host_override: Option<String>)
             // host/owner/repo format (config parser requires a dot). Skip and advise.
             log::warn!(
                 "  ⚠️  Cannot add {}/{}/{} to daemon.repos: host {:?} has no dot. \
-                 Add the repo manually using a [github_hosts.*] named entry.",
+                 `gru lab` cannot poll hosts without a dot (config parsing rejects them); \
+                 use a dotted hostname alias for this host, or run issues one at a time with `gru do`.",
                 host,
                 owner,
                 repo,
@@ -387,21 +415,16 @@ pub(crate) async fn handle_init(repo_arg: String, host_override: Option<String>)
 
     println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     println!("✓ Repository is ready!\n");
-    println!("Next steps:");
-    println!("  1. Label an issue for Gru to work on:");
-    println!(
-        "     {}gh issue edit <number> --add-label {} -R {}/{}",
-        gh_host_prefix,
-        labels::TODO,
-        owner,
-        repo,
+    print!(
+        "{}",
+        next_steps(
+            &owner,
+            &repo,
+            &gh_host_prefix,
+            in_daemon_repos,
+            &config_path.display().to_string()
+        )
     );
-    println!("  2. Start a Minion:");
-    println!("     gru do {}/{}#<number>", owner, repo);
-    println!("  3. Or run in daemon mode:");
-    println!("     gru lab");
-    println!("  4. Check status:");
-    println!("     gru status");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
     Ok(0)
@@ -440,6 +463,26 @@ async fn detect_current_repo() -> Result<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_steps_lab_first() {
+        let out = next_steps("o", "r", "", true, "/c.toml");
+        let lab = out.find("gru lab").unwrap();
+        let label = out.find("--add-label").unwrap();
+        let run = out.find("\n     gru do o/r#<number>\n").unwrap();
+        assert!(lab < label && label < run);
+        assert!(!out.contains("Add this repo"));
+        let with_prefix = next_steps("o", "r", "GH_HOST=h ", true, "/c.toml");
+        assert!(with_prefix.contains("GH_HOST=h gh issue edit"));
+    }
+
+    #[test]
+    fn next_steps_manual_add_when_skipped() {
+        let out = next_steps("o", "r", "GH_HOST=h ", false, "/c.toml");
+        assert!(out.contains("Add this repo to daemon.repos in /c.toml"));
+        assert!(out.contains("GH_HOST=h gh issue edit"));
+        assert!(out.find("gru lab").unwrap() < out.find("gru do").unwrap());
+    }
 
     #[test]
     fn test_parse_github_repo() {
