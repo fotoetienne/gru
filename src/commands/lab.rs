@@ -5009,12 +5009,46 @@ async fn finished_checkout_has_unpushed_work(minion_dir: &std::path::Path, branc
         .env_remove("GIT_COMMON_DIR")
         .output()
         .await;
-    if matches!(&status, Ok(out) if out.status.success() && !out.stdout.is_empty()) {
+    if matches!(&status, Ok(out) if out.status.success()
+        && crate::git::status_has_pending_changes(&out.stdout))
+    {
         return true;
     }
-    crate::git::has_unpushed_commits(&checkout, branch)
-        .await
-        .unwrap_or(false)
+    // Compare the registered branch with its remote-tracking tip, not Gru's
+    // checkpoint: a fix pushed by hand leaves the checkpoint stale, while a
+    // rewind or unpushed commit makes the two differ. A missing ref counts as
+    // nothing pending.
+    let rev = |refname: String| {
+        let checkout = checkout.clone();
+        async move {
+            let out = tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&checkout)
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{refname}^{{commit}}"),
+                ])
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .output()
+                .await
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+    };
+    match (
+        rev(format!("refs/heads/{branch}")).await,
+        rev(format!("refs/remotes/origin/{branch}")).await,
+    ) {
+        (Some(local), Some(remote)) => local != remote,
+        _ => false,
+    }
 }
 
 /// Returns `true` if a non-archived Minion attached to the PR has a live
@@ -6623,6 +6657,24 @@ esac
         };
         run(&["init", "-q", "-b", "main"]);
         std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main").await);
+        run(&["add", "a.txt"]);
+        run(&["commit", "-q", "-m", "one"]);
+        // No remote-tracking ref: nothing to compare against.
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main").await);
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main").await);
+        // Gru's own legacy state file doesn't count.
+        std::fs::write(dir.path().join(".gru_pr_state.json"), "{}").unwrap();
+        assert!(!finished_checkout_has_unpushed_work(dir.path(), "main").await);
+        // An unpushed commit does.
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        run(&["add", "b.txt"]);
+        run(&["commit", "-q", "-m", "two"]);
+        assert!(finished_checkout_has_unpushed_work(dir.path(), "main").await);
+        // So does a rewind behind the remote tip.
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&["reset", "-q", "--hard", "HEAD~1"]);
         assert!(finished_checkout_has_unpushed_work(dir.path(), "main").await);
     }
 

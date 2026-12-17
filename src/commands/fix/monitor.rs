@@ -257,7 +257,7 @@ async fn local_work_pending(checkout_path: &Path, expected_branch: Option<&str>)
     .await
     {
         Ok(out) if out.status.success() => {
-            if !out.stdout.is_empty() {
+            if crate::git::status_has_pending_changes(&out.stdout) {
                 return true;
             }
         }

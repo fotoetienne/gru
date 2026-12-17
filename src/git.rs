@@ -1739,6 +1739,15 @@ pub(crate) async fn has_unpushed_commits(worktree_path: &Path, branch: &str) -> 
     }
 }
 
+/// Whether `git status --porcelain` output lists changes that matter: tracked
+/// edits or untracked files other than Gru's own legacy-layout state file
+/// (`.gru_pr_state.json` at the checkout root).
+pub(crate) fn status_has_pending_changes(porcelain: &[u8]) -> bool {
+    String::from_utf8_lossy(porcelain)
+        .lines()
+        .any(|line| line.trim_end() != "?? .gru_pr_state.json")
+}
+
 /// Whether HEAD differs from the last tip this worktree integrated or pushed
 /// for `branch`, in either direction: unpublished commits, or a rewind behind
 /// the tip. Without a checkpoint it falls back to the remote-tracking ref, and
@@ -3558,6 +3567,16 @@ mod tests {
         assert!(has_unpushed_commits(&mine, "feature").await.unwrap());
         sync_and_push(&mine, "feature").await.unwrap();
         assert!(!has_unpushed_commits(&mine, "feature").await.unwrap());
+    }
+
+    #[test]
+    fn test_status_has_pending_changes() {
+        assert!(!status_has_pending_changes(b""));
+        assert!(!status_has_pending_changes(b"?? .gru_pr_state.json\n"));
+        assert!(status_has_pending_changes(b" M src/a.rs\n"));
+        assert!(status_has_pending_changes(
+            b"?? .gru_pr_state.json\n?? new.rs\n"
+        ));
     }
 
     #[tokio::test]
