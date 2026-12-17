@@ -905,7 +905,7 @@ pub(crate) async fn comments_unchanged_since_verdict(
 /// Errors are swallowed intentionally: the merge judge is a best-effort
 /// advisor and shouldn't fail when CI metadata is unavailable.
 async fn fetch_ci_conclusion(host: &str, repo_full: &str, head_sha: &str) -> String {
-    let endpoint = format!("repos/{repo_full}/commits/{head_sha}/check-runs");
+    let endpoint = format!("repos/{repo_full}/commits/{head_sha}/check-runs?per_page=100");
     let output = match github::run_gh_with_retry(
         host,
         &[
@@ -2096,17 +2096,28 @@ async fn apply_merge_cancellations(
     let id_arg = format!("id={}", todo.pr_id);
     if todo.disable_auto_merge {
         let m = "query=mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
-        github::run_gh_with_retry(host, &["api", "graphql", "-f", m, "-f", &id_arg])
-            .await
-            .context("Failed to disable auto-merge")?;
-        log::info!("Disabled GitHub auto-merge on PR #{pr_number} before escalating");
+        match github::run_gh_with_retry(host, &["api", "graphql", "-f", m, "-f", &id_arg]).await {
+            Ok(_) => {
+                log::info!("Disabled GitHub auto-merge on PR #{pr_number} before escalating");
+            }
+            // A retry after a timed-out call that did apply lands here.
+            Err(e) if is_already_cancelled(&format!("{e:#}")) => {
+                log::info!("Auto-merge already disabled on PR #{pr_number}");
+            }
+            Err(e) => return Err(e.context("Failed to disable auto-merge")),
+        }
     }
     if todo.dequeue {
         let m = "query=mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }";
-        github::run_gh_with_retry(host, &["api", "graphql", "-f", m, "-f", &id_arg])
-            .await
-            .context("Failed to remove PR from the merge queue")?;
-        log::info!("Removed PR #{pr_number} from the merge queue before escalating");
+        match github::run_gh_with_retry(host, &["api", "graphql", "-f", m, "-f", &id_arg]).await {
+            Ok(_) => {
+                log::info!("Removed PR #{pr_number} from the merge queue before escalating");
+            }
+            Err(e) if is_already_cancelled(&format!("{e:#}")) => {
+                log::info!("PR #{pr_number} is already out of the merge queue");
+            }
+            Err(e) => return Err(e.context("Failed to remove PR from the merge queue")),
+        }
     }
     Ok(())
 }
@@ -3620,6 +3631,19 @@ async fn enqueue_pr(host: &str, repo_full: &str, pr_number: &str, head_sha: &str
     }
 }
 
+/// True if a cancel mutation's error says there is nothing left to cancel
+/// (e.g. a retry after a timed-out call that was in fact applied).
+fn is_already_cancelled(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("not in a merge queue")
+        || e.contains("not in the merge queue")
+        || e.contains("not enqueued")
+        || e.contains("not queued")
+        || e.contains("auto-merge is not enabled")
+        || e.contains("auto merge is not enabled")
+        || e.contains("not enabled for auto")
+}
+
 /// True if an enqueue error says the PR is already in the merge queue.
 fn is_already_queued(error: &str) -> bool {
     let e = error.to_ascii_lowercase();
@@ -3637,6 +3661,15 @@ pub(crate) fn minion_id_from_branch(branch: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_already_cancelled() {
+        assert!(is_already_cancelled("Pull request is not in a merge queue"));
+        assert!(is_already_cancelled(
+            "Auto-merge is not enabled for this pull request"
+        ));
+        assert!(!is_already_cancelled("502 Bad Gateway"));
+    }
 
     const UNTRUSTED_WARNING: &str = "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted.";
 

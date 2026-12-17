@@ -205,6 +205,10 @@ pub(crate) async fn run_graphql_query(host: &str, args: &[&str]) -> Result<Optio
     let mut full = vec!["api", "graphql"];
     full.extend_from_slice(args);
     let output = github::gh_api_with_retry(host, &full, DEFAULT_MAX_RETRIES).await?;
+    interpret_graphql_output(&output)
+}
+
+fn interpret_graphql_output(output: &std::process::Output) -> Result<Option<String>> {
     if output.status.success() {
         return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
     }
@@ -462,6 +466,26 @@ struct GqlContext {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn test_interpret_graphql_output() {
+        use std::os::unix::process::ExitStatusExt;
+        let mk = |code: i32, out: &str, err: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: out.as_bytes().to_vec(),
+            stderr: err.as_bytes().to_vec(),
+        };
+        assert_eq!(
+            super::interpret_graphql_output(&mk(0, "{}", "")).unwrap(),
+            Some("{}".to_string())
+        );
+        assert_eq!(
+            super::interpret_graphql_output(&mk(1, "", "HTTP 404: Not Found")).unwrap(),
+            None
+        );
+        assert!(super::interpret_graphql_output(&mk(1, "", "boom")).is_err());
+    }
+
     use super::*;
 
     fn parse(json: &str) -> Result<MergeReadinessData> {
