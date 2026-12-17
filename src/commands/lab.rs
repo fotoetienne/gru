@@ -2878,9 +2878,14 @@ async fn dispatch_due_retries(
         // Skip if issue is already being worked on by a live process
         if is_issue_claimed(&full_repo, Some(entry.issue_number)).await? {
             log::info!(
-                "⏭️  Skipping retry for issue #{}: already claimed by live process",
+                "⏭️  Deferring retry for issue #{}: already claimed by live process",
                 entry.issue_number
             );
+            // Keep the retry (and its attempt/quota history): the owner may be
+            // a temporary lock-only prompt/review session. The eligibility
+            // check below still drops it if the issue is no longer actionable
+            // once the owner exits.
+            retry_queue.reinsert(entry);
             continue;
         }
 
