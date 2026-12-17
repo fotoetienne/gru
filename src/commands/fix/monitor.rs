@@ -245,7 +245,17 @@ async fn git_in(path: &Path, args: &[&str]) -> std::io::Result<std::process::Out
 /// commits or a rewind). Fails safe to `true`
 /// when the checkout can't be inspected.
 async fn local_work_pending(checkout_path: &Path) -> bool {
-    match git_in(checkout_path, &["status", "--porcelain"]).await {
+    match git_in(
+        checkout_path,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await
+    {
         Ok(out) if out.status.success() => {
             if !out.stdout.is_empty() {
                 return true;
@@ -262,33 +272,50 @@ async fn local_work_pending(checkout_path: &Path) -> bool {
         .unwrap_or(true)
 }
 
-/// Whether HEAD is detached at commits that aren't on `branch`. Switching back
-/// to the branch would orphan them. Fails safe to `true` when it can't tell.
-async fn has_detached_orphan_commits(checkout_path: &Path, branch: &str) -> bool {
-    match git_in(checkout_path, &["symbolic-ref", "-q", "HEAD"]).await {
-        Ok(out) if out.status.success() => return false,
-        Ok(out) if out.status.code() == Some(1) => {}
+/// Whether the checkout is somewhere other than `expected_branch` holding
+/// commits no other ref has: detached, or on another named branch. Switching
+/// back to the expected branch would orphan them. A HEAD that other refs
+/// already contain (e.g. a clean checkout of `origin/<base>`) holds no new
+/// work. Fails safe to `true` when it can't tell.
+async fn has_orphan_agent_commits(checkout_path: &Path, expected_branch: &str) -> bool {
+    let current = match git_in(checkout_path, &["symbolic-ref", "-q", "--short", "HEAD"]).await {
+        Ok(out) if out.status.success() => {
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        Ok(out) if out.status.code() == Some(1) => None,
         _ => return true,
+    };
+    if current.as_deref() == Some(expected_branch) {
+        return false;
     }
-    match git_in(
+    let refs = match git_in(
         checkout_path,
-        &["merge-base", "--is-ancestor", "HEAD", branch],
+        &[
+            "for-each-ref",
+            "--contains",
+            "HEAD",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
     )
     .await
     {
-        Ok(out) => !out.status.success() && out.status.code() != Some(0),
-        Err(_) => true,
-    }
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => return true,
+    };
+    let own_ref = current.map(|c| format!("refs/heads/{c}"));
+    !refs.lines().any(|l| Some(l) != own_ref.as_deref())
 }
 
-/// A failed rebase agent left commits on a detached HEAD. The checkout is left
+/// A failed rebase agent left commits on a detached HEAD or another branch. The checkout is left
 /// untouched so they stay reachable; the PR is held until a human resolves it.
 #[derive(Debug)]
 struct DetachedAgentCommits;
 
 impl std::fmt::Display for DetachedAgentCommits {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "rebase agent left commits on a detached HEAD")
+        write!(f, "rebase agent left commits outside the PR branch")
     }
 }
 
@@ -464,9 +491,9 @@ async fn auto_rebase_pr(
             // (e.g. `origin/<branch>`) leaving the worktree in detached HEAD.
             // Treat a recovery failure as ConflictUnresolved rather than an
             // unexpected error so the caller receives an actionable escalation.
-            // Commits the agent made on a detached HEAD would be orphaned by
+            // Commits the agent made off the PR branch would be orphaned by
             // the checkout below. Leave them reachable and hold the PR.
-            if has_detached_orphan_commits(checkout_path, &local_branch).await {
+            if has_orphan_agent_commits(checkout_path, &local_branch).await {
                 return Err(anyhow::Error::new(DetachedAgentCommits));
             }
             if let Err(err) = ensure_on_branch(checkout_path, &local_branch).await {
@@ -4376,9 +4403,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_has_detached_orphan_commits_fails_safe_outside_a_repo() {
+    async fn test_has_orphan_agent_commits() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(has_detached_orphan_commits(dir.path(), "main").await);
+        let p = dir.path();
+        // Outside a repo: fail safe.
+        assert!(has_orphan_agent_commits(p, "main").await);
+        git(p, &["init", "-q", "-b", "main"]);
+        std::fs::write(p.join("a.txt"), "a").unwrap();
+        git(p, &["add", "a.txt"]);
+        git(p, &["commit", "-q", "-m", "init"]);
+        // On the expected branch.
+        assert!(!has_orphan_agent_commits(p, "main").await);
+        // Detached at a commit another ref contains.
+        git(p, &["checkout", "-q", "--detach"]);
+        assert!(!has_orphan_agent_commits(p, "main").await);
+        // Detached with a new commit.
+        std::fs::write(p.join("b.txt"), "b").unwrap();
+        git(p, &["add", "b.txt"]);
+        git(p, &["commit", "-q", "-m", "agent"]);
+        assert!(has_orphan_agent_commits(p, "main").await);
+        // Another named branch with a new commit.
+        git(p, &["checkout", "-q", "-b", "other"]);
+        assert!(has_orphan_agent_commits(p, "main").await);
+        // Another named branch with nothing new.
+        git(p, &["checkout", "-q", "main"]);
+        git(p, &["checkout", "-q", "-b", "same"]);
+        assert!(!has_orphan_agent_commits(p, "feature").await);
     }
 
     #[tokio::test]
