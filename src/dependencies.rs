@@ -209,6 +209,13 @@ pub(crate) fn state_output_is_blocking(success: bool, stdout: &str) -> bool {
     !(success && stdout.trim().eq_ignore_ascii_case("closed"))
 }
 
+/// True when a successful lookup returned something other than `open`/`closed`
+/// (e.g. empty output or `null`).
+fn is_unexpected_state(stdout: &str) -> bool {
+    let state = stdout.trim();
+    !(state.eq_ignore_ascii_case("open") || state.eq_ignore_ascii_case("closed"))
+}
+
 fn warn_lookup_failed(number: u64, reason: impl std::fmt::Display) {
     log::warn!(
         "⚠️  Couldn't look up state of blocker #{}; treating it as blocking: {}",
@@ -226,12 +233,13 @@ async fn issue_is_blocking(host: &str, owner: &str, repo: &str, number: u64) -> 
         .await
     {
         Ok(o) => {
-            let blocking =
-                state_output_is_blocking(o.status.success(), &String::from_utf8_lossy(&o.stdout));
-            if blocking && !o.status.success() {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            if !o.status.success() {
                 warn_lookup_failed(number, String::from_utf8_lossy(&o.stderr).trim());
+            } else if is_unexpected_state(&stdout) {
+                warn_lookup_failed(number, format!("unexpected state {:?}", stdout.trim()));
             }
-            blocking
+            state_output_is_blocking(o.status.success(), &stdout)
         }
         Err(e) => {
             warn_lookup_failed(number, e);
@@ -478,6 +486,15 @@ mod tests {
         // Failed lookup (even if stdout says closed) keeps blocking
         assert!(state_output_is_blocking(false, "closed"));
         assert!(state_output_is_blocking(false, ""));
+    }
+
+    #[test]
+    fn test_is_unexpected_state() {
+        assert!(!is_unexpected_state("open\n"));
+        assert!(!is_unexpected_state("closed"));
+        assert!(is_unexpected_state(""));
+        assert!(is_unexpected_state("null\n"));
+        assert!(is_unexpected_state("weird"));
     }
 
     #[tokio::test]
