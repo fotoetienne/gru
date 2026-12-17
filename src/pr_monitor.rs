@@ -734,10 +734,23 @@ async fn fetch_poll_snapshot(
     let Ok(number) = pr_number.parse::<u64>() else {
         return Ok(None);
     };
-    match graphql::fetch_pr_poll_data(host, owner, repo, number).await? {
-        graphql::FetchOutcome::Available(data) => Ok(Some(data)),
-        graphql::FetchOutcome::Unavailable => {
+    match graphql::fetch_pr_poll_data(host, owner, repo, number).await {
+        Ok(graphql::FetchOutcome::Available(data)) => Ok(Some(data)),
+        Ok(graphql::FetchOutcome::Unavailable) => {
             ensure_rest_fallback_allowed()?;
+            Ok(None)
+        }
+        // Rate limits propagate so the caller backs off without burning REST quota.
+        Err(e) if is_rate_limit_error(&format!("{e:#}")) => Err(e),
+        // Other GraphQL failures (5xx, resource limits, parse errors) fall back
+        // to REST unless shutdown was requested.
+        Err(e) => {
+            ensure_rest_fallback_allowed()?;
+            log::warn!(
+                "GraphQL poll for PR #{} failed: {:#}. Falling back to REST.",
+                pr_number,
+                e
+            );
             Ok(None)
         }
     }
