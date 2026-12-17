@@ -750,6 +750,12 @@ fn parse_pr_graphql<T: serde::de::DeserializeOwned>(stdout: &str, pr_number: &st
     })
 }
 
+/// True for GraphQL failures that must not fall back to REST: rate limits
+/// (REST would only burn more quota) and process shutdown.
+fn graphql_error_propagates(message: &str) -> bool {
+    github::is_rate_limit_error(message) || crate::shutdown::global().is_triggered()
+}
+
 /// Run a PR-scoped GraphQL query and deserialize `data.repository.pullRequest`.
 ///
 /// `Ok(None)` means GraphQL is unavailable (caller falls back to REST). Rate
@@ -768,9 +774,19 @@ async fn run_pr_graphql<T: serde::de::DeserializeOwned>(
         owned.push("20s".into());
     }
     let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let Some(stdout) = crate::graphql::run_graphql_query(host, &args).await? else {
-        log::info!("GraphQL unavailable for PR #{pr_number}; falling back to REST");
-        return Ok(None);
+    let stdout = match crate::graphql::run_graphql_query(host, &args).await {
+        Ok(Some(stdout)) => stdout,
+        Ok(None) => {
+            log::info!("GraphQL unavailable for PR #{pr_number}; falling back to REST");
+            return Ok(None);
+        }
+        Err(e) if graphql_error_propagates(&format!("{e:#}")) => return Err(e),
+        // Other query failures (e.g. a permission error on part of the
+        // query) shouldn't block reads that REST can serve.
+        Err(e) => {
+            log::warn!("GraphQL read for PR #{pr_number} failed: {e:#}; falling back to REST");
+            return Ok(None);
+        }
     };
     parse_pr_graphql_opt(&stdout, pr_number)
 }
@@ -6612,6 +6628,16 @@ That's my verdict."#;
             assert_eq!(gate.pr_id.as_deref(), Some("PR_9"));
             assert_eq!(gate.labels, vec!["x".to_string()]);
         }
+    }
+
+    #[test]
+    fn test_graphql_error_propagation_policy() {
+        assert!(graphql_error_propagates(
+            "GraphQL query failed: HTTP 403: API rate limit exceeded"
+        ));
+        assert!(!graphql_error_propagates(
+            "GraphQL query failed: Resource not accessible by integration"
+        ));
     }
 
     #[test]
