@@ -941,6 +941,16 @@ impl MinionInfo {
             None => false,
         }
     }
+
+    /// Like [`Self::is_running`], but on macOS/Linux also requires a recorded
+    /// `pid_start_time`, so a legacy PID that may have been reused doesn't
+    /// count. `gru do`'s existing-minion check and Lab's PID stamping both use
+    /// this so they agree on what a live owner is.
+    pub(crate) fn is_validated_running(&self) -> bool {
+        self.is_running()
+            && (self.pid_start_time.is_some()
+                || !cfg!(any(target_os = "macos", target_os = "linux")))
+    }
 }
 
 /// Returns `true` if the given command has a PR monitoring lifecycle

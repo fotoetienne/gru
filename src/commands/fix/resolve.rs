@@ -156,12 +156,10 @@ fn evaluate_with_own_pid(
     let is_validated_running = |id: &str, info: &MinionInfo| {
         !info.orchestration_phase.is_terminal()
             && state_of(id) != LockState::Cleanup
-            && ((info.is_running()
+            && ((info.is_validated_running()
                 // Lab stamps the launcher's own PID onto existing entries; it
                 // is not an owner of the Minion.
-                && (own_pid.is_none() || info.pid != own_pid)
-                && (info.pid_start_time.is_some()
-                    || !cfg!(any(target_os = "macos", target_os = "linux"))))
+                && (own_pid.is_none() || info.pid != own_pid))
                 || lock_live(id))
     };
 

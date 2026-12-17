@@ -2324,7 +2324,7 @@ async fn try_spawn_for_issue(
                         // Never overwrite a genuinely live owner's PID (e.g. a
                         // running agent that started after Lab's liveness
                         // check): that would hide it from session exclusion.
-                        if entry_info.is_running() {
+                        if entry_info.is_validated_running() {
                             continue;
                         }
                         registry.update(&mid, |info| {
