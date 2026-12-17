@@ -200,7 +200,6 @@ pub(crate) async fn fetch_pr_merge_data(
 /// Returns `Ok(Some(stdout))` on success, `Ok(None)` when the GraphQL endpoint
 /// is unavailable (see [`is_graphql_unavailable`]; caller should fall back to
 /// REST), and `Err` for any other failure.
-#[allow(dead_code)] // shared helper for follow-up GraphQL migrations
 pub(crate) async fn run_graphql_query(host: &str, args: &[&str]) -> Result<Option<String>> {
     let mut full = vec!["api", "graphql"];
     full.extend_from_slice(args);
@@ -213,7 +212,9 @@ fn interpret_graphql_output(output: &std::process::Output) -> Result<Option<Stri
         return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if is_graphql_unavailable(&stderr) {
+    // A 403 rate-limit response also matches `is_graphql_unavailable`; it must
+    // surface as an error rather than trigger a REST fallback.
+    if is_graphql_unavailable(&stderr) && !github::is_rate_limit_error(&stderr) {
         return Ok(None);
     }
     anyhow::bail!("GraphQL query failed: {}", stderr.trim())
@@ -728,6 +729,18 @@ mod tests {
         }"#;
         let err = parse(json).unwrap_err();
         assert!(err.to_string().contains("Could not resolve"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rate_limited_403_is_an_error_not_unavailable() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: vec![],
+            stderr: b"HTTP 403: Forbidden: API rate limit exceeded".to_vec(),
+        };
+        assert!(interpret_graphql_output(&out).is_err());
     }
 
     #[test]

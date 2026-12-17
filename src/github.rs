@@ -4276,13 +4276,40 @@ pub(crate) mod fake_gh {
     /// auto-merge enabled. `FAKE_FILES`
     /// is the changed-files output (or `fail`); `FAKE_POLICY=fail` and
     /// `FAKE_CANCEL=fail` make those calls fail, and `FAKE_GRAPHQL=fail` the
-    /// merge-state query (as on a GHES without GraphQL). `FAKE_MERGE_STATE`
+    /// merge-state and PR-gate queries (as on a GHES without GraphQL: the gate
+    /// query reports `HTTP 404: Not Found`). `FAKE_MERGE_STATE`
     /// (and `FAKE_MERGE_STATE_2` for later reads) and `FAKE_MERGE_QUEUE=yes`
     /// script the `mergeStateStatus` query. No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
 case "$*" in
+    *PrGate*)
+        if [ "$FAKE_GRAPHQL" = fail ]; then
+            echo 'HTTP 404: Not Found' >&2
+            exit 1
+        fi
+        gate_labels='{"name":"gru:auto-merge"}'
+        [ "$FAKE_OPT_IN" = no ] && gate_labels=''
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_1","headRefOid":"abc","baseRefName":"main","state":"OPEN","labels":{"pageInfo":{"hasNextPage":false},"nodes":['"$gate_labels"']}}}}}' ;;
+    *PrSnapshot*)
+        if [ "$FAKE_GRAPHQL" = fail ]; then
+            echo 'HTTP 404: Not Found' >&2
+            exit 1
+        fi
+        if [ "$FAKE_SNAP" = error ]; then
+            echo "GraphQL: Field 'bogus' doesn't exist on type 'PullRequest'" >&2
+            exit 1
+        fi
+        next=false
+        [ "$FAKE_SNAP" = truncated ] && next=true
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","labels":{"pageInfo":{"hasNextPage":'"$next"'},"nodes":[{"name":"gru:auto-merge"}]},"comments":{"totalCount":0},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},"commits":{"nodes":[]}}}}}' ;;
+    *PrCommentCounts*)
+        if [ "$FAKE_GRAPHQL" = fail ]; then
+            echo 'HTTP 404: Not Found' >&2
+            exit 1
+        fi
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"comments":{"totalCount":0},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
     *disablePullRequestAutoMerge*|*dequeuePullRequest*)
         [ "$FAKE_CANCEL" = fail ] && exit 1
         printf '{}\n' ;;
@@ -4308,6 +4335,8 @@ case "$*" in
     *pulls/"$FAKE_PR"/files*)
         [ "$FAKE_FILES" = fail ] && exit 1
         printf '%s\n' "$FAKE_FILES" ;;
+    *repos/o/r/pulls/"$FAKE_PR"" --cache"*)
+        printf '%s\n' '{"head":{"sha":"abc"},"base":{"ref":"main"},"mergeable":true,"labels":[{"name":"gru:auto-merge"}]}' ;;
     *repos/o/r/pulls/"$FAKE_PR"" "*)
         gate_labels='"gru:auto-merge"'
         [ "$FAKE_OPT_IN" = no ] && gate_labels=''

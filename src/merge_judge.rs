@@ -657,6 +657,10 @@ struct PrGate {
     /// "open" or "closed" (merged PRs are closed).
     #[serde(default = "default_pr_state")]
     state: String,
+    /// GraphQL node ID, present when the gate came from GraphQL. Lets
+    /// `enqueue_pr` skip a REST `.node_id` lookup.
+    #[serde(default)]
+    pr_id: Option<String>,
 }
 
 fn default_pr_state() -> String {
@@ -674,8 +678,246 @@ async fn fetch_head_and_base(
     Ok((gate.head, gate.base))
 }
 
-/// Current head, base, and labels of a PR, uncached.
+/// Query arguments shared by the PR GraphQL reads.
+fn pr_query_args(owner: &str, repo: &str, pr_number: &str, query: &str) -> Vec<String> {
+    vec![
+        "-f".into(),
+        format!("query={query}"),
+        // `-f` (raw string): `-F` would turn a numeric-looking name into a number.
+        "-f".into(),
+        format!("owner={owner}"),
+        "-f".into(),
+        format!("repo={repo}"),
+        "-F".into(),
+        format!("number={pr_number}"),
+    ]
+}
+
+/// Parse `data.repository.pullRequest` out of a GraphQL response body.
+///
+/// `Ok(None)` means the response carried `errors` and no pull request (a
+/// partial failure or a permissions error): callers fall back to REST.
+fn parse_pr_graphql_opt<T: serde::de::DeserializeOwned>(
+    stdout: &str,
+    pr_number: &str,
+) -> Result<Option<T>> {
+    #[derive(Deserialize)]
+    struct Resp<T> {
+        data: Option<Data<T>>,
+        #[serde(default)]
+        errors: Vec<ErrMsg>,
+    }
+    #[derive(Deserialize)]
+    struct ErrMsg {
+        #[serde(default)]
+        message: String,
+    }
+    #[derive(Deserialize)]
+    struct Data<T> {
+        repository: Option<Repo<T>>,
+    }
+    #[derive(Deserialize)]
+    struct Repo<T> {
+        #[serde(rename = "pullRequest")]
+        pull_request: Option<T>,
+    }
+    let resp: Resp<T> = serde_json::from_str(stdout.trim())
+        .with_context(|| format!("Failed to parse GraphQL response for PR #{pr_number}"))?;
+    let pr = resp
+        .data
+        .and_then(|d| d.repository)
+        .and_then(|r| r.pull_request);
+    match pr {
+        Some(pr) => Ok(Some(pr)),
+        None if !resp.errors.is_empty() => {
+            let msgs: Vec<&str> = resp.errors.iter().map(|e| e.message.as_str()).collect();
+            log::warn!(
+                "GraphQL returned errors and no pullRequest for PR #{pr_number}: {}; falling back to REST",
+                msgs.join("; ")
+            );
+            Ok(None)
+        }
+        None => anyhow::bail!("GraphQL response has no pullRequest for PR #{pr_number}"),
+    }
+}
+
+/// Like [`parse_pr_graphql_opt`], but a response with errors and no pull
+/// request is an error carrying the messages.
+#[cfg(test)]
+fn parse_pr_graphql<T: serde::de::DeserializeOwned>(stdout: &str, pr_number: &str) -> Result<T> {
+    parse_pr_graphql_opt(stdout, pr_number)?.with_context(|| {
+        format!("GraphQL response has errors and no pullRequest for PR #{pr_number}")
+    })
+}
+
+/// Run a PR-scoped GraphQL query and deserialize `data.repository.pullRequest`.
+///
+/// `Ok(None)` means GraphQL is unavailable (caller falls back to REST). Rate
+/// limit and shutdown errors come back as `Err` and must not fall back.
+async fn run_pr_graphql<T: serde::de::DeserializeOwned>(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    query: &str,
+    cache: bool,
+) -> Result<Option<T>> {
+    let mut owned = pr_query_args(owner, repo, pr_number, query);
+    if cache {
+        owned.push("--cache".into());
+        owned.push("20s".into());
+    }
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    // Only "unavailable" falls back (`Ok(None)`); every other failure, including
+    // rate limits, shutdown, and query errors, propagates so a broken query
+    // is visible instead of silently restoring the REST reads.
+    let Some(stdout) = crate::graphql::run_graphql_query(host, &args).await? else {
+        log::info!("GraphQL unavailable for PR #{pr_number}; falling back to REST");
+        return Ok(None);
+    };
+    parse_pr_graphql_opt(&stdout, pr_number)
+}
+
+#[derive(Deserialize)]
+struct GqlPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+}
+
+#[derive(Deserialize)]
+struct GqlTotalCount {
+    #[serde(rename = "totalCount")]
+    total_count: usize,
+}
+
+#[derive(Deserialize)]
+struct GqlLabelName {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct GqlLabels {
+    #[serde(rename = "pageInfo")]
+    page_info: GqlPageInfo,
+    #[serde(default)]
+    nodes: Vec<Option<GqlLabelName>>,
+}
+
+impl GqlLabels {
+    /// Label names, or `None` when more labels exist than were fetched.
+    fn names(self) -> Option<Vec<String>> {
+        if self.page_info.has_next_page {
+            return None;
+        }
+        Some(self.nodes.into_iter().flatten().map(|l| l.name).collect())
+    }
+}
+
+#[derive(Deserialize)]
+struct GqlThread {
+    comments: GqlTotalCount,
+}
+
+#[derive(Deserialize)]
+struct GqlThreads {
+    #[serde(rename = "pageInfo")]
+    page_info: GqlPageInfo,
+    #[serde(default)]
+    nodes: Vec<Option<GqlThread>>,
+}
+
+/// Counts mirroring REST `issue comments + reviews + review comments`.
+#[derive(Deserialize)]
+struct GqlCommentCounts {
+    comments: GqlTotalCount,
+    reviews: GqlTotalCount,
+    #[serde(rename = "reviewThreads")]
+    review_threads: GqlThreads,
+}
+
+impl GqlCommentCounts {
+    /// Total feedback count, or `None` when review threads were truncated.
+    fn total(&self) -> Option<usize> {
+        if self.review_threads.page_info.has_next_page {
+            return None;
+        }
+        let inline: usize = self
+            .review_threads
+            .nodes
+            .iter()
+            .flatten()
+            .map(|t| t.comments.total_count)
+            .sum();
+        Some(self.comments.total_count + self.reviews.total_count + inline)
+    }
+}
+
+const PR_GATE_QUERY: &str = "query PrGate($owner: String!, $repo: String!, $number: Int!) { \
+     repository(owner: $owner, name: $repo) { pullRequest(number: $number) { \
+     id headRefOid baseRefName state \
+     labels(first: 50) { pageInfo { hasNextPage } nodes { name } } } } }";
+
+/// Map a GraphQL `PullRequestState` to the REST `state` strings.
+fn map_graphql_pr_state(state: &str) -> &'static str {
+    if state.eq_ignore_ascii_case("OPEN") {
+        "open"
+    } else {
+        "closed"
+    }
+}
+
+#[derive(Deserialize)]
+struct GqlGate {
+    id: String,
+    #[serde(rename = "headRefOid")]
+    head: String,
+    #[serde(rename = "baseRefName")]
+    base: String,
+    state: String,
+    labels: GqlLabels,
+}
+
+impl GqlGate {
+    /// `None` when labels were truncated (caller falls back to REST).
+    fn into_gate(self, pr_number: &str) -> Result<Option<PrGate>> {
+        let Some(labels) = self.labels.names() else {
+            return Ok(None);
+        };
+        if self.head.is_empty() || self.base.is_empty() {
+            anyhow::bail!("PR #{pr_number} state is missing head or base");
+        }
+        Ok(Some(PrGate {
+            head: self.head,
+            base: self.base,
+            labels,
+            state: map_graphql_pr_state(&self.state).to_string(),
+            pr_id: Some(self.id).filter(|id| !id.is_empty()),
+        }))
+    }
+}
+
+/// Current head, base, and labels of a PR, uncached. One GraphQL call, with
+/// REST fallback when GraphQL is unavailable or labels were truncated.
 async fn fetch_pr_gate(host: &str, owner: &str, repo: &str, pr_number: &str) -> Result<PrGate> {
+    let gate: Option<GqlGate> = run_pr_graphql(host, owner, repo, pr_number, PR_GATE_QUERY, false)
+        .await
+        .with_context(|| format!("Failed to fetch state of PR #{pr_number}"))?;
+    if let Some(g) = gate {
+        if let Some(gate) = g.into_gate(pr_number)? {
+            return Ok(gate);
+        }
+        log::info!("PR #{pr_number} has more labels than one GraphQL page; using REST");
+    }
+    fetch_pr_gate_rest(host, owner, repo, pr_number).await
+}
+
+/// REST variant of [`fetch_pr_gate`]; carries no node ID.
+async fn fetch_pr_gate_rest(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<PrGate> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/pulls/{pr_number}");
     let out = github::run_gh_with_retry(
@@ -738,6 +980,143 @@ fn merge_gate_failure(
 /// transitions even without a new comment, and so the judge prompt can
 /// carry authoritative live state.
 pub(crate) async fn get_pr_snapshot(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<(PrStateFingerprint, CurrentFacts)> {
+    let snap: Option<GqlSnapshot> =
+        run_pr_graphql(host, owner, repo, pr_number, PR_SNAPSHOT_QUERY, true).await?;
+    if let Some(snap) = snap {
+        if let Some(out) = snap.into_snapshot(pr_number)? {
+            return Ok(out);
+        }
+        log::info!("PR #{pr_number} exceeds one GraphQL page; using REST snapshot");
+    }
+    get_pr_snapshot_rest(host, owner, repo, pr_number).await
+}
+
+const PR_SNAPSHOT_QUERY: &str = "query PrSnapshot($owner: String!, $repo: String!, $number: Int!) { \
+     repository(owner: $owner, name: $repo) { pullRequest(number: $number) { \
+     headRefOid baseRefName mergeable \
+     labels(first: 50) { pageInfo { hasNextPage } nodes { name } } \
+     comments { totalCount } reviews { totalCount } \
+     reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { comments { totalCount } } } \
+     commits(last: 1) { nodes { commit { statusCheckRollup { \
+     contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { status conclusion } } } \
+     } } } } } } }";
+
+#[derive(Deserialize)]
+struct GqlSnapshot {
+    #[serde(rename = "headRefOid")]
+    head: String,
+    #[serde(rename = "baseRefName")]
+    base: String,
+    mergeable: Option<String>,
+    labels: GqlLabels,
+    #[serde(flatten)]
+    counts: GqlCommentCounts,
+    commits: GqlSnapCommits,
+}
+
+#[derive(Deserialize)]
+struct GqlSnapCommits {
+    #[serde(default)]
+    nodes: Vec<Option<GqlSnapCommitNode>>,
+}
+
+#[derive(Deserialize)]
+struct GqlSnapCommitNode {
+    commit: GqlSnapCommit,
+}
+
+#[derive(Deserialize)]
+struct GqlSnapCommit {
+    #[serde(rename = "statusCheckRollup")]
+    rollup: Option<GqlSnapRollup>,
+}
+
+#[derive(Deserialize)]
+struct GqlSnapRollup {
+    contexts: GqlSnapContexts,
+}
+
+#[derive(Deserialize)]
+struct GqlSnapContexts {
+    #[serde(rename = "pageInfo")]
+    page_info: GqlPageInfo,
+    #[serde(default)]
+    nodes: Vec<Option<GqlSnapContext>>,
+}
+
+#[derive(Deserialize)]
+struct GqlSnapContext {
+    #[serde(rename = "__typename")]
+    typename: String,
+    status: Option<String>,
+    conclusion: Option<String>,
+}
+
+impl GqlSnapshot {
+    /// `None` when labels, review threads, or check contexts were truncated.
+    fn into_snapshot(self, pr_number: &str) -> Result<Option<(PrStateFingerprint, CurrentFacts)>> {
+        let contexts = self
+            .commits
+            .nodes
+            .into_iter()
+            .flatten()
+            .next()
+            .and_then(|n| n.commit.rollup)
+            .map(|r| r.contexts);
+        if contexts.as_ref().is_some_and(|c| c.page_info.has_next_page) {
+            return Ok(None);
+        }
+        let (Some(comment_count), Some(labels)) = (self.counts.total(), self.labels.names()) else {
+            return Ok(None);
+        };
+        // The base is part of the fingerprint and of every approval and
+        // escalation pin: fail the snapshot rather than judge against "".
+        if self.head.is_empty() || self.base.is_empty() {
+            anyhow::bail!("PR #{pr_number} snapshot is missing head or base");
+        }
+        // Only CheckRun contexts count, matching the REST check-runs API;
+        // GraphQL's uppercase enums are normalized to REST's lowercase.
+        let ci_conclusion = match contexts {
+            None => "NONE".to_string(),
+            Some(c) => roll_up_statuses(
+                c.nodes
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| n.typename == "CheckRun")
+                    .map(|n| CheckRunStatus {
+                        status: n.status.unwrap_or_default().to_lowercase(),
+                        conclusion: n.conclusion.map(|c| c.to_lowercase()),
+                    }),
+            ),
+        };
+        let mergeable = match self.mergeable.as_deref() {
+            Some("MERGEABLE") => Some(true),
+            Some("CONFLICTING") => Some(false),
+            _ => None,
+        };
+        let facts = CurrentFacts {
+            head_sha: self.head.clone(),
+            ci_conclusion,
+            labels,
+            mergeable,
+            base_ref: self.base,
+        };
+        let fingerprint = PrStateFingerprint {
+            head_sha: self.head,
+            comment_count,
+            ci_label_hash: facts.ci_label_hash(),
+        };
+        Ok(Some((fingerprint, facts)))
+    }
+}
+
+/// REST fallback for [`get_pr_snapshot`].
+async fn get_pr_snapshot_rest(
     host: &str,
     owner: &str,
     repo: &str,
@@ -864,45 +1243,70 @@ pub(crate) async fn comments_unchanged_since_verdict(
     let Some(last) = &state.last_fingerprint else {
         return Ok(false);
     };
+    // The counts must be read close together (the REST fallback issues three
+    // calls; one waiting out a rate-limit reset while the others finished
+    // would miss feedback added in between). Bound the whole comparison; on
+    // expiry callers treat it as changed and re-judge.
+    let count = tokio::time::timeout(
+        Duration::from_secs(COMMENT_COUNT_BUDGET_SECS),
+        current_comment_count(host, owner, repo, pr_number),
+    )
+    .await
+    .context("Timed out reading comment counts; treating feedback as changed")??;
+    Ok(state.same_state(&PrStateFingerprint {
+        head_sha: last.head_sha.clone(),
+        comment_count: count,
+        ci_label_hash: last.ci_label_hash,
+    }))
+}
+
+const PR_COMMENT_COUNTS_QUERY: &str = "query PrCommentCounts($owner: String!, $repo: String!, $number: Int!) { \
+     repository(owner: $owner, name: $repo) { pullRequest(number: $number) { \
+     comments { totalCount } reviews { totalCount } \
+     reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { comments { totalCount } } } } } }";
+
+/// Uncached comment + review + inline-comment count: one GraphQL call, with
+/// REST fallback when GraphQL is unavailable or review threads were truncated.
+async fn current_comment_count(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<usize> {
+    let counts: Option<GqlCommentCounts> =
+        run_pr_graphql(host, owner, repo, pr_number, PR_COMMENT_COUNTS_QUERY, false).await?;
+    if let Some(counts) = counts {
+        if let Some(total) = counts.total() {
+            return Ok(total);
+        }
+        log::info!("PR #{pr_number} has more review threads than one page; using REST counts");
+    }
     let repo_full = github::repo_slug(owner, repo);
     let endpoints = [
         format!("repos/{repo_full}/issues/{pr_number}/comments"),
         format!("repos/{repo_full}/pulls/{pr_number}/reviews"),
         format!("repos/{repo_full}/pulls/{pr_number}/comments"),
     ];
-    // The three counts must be read close together: one waiting out a
-    // rate-limit reset while the others finished would miss feedback added in
-    // between. Bound the whole comparison; on expiry callers treat it as
-    // changed and re-judge.
-    let outputs = tokio::time::timeout(
-        Duration::from_secs(COMMENT_COUNT_BUDGET_SECS),
-        run_gh_parallel(
-            host,
-            endpoints
-                .iter()
-                .map(|e| {
-                    vec![
-                        "api".into(),
-                        e.clone(),
-                        "--paginate".into(),
-                        "--jq".into(),
-                        "length".into(),
-                    ]
-                })
-                .collect(),
-        ),
+    let outputs = run_gh_parallel(
+        host,
+        endpoints
+            .iter()
+            .map(|e| {
+                vec![
+                    "api".into(),
+                    e.clone(),
+                    "--paginate".into(),
+                    "--jq".into(),
+                    "length".into(),
+                ]
+            })
+            .collect(),
     )
-    .await
-    .context("Timed out reading comment counts; treating feedback as changed")??;
-    let count: usize = outputs
+    .await?;
+    Ok(outputs
         .iter()
         .map(|o| parse_paginated_lengths(o.as_bytes()))
-        .sum();
-    Ok(state.same_state(&PrStateFingerprint {
-        head_sha: last.head_sha.clone(),
-        comment_count: count,
-        ci_label_hash: last.ci_label_hash,
-    }))
+        .sum())
 }
 
 /// Fetch check-runs for `head_sha` and roll them up into a single conclusion.
@@ -952,18 +1356,22 @@ struct CheckRunStatus {
 /// Roll up newline-delimited check-run JSON (one object per line) into a
 /// single conclusion string.
 fn roll_up_check_runs(ndjson: &str) -> String {
+    roll_up_statuses(ndjson.lines().filter_map(|line| {
+        let line = line.trim();
+        if line.is_empty() {
+            return None;
+        }
+        serde_json::from_str::<CheckRunStatus>(line).ok()
+    }))
+}
+
+/// Roll up already-parsed check runs (REST-style lowercase values).
+fn roll_up_statuses(runs: impl IntoIterator<Item = CheckRunStatus>) -> String {
     let mut any = false;
     let mut pending = false;
     let mut failed = false;
 
-    for line in ndjson.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(cr) = serde_json::from_str::<CheckRunStatus>(line) else {
-            continue;
-        };
+    for cr in runs {
         any = true;
         if cr.status != "completed" {
             pending = true;
@@ -1009,6 +1417,8 @@ async fn fetch_pr_context(
 ) -> Result<PrContext> {
     let repo_full = github::repo_slug(owner, repo);
 
+    // Uncached: the snapshot is now a separate GraphQL read, so a cached REST
+    // response here could miss a comment the fresh snapshot already counted.
     let results = run_gh_parallel(
         host,
         vec![
@@ -1022,8 +1432,6 @@ async fn fetch_pr_context(
             vec![
                 "api".into(),
                 format!("repos/{repo_full}/issues/{pr_number}/comments"),
-                "--cache".into(),
-                "20s".into(),
                 "--paginate".into(),
                 "--jq".into(),
                 ".[]".into(),
@@ -1031,8 +1439,6 @@ async fn fetch_pr_context(
             vec![
                 "api".into(),
                 format!("repos/{repo_full}/pulls/{pr_number}/reviews"),
-                "--cache".into(),
-                "20s".into(),
                 "--paginate".into(),
                 "--jq".into(),
                 ".[]".into(),
@@ -1040,8 +1446,6 @@ async fn fetch_pr_context(
             vec![
                 "api".into(),
                 format!("repos/{repo_full}/pulls/{pr_number}/comments"),
-                "--cache".into(),
-                "20s".into(),
                 "--paginate".into(),
                 "--jq".into(),
                 ".[]".into(),
@@ -1886,21 +2290,11 @@ pub(crate) async fn has_needs_human_review_label(
     repo: &str,
     pr_number: &str,
 ) -> Result<bool> {
-    let repo_full = github::repo_slug(owner, repo);
-    let endpoint = format!("repos/{repo_full}/issues/{pr_number}/labels");
-
-    // Uncached: a cached "no label" right after Gru escalated would look
-    // like a human cleared the hold, re-running the judge and escalating again.
-    let stdout = github::run_gh_with_retry(host, &["api", &endpoint]).await?;
-
-    #[derive(Deserialize)]
-    struct Label {
-        name: String,
-    }
-
-    let labels: Vec<Label> =
-        serde_json::from_str(&stdout).context("Failed to parse labels JSON")?;
-    Ok(labels.iter().any(|l| l.name == NEEDS_HUMAN_REVIEW_LABEL))
+    // Uncached (via `fetch_pr_gate`): a cached "no label" right after Gru
+    // escalated would look like a human cleared the hold, re-running the
+    // judge and escalating again.
+    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
+    Ok(gate.labels.iter().any(|l| l == NEEDS_HUMAN_REVIEW_LABEL))
 }
 
 /// Post an escalation comment explaining why the judge escalated.
@@ -2338,7 +2732,7 @@ pub(crate) async fn cancel_unapproved_merge(
             // has nothing this check would cancel: confirm that over REST
             // so its pushes and event handling aren't blocked.
             if !gru_owns
-                && fetch_pr_gate(host, owner, repo, pr_number)
+                && fetch_pr_gate_rest(host, owner, repo, pr_number)
                     .await
                     .is_ok_and(|g| !g.labels.iter().any(|l| l == labels::AUTO_MERGE))
             {
@@ -3681,13 +4075,14 @@ async fn finish_merge(
         anyhow::bail!("Not merging PR #{pr_number}: {reason}");
     }
     if let Some(state) = merge_state {
+        let pr_id = gate.pr_id.as_deref();
         if state.merge_queue {
             // Enqueue directly: a REST merge from a bypass-capable token
             // could succeed and skip the queue (and any rule behind BLOCKED).
-            enqueue_pr(host, &repo_full, pr_number, &pending.head_sha).await?;
+            enqueue_pr(host, &repo_full, pr_number, &pending.head_sha, pr_id).await?;
             return Ok(MergeOutcome::Queued);
         }
-        return direct_merge(host, &repo_full, pr_number, &pending.head_sha).await;
+        return direct_merge(host, &repo_full, pr_number, &pending.head_sha, pr_id).await;
     }
     let args = auto_merge_command_args(pr_number, &repo_full, &pending.head_sha);
     let output = github::gh_cli_command(host)
@@ -3874,6 +4269,7 @@ async fn direct_merge(
     repo_full: &str,
     pr_number: &str,
     head_sha: &str,
+    pr_id: Option<&str>,
 ) -> Result<MergeOutcome> {
     let endpoint = format!("repos/{repo_full}/pulls/{pr_number}/merge");
     let sha_field = format!("sha={head_sha}");
@@ -3894,7 +4290,7 @@ async fn direct_merge(
     {
         Ok(_) => Ok(MergeOutcome::Merged),
         Err(e) if is_merge_queue_required(&format!("{e:#}")) => {
-            enqueue_pr(host, repo_full, pr_number, head_sha).await?;
+            enqueue_pr(host, repo_full, pr_number, head_sha, pr_id).await?;
             Ok(MergeOutcome::Queued)
         }
         Err(e) => Err(e.context(format!("Failed to merge PR #{pr_number}"))),
@@ -3911,20 +4307,33 @@ const ENQUEUE_MUTATION: &str = "mutation($id: ID!, $oid: GitObjectID!) { \
      enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $oid}) { \
      mergeQueueEntry { id } } }";
 
-async fn enqueue_pr(host: &str, repo_full: &str, pr_number: &str, head_sha: &str) -> Result<()> {
-    // Fail-fast: a retrying lookup (waiting out a core pause) would delay the
-    // enqueue past `merge_pr`'s final validation.
-    let node_id = github::run_gh(
-        host,
-        &[
-            "api",
-            &format!("repos/{repo_full}/pulls/{pr_number}"),
-            "--jq",
-            ".node_id",
-        ],
-    )
-    .await
-    .context("Failed to look up PR node ID")?;
+async fn enqueue_pr(
+    host: &str,
+    repo_full: &str,
+    pr_number: &str,
+    head_sha: &str,
+    pr_id: Option<&str>,
+) -> Result<()> {
+    // `fetch_pr_gate` supplies the node ID over GraphQL; look it up over REST
+    // only when the gate came from the REST fallback.
+    let node_id = match pr_id {
+        Some(id) => id.to_string(),
+        None => {
+            // Fail-fast: a retrying lookup (waiting out a core pause) would
+            // delay the enqueue past `merge_pr`'s final validation.
+            github::run_gh(
+                host,
+                &[
+                    "api",
+                    &format!("repos/{repo_full}/pulls/{pr_number}"),
+                    "--jq",
+                    ".node_id",
+                ],
+            )
+            .await
+            .context("Failed to look up PR node ID")?
+        }
+    };
     let query = format!("query={ENQUEUE_MUTATION}");
     let id = format!("id={}", node_id.trim());
     let oid = format!("oid={head_sha}");
@@ -6077,7 +6486,260 @@ That's my verdict."#;
             base: base.to_string(),
             labels: labels.iter().map(|l| l.to_string()).collect(),
             state: "open".to_string(),
+            pr_id: None,
         }
+    }
+
+    fn snapshot_json(labels_next: bool, threads_next: bool, ctx_next: bool) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{
+            "headRefOid":"abc","baseRefName":"main","mergeable":"CONFLICTING",
+            "labels":{{"pageInfo":{{"hasNextPage":{labels_next}}},"nodes":[{{"name":"gru:auto-merge"}}]}},
+            "comments":{{"totalCount":2}},"reviews":{{"totalCount":1}},
+            "reviewThreads":{{"pageInfo":{{"hasNextPage":{threads_next}}},"nodes":[
+                {{"comments":{{"totalCount":3}}}},{{"comments":{{"totalCount":4}}}}]}},
+            "commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{"contexts":{{
+                "pageInfo":{{"hasNextPage":{ctx_next}}},"nodes":[
+                {{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}},
+                {{"__typename":"StatusContext"}},
+                {{"__typename":"CheckRun","status":"COMPLETED","conclusion":"NEUTRAL"}}]}}}}}}}}]}}
+            }}}}}}}}"#
+        )
+    }
+
+    fn parse_snapshot(json: &str) -> Option<(PrStateFingerprint, CurrentFacts)> {
+        let snap: GqlSnapshot = parse_pr_graphql(json, "1").unwrap();
+        snap.into_snapshot("1").unwrap()
+    }
+
+    #[test]
+    fn test_graphql_snapshot_parsing() {
+        let (fp, facts) = parse_snapshot(&snapshot_json(false, false, false)).unwrap();
+        assert_eq!(fp.head_sha, "abc");
+        assert_eq!(fp.comment_count, 2 + 1 + 3 + 4);
+        assert_eq!(facts.base_ref, "main");
+        assert_eq!(facts.labels, vec!["gru:auto-merge".to_string()]);
+        assert_eq!(facts.mergeable, Some(false));
+        assert_eq!(facts.ci_conclusion, "SUCCESS");
+    }
+
+    #[test]
+    fn test_graphql_snapshot_falls_back_on_truncated_pages() {
+        assert!(parse_snapshot(&snapshot_json(true, false, false)).is_none());
+        assert!(parse_snapshot(&snapshot_json(false, true, false)).is_none());
+        assert!(parse_snapshot(&snapshot_json(false, false, true)).is_none());
+    }
+
+    #[test]
+    fn test_graphql_snapshot_ignores_status_contexts_and_normalizes_case() {
+        let json = r#"{"data":{"repository":{"pullRequest":{
+            "headRefOid":"abc","baseRefName":"main","mergeable":"UNKNOWN",
+            "labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},
+            "comments":{"totalCount":0},"reviews":{"totalCount":0},
+            "reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},
+            "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{
+                "pageInfo":{"hasNextPage":false},"nodes":[
+                {"__typename":"StatusContext"},
+                {"__typename":"CheckRun","status":"IN_PROGRESS","conclusion":null}]}}}}]}
+        }}}}"#;
+        let (_, facts) = parse_snapshot(json).unwrap();
+        assert_eq!(facts.ci_conclusion, "PENDING");
+        assert_eq!(facts.mergeable, None);
+
+        let failed = json.replace(
+            r#""status":"IN_PROGRESS","conclusion":null"#,
+            r#""status":"COMPLETED","conclusion":"TIMED_OUT""#,
+        );
+        assert_eq!(parse_snapshot(&failed).unwrap().1.ci_conclusion, "FAILURE");
+
+        let only_status = json.replace(
+            r#"{"__typename":"CheckRun","status":"IN_PROGRESS","conclusion":null}"#,
+            r#"{"__typename":"StatusContext"}"#,
+        );
+        assert_eq!(
+            parse_snapshot(&only_status).unwrap().1.ci_conclusion,
+            "NONE"
+        );
+    }
+
+    #[test]
+    fn test_graphql_snapshot_empty_head_is_error() {
+        let json = snapshot_json(false, false, false)
+            .replace(r#""headRefOid":"abc""#, r#""headRefOid":"""#);
+        let snap: GqlSnapshot = parse_pr_graphql(&json, "1").unwrap();
+        assert!(snap.into_snapshot("1").is_err());
+    }
+
+    #[test]
+    fn test_graphql_snapshot_no_rollup_is_none() {
+        let json = r#"{"data":{"repository":{"pullRequest":{
+            "headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE",
+            "labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},
+            "comments":{"totalCount":0},"reviews":{"totalCount":0},
+            "reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},
+            "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}
+        }}}}"#;
+        let (_, facts) = parse_snapshot(json).unwrap();
+        assert_eq!(facts.ci_conclusion, "NONE");
+        assert_eq!(facts.mergeable, Some(true));
+    }
+
+    #[test]
+    fn test_graphql_comment_counts() {
+        let json = r#"{"data":{"repository":{"pullRequest":{
+            "comments":{"totalCount":5},"reviews":{"totalCount":2},
+            "reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
+                {"comments":{"totalCount":10}},{"comments":{"totalCount":1}}]}
+        }}}}"#;
+        let c: GqlCommentCounts = parse_pr_graphql(json, "1").unwrap();
+        assert_eq!(c.total(), Some(18));
+        let truncated = json.replace(r#""hasNextPage":false"#, r#""hasNextPage":true"#);
+        let c: GqlCommentCounts = parse_pr_graphql(&truncated, "1").unwrap();
+        assert_eq!(c.total(), None);
+    }
+
+    fn gate_json(state: &str, labels_next: bool) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"id":"PR_9","headRefOid":"abc",
+            "baseRefName":"main","state":"{state}",
+            "labels":{{"pageInfo":{{"hasNextPage":{labels_next}}},"nodes":[{{"name":"x"}}]}}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn test_graphql_gate_state_mapping_and_pr_id() {
+        for (gql, want) in [("OPEN", "open"), ("CLOSED", "closed"), ("MERGED", "closed")] {
+            let g: GqlGate = parse_pr_graphql(&gate_json(gql, false), "1").unwrap();
+            let gate = g.into_gate("1").unwrap().unwrap();
+            assert_eq!(gate.state, want);
+            assert_eq!(gate.pr_id.as_deref(), Some("PR_9"));
+            assert_eq!(gate.labels, vec!["x".to_string()]);
+        }
+    }
+
+    #[test]
+    fn test_graphql_errors_without_data_fall_back() {
+        let json = r#"{"data":null,"errors":[{"message":"Resource not accessible"}]}"#;
+        let r: Option<GqlGate> = parse_pr_graphql_opt(json, "1").unwrap();
+        assert!(r.is_none());
+        let missing = r#"{"data":{"repository":{"pullRequest":null}}}"#;
+        assert!(parse_pr_graphql_opt::<GqlGate>(missing, "1").is_err());
+    }
+
+    /// With GraphQL: one gate call, no REST, node ID captured. Without:
+    /// REST fallback with no node ID.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fetch_pr_gate_graphql_then_rest_fallback() {
+        let test = "merge_judge::tests::test_fetch_pr_gate_graphql_then_rest_fallback";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(
+            test,
+            &[("FAKE_PR", "9"), ("FAKE_EXPECT", "graphql")],
+        ) {
+            assert_eq!(crate::github::fake_gh::count(&calls, "PrGate"), 1);
+            assert_eq!(crate::github::fake_gh::count(&calls, "pulls/9"), 0);
+            let calls = crate::github::fake_gh::run_in_child(
+                test,
+                &[("FAKE_PR", "9"), ("FAKE_GRAPHQL", "fail")],
+            )
+            .unwrap();
+            assert_eq!(crate::github::fake_gh::count(&calls, "PrGate"), 1);
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "repos/o/r/pulls/9"),
+                1
+            );
+            return;
+        }
+        let gate = fetch_pr_gate("github.com", "o", "r", "9").await.unwrap();
+        let graphql = std::env::var("FAKE_EXPECT").as_deref() == Ok("graphql");
+        assert_eq!(gate.pr_id.is_some(), graphql);
+        assert_eq!(gate.state, "open");
+        assert!(gate.labels.iter().any(|l| l == labels::AUTO_MERGE));
+    }
+
+    /// `comments_unchanged_since_verdict`: one GraphQL call and no REST when
+    /// available; the three REST count calls only when GraphQL is unavailable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_comments_unchanged_graphql_then_rest_fallback() {
+        let test = "merge_judge::tests::test_comments_unchanged_graphql_then_rest_fallback";
+        if let Some(calls) = crate::github::fake_gh::run_in_child(test, &[("FAKE_PR", "9")]) {
+            assert_eq!(crate::github::fake_gh::count(&calls, "PrCommentCounts"), 1);
+            assert_eq!(crate::github::fake_gh::count(&calls, "/comments"), 0);
+            let calls = crate::github::fake_gh::run_in_child(
+                test,
+                &[("FAKE_PR", "9"), ("FAKE_GRAPHQL", "fail")],
+            )
+            .unwrap();
+            assert_eq!(crate::github::fake_gh::count(&calls, "PrCommentCounts"), 1);
+            assert_eq!(crate::github::fake_gh::count(&calls, "pulls/9/reviews"), 1);
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "issues/9/comments"),
+                1
+            );
+            assert_eq!(crate::github::fake_gh::count(&calls, "pulls/9/comments"), 1);
+            return;
+        }
+        let state = JudgeState {
+            last_fingerprint: Some(PrStateFingerprint {
+                head_sha: "abc".to_string(),
+                comment_count: 0,
+                ci_label_hash: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(
+            comments_unchanged_since_verdict("github.com", "o", "r", "9", &state)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// `get_pr_snapshot`: one cached GraphQL call and no REST when available;
+    /// REST fallback when unavailable or a page is truncated; other errors
+    /// propagate with no REST calls.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_get_pr_snapshot_graphql_fallback_and_errors() {
+        let test = "merge_judge::tests::test_get_pr_snapshot_graphql_fallback_and_errors";
+        let rest = "repos/o/r/pulls/9 ";
+        let run = |env: &[(&str, &str)]| {
+            let mut all = vec![("FAKE_PR", "9")];
+            all.extend_from_slice(env);
+            crate::github::fake_gh::run_in_child(test, &all).unwrap()
+        };
+        if let Some(calls) = crate::github::fake_gh::run_in_child(test, &[("FAKE_PR", "9")]) {
+            use crate::github::fake_gh::count;
+            assert_eq!(count(&calls, "PrSnapshot"), 1);
+            assert!(calls
+                .iter()
+                .any(|c| c.contains("PrSnapshot") && c.contains("--cache 20s")));
+            assert_eq!(count(&calls, rest), 0);
+            for env in [("FAKE_GRAPHQL", "fail"), ("FAKE_SNAP", "truncated")] {
+                let calls = run(&[env, ("FAKE_EXPECT", "ok")]);
+                assert_eq!(count(&calls, "PrSnapshot"), 1, "{calls:#?}");
+                assert_eq!(count(&calls, rest), 1, "{calls:#?}");
+            }
+            let calls = run(&[("FAKE_SNAP", "error"), ("FAKE_EXPECT", "error")]);
+            assert_eq!(count(&calls, "PrSnapshot"), 1, "{calls:#?}");
+            assert_eq!(count(&calls, rest), 0, "{calls:#?}");
+            return;
+        }
+        let result = get_pr_snapshot("github.com", "o", "r", "9").await;
+        if std::env::var("FAKE_EXPECT").as_deref() == Ok("error") {
+            assert!(result.is_err());
+            return;
+        }
+        let (fp, facts) = result.unwrap();
+        assert_eq!(fp.head_sha, "abc");
+        assert_eq!(facts.base_ref, "main");
+        assert_eq!(facts.labels, vec!["gru:auto-merge".to_string()]);
+    }
+
+    #[test]
+    fn test_graphql_gate_label_truncation_falls_back() {
+        let g: GqlGate = parse_pr_graphql(&gate_json("OPEN", true), "1").unwrap();
+        assert!(g.into_gate("1").unwrap().is_none());
     }
 
     #[test]
