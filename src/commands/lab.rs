@@ -4880,21 +4880,25 @@ async fn judge_workdir() -> Result<tempfile::TempDir> {
 ///
 /// An entry is responsible when its process is alive (`is_running()`), or when
 /// it is `Failed` (its push was refused, so the PR needs a human and the sweep
-/// must not merge it), or it is paused for agent quota and will resume. A stopped entry in any other phase has given up
-/// monitoring without a label change (review-round cap, failed rebase, monitor
+/// must not merge it), or it is paused for agent quota and will resume.
+///
+/// A stopped entry in any other phase has given up monitoring without a label change (review-round cap, failed rebase, monitor
 /// timeout, repeated API errors) and no longer owns the PR, so the sweep may
 /// merge it once it is ready. A Minion being woken has a brief window before it
 /// records its PID; the sweep can act on the PR in that window.
-fn minion_has_pr_entry(minions: &[(String, MinionInfo)], full_repo: &str, pr_number: &str) -> bool {
+fn minion_has_pr_entry(
+    minions: &[(String, MinionInfo)],
+    full_repo: &str,
+    pr_number: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
     minions.iter().any(|(_id, info)| {
         info.repo == full_repo
             && info.pr.as_deref() == Some(pr_number)
             && info.archived_at.is_none()
             && (info.is_running()
                 || info.orchestration_phase == OrchestrationPhase::Failed
-                || info
-                    .quota_paused_until
-                    .is_some_and(|t| t > chrono::Utc::now()))
+                || info.quota_paused_until.is_some_and(|t| t > now))
     })
 }
 
@@ -4904,8 +4908,15 @@ fn minion_has_pr_entry(minions: &[(String, MinionInfo)], full_repo: &str, pr_num
 async fn is_pr_monitored_by_live_minion(full_repo: &str, pr_number: u64) -> bool {
     let pr_str = pr_number.to_string();
     let repo = full_repo.to_string();
-    match with_registry(move |registry| Ok(minion_has_pr_entry(&registry.list(), &repo, &pr_str)))
-        .await
+    match with_registry(move |registry| {
+        Ok(minion_has_pr_entry(
+            &registry.list(),
+            &repo,
+            &pr_str,
+            chrono::Utc::now(),
+        ))
+    })
+    .await
     {
         Ok(result) => result,
         Err(e) => {
@@ -6470,7 +6481,7 @@ esac
         info.pid_start_time = None;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            minion_has_pr_entry(&minions, "owner/repo", "42"),
+            minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
             "Running entry with matching repo+PR must return true"
         );
     }
@@ -6481,7 +6492,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::MonitoringPr;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
             "Stopped Minion that quit monitoring must not block the sweep"
         );
     }
@@ -6490,7 +6501,12 @@ esac
     fn test_minion_has_pr_entry_stopped_completed_is_not_monitored() {
         let info = make_pr_minion("owner/repo", Some("42"), false);
         let minions = vec![("M001".to_string(), info)];
-        assert!(!minion_has_pr_entry(&minions, "owner/repo", "42"));
+        assert!(!minion_has_pr_entry(
+            &minions,
+            "owner/repo",
+            "42",
+            chrono::Utc::now()
+        ));
     }
 
     #[test]
@@ -6499,7 +6515,12 @@ esac
         info.orchestration_phase = OrchestrationPhase::MonitoringPr;
         info.quota_paused_until = Some(chrono::Utc::now() + chrono::Duration::hours(1));
         let minions = vec![("M001".to_string(), info)];
-        assert!(minion_has_pr_entry(&minions, "owner/repo", "42"));
+        assert!(minion_has_pr_entry(
+            &minions,
+            "owner/repo",
+            "42",
+            chrono::Utc::now()
+        ));
     }
 
     #[test]
@@ -6508,7 +6529,12 @@ esac
         let mut failed = make_pr_minion("owner/repo", Some("42"), false);
         failed.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), stopped), ("M002".to_string(), failed)];
-        assert!(minion_has_pr_entry(&minions, "owner/repo", "42"));
+        assert!(minion_has_pr_entry(
+            &minions,
+            "owner/repo",
+            "42",
+            chrono::Utc::now()
+        ));
     }
 
     #[test]
@@ -6517,7 +6543,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            minion_has_pr_entry(&minions, "owner/repo", "42"),
+            minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
             "Failed (push refused) Minion must keep blocking the sweep"
         );
     }
@@ -6528,7 +6554,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
             "Archived entry must not block the sweeper"
         );
     }
@@ -6539,7 +6565,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
             "Entry with a different PR number must not match"
         );
     }
@@ -6550,7 +6576,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
             "Entry for a different repo must not match"
         );
     }
@@ -6561,7 +6587,7 @@ esac
         info.orchestration_phase = OrchestrationPhase::Failed;
         let minions = vec![("M001".to_string(), info)];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
             "Entry with no PR field must not match"
         );
     }
@@ -6570,7 +6596,7 @@ esac
     fn test_minion_has_pr_entry_empty_registry() {
         let minions: Vec<(String, MinionInfo)> = vec![];
         assert!(
-            !minion_has_pr_entry(&minions, "owner/repo", "42"),
+            !minion_has_pr_entry(&minions, "owner/repo", "42", chrono::Utc::now()),
             "Empty registry yields no match"
         );
     }
