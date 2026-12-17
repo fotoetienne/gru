@@ -758,7 +758,11 @@ async fn fetch_poll_snapshot(
 
 /// REST fallbacks are skipped once shutdown is requested.
 fn ensure_rest_fallback_allowed() -> Result<()> {
-    if crate::shutdown::global().is_triggered() {
+    check_rest_fallback(crate::shutdown::global().is_triggered())
+}
+
+fn check_rest_fallback(shutdown_triggered: bool) -> Result<()> {
+    if shutdown_triggered {
         anyhow::bail!("shutdown requested; skipping REST fallback");
     }
     Ok(())
@@ -797,18 +801,53 @@ fn issue_comment_from_poll(c: &graphql::PollComment) -> IssueComment {
     }
 }
 
+/// Map a normalized (lowercase) GraphQL check status to `ci::CheckStatus`.
+/// Unrecognized values become `Unknown` (as on the REST path) and are logged.
+fn check_status_from_str(s: &str) -> ci::CheckStatus {
+    match s {
+        "queued" => ci::CheckStatus::Queued,
+        "in_progress" => ci::CheckStatus::InProgress,
+        "completed" => ci::CheckStatus::Completed,
+        other => {
+            log::debug!("Unrecognized check run status from GraphQL: {other:?}");
+            ci::CheckStatus::Unknown
+        }
+    }
+}
+
+/// Map a normalized (lowercase) GraphQL conclusion to `ci::CheckConclusion`.
+/// Unrecognized values become `Unknown` (never dropped) and are logged.
+fn check_conclusion_from_str(s: &str) -> ci::CheckConclusion {
+    use ci::CheckConclusion as C;
+    match s {
+        "success" => C::Success,
+        "failure" => C::Failure,
+        "cancelled" => C::Cancelled,
+        "timed_out" => C::TimedOut,
+        "action_required" => C::ActionRequired,
+        "neutral" => C::Neutral,
+        "skipped" => C::Skipped,
+        "stale" => C::Stale,
+        other => {
+            log::warn!("Unrecognized check run conclusion from GraphQL: {other:?}");
+            C::Unknown
+        }
+    }
+}
+
 /// Convert normalized GraphQL check-run strings into `ci::CheckRun`s (names
 /// aren't needed for failure counting).
 fn check_runs_from_poll(data: &graphql::PrPollData) -> Vec<CheckRun> {
-    fn parse<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
-        serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
-    }
     data.check_runs
         .iter()
         .map(|cr| CheckRun {
             name: String::new(),
-            status: cr.status.as_deref().and_then(parse).unwrap_or_default(),
-            conclusion: cr.conclusion.as_deref().and_then(parse),
+            status: cr
+                .status
+                .as_deref()
+                .map(check_status_from_str)
+                .unwrap_or_default(),
+            conclusion: cr.conclusion.as_deref().map(check_conclusion_from_str),
             duration: None,
             output: None,
         })
@@ -4675,8 +4714,26 @@ mod tests {
     }
 
     #[test]
-    fn rest_fallback_blocked_after_shutdown() {
-        // Not triggered by default in tests.
-        assert!(ensure_rest_fallback_allowed().is_ok());
+    fn rest_fallback_gated_on_shutdown() {
+        assert!(check_rest_fallback(false).is_ok());
+        let err = check_rest_fallback(true).unwrap_err();
+        assert!(err.to_string().contains("shutdown"));
+    }
+
+    #[test]
+    fn unrecognized_conclusion_maps_to_unknown_not_dropped() {
+        assert_eq!(
+            check_conclusion_from_str("startup_failure"),
+            ci::CheckConclusion::Unknown
+        );
+        assert_eq!(
+            check_conclusion_from_str("timed_out"),
+            ci::CheckConclusion::TimedOut
+        );
+        assert_eq!(check_status_from_str("waiting"), ci::CheckStatus::Unknown);
+        assert_eq!(
+            check_status_from_str("in_progress"),
+            ci::CheckStatus::InProgress
+        );
     }
 }
