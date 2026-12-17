@@ -200,7 +200,6 @@ pub(crate) async fn fetch_pr_merge_data(
 /// Returns `Ok(Some(stdout))` on success, `Ok(None)` when the GraphQL endpoint
 /// is unavailable (see [`is_graphql_unavailable`]; caller should fall back to
 /// REST), and `Err` for any other failure.
-#[allow(dead_code)] // shared helper for follow-up GraphQL migrations
 pub(crate) async fn run_graphql_query(host: &str, args: &[&str]) -> Result<Option<String>> {
     let mut full = vec!["api", "graphql"];
     full.extend_from_slice(args);
