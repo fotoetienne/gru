@@ -702,6 +702,8 @@ fn parse_graphql_check_runs(stdout: &str) -> Result<GraphqlCheckRuns> {
 
     let mut checks = Vec::new();
     for node in contexts["nodes"].as_array().into_iter().flatten() {
+        // Legacy commit `StatusContext` nodes are skipped on purpose: the REST
+        // `check-runs` endpoint never returned them either.
         if node["__typename"].as_str() != Some("CheckRun") {
             continue;
         }
