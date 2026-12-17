@@ -113,6 +113,13 @@ async fn spawn_worker(
     // lives on the open file description, so the worker keeps the minion
     // protected after the launcher drops its copy.
     cmd.env_remove(crate::minion_lock::INHERITED_LOCK_FD_ENV);
+    // Where fd handoff is unsupported, release the launcher's guard before
+    // spawning so the worker's own acquire can't contend with it.
+    #[cfg(not(unix))]
+    let handoff_lock = {
+        drop(handoff_lock);
+        None::<MinionLock>
+    };
     #[cfg(unix)]
     let lock_fd = handoff_lock.as_ref().map(|l| l.raw_fd());
     #[cfg(not(unix))]

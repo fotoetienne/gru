@@ -76,24 +76,32 @@ fn evaluate_existing_minions(
     // registry state. Without this guard a Failed minion could appear
     // "AlreadyRunning" because an unrelated live PID is sitting on it,
     // causing EXIT_ALREADY_RUNNING and a thrash loop (issue #879).
-    let is_validated_running = |info: &MinionInfo| {
+    //
+    // A held per-minion lock also counts as running (issue #977): between
+    // worktree setup and the worker's PID being recorded the registry shows
+    // `pid: None`, but the launcher/worker already holds the lock. Without
+    // this a second `gru do` would auto-resume the half-started Minion.
+    let is_validated_running = |id: &str, info: &MinionInfo| {
         !info.orchestration_phase.is_terminal()
-            && info.is_running()
-            && (info.pid_start_time.is_some()
-                || !cfg!(any(target_os = "macos", target_os = "linux")))
+            && ((info.is_running()
+                && (info.pid_start_time.is_some()
+                    || !cfg!(any(target_os = "macos", target_os = "linux"))))
+                || crate::minion_lock::is_held(id))
     };
 
     // Sort deterministically: validated-running Minions first, then by most recent
     // start time. Use the same predicate as `any_running` below so the sort order
     // is consistent with what triggers the AlreadyRunning path.
-    existing.sort_by(|(_, a), (_, b)| {
-        is_validated_running(b)
-            .cmp(&is_validated_running(a))
-            .then_with(|| b.last_activity.cmp(&a.last_activity))
+    existing.sort_by(|a, b| {
+        is_validated_running(&b.0, &b.1)
+            .cmp(&is_validated_running(&a.0, &a.1))
+            .then_with(|| b.1.last_activity.cmp(&a.1.last_activity))
     });
 
     // Check if any minion is actually running.
-    let any_running = existing.iter().any(|(_, info)| is_validated_running(info));
+    let any_running = existing
+        .iter()
+        .any(|(id, info)| is_validated_running(id, info));
 
     if any_running {
         // Only show non-terminal entries in the error output — terminal ones
