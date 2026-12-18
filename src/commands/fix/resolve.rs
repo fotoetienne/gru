@@ -231,16 +231,9 @@ fn evaluate_with_own_pid(
     // Managed checkouts that `gru clean` removed (leaving the metadata dir and
     // registry entry) are skipped too, so reruns start fresh instead of
     // selecting the same broken Minion every time.
-    let work_dir = crate::workspace::Workspace::global()
-        .ok()
-        .map(|ws| ws.work().to_path_buf());
-    let checkout_present = |info: &MinionInfo| match &work_dir {
-        Some(dir) => info.missing_checkout_reason(dir).is_none(),
-        None => info.worktree.exists(),
-    };
     let resumable = existing.iter().find(|(id, info)| {
         !info.orchestration_phase.is_terminal()
-            && checkout_present(info)
+            && info.has_resumable_dir()
             && state_of(id) == LockState::Free
     });
 

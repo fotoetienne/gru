@@ -899,6 +899,16 @@ impl MinionInfo {
         }
     }
 
+    /// Whether this Minion's working directory is still usable for a resume,
+    /// using the shared [`missing_checkout_reason`](Self::missing_checkout_reason)
+    /// rule. Falls back to a plain existence check if the workspace is unavailable.
+    pub(crate) fn has_resumable_dir(&self) -> bool {
+        match Workspace::global() {
+            Ok(ws) => self.missing_checkout_reason(ws.work()).is_none(),
+            Err(_) => self.worktree.exists(),
+        }
+    }
+
     /// Counts a resume toward `attempt_count` (which `gru lab` caps with
     /// `max_resume_attempts`). If the run then stops on a usage quota,
     /// [`record_quota_exit`](Self::record_quota_exit) gives the attempt back.

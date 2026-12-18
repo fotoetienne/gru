@@ -1663,7 +1663,7 @@ async fn find_resumable_minions(config: &LabConfig) -> Result<Vec<ResumableMinio
                     info.mode == MinionMode::Stopped || (info.pid.is_some() && !info.is_running());
                 process_dead
                     && info.orchestration_phase.is_active()
-                    && info.worktree.exists()
+                    && info.has_resumable_dir()
                     && repos.contains(&info.repo)
             })
             .map(|(minion_id, info)| ResumableMinion { minion_id, info })
@@ -2044,7 +2044,7 @@ fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
         .find(|(_, info)| {
             info.quota_paused_until.is_some()
                 && info.orchestration_phase == OrchestrationPhase::RunningAgent
-                && info.worktree.exists()
+                && info.has_resumable_dir()
         })
         .map(|(id, _)| id.clone())
 }
@@ -2844,7 +2844,7 @@ fn resume_target_agent(mut minions: Vec<(String, MinionInfo)>) -> Option<String>
     minions.sort_by_key(|(_, info)| std::cmp::Reverse(info.last_activity));
     minions
         .into_iter()
-        .find(|(_, info)| !info.orchestration_phase.is_terminal() && info.worktree.exists())
+        .find(|(_, info)| !info.orchestration_phase.is_terminal() && info.has_resumable_dir())
         .map(|(_, info)| info.agent_name)
 }
 

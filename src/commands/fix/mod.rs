@@ -289,6 +289,17 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
     let info =
         registry_info.with_context(|| format!("Minion {} not found in registry", minion_id))?;
 
+    // Revalidate the checkout under the worker's lock: where lock handoff is
+    // unsupported (non-Unix) the launcher's validation can be stale, and a
+    // surviving metadata dir would otherwise be used as the checkout.
+    if !info.has_resumable_dir() {
+        crate::minion_registry::mark_minion_failed(minion_id).await;
+        anyhow::bail!(
+            "Minion {} has no usable checkout (probably removed by `gru clean`)",
+            minion_id
+        );
+    }
+
     // Validate repo format
     if !info.repo.contains('/') {
         anyhow::bail!("Invalid repo format in registry: '{}'", info.repo);
