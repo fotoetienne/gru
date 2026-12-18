@@ -236,20 +236,21 @@ async fn sweeper_retry_never_cancels_a_newer_approval() {
     assert!(!s.has_pending_cancel());
 }
 
-/// Escalation whose cancel keeps failing is retried by the sweeper until
-/// every step lands; the label step is recorded for the monitor's
-/// "human cleared the hold" detection.
+/// An escalation whose cancel fails once is retried until it completes,
+/// and the label and comment that already landed are not repeated.
 #[cfg(unix)]
 #[tokio::test]
-async fn escalation_retries_until_all_steps_land() {
+async fn escalation_recovers_without_repeating_completed_steps() {
     if let Some(calls) = crate::github::fake_gh::run_in_child(
-        "merge_judge::reconcile_tests::escalation_retries_until_all_steps_land",
-        &[("FAKE_PR", "9"), ("FAKE_CANCEL", "fail")],
+        "merge_judge::reconcile_tests::escalation_recovers_without_repeating_completed_steps",
+        &[("FAKE_PR", "9"), ("FAKE_CANCEL", "fail_once")],
     ) {
-        assert!(
-            crate::github::fake_gh::count(&calls, "disablePullRequestAutoMerge") >= 2,
-            "{calls:#?}"
-        );
+        let count = |n| crate::github::fake_gh::count(&calls, n);
+        // Cancel: failed once, then succeeded.
+        assert_eq!(count("disablePullRequestAutoMerge"), 2, "{calls:#?}");
+        // Label and comment landed on the first attempt only.
+        assert_eq!(count("--add-label"), 1, "{calls:#?}");
+        assert_eq!(count("pr comment 9"), 1, "{calls:#?}");
         return;
     }
     let mut s = JudgeState::new();
@@ -261,13 +262,17 @@ async fn escalation_retries_until_all_steps_land() {
         label_done: false,
         comment_done: false,
     }));
-    for _ in 0..2 {
-        retry_pending_escalation("github.com", "o", "r", "9", None, &mut s).await;
-        // Cancel keeps failing, so the escalation stays pending...
-        assert!(s.has_pending_escalation());
-        // ...while the label landed, so the hold is recorded.
-        assert!(s.label_was_applied());
-    }
+    retry_pending_escalation("github.com", "o", "r", "9", None, &mut s).await;
+    // Cancel failed, so the escalation stays pending; the label is recorded.
+    assert!(s.has_pending_escalation());
+    assert!(s.label_was_applied());
+
+    retry_pending_escalation("github.com", "o", "r", "9", None, &mut s).await;
+    assert!(!s.has_pending_escalation());
+
+    // Nothing pending: a further retry is a no-op.
+    retry_pending_escalation("github.com", "o", "r", "9", None, &mut s).await;
+
     // A human clearing the label makes the judge re-run on the same head.
     s.mark_escalation_cleared();
     assert!(!s.label_was_applied());
