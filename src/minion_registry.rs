@@ -61,8 +61,13 @@ pub(crate) async fn revert_to_stopped(minion_id: &str) {
 /// Atomically mark a minion as failed: clear the process claim and set the
 /// orchestration phase to [`OrchestrationPhase::Failed`] in a single registry write.
 pub(crate) async fn mark_minion_failed(minion_id: &str) {
+    let _ = try_mark_minion_failed(minion_id).await;
+}
+
+/// Like [`mark_minion_failed`] but reports registry errors to the caller.
+pub(crate) async fn try_mark_minion_failed(minion_id: &str) -> Result<()> {
     let mid = minion_id.to_string();
-    let _ = with_registry(move |reg| {
+    with_registry(move |reg| {
         reg.update(&mid, |info| {
             info.mode = MinionMode::Stopped;
             info.clear_pid();
@@ -70,7 +75,7 @@ pub(crate) async fn mark_minion_failed(minion_id: &str) {
             info.last_activity = Utc::now();
         })
     })
-    .await;
+    .await
 }
 
 /// Prune stale registry entries where worktrees no longer exist.
@@ -876,16 +881,13 @@ impl MinionInfo {
 
     /// Why this Minion's working directory can't be resumed, if it can't.
     ///
-    /// Minions whose directory is `<work_dir>/.../<branch>` use a managed checkout, which must still
-    /// contain a `.git` marker (`checkout_path()` falls back to the metadata
-    /// dir when `checkout/` is gone). Other Minions (e.g. `gru prompt
-    /// --worktree <dir>` / `--no-worktree`) run in a user-chosen directory
-    /// that need not be a git root, so only its existence is required.
+    /// Managed Minions (their directory was created by Gru under `work_dir`)
+    /// must still contain a `.git` marker: `checkout_path()` falls back to the
+    /// metadata dir when `checkout/` is gone. Directories the user chose
+    /// (`gru prompt --worktree <dir>` / `--no-worktree`, including
+    /// subdirectories of a checkout) only need to exist.
     pub(crate) fn missing_checkout_reason(&self, work_dir: &Path) -> Option<String> {
-        // Managed Minions live at `<work_dir>/<owner>/<repo>/<branch>`; a
-        // directory merely *inside* work_dir (e.g. `--worktree <checkout>/src`
-        // for a prompt) is borrowed and only needs to exist.
-        if self.worktree.starts_with(work_dir) && self.worktree.ends_with(&self.branch) {
+        if self.is_managed_dir(work_dir) {
             let checkout = self.checkout_path();
             (!checkout.join(".git").exists())
                 .then(|| format!("its checkout no longer exists ({})", checkout.display()))
@@ -896,6 +898,28 @@ impl MinionInfo {
                     self.worktree.display()
                 )
             })
+        }
+    }
+
+    /// Whether `worktree` is a Gru-created minion directory rather than a
+    /// borrowed one.
+    ///
+    /// `do`, `adopt` and `review` always create `<work_dir>/<owner>/<repo>/<dir>`
+    /// (the directory name need not match the branch: adopt/review use the PR
+    /// branch). `prompt` borrows arbitrary directories, so it counts as managed
+    /// only when its auto-created path ends with its (non-empty) branch. Anything
+    /// inside a `checkout/` component is a borrowed subdirectory. Keep in sync
+    /// with `Workspace::work_dir` and the prompt workspace setup.
+    fn is_managed_dir(&self, work_dir: &Path) -> bool {
+        let Ok(rel) = self.worktree.strip_prefix(work_dir) else {
+            return false;
+        };
+        if rel.components().any(|c| c.as_os_str() == "checkout") {
+            return false;
+        }
+        match self.command.as_str() {
+            "do" | "adopt" | "review" => true,
+            _ => !self.branch.is_empty() && self.worktree.ends_with(&self.branch),
         }
     }
 
@@ -1628,25 +1652,36 @@ mod tests {
         let tmp = tempdir().unwrap();
         let work = tmp.path().join("work");
         let mut info = test_minion_info();
+        info.command = "do".to_string();
 
         // Managed: metadata dir survives but checkout/ is gone.
-        info.worktree = work.join("minion/issue-42-M001");
+        info.worktree = work.join("o/r/minion/issue-42-M001");
         std::fs::create_dir_all(&info.worktree).unwrap();
         assert!(info.missing_checkout_reason(&work).is_some());
-        // Managed checkout present.
         let checkout = info.worktree.join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
         std::fs::write(checkout.join(".git"), "gitdir: x").unwrap();
         assert!(info.missing_checkout_reason(&work).is_none());
 
-        // Borrowed dir inside work_dir (not the branch-named minion dir).
-        let borrowed = work.join("minion/issue-42-M001/checkout/src");
-        info.worktree = borrowed.clone();
+        // Borrowed subdir of a checkout (prompt, empty branch): existence only.
+        info.command = "prompt".to_string();
+        info.branch = String::new();
+        info.worktree = checkout.join("src");
         assert!(info.missing_checkout_reason(&work).is_some());
-        std::fs::create_dir_all(&borrowed).unwrap();
+        std::fs::create_dir_all(&info.worktree).unwrap();
         assert!(info.missing_checkout_reason(&work).is_none());
 
+        // Adopt/review dirs are named after the PR, not the minion branch.
+        for cmd in ["adopt", "review"] {
+            info.command = cmd.to_string();
+            info.branch = "feature/x".to_string();
+            info.worktree = work.join("o/r/minion/pr-7-M002");
+            std::fs::create_dir_all(&info.worktree).unwrap();
+            assert!(info.missing_checkout_reason(&work).is_some(), "{cmd}");
+        }
+
         // External prompt dir: needs to exist, not to contain `.git`.
+        info.command = "prompt".to_string();
         let ext = tmp.path().join("external");
         info.worktree = ext.clone();
         assert!(info.missing_checkout_reason(&work).is_some());
