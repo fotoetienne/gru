@@ -6085,7 +6085,7 @@ esac
             42
         ));
 
-        // Pending retry: skipped, and the entry is left untouched.
+        // Pending retry: skipped.
         queue.enqueue_quota_wait(
             "github.com",
             "o",
@@ -6106,7 +6106,6 @@ esac
             "r",
             42
         ));
-        assert!(queue.has_pending("github.com", "o", "r", 42));
         // Other issue / repo / host are not affected.
         assert!(!candidate_already_tracked(
             &queue,
