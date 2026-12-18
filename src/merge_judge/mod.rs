@@ -18,6 +18,21 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
 
+mod merge;
+mod observe;
+mod policy;
+#[cfg(test)]
+mod reconcile_tests;
+mod state;
+
+pub(crate) use merge::*;
+pub(crate) use observe::*;
+pub(crate) use policy::*;
+
+#[cfg(test)]
+use state::pending_merge_backoff_minutes;
+pub(crate) use state::{CancelWork, JudgeState, PendingEscalation, PendingMerge};
+
 use crate::agent::AgentBackend;
 use crate::github;
 use crate::labels;
@@ -129,484 +144,6 @@ impl CurrentFacts {
         hasher.finish()
     }
 }
-
-/// Tracks the judge's state across poll iterations.
-#[derive(Debug)]
-///
-/// # Merge-state invariants (policy repos, enforce mode)
-///
-/// - A GitHub auto-merge request or merge-queue entry may be active only if
-///   `pending_merge` holds an approval for the PR's current head and base,
-///   or a human requested it after the `gru:needs-human-review` hold was
-///   last applied (see `parse_merge_cancellations`).
-/// - Every path that skips judging (input failure, not ready, unknown
-///   readiness, hold, head moved, startup) cancels any other GitHub merge.
-///   A failed cancel is kept as `pending_cancel` (or in `pending_escalation`)
-///   and retried until it succeeds, even after the PR leaves the sweep.
-/// - A newer approval (`set_pending_merge`) or a successful reconcile
-///   retires older cancel work.
-/// - Gru never pushes commits that change a policy file while GitHub could
-///   merge them (`guard_policy_push`).
-pub(crate) struct JudgeState {
-    /// Last PR state we evaluated.
-    last_fingerprint: Option<PrStateFingerprint>,
-    /// Number of consecutive "wait" responses with no state change.
-    consecutive_waits: u32,
-    /// Number of consecutive failures (parse errors, CLI errors) on the same fingerprint.
-    consecutive_failures: u32,
-    /// When the current wait expires (if any).
-    wait_until: Option<DateTime<Utc>>,
-    /// When the next failure retry is allowed (exponential backoff).
-    retry_after: Option<DateTime<Utc>>,
-    /// Whether the judge has escalated and the label was confirmed applied.
-    label_applied: bool,
-    /// A cancel of GitHub's merge failed and no approval or escalation
-    /// tracks it: retried (even after the PR leaves the sweep's listing)
-    /// until it succeeds. See [`JudgeState::note_cancel_result`].
-    pending_cancel: bool,
-    /// The pending cancel is a [`cancel_unapproved_merge`], so its retry
-    /// re-runs that function's opt-in and policy checks instead of
-    /// cancelling unconditionally.
-    pending_cancel_unapproved: bool,
-    /// Whether a failure-triggered escalation has already been performed
-    /// for the current fingerprint (prevents repeated label/comment spam).
-    failure_escalated: bool,
-    /// Head SHA for which an observe-mode verdict comment was posted (or
-    /// found already present). Limits observe comments to one per head.
-    observed_head_sha: Option<String>,
-    /// Comments Gru itself posted on the PR since `last_fingerprint` was
-    /// recorded (observe-mode verdicts). They raise the PR's comment count
-    /// but are not a state change worth another judge run.
-    own_comments: usize,
-    /// Whether a repo merge policy applies to this PR, as of the last policy
-    /// check: `Some(true)` policy loaded or PR changes a policy file,
-    /// `Some(false)` no policy, `None` unknown (not checked yet, or the
-    /// lookup failed). Lets observe mode hold back on judge failures too.
-    policy_applies: Option<bool>,
-    /// Observe-mode verdict whose comment failed to post; retried on later
-    /// polls even though the judge itself won't re-run.
-    pending_observe: Option<(String, JudgeResponse)>,
-    /// Merge the judge approved but that GitHub hasn't accepted yet (e.g.
-    /// a branch rule still pending). Retried while the PR state is
-    /// unchanged; any new evaluation clears it.
-    pending_merge: Option<PendingMerge>,
-    /// Attempts at the current pending merge, for retry backoff.
-    pending_merge_attempts: u32,
-    /// Consecutive attempts at the current pending merge that GitHub
-    /// refused (a merge waiting in the queue isn't a failure).
-    pending_merge_failures: u32,
-    /// Earliest time to retry the pending merge.
-    pending_merge_retry_after: Option<DateTime<Utc>>,
-    /// Escalation whose label or comment failed to land; retried on later
-    /// polls (an unchanged PR never re-runs the judge to escalate again).
-    pending_escalation: Option<PendingEscalation>,
-    /// Head for which the sweeper already escalated a policy-file change
-    /// without running the judge, so later sweeps don't re-escalate it.
-    protected_escalated_head: Option<(String, String)>,
-    /// Head and base whose changed files were last checked for a policy-file
-    /// change outside the judge (see [`protect_policy_change_at`]), so an
-    /// unchanged PR isn't listed again on every poll.
-    policy_change_checked: Option<(String, String)>,
-    /// Base branch of the PR state most recently evaluated.
-    last_base_ref: Option<String>,
-}
-
-/// An escalation that is not fully applied yet.
-#[derive(Debug, Clone)]
-pub(crate) struct PendingEscalation {
-    /// Head SHA the escalation was decided for. A retry is dropped once the
-    /// PR moves past it, so a stale label can't block judging the new head.
-    head_sha: Option<String>,
-    /// Base branch the escalation was decided for. Retargeting changes the
-    /// diff without moving the head, so it invalidates the escalation too.
-    base_ref: Option<String>,
-    response: JudgeResponse,
-    /// Any GitHub auto-merge request or merge-queue entry was cancelled.
-    cancel_done: bool,
-    label_done: bool,
-    comment_done: bool,
-}
-
-/// Minutes to wait before retry `attempts` of a pending merge.
-fn pending_merge_backoff_minutes(attempts: u32) -> i64 {
-    2i64.saturating_pow(attempts.saturating_sub(1)).min(15)
-}
-
-/// A judge-approved merge awaiting a successful merge call.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingMerge {
-    /// Head SHA the judge approved; the merge is pinned to it.
-    pub(crate) head_sha: String,
-    /// Base branch the approval was for. Retargeting changes the diff
-    /// without changing the head, so the merge re-checks this too.
-    pub(crate) base_ref: String,
-    /// Merge immediately instead of enabling auto-merge. See [`merge_pr`].
-    pub(crate) direct: bool,
-}
-
-impl Default for JudgeState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl JudgeState {
-    pub(crate) fn new() -> Self {
-        Self {
-            last_fingerprint: None,
-            consecutive_waits: 0,
-            consecutive_failures: 0,
-            wait_until: None,
-            retry_after: None,
-            label_applied: false,
-            pending_cancel: false,
-            pending_cancel_unapproved: false,
-            failure_escalated: false,
-            observed_head_sha: None,
-            own_comments: 0,
-            policy_applies: None,
-            pending_observe: None,
-            pending_merge: None,
-            pending_merge_attempts: 0,
-            pending_merge_failures: 0,
-            pending_merge_retry_after: None,
-            pending_escalation: None,
-            protected_escalated_head: None,
-            policy_change_checked: None,
-            last_base_ref: None,
-        }
-    }
-
-    /// True if an escalation's label or comment is still to be applied.
-    pub(crate) fn has_pending_escalation(&self) -> bool {
-        self.pending_escalation.is_some()
-    }
-
-    /// Base branch of the most recently evaluated PR state, if any.
-    pub(crate) fn last_base_ref(&self) -> Option<&str> {
-        self.last_base_ref.as_deref()
-    }
-
-    /// Record that a policy-file change on `head_sha` targeting `base_ref`
-    /// was escalated.
-    pub(crate) fn mark_protected_escalated(&mut self, head_sha: &str, base_ref: &str) {
-        self.protected_escalated_head = Some((head_sha.to_string(), base_ref.to_string()));
-    }
-
-    /// True if that exact head and base were already escalated. A retarget
-    /// is a different diff and gets its own escalation.
-    pub(crate) fn protected_escalated_for(&self, head_sha: &str, base_ref: &str) -> bool {
-        self.protected_escalated_head
-            .as_ref()
-            .is_some_and(|(head, base)| head == head_sha && base == base_ref)
-    }
-
-    /// Record the outcome of a cancel of GitHub's merge: a failure stays
-    /// pending until a later cancel succeeds.
-    pub(crate) fn note_cancel_result(&mut self, ok: bool) {
-        self.pending_cancel = !ok;
-        self.pending_cancel_unapproved = false;
-    }
-
-    /// Record a failed [`cancel_unapproved_merge`] (e.g. GitHub's merge
-    /// state couldn't be read). Its retry runs the same checks, so it never
-    /// cancels a maintainer's merge on a PR without `gru:auto-merge`, or a
-    /// merge on a policy-free PR that doesn't change a policy file. An
-    /// unconditional cancel already pending is kept.
-    pub(crate) fn note_unapproved_cancel_failed(&mut self) {
-        if !self.pending_cancel {
-            self.pending_cancel_unapproved = true;
-        }
-        self.pending_cancel = true;
-    }
-
-    /// True if an approved merge is pending for exactly this head and base.
-    pub(crate) fn pending_merge_covers(&self, head_sha: &str, base_ref: &str) -> bool {
-        self.pending_merge
-            .as_ref()
-            .is_some_and(|p| p.head_sha == head_sha && p.base_ref == base_ref)
-    }
-
-    /// True if a failed cancel of GitHub's merge still needs retrying.
-    pub(crate) fn has_pending_cancel(&self) -> bool {
-        self.pending_cancel
-    }
-
-    /// Remember an approved merge that GitHub (or the final gate) didn't
-    /// accept yet, and back off before the next attempt: 1, 2, 4, 8, then
-    /// 15 minutes. A blocked merge isn't retried on every 30s poll.
-    pub(crate) fn set_pending_merge(&mut self, pending: PendingMerge) {
-        self.record_pending_merge(pending, true);
-    }
-
-    /// Like [`Self::set_pending_merge`], for a merge GitHub accepted into
-    /// its merge queue: rechecked with the same backoff (GitHub may drop
-    /// it), but a slow queue isn't reported as a failing merge.
-    pub(crate) fn set_queued_merge(&mut self, pending: PendingMerge) {
-        self.record_pending_merge(pending, false);
-    }
-
-    fn record_pending_merge(&mut self, pending: PendingMerge, failed: bool) {
-        // A newer approval supersedes earlier cancel work: evaluate already
-        // reconciled GitHub's side before judging.
-        self.note_cancel_result(true);
-        if self.pending_merge.as_ref() == Some(&pending) {
-            self.pending_merge_attempts = self.pending_merge_attempts.saturating_add(1);
-        } else {
-            self.pending_merge_attempts = 1;
-            self.pending_merge_failures = 0;
-        }
-        self.pending_merge_failures = if failed {
-            self.pending_merge_failures.saturating_add(1)
-        } else {
-            0
-        };
-        if self.pending_merge_failures == PENDING_MERGE_ERROR_AFTER {
-            // E.g. the repo disallows squash merges: make it visible instead
-            // of retrying quietly forever.
-            log::error!(
-                "❌ Approved merge of {} has failed {} times; still retrying every 15 minutes. \
-                 Check the repo's allowed merge methods and branch protection.",
-                pending.head_sha,
-                self.pending_merge_failures
-            );
-        }
-        let mins = pending_merge_backoff_minutes(self.pending_merge_attempts);
-        self.pending_merge_retry_after = Some(Utc::now() + chrono::Duration::minutes(mins));
-        self.pending_merge = Some(pending);
-    }
-
-    /// The approved merge to retry, if any, ignoring backoff. Only valid
-    /// while the PR state matches the evaluated one; new evaluations clear it.
-    #[cfg(test)]
-    pub(crate) fn pending_merge(&self) -> Option<&PendingMerge> {
-        self.pending_merge.as_ref()
-    }
-
-    /// The pending merge, if its backoff has expired.
-    pub(crate) fn due_pending_merge(&self) -> Option<&PendingMerge> {
-        match self.pending_merge_retry_after {
-            Some(after) if Utc::now() < after => None,
-            _ => self.pending_merge.as_ref(),
-        }
-    }
-
-    /// Whether a merge policy applies as of the last check (`None` = unknown).
-    pub(crate) fn policy_applies(&self) -> Option<bool> {
-        self.policy_applies
-    }
-
-    /// Forget the last evaluated PR state so the next poll re-runs the judge.
-    pub(crate) fn invalidate_verdict(&mut self) {
-        self.last_fingerprint = None;
-        self.wait_until = None;
-        self.consecutive_waits = 0;
-    }
-
-    /// True if an approved merge is pending or the PR is in the merge queue
-    /// on Gru's behalf.
-    pub(crate) fn has_pending_merge(&self) -> bool {
-        self.pending_merge.is_some()
-    }
-
-    pub(crate) fn clear_pending_merge(&mut self) {
-        self.pending_merge = None;
-        self.pending_merge_attempts = 0;
-        self.pending_merge_failures = 0;
-        self.pending_merge_retry_after = None;
-    }
-
-    /// True unless the last policy check found the repo has no policy.
-    /// Unknown counts as "may apply" so observe mode errs toward not acting.
-    pub(crate) fn policy_may_apply(&self) -> bool {
-        self.policy_applies != Some(false)
-    }
-
-    /// True if `fingerprint` describes the same PR state as the last one
-    /// evaluated, ignoring comments Gru itself posted since then.
-    fn same_state(&self, fingerprint: &PrStateFingerprint) -> bool {
-        let Some(last) = &self.last_fingerprint else {
-            return false;
-        };
-        last.head_sha == fingerprint.head_sha
-            && last.ci_label_hash == fingerprint.ci_label_hash
-            && fingerprint.comment_count >= last.comment_count
-            && fingerprint.comment_count <= last.comment_count + self.own_comments
-    }
-
-    /// Note that Gru posted a comment on the PR, so the next fingerprint's
-    /// higher comment count doesn't trigger a re-evaluation by itself.
-    pub(crate) fn note_own_comment(&mut self) {
-        self.own_comments += 1;
-    }
-
-    /// Head SHA of the most recently evaluated PR state, if any.
-    pub(crate) fn last_head_sha(&self) -> Option<&str> {
-        self.last_fingerprint.as_ref().map(|f| f.head_sha.as_str())
-    }
-
-    /// Returns true if the judge should be invoked for the given PR state.
-    pub(crate) fn should_invoke(&self, fingerprint: &PrStateFingerprint) -> bool {
-        // If PR state changed, always re-invoke.
-        if !self.same_state(fingerprint) {
-            return true;
-        }
-
-        // If we've hit the failure cap, stop retrying until state changes.
-        if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-            return false;
-        }
-
-        // If we have failures below the cap, retry after backoff expires.
-        if self.consecutive_failures > 0 {
-            return match self.retry_after {
-                Some(until) => Utc::now() >= until,
-                None => true,
-            };
-        }
-
-        // Same state — only invoke if a wait timer expired.
-        if let Some(until) = self.wait_until {
-            return Utc::now() >= until;
-        }
-
-        // Same state, no wait timer — don't re-invoke.
-        false
-    }
-
-    /// Record a failure (parse error, CLI error) for the given fingerprint.
-    /// Updates the fingerprint and sets a backoff timer so `should_invoke`
-    /// will allow retries up to `MAX_CONSECUTIVE_FAILURES`.
-    pub(crate) fn record_failure(&mut self, fingerprint: PrStateFingerprint) {
-        let state_changed = !self.same_state(&fingerprint);
-        if state_changed {
-            self.consecutive_failures = 0;
-            // Reset stale wait state from previous fingerprint to avoid
-            // leaking wait_until/consecutive_waits into the new state.
-            self.consecutive_waits = 0;
-            self.wait_until = None;
-            self.failure_escalated = false;
-        }
-        self.consecutive_failures += 1;
-        // Exponential backoff: 2min, 4min, 8min (capped at 10min).
-        let backoff_mins = (2u64.saturating_pow(self.consecutive_failures)).min(10);
-        self.retry_after = Some(Utc::now() + chrono::Duration::minutes(backoff_mins as i64));
-        self.last_fingerprint = Some(fingerprint);
-        self.own_comments = 0;
-        self.pending_observe = None;
-        self.clear_pending_merge();
-        self.pending_escalation = None;
-    }
-
-    /// Returns the number of consecutive failures on the current fingerprint.
-    pub(crate) fn consecutive_failures(&self) -> u32 {
-        self.consecutive_failures
-    }
-
-    /// Returns the retry backoff remaining in minutes (rounded up), or 0
-    /// if no backoff is active.
-    pub(crate) fn retry_backoff_minutes(&self) -> i64 {
-        match self.retry_after {
-            Some(until) => {
-                let remaining = until - Utc::now();
-                (remaining.num_seconds() + 59).max(0) / 60 // round up
-            }
-            None => 0,
-        }
-    }
-
-    /// Returns true if the failure cap has been reached and escalation
-    /// has not yet been performed for this fingerprint.
-    pub(crate) fn should_escalate_on_failure(&self) -> bool {
-        self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES && !self.failure_escalated
-    }
-
-    /// Mark that a failure-triggered escalation has been performed,
-    /// preventing repeated label/comment spam on subsequent poll cycles.
-    pub(crate) fn mark_failure_escalated(&mut self) {
-        self.failure_escalated = true;
-    }
-
-    /// Record the judge's response and update internal state.
-    pub(crate) fn record_response(
-        &mut self,
-        fingerprint: PrStateFingerprint,
-        response: &JudgeResponse,
-    ) {
-        let state_changed = !self.same_state(&fingerprint);
-
-        if state_changed {
-            self.consecutive_waits = 0;
-        }
-
-        self.consecutive_failures = 0;
-        self.retry_after = None;
-        self.failure_escalated = false;
-        self.last_fingerprint = Some(fingerprint);
-        self.own_comments = 0;
-        self.pending_observe = None;
-        self.clear_pending_merge();
-        self.pending_escalation = None;
-
-        match &response.action {
-            JudgeAction::Wait(duration) => {
-                self.consecutive_waits += 1;
-                let chrono_duration = chrono::Duration::from_std(*duration).unwrap_or_else(|e| {
-                    log::warn!("Wait duration out of range: {e}, using 15m default");
-                    chrono::Duration::minutes(15)
-                });
-                self.wait_until = Some(Utc::now() + chrono_duration);
-            }
-            JudgeAction::Escalate => {
-                self.consecutive_waits = 0;
-                self.wait_until = None;
-                // Note: label_applied is set by the caller after the label is
-                // actually applied, not here.
-            }
-            JudgeAction::Merge => {
-                self.consecutive_waits = 0;
-                self.wait_until = None;
-            }
-        }
-    }
-
-    /// Returns the number of consecutive waits with no state change.
-    pub(crate) fn consecutive_waits(&self) -> u32 {
-        self.consecutive_waits
-    }
-
-    /// Mark that the escalation label was successfully applied.
-    pub(crate) fn mark_label_applied(&mut self) {
-        self.label_applied = true;
-    }
-
-    /// Returns true if the label was previously applied by the judge.
-    pub(crate) fn label_was_applied(&self) -> bool {
-        self.label_applied
-    }
-
-    /// Note that `gru:needs-human-review` was cleared by a human.
-    /// Only has effect if the label was previously applied.
-    pub(crate) fn mark_escalation_cleared(&mut self) {
-        if self.label_applied {
-            self.label_applied = false;
-            // Reset fingerprint and failure counter so the judge re-evaluates
-            // on next check with a fresh retry budget.
-            self.last_fingerprint = None;
-            self.consecutive_failures = 0;
-            self.retry_after = None;
-            self.failure_escalated = false;
-            // A policy-file change must always carry the hold: forget that
-            // it was escalated so the next check escalates it again, and
-            // re-list its files even at the same head and base.
-            self.protected_escalated_head = None;
-            self.policy_change_checked = None;
-        }
-    }
-}
-
-/// After this many failed attempts at an approved merge, log an error.
-const PENDING_MERGE_ERROR_AFTER: u32 = 5;
 
 /// Run multiple `gh` commands in parallel, returning results in input order.
 ///
@@ -1240,7 +777,7 @@ pub(crate) async fn comments_unchanged_since_verdict(
     pr_number: &str,
     state: &JudgeState,
 ) -> Result<bool> {
-    let Some(last) = &state.last_fingerprint else {
+    let Some(last) = state.last_fingerprint() else {
         return Ok(false);
     };
     // The counts must be read close together (the REST fallback issues three
@@ -1984,7 +1521,7 @@ pub(crate) async fn evaluate(
         Err(e) => {
             // We can't tell which head we're on, so an earlier head's
             // "no policy" result must not stand (observe mode would label).
-            state.policy_applies = None;
+            state.set_policy_applies(None);
             // Nothing was judged, so a GitHub merge left active (e.g. from
             // before a restart) isn't backed by a verdict. Cancel it as
             // unapproved (opt-in and policy checks apply; a failure stays
@@ -2018,11 +1555,11 @@ pub(crate) async fn evaluate(
         state.clear_pending_merge();
         state.note_cancel_result(true);
     }
-    state.last_base_ref = Some(facts.base_ref.clone());
+    state.set_last_base_ref(&facts.base_ref);
     // Policy applicability is per head (the new head may add a policy file).
     // Unknown until this evaluation determines it, so any failure before
     // then keeps observe mode from labeling.
-    state.policy_applies = None;
+    state.set_policy_applies(None);
 
     println!("🧑‍⚖️ Invoking merge-readiness judge for PR #{}...", pr_number);
 
@@ -2040,7 +1577,7 @@ pub(crate) async fn evaluate(
             Err(e) => {
                 // The new head may add a policy file; don't let an earlier
                 // "no policy" result stand (observe mode would then label).
-                state.policy_applies = None;
+                state.set_policy_applies(None);
                 cancel_on_policy_input_failure(host, owner, repo, pr_number, observe, state).await;
                 state.record_failure(fingerprint);
                 return Err(e);
@@ -2048,7 +1585,7 @@ pub(crate) async fn evaluate(
         },
     };
     if let Some(path) = find_policy_file_change(&changed_files) {
-        state.policy_applies = Some(true);
+        state.set_policy_applies(Some(true));
         let response = policy_change_escalation(path);
         state.record_response(fingerprint, &response);
         print_verdict(&response);
@@ -2064,14 +1601,14 @@ pub(crate) async fn evaluate(
             Ok(p) => p,
             Err(e) => {
                 log::warn!("Failed to load merge policy: {:#}", e);
-                state.policy_applies = None;
+                state.set_policy_applies(None);
                 cancel_on_policy_input_failure(host, owner, repo, pr_number, observe, state).await;
                 state.record_failure(fingerprint);
                 return Err(e);
             }
         },
     };
-    state.policy_applies = Some(policy.is_some());
+    state.set_policy_applies(Some(policy.is_some()));
 
     // Reconcile GitHub's side before judging a policy-governed PR. Any merge
     // queue entry or auto-merge still active here isn't backed by a current
@@ -2669,10 +2206,7 @@ async fn pending_merge_authorization(
     }
     // A push or retarget supersedes the approval: what GitHub would merge
     // now was never judged.
-    let superseded = state
-        .pending_merge
-        .as_ref()
-        .is_some_and(|p| p.head_sha != gate.head || p.base_ref != gate.base);
+    let superseded = state.pending_merge_superseded_by(&gate.head, &gate.base);
     // Feedback last: a comment or COMMENTED review doesn't clear an
     // approval. Unreadable counts as changed.
     if !superseded
@@ -2736,7 +2270,7 @@ pub(crate) async fn cancel_unapproved_merge(
                     .await
                     .is_ok_and(|g| !g.labels.iter().any(|l| l == labels::AUTO_MERGE))
             {
-                if state.pending_cancel_unapproved {
+                if state.cancel_work() == CancelWork::Unapproved {
                     state.note_cancel_result(true);
                 }
                 return true;
@@ -2752,7 +2286,7 @@ pub(crate) async fn cancel_unapproved_merge(
             Some(a) => a,
             None => match load_merge_policy(host, owner, repo).await {
                 Ok(p) => {
-                    state.policy_applies = Some(p.is_some());
+                    state.set_policy_applies(Some(p.is_some()));
                     p.is_some()
                 }
                 Err(_) => true,
@@ -2766,7 +2300,7 @@ pub(crate) async fn cancel_unapproved_merge(
         if !applies && !pr_changes_policy_file(host, owner, repo, pr_number).await {
             // Nothing this check would cancel: a failed earlier attempt of
             // it is settled (an unconditional pending cancel is not).
-            if state.pending_cancel_unapproved {
+            if state.cancel_work() == CancelWork::Unapproved {
                 state.note_cancel_result(true);
             }
             return true;
@@ -2787,8 +2321,7 @@ pub(crate) async fn cancel_unapproved_merge(
     // A merge on a PR without the opt-in is left alone by this check, but
     // an unconditional cancel already pending (e.g. withdrawing Gru's own
     // approval) still applies to it and stays pending for its own retry.
-    let keeps_unconditional = state.pending_cancel
-        && !state.pending_cancel_unapproved
+    let keeps_unconditional = state.cancel_work() == CancelWork::Unconditional
         && !todo.opted_in
         && (todo.disable_auto_merge || todo.dequeue);
     let result = if nothing_to_cancel {
@@ -2946,16 +2479,16 @@ pub(crate) async fn retry_pending_cancel(
 ) {
     // An approval made after the failed cancel is current: don't cancel
     // the merge it queued.
-    if !state.pending_cancel || state.has_pending_merge() {
+    if !state.has_pending_cancel() || state.has_pending_merge() {
         if state.has_pending_merge() {
             state.note_cancel_result(true);
         }
         return;
     }
-    if state.pending_cancel_unapproved {
+    if state.cancel_work() == CancelWork::Unapproved {
         // Re-run the original checks (opt-in, policy, policy-file change):
         // it records its own result. Only set in enforce mode.
-        let policy_applies = state.policy_applies;
+        let policy_applies = state.policy_applies();
         cancel_unapproved_merge(host, owner, repo, pr_number, false, policy_applies, state).await;
         return;
     }
@@ -2975,7 +2508,7 @@ pub(crate) async fn retry_pending_escalation(
     minion_id: Option<&str>,
     state: &mut JudgeState,
 ) {
-    let Some(pending) = state.pending_escalation.take() else {
+    let Some(pending) = state.take_pending_escalation() else {
         return;
     };
     run_escalation(host, owner, repo, pr_number, pending, minion_id, state).await;
@@ -3035,13 +2568,13 @@ async fn run_escalation(
                                 pr_number,
                                 e
                             );
-                            state.pending_escalation = Some(PendingEscalation {
+                            state.set_pending_escalation(Some(PendingEscalation {
                                 head_sha: None,
                                 base_ref: None,
                                 label_done: true,
                                 comment_done: true,
                                 ..pending
-                            });
+                            }));
                         }
                     }
                 }
@@ -3053,7 +2586,7 @@ async fn run_escalation(
                     pr_number,
                     e
                 );
-                state.pending_escalation = Some(pending);
+                state.set_pending_escalation(Some(pending));
                 return;
             }
         }
@@ -3109,7 +2642,7 @@ async fn run_escalation(
         }
     }
     let done = pending.cancel_done && pending.label_done && pending.comment_done;
-    state.pending_escalation = (!done).then_some(pending);
+    state.set_pending_escalation((!done).then_some(pending));
 }
 
 /// Optional trailing signature. The bookkeeping filter only drops comments
@@ -3156,545 +2689,6 @@ fn format_escalation_comment(response: &JudgeResponse, minion_id: Option<&str>) 
 // ---------------------------------------------------------------------------
 // Repo merge policy (MERGE_POLICY.md)
 // ---------------------------------------------------------------------------
-
-/// Where to look for the repo merge policy, in order. Same order GitHub uses
-/// for community health files; the first file found wins.
-pub(crate) const MERGE_POLICY_PATHS: [&str; 3] = [
-    ".github/MERGE_POLICY.md",
-    "MERGE_POLICY.md",
-    "docs/MERGE_POLICY.md",
-];
-
-/// Maximum policy size injected into the judge prompt.
-const MAX_POLICY_BYTES: usize = 20_000;
-
-/// Hidden marker embedded in observe-mode comments, followed by the head SHA.
-/// Used to post at most one observe comment per head SHA across restarts.
-const OBSERVE_MARKER_PREFIX: &str = "<!-- gru-merge-policy-observe sha=";
-
-/// Policy inputs a caller already fetched, so `evaluate` doesn't fetch them
-/// again. `None` fields are fetched by `evaluate`.
-#[derive(Debug, Default)]
-pub(crate) struct PolicyInputs {
-    /// Changed files and the head SHA they were fetched for. Ignored (and
-    /// re-fetched) if the head `evaluate` snapshots is different, so the
-    /// protected-file check and the prompt always describe the judged head.
-    pub(crate) changed_files: Option<(String, Vec<String>)>,
-    /// `Some(None)` means "looked up, repo has no policy".
-    pub(crate) policy: Option<Option<MergePolicy>>,
-    /// `policy_mode = "observe"`: never cancel GitHub merges or label.
-    pub(crate) observe: bool,
-}
-
-/// The policy inputs (changed files or the policy itself) couldn't be read,
-/// so Gru can't confirm this PR may merge. Fail closed in enforce mode:
-/// cancel any GitHub queue entry or auto-merge (e.g. one left from before a
-/// restart). This holds even if an earlier head had no policy: the new head
-/// may add a policy file, or one may have landed on the default branch.
-/// Best effort; the evaluation is recorded as a failure either way.
-async fn cancel_on_policy_input_failure(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    observe: bool,
-    state: &mut JudgeState,
-) {
-    if observe {
-        return;
-    }
-    let result = cancel_github_merge(host, owner, repo, pr_number).await;
-    if let Err(e) = &result {
-        log::warn!(
-            "Failed to cancel GitHub merge for PR #{pr_number} after policy input failure: {e:#}"
-        );
-    }
-    state.note_cancel_result(result.is_ok());
-}
-
-/// Use preloaded changed files only if they were fetched for `judged_head`.
-fn preloaded_files_for(
-    files_head: &str,
-    judged_head: &str,
-    files: Vec<String>,
-) -> Option<Vec<String>> {
-    (files_head == judged_head).then_some(files)
-}
-
-/// A repo merge policy loaded from the default branch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MergePolicy {
-    /// Which of `MERGE_POLICY_PATHS` the policy was read from.
-    pub(crate) path: &'static str,
-    pub(crate) content: String,
-}
-
-/// GraphQL query fetching every policy candidate in one call. Each
-/// `HEAD:<path>` expression resolves against the repository's default
-/// branch, never the PR head, so a PR cannot loosen its own merge rules.
-fn policy_lookup_query() -> String {
-    // d{i} lists the parent directory so the file's mode is visible: a
-    // symlink resolves to a Blob holding the link target path, which must
-    // not be mistaken for policy text. A symlinked parent (`.github` or
-    // `docs`) is itself such a Blob, so d{i} then returns its target.
-    let fields: String = MERGE_POLICY_PATHS
-        .iter()
-        .enumerate()
-        .map(|(i, path)| {
-            let parent = policy_parent_dir(path);
-            format!(
-                " p{i}: object(expression: \"HEAD:{path}\") {{ ... on Blob {{ text isBinary isTruncated byteSize }} }}\
-                 d{i}: object(expression: \"HEAD:{parent}\") {{ ... on Tree {{ entries {{ name mode }} }} ... on Blob {{ text }} }}"
-            )
-        })
-        .collect();
-    format!(
-        "query($owner: String!, $repo: String!) {{ repository(owner: $owner, name: $repo) {{{fields} }} }}"
-    )
-}
-
-/// Git file mode of a symbolic link (0o120000).
-const GIT_MODE_SYMLINK: i64 = 0o120000;
-
-/// Directory containing a policy path ("" for the repo root).
-fn policy_parent_dir(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(dir, _)| dir)
-}
-
-/// True if the parent-directory listing `tree` shows `path` as a symlink.
-fn policy_is_symlink(tree: Option<&serde_json::Value>, path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    tree.and_then(|t| t.get("entries"))
-        .and_then(|e| e.as_array())
-        .is_some_and(|entries| {
-            entries.iter().any(|e| {
-                e.get("name").and_then(|n| n.as_str()) == Some(name)
-                    && e.get("mode").and_then(|m| m.as_i64()) == Some(GIT_MODE_SYMLINK)
-            })
-        })
-}
-
-/// Pick the policy from a `policy_lookup_query` response, honoring the
-/// lookup order. Missing paths, directories, and empty files are skipped.
-///
-/// A policy file the judge cannot read in full (binary, truncated by the
-/// API, or over `MAX_POLICY_BYTES`) is an error rather than "no policy":
-/// falling through would let the judge merge what the policy escalates.
-#[cfg(test)]
-fn select_policy(json: &str) -> Result<Option<MergePolicy>> {
-    select_policy_with(json, &[])
-}
-
-/// [`select_policy`], treating the symlinked parent directories in
-/// `clear_links` as holding no policy (their targets were checked).
-fn select_policy_with(json: &str, clear_links: &[String]) -> Result<Option<MergePolicy>> {
-    let val: serde_json::Value =
-        serde_json::from_str(json).context("Failed to parse merge policy query response")?;
-    if let Some(errors) = val.get("errors").filter(|e| !e.is_null()) {
-        anyhow::bail!("Merge policy query returned errors: {errors}");
-    }
-    let repository = val
-        .pointer("/data/repository")
-        .filter(|v| !v.is_null())
-        .context("Merge policy query returned no repository")?;
-
-    // The root listing (from the root-level path's parent lookup) shows
-    // whether `.github` or `docs` is a symlink. `HEAD:<link>/MERGE_POLICY.md`
-    // resolves to nothing, which would otherwise read as "no policy there".
-    let root_listing = MERGE_POLICY_PATHS
-        .iter()
-        .position(|p| policy_parent_dir(p).is_empty())
-        .and_then(|i| repository.get(format!("d{i}")));
-    for (i, path) in MERGE_POLICY_PATHS.iter().enumerate() {
-        let parent = policy_parent_dir(path);
-        if !parent.is_empty() && policy_is_symlink(root_listing, parent) {
-            if clear_links.iter().any(|c| c == parent) {
-                // Its target has no policy file: nothing hidden here.
-                continue;
-            }
-            anyhow::bail!(
-                "`{parent}` is a symlink on the default branch and its target has (or may \
-                 have) {path}, which Gru can't read through a link; make `{parent}` a regular \
-                 directory or move the policy"
-            );
-        }
-        let Some(blob) = repository.get(format!("p{i}")).filter(|v| !v.is_null()) else {
-            continue;
-        };
-        // A tree (directory) at the path matches none of the Blob fields.
-        if blob.get("isBinary").is_none() {
-            continue;
-        }
-        if policy_is_symlink(repository.get(format!("d{i}")), path) {
-            anyhow::bail!("Merge policy {path} is a symlink; it must be a regular file");
-        }
-        if blob.get("isBinary").and_then(|b| b.as_bool()) == Some(true) {
-            anyhow::bail!("Merge policy {path} is a binary file; it must be plain text");
-        }
-        if blob.get("isTruncated").and_then(|b| b.as_bool()) == Some(true) {
-            anyhow::bail!("Merge policy {path} is too large for the GitHub API to return");
-        }
-        let Some(text) = blob.get("text").and_then(|t| t.as_str()) else {
-            anyhow::bail!("Merge policy {path} has no readable text");
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        if text.len() > MAX_POLICY_BYTES {
-            anyhow::bail!(
-                "Merge policy {path} is {} bytes; the limit is {MAX_POLICY_BYTES}. Shorten it.",
-                text.len()
-            );
-        }
-        return Ok(Some(MergePolicy {
-            path,
-            content: text.to_string(),
-        }));
-    }
-    Ok(None)
-}
-
-/// Load the repo merge policy from the default branch, or `None` if the repo
-/// has no policy file. Errors mean the lookup itself failed; callers must not
-/// treat that as "no policy".
-pub(crate) async fn load_merge_policy(
-    host: &str,
-    owner: &str,
-    repo: &str,
-) -> Result<Option<MergePolicy>> {
-    let query_arg = format!("query={}", policy_lookup_query());
-    let owner_arg = format!("owner={owner}");
-    let repo_arg = format!("repo={repo}");
-    let output = github::run_gh_with_retry(
-        host,
-        &[
-            // No --cache: a stale answer could miss a just-merged policy.
-            "api", "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &repo_arg,
-        ],
-    )
-    .await
-    .context("Failed to look up MERGE_POLICY.md on the default branch")?;
-    // A symlinked `.github` or `docs` hides whether a policy is behind it.
-    // Follow each link once: if its target has no MERGE_POLICY.md, the repo
-    // behaves as if the directory had none (so a symlinked `docs/` in a repo
-    // without a policy changes nothing). Otherwise selection fails closed.
-    let mut clear_links = Vec::new();
-    for (parent, target) in symlinked_policy_dirs(&output) {
-        let clear = match target.as_deref().map(resolve_link_target) {
-            // Unreadable link target: can't rule a policy out.
-            None => false,
-            // Points outside the repo: no policy file can be there.
-            Some(None) => true,
-            Some(Some(dir)) => link_target_lacks_policy(host, owner, repo, &dir)
-                .await
-                .unwrap_or_else(|e| {
-                    log::warn!("Could not check symlinked `{parent}` for a merge policy: {e:#}");
-                    false
-                }),
-        };
-        if clear {
-            clear_links.push(parent);
-        }
-    }
-    select_policy_with(&output, &clear_links)
-}
-
-/// Policy parent directories (`.github`, `docs`) that are symlinks on the
-/// default branch, with each link's target text if the response had it.
-fn symlinked_policy_dirs(json: &str) -> Vec<(String, Option<String>)> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
-        return Vec::new();
-    };
-    let Some(repository) = val.pointer("/data/repository") else {
-        return Vec::new();
-    };
-    let root_listing = MERGE_POLICY_PATHS
-        .iter()
-        .position(|p| policy_parent_dir(p).is_empty())
-        .and_then(|i| repository.get(format!("d{i}")));
-    let mut out: Vec<(String, Option<String>)> = Vec::new();
-    for (i, path) in MERGE_POLICY_PATHS.iter().enumerate() {
-        let parent = policy_parent_dir(path);
-        if parent.is_empty()
-            || !policy_is_symlink(root_listing, parent)
-            || out.iter().any(|(p, _)| p == parent)
-        {
-            continue;
-        }
-        let target = repository
-            .pointer(&format!("/d{i}/text"))
-            .and_then(|t| t.as_str())
-            .map(str::to_string);
-        out.push((parent.to_string(), target));
-    }
-    out
-}
-
-/// Resolve a top-level symlink's target to a repo path ("" for the root),
-/// or `None` if it points outside the repo (absolute, or `..` past the
-/// root), where GitHub has no file to read.
-fn resolve_link_target(target: &str) -> Option<String> {
-    let target = target.trim_end_matches('\n');
-    if target.starts_with('/') {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for part in target.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            p => parts.push(p),
-        }
-    }
-    Some(parts.join("/"))
-}
-
-/// True if the repo path `dir` (a symlink target) is absent, or is a
-/// directory with no `MERGE_POLICY.md`. Anything else (a policy file, or
-/// another symlink) is false: Gru can't rule out a policy there.
-async fn link_target_lacks_policy(host: &str, owner: &str, repo: &str, dir: &str) -> Result<bool> {
-    const QUERY: &str = "query=query($owner: String!, $repo: String!, $expr: String!) { \
-         repository(owner: $owner, name: $repo) { object(expression: $expr) { \
-         __typename ... on Tree { entries { name } } } } }";
-    let owner_arg = format!("owner={owner}");
-    let repo_arg = format!("repo={repo}");
-    // A variable, not interpolated: the target is repo content.
-    let expr_arg = format!("expr=HEAD:{dir}");
-    let output = github::run_gh_with_retry(
-        host,
-        &[
-            "api", "graphql", "-f", QUERY, "-f", &owner_arg, "-f", &repo_arg, "-f", &expr_arg,
-        ],
-    )
-    .await
-    .context("Failed to look up a symlinked policy directory's target")?;
-    link_target_lacks_policy_from(&output, dir)
-}
-
-fn link_target_lacks_policy_from(json: &str, dir: &str) -> Result<bool> {
-    let val: serde_json::Value =
-        serde_json::from_str(json).context("Failed to parse symlink target lookup")?;
-    if let Some(errors) = val.get("errors").filter(|e| !e.is_null()) {
-        anyhow::bail!("Symlink target lookup returned errors: {errors}");
-    }
-    let repository = val
-        .pointer("/data/repository")
-        .filter(|v| !v.is_null())
-        .context("Symlink target lookup returned no repository")?;
-    let Some(object) = repository.get("object").filter(|o| !o.is_null()) else {
-        // Nothing at the path. For a top-level target that's a dangling
-        // link. For a nested one (`a/b`), GitHub also returns null when an
-        // intermediate directory (`a`) is itself a symlink, which could
-        // hide a policy: fail closed.
-        return Ok(!dir.contains('/'));
-    };
-    if object.get("__typename").and_then(|t| t.as_str()) != Some("Tree") {
-        return Ok(false);
-    }
-    Ok(!object
-        .pointer("/entries")
-        .and_then(|e| e.as_array())
-        .is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|e| e.get("name").and_then(|n| n.as_str()) == Some("MERGE_POLICY.md"))
-        }))
-}
-
-/// The pull request files API returns at most this many files.
-const MAX_PR_FILES_LISTED: usize = 3000;
-
-/// List the files a PR touches. Renamed files contribute both the old and
-/// the new path.
-///
-/// Errors when the list may be incomplete (the API caps it at 3000 files),
-/// since a missing entry could hide a change to the policy file.
-pub(crate) async fn fetch_pr_changed_files(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-) -> Result<Vec<String>> {
-    let repo_full = github::repo_slug(owner, repo);
-    let endpoint = format!("repos/{repo_full}/pulls/{pr_number}/files?per_page=100");
-    let output = github::run_gh_with_retry(
-        host,
-        &[
-            // No --cache: a list cached against an older head could miss a
-            // freshly pushed policy edit.
-            "api",
-            &endpoint,
-            "--paginate",
-            "--jq",
-            // One JSON array per file, so names containing newlines or tabs
-            // can't split into (or forge) extra entries.
-            ".[] | [.filename, .previous_filename] | @json",
-        ],
-    )
-    .await
-    .with_context(|| format!("Failed to list changed files for PR #{pr_number}"))?;
-    parse_changed_files(&output)
-}
-
-/// Parse `fetch_pr_changed_files` output: one `[filename, previous_filename]`
-/// JSON array per file (`previous_filename` is null unless renamed).
-fn parse_changed_files(output: &str) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    let mut file_count = 0;
-    for line in output.lines().filter(|l| !l.trim().is_empty()) {
-        let (name, previous): (String, Option<String>) = serde_json::from_str(line)
-            .with_context(|| format!("Unexpected changed-files entry: {line:?}"))?;
-        file_count += 1;
-        files.push(name);
-        files.extend(previous);
-    }
-    if file_count >= MAX_PR_FILES_LISTED {
-        anyhow::bail!(
-            "PR touches {file_count}+ files, more than GitHub lists; cannot confirm it leaves MERGE_POLICY.md unchanged"
-        );
-    }
-    Ok(files)
-}
-
-/// Return the first changed path that is a merge policy location. Matching
-/// is case-insensitive so case-only variants cannot slip past the guard.
-pub(crate) fn find_policy_file_change(changed_files: &[String]) -> Option<&str> {
-    changed_files
-        .iter()
-        .map(String::as_str)
-        .find(|f| MERGE_POLICY_PATHS.iter().any(|p| f.eq_ignore_ascii_case(p)))
-}
-
-/// Rule cited by `policy_change_escalation`.
-const PROTECTED_FILE_RULE: &str =
-    "Protected file: a PR that changes MERGE_POLICY.md always needs human review.";
-
-/// Deterministic verdict for a PR that changes the merge policy file.
-/// A PR changes the policy file at `path`: escalate it for human review
-/// once per head and base (enforce), or report that once per head
-/// (observe). Failed escalation steps are retried via the pending
-/// escalation.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_policy_file_change(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    head_sha: &str,
-    base_ref: &str,
-    path: &str,
-    observe: bool,
-    minion_id: Option<&str>,
-    state: &mut JudgeState,
-) {
-    let response = policy_change_escalation(path);
-    if observe {
-        post_observe_verdict_at(
-            host, owner, repo, pr_number, head_sha, state, &response, minion_id,
-        )
-        .await;
-    } else if !state.protected_escalated_for(head_sha, base_ref) {
-        println!(
-            "🚨 PR #{pr_number} in {owner}/{repo} changes {path} — escalating for human review"
-        );
-        state.mark_protected_escalated(head_sha, base_ref);
-        escalate_pr_at(
-            host,
-            owner,
-            repo,
-            pr_number,
-            Some(head_sha.to_string()),
-            Some(base_ref.to_string()),
-            &response,
-            minion_id,
-            state,
-        )
-        .await;
-    }
-}
-
-/// Policy-file protection that doesn't wait for merge readiness: a draft,
-/// failing, or unapproved PR that changes the policy file still gets
-/// `gru:needs-human-review` (or an observe report) as soon as it's seen.
-/// Lists the PR's files once per head and base. A failed listing is only
-/// logged: the PR isn't ready, so it can't merge, and the readiness path
-/// checks again (failing closed) before any merge.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn protect_policy_change_at(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    head_sha: &str,
-    base_ref: &str,
-    observe: bool,
-    minion_id: Option<&str>,
-    state: &mut JudgeState,
-) {
-    // An observe report whose post failed is retried here too, before the
-    // per-head cache below, so it doesn't wait for the PR to become ready.
-    if observe {
-        retry_pending_observe(host, owner, repo, pr_number, state, minion_id).await;
-    }
-    let key = (head_sha.to_string(), base_ref.to_string());
-    if state.policy_change_checked.as_ref() == Some(&key) {
-        return;
-    }
-    match fetch_pr_changed_files(host, owner, repo, pr_number).await {
-        Ok(files) => {
-            if let Some(path) = find_policy_file_change(&files) {
-                handle_policy_file_change(
-                    host, owner, repo, pr_number, head_sha, base_ref, path, observe, minion_id,
-                    state,
-                )
-                .await;
-            }
-            state.policy_change_checked = Some(key);
-        }
-        Err(e) => log::warn!("Could not check PR #{pr_number} for a policy-file change: {e:#}"),
-    }
-}
-
-/// [`protect_policy_change_at`] for the PR's current head and base, if it
-/// is open and opted in (`gru:auto-merge`): Gru doesn't label or cancel
-/// merges on PRs it wasn't asked to merge.
-pub(crate) async fn protect_policy_change(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    observe: bool,
-    minion_id: Option<&str>,
-    state: &mut JudgeState,
-) {
-    match fetch_pr_gate(host, owner, repo, pr_number).await {
-        Ok(g) if g.state == "open" && g.labels.iter().any(|l| l == labels::AUTO_MERGE) => {
-            protect_policy_change_at(
-                host, owner, repo, pr_number, &g.head, &g.base, observe, minion_id, state,
-            )
-            .await;
-        }
-        Ok(_) => {}
-        Err(e) => {
-            log::warn!("Could not read PR #{pr_number} to check for a policy-file change: {e:#}")
-        }
-    }
-}
-
-pub(crate) fn policy_change_escalation(path: &str) -> JudgeResponse {
-    JudgeResponse {
-        confidence: 10,
-        action: JudgeAction::Escalate,
-        reasoning: format!(
-            "This PR changes `{path}`, the repo's merge policy. Changes to the merge \
-             policy always need human review, whatever the policy says."
-        ),
-        policy_rule: Some(PROTECTED_FILE_RULE.to_string()),
-        policy_applied: true,
-    }
-}
 
 /// At most this many changed paths go into the judge prompt.
 const MAX_PROMPT_CHANGED_FILES: usize = 500;
@@ -3783,596 +2777,6 @@ fn format_policy_section(
         // MAX_POLICY_BYTES rather than passing the judge part of one.
         content = policy.content.trim(),
     )
-}
-
-fn observe_marker(head_sha: &str) -> String {
-    format!("{OBSERVE_MARKER_PREFIX}{head_sha} -->")
-}
-
-fn format_observe_comment(
-    head_sha: &str,
-    response: &JudgeResponse,
-    minion_id: Option<&str>,
-) -> String {
-    let verdict = match response.action {
-        JudgeAction::Merge => "would merge",
-        JudgeAction::Escalate => "would escalate for human review",
-        JudgeAction::Wait(_) => "would wait",
-    };
-    format!(
-        "{MERGE_READINESS_MARKER} (observe mode): {verdict}** — confidence {}/10\n\n{}{}\n\n\
-         _`[merge] policy_mode = \"observe\"`: Gru took no merge or label action. \
-         Evaluated at {}._\n{}{}",
-        response.confidence,
-        response.reasoning,
-        format_policy_rule_citation(response),
-        head_sha,
-        observe_marker(head_sha),
-        signature(minion_id),
-    )
-}
-
-/// True if one of Gru's own comments already reports `head_sha`.
-///
-/// `comments` is one `[author_login, body]` JSON array per line. Comments by
-/// anyone other than `bot_login` are ignored, so pasting the marker into a
-/// comment can't suppress the report.
-fn observe_comment_present(comments: &str, head_sha: &str, bot_login: &str) -> bool {
-    let marker = observe_marker(head_sha);
-    comments.lines().any(|line| {
-        serde_json::from_str::<(String, String)>(line)
-            .is_ok_and(|(login, body)| login == bot_login && body.contains(&marker))
-    })
-}
-
-/// Observe mode: post the judge's hypothetical verdict, at most once per head
-/// SHA. Wait verdicts are not posted since they are not decisions. Takes no
-/// merge or label action.
-pub(crate) async fn post_observe_verdict(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    state: &mut JudgeState,
-    response: &JudgeResponse,
-    minion_id: Option<&str>,
-) {
-    let Some(head_sha) = state.last_head_sha().map(str::to_string) else {
-        return;
-    };
-    post_observe_verdict_at(
-        host, owner, repo, pr_number, &head_sha, state, response, minion_id,
-    )
-    .await;
-}
-
-/// [`post_observe_verdict`] for an explicit head SHA, for verdicts reached
-/// without [`evaluate`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn post_observe_verdict_at(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    head_sha: &str,
-    state: &mut JudgeState,
-    response: &JudgeResponse,
-    minion_id: Option<&str>,
-) {
-    if matches!(response.action, JudgeAction::Wait(_)) {
-        return;
-    }
-    let head_sha = head_sha.to_string();
-    if state.observed_head_sha.as_deref() == Some(head_sha.as_str()) {
-        return;
-    }
-
-    // Check the PR itself so restarts (and the lab sweeper, which may pick
-    // up the PR later) don't post a second comment for the same head.
-    let repo_full = github::repo_slug(owner, repo);
-    let endpoint = format!("repos/{repo_full}/issues/{pr_number}/comments?per_page=100");
-    let existing = async {
-        let bot_login = github::get_authenticated_user(host).await?;
-        let comments = github::run_gh_with_retry(
-            host,
-            &[
-                "api",
-                &endpoint,
-                "--paginate",
-                "--jq",
-                ".[] | [.user.login, .body] | @json",
-            ],
-        )
-        .await?;
-        Ok::<_, anyhow::Error>(observe_comment_present(&comments, &head_sha, &bot_login))
-    };
-    match existing.await {
-        Ok(true) => {
-            state.observed_head_sha = Some(head_sha);
-            state.pending_observe = None;
-            return;
-        }
-        Ok(false) => {}
-        Err(e) => {
-            log::warn!(
-                "Failed to check for existing observe comment on PR #{}: {:#}",
-                pr_number,
-                e
-            );
-            state.pending_observe = Some((head_sha, response.clone()));
-            return;
-        }
-    }
-
-    let body = format_observe_comment(&head_sha, response, minion_id);
-    match github::run_gh(
-        host,
-        &[
-            "pr", "comment", pr_number, "--repo", &repo_full, "--body", &body,
-        ],
-    )
-    .await
-    {
-        Ok(_) => {
-            log::info!("Posted observe-mode verdict on PR #{}", pr_number);
-            state.observed_head_sha = Some(head_sha);
-            state.pending_observe = None;
-            state.note_own_comment();
-        }
-        Err(e) => {
-            log::warn!(
-                "Failed to post observe-mode verdict on PR #{}: {:#}",
-                pr_number,
-                e
-            );
-            state.pending_observe = Some((head_sha, response.clone()));
-        }
-    }
-}
-
-/// Retry posting an observe-mode verdict whose earlier post failed. Call
-/// when the judge was skipped (`evaluate` returned `Ok(None)`), since the
-/// judge won't produce the verdict again for an unchanged PR.
-pub(crate) async fn retry_pending_observe(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    state: &mut JudgeState,
-    minion_id: Option<&str>,
-) {
-    if let Some((head_sha, response)) = state.pending_observe.take() {
-        post_observe_verdict_at(
-            host, owner, repo, pr_number, &head_sha, state, &response, minion_id,
-        )
-        .await;
-    }
-}
-
-/// True if the PR's current head and base are what the approval covered.
-fn approval_matches(pending: &PendingMerge, head: &str, base: &str) -> bool {
-    pending.head_sha == head && pending.base_ref == base
-}
-
-/// Build `gh pr merge --auto` arguments for a judge-approved merge in a repo
-/// without a merge policy (the pre-policy behavior), pinned to `head_sha`.
-fn auto_merge_command_args(pr_number: &str, repo_full: &str, head_sha: &str) -> Vec<String> {
-    [
-        "pr",
-        "merge",
-        pr_number,
-        "--squash",
-        "--auto",
-        "--match-head-commit",
-        head_sha,
-        "-R",
-        repo_full,
-    ]
-    .iter()
-    .map(|a| a.to_string())
-    .collect()
-}
-
-/// Merge (or queue auto-merge for) a judge-approved PR, pinned to its head.
-///
-/// `pending.direct` (used when a merge policy applies) never creates an
-/// auto-merge request, since one would survive later pushes the judge never
-/// saw. It merges through the REST merge endpoint pinned with `sha`, or, on
-/// branches that require a merge queue, enqueues with `expectedHeadOid`.
-/// Both either act on the approved head or fail; the caller retries while
-/// the head is unchanged. GitHub drops a queued PR when new commits land.
-pub(crate) async fn merge_pr(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    pending: &PendingMerge,
-) -> Result<MergeOutcome> {
-    // Final gate, right before merging or enqueueing. The judge can run for
-    // minutes after the caller's readiness check, so re-check everything
-    // live: the SHA pin covers the head but not the base; a human may have
-    // added a hold; CI or an approval may have changed.
-    let pr_num: u64 = pr_number
-        .parse()
-        .with_context(|| format!("Invalid PR number {pr_number}"))?;
-    // If a peer Minion has signalled a core rate-limit pause, the checks below
-    // would sleep through it and then act on pre-wait results. Defer instead;
-    // the caller retries while the head is unchanged.
-    if crate::shared_rate_limit::read_rate_limit_until(host).is_some() {
-        log::info!("Deferring merge of PR #{pr_number}: GitHub rate limit pause active");
-        return Ok(MergeOutcome::Deferred);
-    }
-    // Gru's readiness check doesn't cover every branch-protection rule.
-    // GitHub's mergeStateStatus does, and unlike the merge API's own
-    // enforcement it still applies when the token can bypass rules. Read it
-    // once up front, retrying while it's `UNKNOWN` (GitHub computes it lazily
-    // after a push), so a held PR bails before the slower readiness checks.
-    if pending.direct {
-        let state =
-            fetch_merge_state(host, owner, repo, pr_number, MERGE_STATE_UNKNOWN_ATTEMPTS).await?;
-        if let Some(reason) = merge_state_failure(&state) {
-            anyhow::bail!("Not merging PR #{pr_number}: {reason}");
-        }
-    }
-    let validation_started = std::time::Instant::now();
-    let crate::merge_readiness::ReadinessAtHead {
-        readiness,
-        head_sha: readiness_head,
-    } = crate::merge_readiness::check_merge_readiness_live(host, owner, repo, pr_num)
-        .await
-        .context("Failed to re-check merge readiness")?;
-    // The validation straddled a rate-limit wait or slow retries: the CI and
-    // approval results may be stale. Re-validate on the next attempt.
-    if validation_started.elapsed() > Duration::from_secs(60) {
-        log::info!("Deferring merge of PR #{pr_number}: validation went stale");
-        return Ok(MergeOutcome::Deferred);
-    }
-    finish_merge(
-        host,
-        owner,
-        repo,
-        pr_number,
-        pending,
-        &readiness_head,
-        readiness.is_ready(),
-    )
-    .await
-}
-
-/// The last steps of [`merge_pr`], after the readiness check: re-read the
-/// merge state, validate the PR gate, then merge or enqueue.
-///
-/// The gate is fetched last, after the final merge-state read, so a base
-/// change or hold label that lands during that request is still seen. Only a
-/// head change after the gate is left to the SHA pin on the merge itself.
-async fn finish_merge(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    pending: &PendingMerge,
-    readiness_head: &str,
-    ready: bool,
-) -> Result<MergeOutcome> {
-    let repo_full = github::repo_slug(owner, repo);
-    // Read the merge state again before acting: the readiness check can
-    // wait minutes (retries, rate limits), and a required conversation
-    // reopened meanwhile must still block the merge. A single read, so no
-    // retry loop sits ahead of the action; `UNKNOWN` holds the merge and the
-    // caller retries.
-    let merge_state = if pending.direct {
-        let state = fetch_merge_state(host, owner, repo, pr_number, 1).await?;
-        if let Some(reason) = merge_state_failure(&state) {
-            anyhow::bail!("Not merging PR #{pr_number}: {reason}");
-        }
-        Some(state)
-    } else {
-        None
-    };
-    // Fetched last, immediately before acting.
-    let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
-    if let Some(reason) = merge_gate_failure(pending, &gate, readiness_head, ready) {
-        anyhow::bail!("Not merging PR #{pr_number}: {reason}");
-    }
-    if let Some(state) = merge_state {
-        let pr_id = gate.pr_id.as_deref();
-        if state.merge_queue {
-            // Enqueue directly: a REST merge from a bypass-capable token
-            // could succeed and skip the queue (and any rule behind BLOCKED).
-            enqueue_pr(host, &repo_full, pr_number, &pending.head_sha, pr_id).await?;
-            return Ok(MergeOutcome::Queued);
-        }
-        return direct_merge(host, &repo_full, pr_number, &pending.head_sha, pr_id).await;
-    }
-    let args = auto_merge_command_args(pr_number, &repo_full, &pending.head_sha);
-    let output = github::gh_cli_command(host)
-        .args(&args)
-        .output()
-        .await
-        .context("Failed to run gh pr merge")?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "gh pr merge failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(MergeOutcome::AutoMergeQueued)
-}
-
-/// What a successful [`merge_pr`] call did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MergeOutcome {
-    /// The PR merged.
-    Merged,
-    /// The PR was added to (or is already in) the merge queue. It isn't
-    /// merged yet: GitHub can drop it (failing queue CI, a push), so callers
-    /// keep the approval pending and re-queue it while the head is unchanged.
-    Queued,
-    /// GitHub auto-merge was enabled (repos without a merge policy).
-    AutoMergeQueued,
-    /// No merge was attempted (rate-limit pause, or validation went stale).
-    /// Not a failure: callers keep the approval and re-check later without
-    /// counting it against the merge.
-    Deferred,
-}
-
-/// GitHub's live merge state for a PR, as seen by a direct merge.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LiveMergeState {
-    /// `mergeStateStatus` (`CLEAN`, `BLOCKED`, `BEHIND`, ...).
-    status: String,
-    /// The PR's base branch has a merge queue.
-    merge_queue: bool,
-}
-
-const LIVE_MERGE_STATE_QUERY: &str = "query($owner: String!, $repo: String!, $n: Int!) { \
-     repository(owner: $owner, name: $repo) { pullRequest(number: $n) { \
-     mergeStateStatus mergeQueue { id } } } }";
-
-fn parse_live_merge_state(json: &str) -> Result<LiveMergeState> {
-    let val: serde_json::Value =
-        serde_json::from_str(json).context("Failed to parse PR merge state status")?;
-    let pr = &val["data"]["repository"]["pullRequest"];
-    let status = pr["mergeStateStatus"]
-        .as_str()
-        .context("PR merge state status is missing")?
-        .to_string();
-    Ok(LiveMergeState {
-        status,
-        merge_queue: !pr["mergeQueue"].is_null(),
-    })
-}
-
-/// Query without `mergeQueue`, for GitHub Enterprise Server versions whose
-/// schema lacks that field.
-const LIVE_MERGE_STATE_QUERY_NO_QUEUE: &str = "query($owner: String!, $repo: String!, $n: Int!) { \
-     repository(owner: $owner, name: $repo) { pullRequest(number: $n) { mergeStateStatus } } }";
-
-/// How many times to read `mergeStateStatus` while GitHub reports `UNKNOWN`
-/// (it computes the value lazily after a push).
-const MERGE_STATE_UNKNOWN_ATTEMPTS: u32 = 3;
-
-/// True if a GraphQL error says the `mergeQueue` field doesn't exist in the
-/// schema. Matches the GraphQL message itself, not just the field name: `gh`
-/// errors also echo the command's arguments (query text, repo name), so an
-/// unrelated failure could otherwise mention `mergeQueue`.
-///
-/// This is GitHub's standard GraphQL validation wording. If a GHES release
-/// words it differently the fallback never fires and the original error
-/// propagates, so the merge fails closed instead of going through unchecked.
-fn is_missing_merge_queue_field(error: &str) -> bool {
-    error
-        .to_ascii_lowercase()
-        .contains("field 'mergequeue' doesn't exist")
-}
-
-/// Read the merge state through `run`, which executes a GraphQL query string
-/// and returns the raw response. Falls back to the query without `mergeQueue`
-/// when the first one fails.
-///
-/// The fallback is detected from GraphQL's missing-field message, which
-/// depends on how `gh` words a schema error. If that wording changes,
-/// the fallback stops triggering and the original error propagates, so the
-/// merge fails closed rather than going through unchecked.
-async fn read_merge_state_once<F, Fut>(run: &mut F) -> Result<LiveMergeState>
-where
-    F: FnMut(&'static str) -> Fut,
-    Fut: std::future::Future<Output = Result<String>>,
-{
-    let out = match run(LIVE_MERGE_STATE_QUERY).await {
-        Ok(out) => out,
-        Err(e) if is_missing_merge_queue_field(&format!("{e:#}")) => {
-            run(LIVE_MERGE_STATE_QUERY_NO_QUEUE)
-                .await
-                .context("Failed to read PR merge state status")?
-        }
-        Err(e) => return Err(e.context("Failed to read PR merge state status")),
-    };
-    parse_live_merge_state(&out)
-}
-
-/// [`read_merge_state_once`], re-read (up to `attempts` reads in total) while
-/// GitHub reports `UNKNOWN`.
-async fn read_merge_state_with<F, Fut>(
-    mut run: F,
-    retry_delay: Duration,
-    attempts: u32,
-) -> Result<LiveMergeState>
-where
-    F: FnMut(&'static str) -> Fut,
-    Fut: std::future::Future<Output = Result<String>>,
-{
-    let mut state = read_merge_state_once(&mut run).await?;
-    for _ in 1..attempts {
-        if state.status != "UNKNOWN" {
-            break;
-        }
-        tokio::time::sleep(retry_delay).await;
-        state = read_merge_state_once(&mut run).await?;
-    }
-    Ok(state)
-}
-
-async fn fetch_merge_state(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-    attempts: u32,
-) -> Result<LiveMergeState> {
-    let owner_arg = format!("owner={owner}");
-    let repo_arg = format!("repo={repo}");
-    let n_arg = format!("n={pr_number}");
-    read_merge_state_with(
-        |q: &'static str| {
-            let query = format!("query={q}");
-            let (owner_arg, repo_arg, n_arg) = (owner_arg.clone(), repo_arg.clone(), n_arg.clone());
-            async move {
-                github::run_gh(
-                    host,
-                    &[
-                        "api", "graphql", "-f", &query, "-f", &owner_arg, "-f", &repo_arg, "-F",
-                        &n_arg,
-                    ],
-                )
-                .await
-            }
-        },
-        Duration::from_secs(2),
-        attempts,
-    )
-    .await
-}
-
-/// Decide whether GitHub's `mergeStateStatus` allows a direct merge. Returns
-/// the reason to hold off, if any. `CLEAN` and `HAS_HOOKS` pass. `BLOCKED`
-/// passes only when the base branch has a merge queue, since GitHub reports
-/// that status for a queue-only branch; the enqueue path is then taken and
-/// GitHub still enforces its rules on the queue entry. Anything else (`BEHIND`,
-/// `DIRTY`, `UNSTABLE`, `DRAFT`, `UNKNOWN`) holds the merge, and the caller
-/// retries while the head is unchanged.
-fn merge_state_failure(state: &LiveMergeState) -> Option<String> {
-    match state.status.as_str() {
-        "CLEAN" | "HAS_HOOKS" => None,
-        "BLOCKED" if state.merge_queue => None,
-        "BLOCKED" => Some(
-            "GitHub reports mergeStateStatus BLOCKED (a branch protection or ruleset \
-             requirement is unmet)"
-                .to_string(),
-        ),
-        other => Some(format!("GitHub reports mergeStateStatus {other}")),
-    }
-}
-
-async fn direct_merge(
-    host: &str,
-    repo_full: &str,
-    pr_number: &str,
-    head_sha: &str,
-    pr_id: Option<&str>,
-) -> Result<MergeOutcome> {
-    let endpoint = format!("repos/{repo_full}/pulls/{pr_number}/merge");
-    let sha_field = format!("sha={head_sha}");
-    match github::run_gh(
-        host,
-        &[
-            "api",
-            "-X",
-            "PUT",
-            &endpoint,
-            "-f",
-            "merge_method=squash",
-            "-f",
-            &sha_field,
-        ],
-    )
-    .await
-    {
-        Ok(_) => Ok(MergeOutcome::Merged),
-        Err(e) if is_merge_queue_required(&format!("{e:#}")) => {
-            enqueue_pr(host, repo_full, pr_number, head_sha, pr_id).await?;
-            Ok(MergeOutcome::Queued)
-        }
-        Err(e) => Err(e.context(format!("Failed to merge PR #{pr_number}"))),
-    }
-}
-
-/// True if a merge error says the branch only accepts merges via a queue.
-fn is_merge_queue_required(error: &str) -> bool {
-    error.contains("(HTTP 405)") && error.to_ascii_lowercase().contains("merge queue")
-}
-
-/// GraphQL mutation adding a PR to the merge queue, pinned to its head.
-const ENQUEUE_MUTATION: &str = "mutation($id: ID!, $oid: GitObjectID!) { \
-     enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $oid}) { \
-     mergeQueueEntry { id } } }";
-
-async fn enqueue_pr(
-    host: &str,
-    repo_full: &str,
-    pr_number: &str,
-    head_sha: &str,
-    pr_id: Option<&str>,
-) -> Result<()> {
-    // `fetch_pr_gate` supplies the node ID over GraphQL; look it up over REST
-    // only when the gate came from the REST fallback.
-    let node_id = match pr_id {
-        Some(id) => id.to_string(),
-        None => {
-            // Fail-fast: a retrying lookup (waiting out a core pause) would
-            // delay the enqueue past `merge_pr`'s final validation.
-            github::run_gh(
-                host,
-                &[
-                    "api",
-                    &format!("repos/{repo_full}/pulls/{pr_number}"),
-                    "--jq",
-                    ".node_id",
-                ],
-            )
-            .await
-            .context("Failed to look up PR node ID")?
-        }
-    };
-    let query = format!("query={ENQUEUE_MUTATION}");
-    let id = format!("id={}", node_id.trim());
-    let oid = format!("oid={head_sha}");
-    // Single attempt: see `apply_merge_cancellations`.
-    match github::run_gh(
-        host,
-        &["api", "graphql", "-f", &query, "-f", &id, "-f", &oid],
-    )
-    .await
-    {
-        Ok(_) => Ok(()),
-        // A retry after an earlier enqueue (whose result we didn't see)
-        // lands here. Already queued at the pinned head is success, not a
-        // reason to keep retrying.
-        Err(e) if is_already_queued(&format!("{e:#}")) => {
-            log::info!("PR #{pr_number} is already in the merge queue");
-            Ok(())
-        }
-        Err(e) => Err(e.context(format!("Failed to add PR #{pr_number} to the merge queue"))),
-    }
-}
-
-/// True if a cancel mutation's error says there is nothing left to cancel
-/// (e.g. a retry after a timed-out call that was in fact applied).
-fn is_already_cancelled(error: &str) -> bool {
-    let e = error.to_ascii_lowercase();
-    e.contains("not in a merge queue")
-        || e.contains("not in the merge queue")
-        || e.contains("not enqueued")
-        || e.contains("not queued")
-        || e.contains("auto-merge is not enabled")
-        || e.contains("auto merge is not enabled")
-        || e.contains("not enabled for auto")
-}
-
-/// True if an enqueue error says the PR is already in the merge queue.
-fn is_already_queued(error: &str) -> bool {
-    let e = error.to_ascii_lowercase();
-    e.contains("already") && (e.contains("merge queue") || e.contains("queued"))
 }
 
 /// Extract the Minion ID from a Minion branch name
@@ -5179,11 +3583,9 @@ That's my verdict."#;
             assert_eq!(count("pulls/9/files"), 0);
             return;
         }
-        let mut state = JudgeState {
-            policy_change_checked: Some(("abc".into(), "main".into())),
-            pending_observe: Some(("abc".into(), policy_change_escalation("MERGE_POLICY.md"))),
-            ..Default::default()
-        };
+        let mut state = JudgeState::default();
+        state.mark_policy_change_checked("abc", "main");
+        state.defer_observe("abc".into(), policy_change_escalation("MERGE_POLICY.md"));
         protect_policy_change_at(
             "github.com",
             "o",
@@ -5196,20 +3598,20 @@ That's my verdict."#;
             &mut state,
         )
         .await;
-        assert!(state.pending_observe.is_none());
+        assert!(!state.has_pending_observe());
     }
 
     #[test]
     fn test_unapproved_cancel_failure_is_its_own_kind() {
         let mut state = JudgeState::default();
         state.note_unapproved_cancel_failed();
-        assert!(state.has_pending_cancel() && state.pending_cancel_unapproved);
+        assert!(state.has_pending_cancel() && state.cancel_work() == CancelWork::Unapproved);
         state.note_cancel_result(true);
-        assert!(!state.has_pending_cancel() && !state.pending_cancel_unapproved);
+        assert!(!state.has_pending_cancel() && state.cancel_work() != CancelWork::Unapproved);
         // An unconditional cancel already pending isn't downgraded.
         state.note_cancel_result(false);
         state.note_unapproved_cancel_failed();
-        assert!(state.has_pending_cancel() && !state.pending_cancel_unapproved);
+        assert!(state.has_pending_cancel() && state.cancel_work() != CancelWork::Unapproved);
     }
 
     #[test]
@@ -5316,13 +3718,13 @@ That's my verdict."#;
     fn test_escalation_cleared_forgets_protected_escalation() {
         let mut state = JudgeState::default();
         state.mark_protected_escalated("abc", "main");
-        state.policy_change_checked = Some(("abc".into(), "main".into()));
+        state.mark_policy_change_checked("abc", "main");
         state.mark_label_applied();
         state.mark_escalation_cleared();
         // A removed hold on a policy-file change gets escalated again.
         assert!(!state.protected_escalated_for("abc", "main"));
         // ...even on an unready PR at the same head: its files are re-checked.
-        assert!(state.policy_change_checked.is_none());
+        assert!(!state.policy_change_checked_for("abc", "main"));
     }
 
     #[test]
@@ -5360,7 +3762,7 @@ That's my verdict."#;
         // Backoff timer is set, so should_invoke returns false immediately.
         assert!(!state.should_invoke(&fp));
         // But retry_after is set (not None), so it will eventually retry.
-        assert!(state.retry_after.is_some());
+        assert!(state.retry_backoff_minutes() > 0);
     }
 
     #[test]
@@ -5449,7 +3851,7 @@ That's my verdict."#;
         }
         assert_eq!(state.consecutive_failures(), MAX_CONSECUTIVE_FAILURES);
         // At cap, should_invoke returns false even if backoff expired.
-        state.retry_after = None;
+        state.clear_failure_backoff_for_test();
         assert!(!state.should_invoke(&fp));
 
         // But a new fingerprint should trigger invocation.
@@ -5476,7 +3878,7 @@ That's my verdict."#;
         assert!(!state.should_invoke(&fp));
 
         // Simulate backoff expiring.
-        state.retry_after = Some(Utc::now() - chrono::Duration::seconds(1));
+        state.expire_failure_backoff_for_test();
         assert!(state.should_invoke(&fp));
     }
 
@@ -5515,7 +3917,7 @@ That's my verdict."#;
         };
         state.record_response(fp1, &wait_resp);
         assert_eq!(state.consecutive_waits(), 1);
-        assert!(state.wait_until.is_some());
+        assert!(state.has_wait_deadline_for_test());
 
         // Failure on a new fingerprint should reset wait state.
         let fp2 = PrStateFingerprint {
@@ -5525,7 +3927,7 @@ That's my verdict."#;
         };
         state.record_failure(fp2);
         assert_eq!(state.consecutive_waits(), 0);
-        assert!(state.wait_until.is_none());
+        assert!(!state.has_wait_deadline_for_test());
     }
 
     #[test]
@@ -6328,9 +4730,9 @@ That's my verdict."#;
     fn test_policy_may_apply_defaults_to_unknown() {
         let mut state = JudgeState::new();
         assert!(state.policy_may_apply());
-        state.policy_applies = Some(false);
+        state.set_policy_applies(Some(false));
         assert!(!state.policy_may_apply());
-        state.policy_applies = Some(true);
+        state.set_policy_applies(Some(true));
         assert!(state.policy_may_apply());
     }
 
@@ -6339,13 +4741,13 @@ That's my verdict."#;
         let mut state = JudgeState::new();
         let resp = policy_change_escalation("MERGE_POLICY.md");
         state.record_response(fp("abc", 1), &resp);
-        state.pending_observe = Some(("abc".to_string(), resp.clone()));
+        state.defer_observe("abc".to_string(), resp.clone());
         // Same state: the pending verdict survives until delivered.
         assert!(!state.should_invoke(&fp("abc", 1)));
-        assert!(state.pending_observe.is_some());
+        assert!(state.has_pending_observe());
         // A new evaluation supersedes it.
         state.record_response(fp("def", 1), &resp);
-        assert!(state.pending_observe.is_none());
+        assert!(!state.has_pending_observe());
     }
 
     #[test]
@@ -6411,19 +4813,19 @@ That's my verdict."#;
         let mut state = JudgeState::new();
         let resp = policy_change_escalation("MERGE_POLICY.md");
         state.record_response(fp("abc", 1), &resp);
-        state.pending_escalation = Some(PendingEscalation {
+        state.set_pending_escalation(Some(PendingEscalation {
             head_sha: Some("abc".to_string()),
             base_ref: Some("main".to_string()),
             response: resp.clone(),
             cancel_done: true,
             label_done: false,
             comment_done: true,
-        });
+        }));
         // Unchanged state keeps it for retry.
         assert!(!state.should_invoke(&fp("abc", 1)));
-        assert!(state.pending_escalation.is_some());
+        assert!(state.has_pending_escalation());
         state.record_response(fp("def", 1), &resp);
-        assert!(state.pending_escalation.is_none());
+        assert!(!state.has_pending_escalation());
     }
 
     #[test]
@@ -6680,14 +5082,12 @@ That's my verdict."#;
             assert_eq!(crate::github::fake_gh::count(&calls, "pulls/9/comments"), 1);
             return;
         }
-        let state = JudgeState {
-            last_fingerprint: Some(PrStateFingerprint {
-                head_sha: "abc".to_string(),
-                comment_count: 0,
-                ci_label_hash: 0,
-            }),
-            ..Default::default()
-        };
+        let mut state = JudgeState::default();
+        state.set_fingerprint_for_test(PrStateFingerprint {
+            head_sha: "abc".to_string(),
+            comment_count: 0,
+            ci_label_hash: 0,
+        });
         assert!(
             comments_unchanged_since_verdict("github.com", "o", "r", "9", &state)
                 .await
@@ -6792,18 +5192,16 @@ That's my verdict."#;
         assert!(state.pending_merge().is_some());
         // Same merge failing again grows the backoff.
         state.set_pending_merge(pending.clone());
-        assert_eq!(state.pending_merge_attempts, 2);
-        assert_eq!(state.pending_merge_failures, 2);
+        assert_eq!(state.pending_merge_counters_for_test(), (2, 2));
         // Waiting in the merge queue backs off too but isn't a failure.
         state.set_queued_merge(pending.clone());
-        assert_eq!(state.pending_merge_attempts, 3);
-        assert_eq!(state.pending_merge_failures, 0);
+        assert_eq!(state.pending_merge_counters_for_test(), (3, 0));
         // Once the backoff expires it's due.
-        state.pending_merge_retry_after = Some(Utc::now() - chrono::Duration::seconds(1));
+        state.expire_pending_merge_backoff_for_test();
         assert_eq!(state.due_pending_merge(), Some(&pending));
         state.clear_pending_merge();
         assert!(state.due_pending_merge().is_none());
-        assert_eq!(state.pending_merge_attempts, 0);
+        assert_eq!(state.pending_merge_counters_for_test(), (0, 0));
     }
 
     #[test]

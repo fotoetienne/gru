@@ -3960,15 +3960,7 @@ async fn sweep_orphaned_auto_merge_prs(
         }
 
         // Drop judge state for PRs that are no longer open auto-merge PRs.
-        judge_states.retain(|key, state| {
-            // Still-pending merges (e.g. a queued PR past the listing limit,
-            // or a cancel that failed) keep their state.
-            state.has_pending_merge()
-                || state.has_pending_escalation()
-                || state.has_pending_cancel()
-                || !key.starts_with(&repo_key_prefix)
-                || listed_keys.contains(key.as_str())
-        });
+        retain_sweep_judge_states(judge_states, &repo_key_prefix, &listed_keys);
 
         if prs.is_empty() {
             continue;
@@ -4435,6 +4427,23 @@ async fn with_pending_merge_reconcile<F: std::future::Future>(
             }
         }
     }
+}
+
+/// Drop judge state for PRs of this repo that are no longer listed, unless
+/// retry work (a pending merge, escalation, or failed cancel) must outlive
+/// the listing. Other repos' state is untouched.
+fn retain_sweep_judge_states(
+    judge_states: &mut HashMap<String, JudgeState>,
+    repo_key_prefix: &str,
+    listed_keys: &HashSet<String>,
+) {
+    judge_states.retain(|key, state| {
+        state.has_pending_merge()
+            || state.has_pending_escalation()
+            || state.has_pending_cancel()
+            || !key.starts_with(repo_key_prefix)
+            || listed_keys.contains(key.as_str())
+    });
 }
 
 /// Withdraw any pending merge whose authorization is gone (see
@@ -7456,6 +7465,53 @@ esac
     // Each test re-runs itself in a child process whose PATH holds only a
     // scripted `gh` (so concurrent tests never see it). The child runs the
     // sweep routing; the parent checks which GitHub calls it made.
+
+    /// A failed cancel survives the PR leaving the sweep's listing (ownership
+    /// handed from the monitor to the sweeper): each sweep retries it, the
+    /// state is retained while it fails, and retired only once GitHub accepts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failed_cancel_survives_missing_pr_sweeps_until_it_succeeds() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_failed_cancel_survives_missing_pr_sweeps_until_it_succeeds",
+            &[("FAKE_CANCEL", "fail_once")],
+        ) {
+            // One failed cancel, one successful retry, nothing after.
+            assert_eq!(
+                crate::github::fake_gh::count(&calls, "disablePullRequestAutoMerge"),
+                2,
+                "{calls:#?}"
+            );
+            return;
+        }
+        let key = sweep_judge_key("github.com", "o/r", 7);
+        let other = sweep_judge_key("github.com", "o/other", 7);
+        let prefix = "github.com/o/r#";
+        let mut states: HashMap<String, JudgeState> = HashMap::new();
+        // The monitor handed over a state with a failed cancel.
+        states
+            .entry(key.clone())
+            .or_default()
+            .note_cancel_result(false);
+        states.entry(other.clone()).or_default();
+        let listed = HashSet::new(); // PR 7 left the listing
+
+        // Sweep 1: retry fails; the state must be kept.
+        reconcile_pending_merges(&mut states).await;
+        retain_sweep_judge_states(&mut states, prefix, &listed);
+        assert!(states[&key].has_pending_cancel());
+        // Other repos' idle state is untouched; it is not this repo's to drop.
+        assert!(states.contains_key(&other));
+
+        // Sweep 2: GitHub accepts; the state is retired.
+        reconcile_pending_merges(&mut states).await;
+        assert!(!states[&key].has_pending_cancel());
+        retain_sweep_judge_states(&mut states, prefix, &listed);
+        assert!(!states.contains_key(&key));
+
+        // Sweep 3: nothing left to retry (no further gh calls).
+        reconcile_pending_merges(&mut states).await;
+    }
 
     #[cfg(unix)]
     fn with_fake_sweep_gh(test: &str, env: &[(&str, &str)]) -> Option<Vec<String>> {

@@ -138,7 +138,7 @@ git commit --no-verify
 - `src/labels.rs` - GitHub label constants and helpers (`gru:todo`, `gru:in-progress`, etc.)
 - `src/file_lock.rs` - Atomic file locking utilities
 - `src/log_viewer.rs` - Log viewing and streaming
-- `src/merge_judge.rs` - Merge readiness evaluation
+- `src/merge_judge/` - LLM merge judge: `mod.rs` (evaluation, prompt, reconciliation), `state.rs` (typed `JudgeState` sub-states), `policy.rs`, `observe.rs`, `merge.rs`
 - `src/merge_readiness.rs` - PR merge readiness assessment
 - `src/session_claim.rs` - Session/workspace claiming logic
 - `src/version_check.rs` - Latest-release lookup and startup "new version available" notice
