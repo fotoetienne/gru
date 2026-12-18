@@ -78,6 +78,26 @@ pub(crate) async fn try_mark_minion_failed(minion_id: &str) -> Result<()> {
     .await
 }
 
+/// Retires a Minion whose checkout is unusable: marks it Failed, but only if it
+/// is still non-terminal at write time (Lab can mark it Completed without the
+/// Minion lock, and that result must not be overwritten). An entry that is
+/// already gone counts as retired; real registry I/O errors propagate.
+pub(crate) async fn retire_unusable_minion(minion_id: &str) -> Result<()> {
+    let mid = minion_id.to_string();
+    with_registry(
+        move |reg| match reg.get(&mid).map(|i| i.orchestration_phase.is_terminal()) {
+            None | Some(true) => Ok(()),
+            Some(false) => reg.update(&mid, |info| {
+                info.mode = MinionMode::Stopped;
+                info.clear_pid();
+                info.orchestration_phase = OrchestrationPhase::Failed;
+                info.last_activity = Utc::now();
+            }),
+        },
+    )
+    .await
+}
+
 /// Prune stale registry entries where worktrees no longer exist.
 ///
 /// Uses a three-phase approach so the registry lock is not held during async
@@ -914,12 +934,17 @@ impl MinionInfo {
         let Ok(rel) = self.worktree.strip_prefix(work_dir) else {
             return false;
         };
-        if rel.components().any(|c| c.as_os_str() == "checkout") {
-            return false;
-        }
         match self.command.as_str() {
             "do" | "adopt" | "review" => true,
-            _ => !self.branch.is_empty() && self.worktree.ends_with(&self.branch),
+            _ => {
+                // Skip `<owner>/<repo>`: a repo named `checkout` must not make
+                // the path look like a borrowed checkout subdirectory.
+                let inside_checkout = rel
+                    .components()
+                    .skip(2)
+                    .any(|c| c.as_os_str() == "checkout");
+                !inside_checkout && !self.branch.is_empty() && self.worktree.ends_with(&self.branch)
+            }
         }
     }
 
@@ -1662,6 +1687,12 @@ mod tests {
         std::fs::create_dir_all(&checkout).unwrap();
         std::fs::write(checkout.join(".git"), "gitdir: x").unwrap();
         assert!(info.missing_checkout_reason(&work).is_none());
+
+        // Managed minion under a repo literally named `checkout`.
+        info.worktree = work.join("o/checkout/minion/issue-9-M003");
+        std::fs::create_dir_all(&info.worktree).unwrap();
+        assert!(info.missing_checkout_reason(&work).is_some());
+        info.worktree = checkout.parent().unwrap().to_path_buf();
 
         // Borrowed subdir of a checkout (prompt, empty branch): existence only.
         info.command = "prompt".to_string();

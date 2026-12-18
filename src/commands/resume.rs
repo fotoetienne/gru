@@ -122,10 +122,11 @@ async fn check_resumption_preconditions(
     if let Some(entry) = with_registry(move |reg| Ok(reg.get(&lock_id).cloned())).await? {
         let ws = crate::workspace::Workspace::global().context("Failed to initialize workspace")?;
         if let Some(reason) = entry.missing_checkout_reason(ws.work()) {
-            // Retire the invalid entry so Lab/quota logic stops retrying it,
-            // but never rewrite a terminal (e.g. Completed) record.
-            if !entry.orchestration_phase.is_terminal() {
-                mark_minion_failed(&minion.minion_id).await;
+            // Retire the invalid entry so Lab/quota logic stops retrying it;
+            // terminal records are left alone (checked at write time).
+            if let Err(e) = crate::minion_registry::retire_unusable_minion(&minion.minion_id).await
+            {
+                log::warn!("Failed to retire Minion {}: {:#}", minion.minion_id, e);
             }
             bail!(
                 "Cannot resume Minion {}: {}. It was probably removed by `gru clean`; \

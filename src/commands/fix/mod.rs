@@ -293,8 +293,8 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
     // unsupported (non-Unix) the launcher's validation can be stale, and a
     // surviving metadata dir would otherwise be used as the checkout.
     if !info.has_resumable_dir() {
-        if !info.orchestration_phase.is_terminal() {
-            crate::minion_registry::mark_minion_failed(minion_id).await;
+        if let Err(e) = crate::minion_registry::retire_unusable_minion(minion_id).await {
+            log::warn!("Failed to retire Minion {minion_id}: {e:#}");
         }
         anyhow::bail!(
             "Minion {} has no usable checkout (probably removed by `gru clean`)",
@@ -707,7 +707,7 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                         // already have replaced it, or an older resumable
                         // session may exist. Only the `None` path starts fresh,
                         // so replacement selection stays on one code path.
-                        crate::minion_registry::try_mark_minion_failed(&minion_id)
+                        crate::minion_registry::retire_unusable_minion(&minion_id)
                             .await
                             .with_context(|| {
                                 format!(
