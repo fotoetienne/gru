@@ -2485,7 +2485,13 @@ pub(crate) async fn handle_clean(dry_run: bool, force: bool, base_branch: &str) 
         return Ok(0);
     }
 
-    // Snapshot registry owners after confirmation, which may have waited a while.
+    // Wait for any in-flight `gru prompt`/`gru review` checkout reuse to finish
+    // registering, and block new reuses while deletions run (issue #1032).
+    let _clean_barrier = crate::minion_lock::CleanBarrier::enter_clean_async()
+        .await
+        .context("Failed to acquire cleanup barrier lock")?;
+
+    // Snapshot registry owners after confirmation and barrier acquisition.
     let owners = with_registry(|registry| Ok(registry_owners(registry.list())))
         .await
         .context("Failed to load minion registry before cleanup")?;

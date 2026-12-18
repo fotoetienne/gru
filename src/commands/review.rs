@@ -94,11 +94,43 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         .await
         .with_context(|| format!("Failed to clone or update repository for PR {}", pr_num))?;
 
-    // Check if a worktree already exists for this branch
-    let (minion_dir, checkout_path) = if let Some(existing_path) = git_repo
+    // Fetch PR details and linked issue before acquiring the startup barrier so
+    // network calls never hold the barrier open.
+    let pr_num_u64: u64 = pr_num
+        .parse()
+        .with_context(|| format!("Invalid PR number: '{}'", pr_num))?;
+    let pr_details = match fetch_pr_details(&base_owner, &base_repo, &host, pr_num_u64).await {
+        Ok(details) => Some(details),
+        Err(e) => {
+            log::warn!("Failed to fetch PR details: {e:#}. Using fallback prompt.");
+            None
+        }
+    };
+
+    let linked_issue = find_issue_for_pr(&base_owner, &base_repo, &host, &pr_num)
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!(
+                "Warning: Failed to fetch linked issue for PR #{}: {:#}",
+                pr_num,
+                e
+            );
+            None
+        });
+
+    // Hold the shared clean barrier while checking for and reusing an existing
+    // worktree so `gru clean` cannot delete it before our own registry entry is
+    // written (issue #1032). Dropped immediately if we create a new worktree
+    // instead, since new checkouts embed `minion_id` and are protected by
+    // `_minion_lock` directly.
+    let startup_guard = crate::minion_lock::CleanBarrier::enter_startup_async().await?;
+    let existing_worktree = git_repo
         .find_worktree_for_branch(&branch)
         .await
         .context("Failed to check for existing worktree")?
+        .filter(|p| p.exists());
+
+    let (minion_dir, checkout_path, startup_guard) = if let Some(existing_path) = existing_worktree
     {
         println!(
             "♻️  Reusing existing worktree at: {}",
@@ -119,8 +151,9 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         } else {
             existing_path.clone()
         };
-        (minion_dir, existing_path)
+        (minion_dir, existing_path, Some(startup_guard))
     } else {
+        drop(startup_guard);
         // No existing worktree, fetch the branch and create one
         println!("🔄 Fetching PR branch: {}", branch);
         git_repo
@@ -146,32 +179,8 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
             .await
             .with_context(|| format!("Failed to checkout worktree for PR {}", pr_num))?;
 
-        (minion_dir, checkout_path)
+        (minion_dir, checkout_path, None)
     };
-
-    // Fetch PR details for prompt rendering
-    let pr_num_u64: u64 = pr_num
-        .parse()
-        .with_context(|| format!("Invalid PR number: '{}'", pr_num))?;
-    let pr_details = match fetch_pr_details(&base_owner, &base_repo, &host, pr_num_u64).await {
-        Ok(details) => Some(details),
-        Err(e) => {
-            log::warn!("Failed to fetch PR details: {e:#}. Using fallback prompt.");
-            None
-        }
-    };
-
-    // Fetch the issue number linked to this PR (if any)
-    let linked_issue = find_issue_for_pr(&base_owner, &base_repo, &host, &pr_num)
-        .await
-        .unwrap_or_else(|e| {
-            log::warn!(
-                "Warning: Failed to fetch linked issue for PR #{}: {:#}",
-                pr_num,
-                e
-            );
-            None
-        });
 
     // Generate a unique session ID for conversation continuity
     let session_id = Uuid::new_v4();
@@ -225,6 +234,8 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
     // Register the Minion (spawn_blocking to avoid holding lock during review)
     let minion_id_clone = minion_id.clone();
     with_registry(move |registry| registry.register(minion_id_clone, registry_info)).await?;
+    // Our own registry entry (and held `_minion_lock`) now protects the checkout.
+    drop(startup_guard);
 
     // Explicit reviews always post, but let the user know when this commit
     // already has a review from this gh account. Automated self-reviews are

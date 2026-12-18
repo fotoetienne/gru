@@ -487,6 +487,93 @@ impl std::fmt::Debug for MinionLock {
     }
 }
 
+/// Filename of the shared/exclusive barrier lock between `gru clean` and
+/// commands (`gru prompt`, `gru review`) that may reuse an existing checkout
+/// before their own registry entry is written (issue #1032).
+const CLEAN_BARRIER_FILE: &str = "clean.lock";
+
+/// Shared/exclusive advisory lock coordinating `gru clean` with startup of
+/// commands that reuse an existing checkout (issue #1032).
+///
+/// - Launchers (`gru prompt`, `gru review`) take a **shared** lock from before
+///   discovering/validating a reused checkout until their own registry entry
+///   is written (at which point their per-minion [`MinionLock`] protects the
+///   checkout). Multiple launchers can start concurrently.
+/// - `gru clean` takes an **exclusive** lock after user confirmation and before
+///   reloading registry owners and deleting worktrees, so it waits for any
+///   in-flight startup to register and blocks new reuses until deletions finish.
+///
+/// Released automatically on drop, panic, or SIGKILL via kernel fd close.
+/// Lock ordering: always acquired before the registry lock (`minions.json.lock`).
+pub(crate) struct CleanBarrier {
+    _file: File,
+}
+
+impl CleanBarrier {
+    /// Opens (creating if needed) the barrier lockfile under `state_dir`.
+    fn open_in_dir(state_dir: &Path) -> Result<File> {
+        std::fs::create_dir_all(state_dir).with_context(|| {
+            format!(
+                "Failed to create state directory for clean barrier: {}",
+                state_dir.display()
+            )
+        })?;
+        let path = state_dir.join(CLEAN_BARRIER_FILE);
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("Failed to open clean barrier lockfile: {}", path.display()))
+    }
+
+    /// Acquires the barrier in **shared** mode under `state_dir`.
+    pub(crate) fn enter_startup_in_dir(state_dir: &Path) -> Result<Self> {
+        let file = Self::open_in_dir(state_dir)?;
+        FileExt::lock_shared(&file).context("Failed to acquire shared clean barrier lock")?;
+        Ok(Self { _file: file })
+    }
+
+    /// Acquires the barrier in **exclusive** mode under `state_dir`.
+    pub(crate) fn enter_clean_in_dir(state_dir: &Path) -> Result<Self> {
+        let file = Self::open_in_dir(state_dir)?;
+        FileExt::lock_exclusive(&file).context("Failed to acquire exclusive clean barrier lock")?;
+        Ok(Self { _file: file })
+    }
+
+    /// Non-blocking exclusive acquire under `state_dir` (for tests).
+    #[cfg(test)]
+    fn try_enter_clean_in_dir(state_dir: &Path) -> Result<Option<Self>> {
+        let file = Self::open_in_dir(state_dir)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(e) if is_lock_contention(&e) => Ok(None),
+            Err(e) => {
+                Err(anyhow::Error::new(e).context("Failed to probe exclusive clean barrier lock"))
+            }
+        }
+    }
+
+    /// Acquires the barrier in **shared** mode on a blocking thread.
+    pub(crate) async fn enter_startup_async() -> Result<Self> {
+        let ws = Workspace::global().context("Failed to initialize workspace for clean barrier")?;
+        let state_dir = ws.state().to_path_buf();
+        tokio::task::spawn_blocking(move || Self::enter_startup_in_dir(&state_dir))
+            .await
+            .context("Clean barrier startup lock task panicked")?
+    }
+
+    /// Acquires the barrier in **exclusive** mode on a blocking thread.
+    pub(crate) async fn enter_clean_async() -> Result<Self> {
+        let ws = Workspace::global().context("Failed to initialize workspace for clean barrier")?;
+        let state_dir = ws.state().to_path_buf();
+        tokio::task::spawn_blocking(move || Self::enter_clean_in_dir(&state_dir))
+            .await
+            .context("Clean barrier clean lock task panicked")?
+    }
+}
+
 /// Returns true if the error represents lock contention (file already locked).
 ///
 /// Mirrors the detection logic in [`crate::file_lock`] — kept local so this
@@ -885,5 +972,61 @@ mod tests {
         assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Free);
         let _o = MinionLock::try_acquire_in_dir(tmp.path(), "M910").unwrap();
         assert_eq!(lock_state_in_dir(tmp.path(), "M910"), LockState::Owner);
+    }
+
+    #[test]
+    fn clean_barrier_allows_concurrent_startups_and_blocks_clean() {
+        let tmp = tempdir().unwrap();
+        let s1 = CleanBarrier::enter_startup_in_dir(tmp.path()).unwrap();
+        let s2 = CleanBarrier::enter_startup_in_dir(tmp.path()).unwrap();
+        assert!(
+            CleanBarrier::try_enter_clean_in_dir(tmp.path())
+                .unwrap()
+                .is_none(),
+            "exclusive clean lock must contend while startups hold shared locks"
+        );
+        drop(s1);
+        assert!(
+            CleanBarrier::try_enter_clean_in_dir(tmp.path())
+                .unwrap()
+                .is_none(),
+            "exclusive clean lock must still contend while one startup remains"
+        );
+        drop(s2);
+        let c = CleanBarrier::try_enter_clean_in_dir(tmp.path())
+            .unwrap()
+            .expect("exclusive clean lock should succeed once all startups drop");
+        drop(c);
+    }
+
+    #[test]
+    fn clean_barrier_blocks_startup_until_clean_finishes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        let tmp = tempdir().unwrap();
+        let clean_guard = CleanBarrier::enter_clean_in_dir(tmp.path()).unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_clone = Arc::clone(&entered);
+        let dir = tmp.path().to_path_buf();
+
+        let handle = thread::spawn(move || {
+            let _startup = CleanBarrier::enter_startup_in_dir(&dir).unwrap();
+            entered_clone.store(true, Ordering::SeqCst);
+        });
+
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "startup must block while clean holds exclusive lock"
+        );
+        drop(clean_guard);
+        handle.join().unwrap();
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "startup must proceed once clean releases lock"
+        );
     }
 }
