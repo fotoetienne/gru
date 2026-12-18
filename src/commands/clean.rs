@@ -896,6 +896,51 @@ async fn confirm_removal(total_cleanable: usize, force: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether `branch` has commits that no other local branch or remote ref
+/// contains, i.e. work that `git branch -D` would make unreachable.
+///
+/// Returns `false` when the branch does not exist or git fails: there is
+/// nothing identifiable to protect.
+async fn has_unpreserved_commits(bare_repo: &Path, branch: &str) -> bool {
+    let git = |args: Vec<String>| {
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(bare_repo)
+            .args(args);
+        cmd
+    };
+    let full_ref = format!("refs/heads/{}", branch);
+    let exists = git(vec![
+        "rev-parse".into(),
+        "--verify".into(),
+        "--quiet".into(),
+        full_ref.clone(),
+    ])
+    .output()
+    .await;
+    if !matches!(exists, Ok(ref o) if o.status.success()) {
+        return false;
+    }
+    let out = git(vec![
+        "rev-list".into(),
+        "-n1".into(),
+        full_ref.clone(),
+        "--not".into(),
+        format!("--exclude={}", branch),
+        "--branches".into(),
+        "--remotes".into(),
+    ])
+    .output()
+    .await;
+    match out {
+        Ok(o) if o.status.success() => !o.stdout.iter().all(u8::is_ascii_whitespace),
+        _ => false,
+    }
+}
+
 /// Print the "skipped" message for a worktree with uncommitted changes.
 fn print_dirty_skip(wt: &worktree_scanner::Worktree, file_status: &WorktreeFileStatus) {
     let summary = count_dirty_files(&file_status.porcelain);
@@ -1370,6 +1415,20 @@ async fn remove_worktrees(
             print_dirty_skip(wt, &file_status);
             claims.release(&newly_claimed);
             skipped += 1;
+            continue;
+        }
+
+        // Without --force, keep a branch holding commits that exist nowhere else
+        // (never pushed, not merged into another branch): `git branch -D` below
+        // would drop them. Checked before any destructive step.
+        if !force && has_unpreserved_commits(&wt.bare_repo_path, &wt.branch).await {
+            println!("skipped");
+            println!(
+                "  ⚠ Branch {} has commits not on any other branch or remote; use 'gru clean --force' to remove anyway",
+                wt.branch
+            );
+            claims.release(&newly_claimed);
+            skipped_kept += 1;
             continue;
         }
 
@@ -2491,6 +2550,65 @@ mod tests {
             stale_bare_repos: HashSet::new(),
             stale_count: 0,
             alive_ids: HashSet::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_keeps_branch_with_unpushed_commits() {
+        for force in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+            let checkout = wt.path.clone();
+            let bare = wt.bare_repo_path.clone();
+            let branch = wt.branch.clone();
+            std::fs::write(checkout.join("work.rs"), "// unpushed\n").unwrap();
+            run_git(&checkout, &["add", "work.rs"]);
+            run_git(
+                &checkout,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "unpushed work",
+                ],
+            );
+
+            let state = tempfile::tempdir().unwrap();
+            let acquire = locker(state.path());
+            let code = remove_worktrees(
+                &ws,
+                &scan_of(wt),
+                force,
+                Vec::new(),
+                &acquire,
+                None,
+                Some(state.path()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0);
+            let branch_exists = std::process::Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .arg("-C")
+                .arg(&bare)
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("refs/heads/{}", branch))
+                .status()
+                .unwrap()
+                .success();
+            if force {
+                assert!(!branch_exists, "--force removes the branch");
+                assert!(!minion_dir.exists());
+            } else {
+                assert!(branch_exists, "unpushed commits must survive");
+                assert!(checkout.exists(), "worktree kept with its branch");
+            }
         }
     }
 
