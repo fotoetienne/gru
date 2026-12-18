@@ -1098,6 +1098,9 @@ async fn handle_quota_exit(
             .find_by_issue(&repo_full, issue)
             .into_iter()
             .filter(|(_, info)| !info.orchestration_phase.is_terminal())
+            // An entry whose checkout is gone can't resume, so its pause must
+            // not delay (or pick the backend for) the retry.
+            .filter(|(_, info)| info.has_resumable_dir())
             .filter_map(|(_, info)| {
                 info.quota_paused_until
                     .map(|until| (until, info.agent_name))
@@ -1604,6 +1607,20 @@ async fn find_minions_needing_wake(
                 )
             }
         };
+        // A woken minion is resumed in its checkout. If cleanup removed it,
+        // flipping to MonitoringPr would strand the minion (the resume chain
+        // skips it and it is no longer Completed, so it can't be woken
+        // again). Leave it Completed and tell the operator instead.
+        if !info.has_resumable_dir() {
+            tprintln!(
+                "⚠️  {} ({}) needs attention on PR #{}, but its checkout was removed; \
+                 not waking it. Check the PR manually or run `gru do` with --force-new.",
+                minion_id,
+                info.repo,
+                pr_number
+            );
+            continue;
+        }
         let mid = minion_id.clone();
         if let Err(e) = with_registry(move |reg| {
             reg.update(&mid, |i| {
