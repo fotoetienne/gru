@@ -208,6 +208,10 @@ async fn setup_pr_worktree(
 
     // Name the directory with `minion_id` (matching `gru review`) so `gru clean`
     // immediately recognizes our held per-minion lock before registration (#1032).
+    // Re-acquire the shared clean barrier after network fetches and hold it
+    // through creation and registration so `gru clean` cannot delete an ancestor
+    // directory (e.g. a stopped prompt's `work/<owner>/<repo>`) underneath us.
+    let startup_guard = crate::minion_lock::CleanBarrier::enter_startup_async().await?;
     let repo_slug = github::repo_slug(owner, repo);
     let minion_dir = workspace
         .work_dir(&repo_slug, minion_id)
@@ -226,7 +230,7 @@ async fn setup_pr_worktree(
 
     println!("📂 Worktree created at: {}", checkout_path.display());
 
-    Ok((minion_dir, checkout_path, None))
+    Ok((minion_dir, checkout_path, Some(startup_guard)))
 }
 
 /// Sets up a worktree for an issue, returning the worktree path and branch name

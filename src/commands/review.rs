@@ -120,9 +120,8 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
 
     // Hold the shared clean barrier while checking for and reusing an existing
     // worktree so `gru clean` cannot delete it before our own registry entry is
-    // written (issue #1032). Dropped immediately if we create a new worktree
-    // instead, since new checkouts embed `minion_id` and are protected by
-    // `_minion_lock` directly.
+    // written (issue #1032). Dropped before `fetch_branch` if we create a new
+    // worktree, then re-acquired after the fetch through creation and registration.
     let startup_guard = crate::minion_lock::CleanBarrier::enter_startup_async().await?;
     let existing_worktree = git_repo
         .find_worktree_for_branch(&branch)
@@ -161,6 +160,10 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
             .await
             .with_context(|| format!("Failed to fetch PR branch '{}'", branch))?;
 
+        // Re-acquire the shared clean barrier after fetching and hold it
+        // through worktree creation and registration so `gru clean` cannot
+        // delete an ancestor directory underneath the new checkout (#1032).
+        let startup_guard = crate::minion_lock::CleanBarrier::enter_startup_async().await?;
         let repo_name = github::repo_slug(&head_owner, &head_repo);
         let minion_dir = workspace
             .work_dir(&repo_name, &minion_id)
@@ -179,7 +182,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
             .await
             .with_context(|| format!("Failed to checkout worktree for PR {}", pr_num))?;
 
-        (minion_dir, checkout_path, None)
+        (minion_dir, checkout_path, Some(startup_guard))
     };
 
     // Generate a unique session ID for conversation continuity

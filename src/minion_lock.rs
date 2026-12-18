@@ -499,9 +499,10 @@ const CLEAN_BARRIER_FILE: &str = "clean.lock";
 ///   discovering/validating a reused checkout until their own registry entry
 ///   is written (at which point their per-minion [`MinionLock`] protects the
 ///   checkout). Multiple launchers can start concurrently.
-/// - `gru clean` takes an **exclusive** lock after user confirmation and before
-///   reloading registry owners and deleting worktrees, so it waits for any
-///   in-flight startup to register and blocks new reuses until deletions finish.
+/// - `gru clean` takes an **exclusive** lock right before each final owner
+///   re-check and destructive removal (keeping network checks like PR-head
+///   lookups outside the barrier), so it waits for any in-flight startup to
+///   register and blocks new creations/reuses while deleting.
 ///
 /// Released automatically on drop, panic, or SIGKILL via kernel fd close.
 /// Lock ordering: always acquired before the registry lock (`minions.json.lock`).
@@ -564,10 +565,9 @@ impl CleanBarrier {
             .context("Clean barrier startup lock task panicked")?
     }
 
-    /// Acquires the barrier in **exclusive** mode on a blocking thread.
-    pub(crate) async fn enter_clean_async() -> Result<Self> {
-        let ws = Workspace::global().context("Failed to initialize workspace for clean barrier")?;
-        let state_dir = ws.state().to_path_buf();
+    /// Acquires the barrier in **exclusive** mode under `state_dir` on a blocking thread.
+    pub(crate) async fn enter_clean_in_dir_async(state_dir: &Path) -> Result<Self> {
+        let state_dir = state_dir.to_path_buf();
         tokio::task::spawn_blocking(move || Self::enter_clean_in_dir(&state_dir))
             .await
             .context("Clean barrier clean lock task panicked")?

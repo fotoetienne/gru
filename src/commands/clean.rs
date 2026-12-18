@@ -1847,6 +1847,22 @@ async fn remove_worktrees_with(
             }
         };
 
+        // Acquire the exclusive clean barrier right before the final owner
+        // re-check and destructive removal, so network calls like
+        // `tip_covered_by_merged_pr` above never hold the global barrier
+        // (issue #1032). Held through deletion at the end of this iteration.
+        let _clean_barrier =
+            match crate::minion_lock::CleanBarrier::enter_clean_in_dir_async(ws.state()).await {
+                Ok(guard) => guard,
+                Err(e) => {
+                    println!("✗");
+                    log::error!("  Failed to acquire clean barrier: {:#}", e);
+                    claims.release(&newly_claimed);
+                    failed += 1;
+                    continue;
+                }
+            };
+
         // Re-check owners right before the first destructive step: the status
         // check above awaited, and a lockless owner (e.g. a `gru prompt`) may have
         // registered on this checkout meanwhile.
@@ -2057,7 +2073,14 @@ async fn remove_worktrees_with(
     // Clean up orphaned registry entries
     if !scan.orphaned_minions.is_empty() {
         println!("\nCleaning orphaned registry entries...");
-        let outcome = clean_orphans(&scan.orphaned_minions, &work_dir, force, &mut claims).await?;
+        let outcome = clean_orphans_with_barrier(
+            &scan.orphaned_minions,
+            &work_dir,
+            force,
+            &mut claims,
+            Some(ws.state()),
+        )
+        .await?;
         registry_ids_to_remove.extend(outcome.registry_ids);
         removed += outcome.removed;
         failed += outcome.failed;
@@ -2344,11 +2367,22 @@ async fn orphan_dirty_reason(dir: &Path) -> Option<String> {
 /// Remove orphaned entries' directories (when inside `work_dir`) and collect the
 /// IDs whose registry entries should be dropped. Directories outside the workspace
 /// are left in place, but their registry entries are still removed.
+#[cfg(test)]
 async fn clean_orphans(
     orphans: &[(String, PathBuf)],
     work_dir: &Path,
     force: bool,
     claims: &mut Claims<'_>,
+) -> Result<OrphanCleanOutcome> {
+    clean_orphans_with_barrier(orphans, work_dir, force, claims, None).await
+}
+
+async fn clean_orphans_with_barrier(
+    orphans: &[(String, PathBuf)],
+    work_dir: &Path,
+    force: bool,
+    claims: &mut Claims<'_>,
+    barrier_state_dir: Option<&Path>,
 ) -> Result<OrphanCleanOutcome> {
     let mut outcome = OrphanCleanOutcome::default();
     for (minion_id, path) in orphans {
@@ -2412,6 +2446,25 @@ async fn clean_orphans(
                             continue;
                         }
                     }
+                    // Acquire the exclusive clean barrier right before the final
+                    // owner re-check and directory removal so in-flight checkout
+                    // creation/reuse finishes registering first (issue #1032).
+                    let _clean_barrier = if let Some(state_dir) = barrier_state_dir {
+                        match crate::minion_lock::CleanBarrier::enter_clean_in_dir_async(state_dir)
+                            .await
+                        {
+                            Ok(guard) => Some(guard),
+                            Err(e) => {
+                                println!("✗");
+                                log::error!("  Failed to acquire clean barrier: {:#}", e);
+                                claims.release(&newly_claimed);
+                                outcome.failed += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     // Re-check owners after the awaited dirty check, right before deleting.
                     match claims.claim(path, Some(minion_id)) {
                         Ok(more) => newly_claimed.extend(more),
@@ -2485,13 +2538,7 @@ pub(crate) async fn handle_clean(dry_run: bool, force: bool, base_branch: &str) 
         return Ok(0);
     }
 
-    // Wait for any in-flight `gru prompt`/`gru review` checkout reuse to finish
-    // registering, and block new reuses while deletions run (issue #1032).
-    let _clean_barrier = crate::minion_lock::CleanBarrier::enter_clean_async()
-        .await
-        .context("Failed to acquire cleanup barrier lock")?;
-
-    // Snapshot registry owners after confirmation and barrier acquisition.
+    // Snapshot registry owners after confirmation, which may have waited a while.
     let owners = with_registry(|registry| Ok(registry_owners(registry.list())))
         .await
         .context("Failed to load minion registry before cleanup")?;
