@@ -544,6 +544,10 @@ impl JudgeState {
     /// Mark that a failure-triggered escalation has been performed,
     /// preventing repeated label/comment spam on subsequent poll cycles.
     pub(crate) fn mark_failure_escalated(&mut self) {
+        debug_assert!(
+            self.failures.is_some(),
+            "mark_failure_escalated called with no recorded failure"
+        );
         if let Some(f) = &mut self.failures {
             f.escalated = true;
         }
