@@ -609,7 +609,7 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
 
     // Phase 2: Determine whether to resume or start fresh
     // Held from before worktree creation until the worker is spawned (issue #977).
-    let mut launch_lock: Option<MinionLock> = None;
+    let launch_lock: Option<MinionLock>;
     let (wt_ctx, is_fresh) = if force_new {
         let agent = agent_registry::resolve_agent(agent_name)?;
         let (ctx, lock) = setup_worktree(&issue_ctx, &agent, &opts).await?;
@@ -630,6 +630,31 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                 (ctx, true)
             }
             ExistingMinionCheck::Resumable(minion_id, info) => {
+                // Take the minion lock before committing to the resume so
+                // `gru clean --force` can't remove the checkout between this
+                // decision and the worker's own acquire (issue #1031). Handed
+                // to the worker via the same fd handoff as fresh starts.
+                let lock = match MinionLock::try_acquire(&minion_id) {
+                    Ok(lock) => lock,
+                    Err(e) if e.downcast_ref::<SessionClaimError>().is_some() => {
+                        log::warn!(
+                            "Minion {minion_id} is locked by another process (running or being cleaned); not resuming"
+                        );
+                        return Ok(EXIT_ALREADY_RUNNING);
+                    }
+                    Err(e) => return Err(e),
+                };
+                // The registry snapshot predates the lock: a `gru clean` that
+                // finished in between leaves the entry but no checkout.
+                if !info.checkout_path().exists() {
+                    anyhow::bail!(
+                        "Cannot resume Minion {}: its worktree no longer exists ({}); \
+                         it was probably removed by `gru clean`. Re-run to start fresh.",
+                        minion_id,
+                        info.checkout_path().display()
+                    );
+                }
+                launch_lock = Some(lock);
                 let phase = info.orchestration_phase.clone();
                 println!(
                     "🔄 Resuming interrupted session {} (phase: {:?})",
@@ -771,7 +796,7 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
         &wt_ctx.minion_id,
         &wt_ctx.minion_dir,
         &opts,
-        launch_lock.take(),
+        launch_lock,
     )
     .await?;
 

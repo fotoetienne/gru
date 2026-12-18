@@ -94,17 +94,9 @@ async fn check_resumption_preconditions(
     // Resolve the minion ID (same smart resolution as gru path/attach)
     let minion = minion_resolver::resolve_minion(&id).await?;
 
-    // Verify minion directory still exists
-    if !minion.worktree_path.exists() {
-        bail!(
-            "Minion directory no longer exists: {}\n\
-             The worktree may have been removed. Try 'gru status' to see active minions.",
-            minion.worktree_path.display()
-        );
-    }
-
-    // Acquire the per-minion advisory lock before touching the registry so
-    // that if another process already owns this minion we bail out without
+    // Acquire the per-minion advisory lock before touching the registry
+    // or checking the worktree (so `gru clean` cannot remove it underneath
+    // us, issue #1031). If another process already owns this minion we bail out without
     // mutating any shared state. Held for the lifetime of the resume
     // pipeline; released on drop (issue #865).
     //
@@ -113,6 +105,15 @@ async fn check_resumption_preconditions(
     // registry) to exit with `EXIT_ALREADY_RUNNING`, keeping the retry
     // contract uniform across both barriers.
     let minion_lock = MinionLock::try_acquire(&minion.minion_id)?;
+
+    // Verify minion directory still exists
+    if !minion.worktree_path.exists() {
+        bail!(
+            "Minion directory no longer exists: {}\n\
+             The worktree may have been removed. Try 'gru status' to see active minions.",
+            minion.worktree_path.display()
+        );
+    }
 
     // Atomically check registry state and claim as Autonomous with our own
     // PID in a single file-locked write. Passing `claim_pid` here closes the
