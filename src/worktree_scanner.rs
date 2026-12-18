@@ -174,8 +174,29 @@ impl Worktree {
             return Ok(false);
         }
 
-        // If ls-remote returns empty, the branch doesn't exist on remote
-        Ok(output.stdout.is_empty())
+        if !output.stdout.is_empty() {
+            return Ok(false);
+        }
+
+        // ls-remote is empty: either the branch was deleted, or it was never pushed
+        // (issue #983). Only report "deleted" when we have evidence it was pushed —
+        // a PR (in any state) for this branch implies a push happened. On lookup
+        // errors, propagate so callers fall back to the conservative default.
+        remote_deleted_decision(true, self.has_any_pr().await)
+    }
+
+    /// Whether a PR in any state exists for this branch (evidence it was pushed).
+    async fn has_any_pr(&self) -> Result<bool> {
+        if let Some(pr) = &self.pr_number {
+            // `gh pr view` succeeds for open, closed, and merged PRs alike.
+            github::run_gh(
+                &self.host,
+                &["pr", "view", pr, "--repo", &self.repo, "--json", "number"],
+            )
+            .await?;
+            return Ok(true);
+        }
+        Ok(self.count_prs_in_state("all").await? > 0)
     }
 
     /// Count PRs in a given state for this branch on GitHub.
@@ -337,6 +358,16 @@ impl Worktree {
 
         Ok(WorktreeStatus::Active)
     }
+}
+
+/// Decide "remote deleted" from an empty/non-empty `ls-remote` result and whether a PR
+/// exists for the branch (push evidence). A missing remote ref only counts as deleted
+/// when a PR proves the branch was pushed (issue #983); lookup errors propagate.
+fn remote_deleted_decision(ls_remote_empty: bool, has_pr: Result<bool>) -> Result<bool> {
+    if !ls_remote_empty {
+        return Ok(false);
+    }
+    has_pr
 }
 
 /// Discover all worktrees in the given repos directory
@@ -756,6 +787,66 @@ mod tests {
             !merged,
             "Branch with unmerged commits should not be reported as merged"
         );
+    }
+
+    /// A branch present on the remote is never "remote deleted".
+    #[tokio::test]
+    async fn test_check_remote_deleted_false_when_branch_on_remote() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (bare_path, work_path) = setup_test_repo(temp_dir.path()).await;
+        let wl = work_path.to_string_lossy().to_string();
+        run_git(&["-C", &wl, "checkout", "-b", "minion/issue-1-M001"]).await;
+
+        // `check_remote_deleted()` runs `ls-remote origin` inside the bare repo, so the
+        // bare repo needs its own origin that holds the branch.
+        let remote_path = temp_dir.path().join("remote.git");
+        run_git(&[
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            &remote_path.to_string_lossy(),
+        ])
+        .await;
+        run_git(&[
+            "-C",
+            &bare_path.to_string_lossy(),
+            "remote",
+            "add",
+            "origin",
+            &remote_path.to_string_lossy(),
+        ])
+        .await;
+        run_git(&[
+            "-C",
+            &wl,
+            "push",
+            &remote_path.to_string_lossy(),
+            "minion/issue-1-M001",
+        ])
+        .await;
+
+        let wt = Worktree {
+            path: work_path,
+            branch: "minion/issue-1-M001".to_string(),
+            repo: "owner/repo".to_string(),
+            host: "github.com".to_string(),
+            bare_repo_path: bare_path,
+            pr_number: None,
+            registry_issue: None,
+        };
+        assert!(!wt.check_remote_deleted().await.unwrap());
+    }
+
+    #[test]
+    fn test_remote_deleted_decision() {
+        // Ref still on remote: never deleted, regardless of PR.
+        assert!(!remote_deleted_decision(false, Ok(true)).unwrap());
+        // Missing ref, no PR (never pushed, #983): not deleted.
+        assert!(!remote_deleted_decision(true, Ok(false)).unwrap());
+        // Missing ref, PR exists (was pushed): deleted.
+        assert!(remote_deleted_decision(true, Ok(true)).unwrap());
+        // PR lookup failure propagates so callers stay conservative.
+        assert!(remote_deleted_decision(true, Err(anyhow::anyhow!("gh failed"))).is_err());
     }
 
     #[test]
