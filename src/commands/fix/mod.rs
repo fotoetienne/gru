@@ -645,8 +645,9 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                     Err(e) => return Err(e),
                 };
                 // The registry snapshot predates the lock: a `gru clean` that
-                // finished in between leaves the entry but no checkout.
-                if !info.checkout_path().exists() {
+                // finished in between leaves the entry but no checkout (`.git` is
+                // checked because the path falls back to a surviving minion dir).
+                if !info.checkout_path().join(".git").exists() {
                     anyhow::bail!(
                         "Cannot resume Minion {}: its worktree no longer exists ({}); \
                          it was probably removed by `gru clean`. Re-run to start fresh.",

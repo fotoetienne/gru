@@ -96,9 +96,9 @@ async fn check_resumption_preconditions(
 
     // Acquire the per-minion advisory lock before touching the registry
     // or checking the worktree (so `gru clean` cannot remove it underneath
-    // us, issue #1031). If another process already owns this minion we bail out without
-    // mutating any shared state. Held for the lifetime of the resume
-    // pipeline; released on drop (issue #865).
+    // us, issue #1031). If another process already owns this minion we bail
+    // out without mutating any shared state. Held for the lifetime of the
+    // resume pipeline; released on drop (issue #865).
     //
     // On contention the error is `SessionClaimError::LockContention`;
     // `handle_resume` downcasts any `SessionClaimError` variant (lock or
