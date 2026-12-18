@@ -279,6 +279,56 @@ impl Worktree {
         Ok(self.count_prs_in_state("merged").await? > 0)
     }
 
+    /// Head commit SHAs of the merged PR(s) for this branch on GitHub.
+    ///
+    /// Used to confirm a merged PR actually included the current local tip
+    /// before the branch is deleted. Errors propagate; callers should keep the
+    /// branch when the heads cannot be read.
+    pub(crate) async fn merged_pr_head_oids(&self) -> Result<Vec<String>> {
+        let out = if let Some(pr) = &self.pr_number {
+            github::run_gh(
+                &self.host,
+                &[
+                    "pr",
+                    "view",
+                    pr,
+                    "--repo",
+                    &self.repo,
+                    "--json",
+                    "headRefOid",
+                    "--jq",
+                    ".headRefOid",
+                ],
+            )
+            .await?
+        } else {
+            github::run_gh(
+                &self.host,
+                &[
+                    "pr",
+                    "list",
+                    "--state",
+                    "merged",
+                    "--head",
+                    &self.branch,
+                    "--repo",
+                    &self.repo,
+                    "--json",
+                    "headRefOid",
+                    "--jq",
+                    ".[].headRefOid",
+                ],
+            )
+            .await?
+        };
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     /// Check if there is an open PR for this branch on GitHub.
     ///
     /// Used to prevent cleaning worktrees that have PRs under review.

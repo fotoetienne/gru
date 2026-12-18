@@ -904,7 +904,7 @@ async fn confirm_removal(total_cleanable: usize, force: bool) -> Result<bool> {
 /// returns `Err` so the caller keeps the entry instead of deleting it.
 ///
 /// With `ignore_own_remote_ref`, remote-tracking refs for `branch` itself
-/// (`refs/remotes/*/<branch>`) are not evidence: the caller knows the remote
+/// (`refs/remotes/origin/<branch>`) are not evidence: the caller knows origin
 /// no longer has the branch, so such a ref is stale and the next prune would
 /// drop the last reference to its commits.
 async fn has_unpreserved_commits(
@@ -951,9 +951,9 @@ async fn has_unpreserved_commits(
         "--branches".into(),
     ];
     if ignore_own_remote_ref {
-        // Matched against the name after `refs/remotes/` (`origin/<branch>`).
-        // Branch names cannot contain glob characters, so this is literal.
-        args.push(format!("--exclude=*/{}", branch));
+        // Matched against the name after `refs/remotes/`. Only `origin` was
+        // checked by the scan; the branch on any other remote still counts.
+        args.push(format!("--exclude=origin/{}", branch));
     }
     args.push("--remotes".into());
     let out = git(args)
@@ -967,6 +967,70 @@ async fn has_unpreserved_commits(
         );
     }
     Ok(!out.stdout.iter().all(u8::is_ascii_whitespace))
+}
+
+/// Looks up the head SHAs of a worktree's merged PRs (injectable for tests).
+type PrHeadsFn<'a> = &'a (dyn Fn(
+    &worktree_scanner::Worktree,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>>> + Send>>
+         + Sync);
+
+/// Production [`PrHeadsFn`]: asks GitHub.
+fn github_pr_heads(
+    wt: &worktree_scanner::Worktree,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>>> + Send>> {
+    let wt = wt.clone();
+    Box::pin(async move { wt.merged_pr_head_oids().await })
+}
+
+/// Whether the current local tip of `wt`'s branch is covered by a merged PR
+/// head: equal to it, or an ancestor of it. Squash merges leave no trace in the
+/// base branch, so this is what proves the branch holds nothing unmerged.
+async fn tip_covered_by_merged_pr(
+    wt: &worktree_scanner::Worktree,
+    pr_heads: PrHeadsFn<'_>,
+) -> Result<bool> {
+    let heads = pr_heads(wt).await?;
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(&wt.bare_repo_path)
+            .args(args);
+        cmd
+    };
+    let tip_out = git(&[
+        "rev-parse",
+        "--verify",
+        &format!("refs/heads/{}", wt.branch),
+    ])
+    .output()
+    .await
+    .context("failed to run `git rev-parse`")?;
+    if !tip_out.status.success() {
+        anyhow::bail!(
+            "could not resolve tip of {}: {}",
+            wt.branch,
+            String::from_utf8_lossy(&tip_out.stderr).trim()
+        );
+    }
+    let tip = String::from_utf8_lossy(&tip_out.stdout).trim().to_string();
+    for head in heads {
+        if head == tip {
+            return Ok(true);
+        }
+        // Exit 0: ancestor. Exit 1 or an unknown object: not provably covered.
+        let status = git(&["merge-base", "--is-ancestor", &tip, &head])
+            .output()
+            .await
+            .context("failed to run `git merge-base`")?;
+        if status.status.success() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Attempts to take the per-repository cleanup lock before giving up.
@@ -1341,6 +1405,30 @@ async fn remove_worktrees(
     refresh: Option<RefreshFn<'_>>,
     registry_dir: Option<&Path>,
 ) -> Result<i32> {
+    remove_worktrees_with(
+        ws,
+        scan,
+        force,
+        owners,
+        acquire,
+        refresh,
+        registry_dir,
+        &github_pr_heads,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remove_worktrees_with(
+    ws: &workspace::Workspace,
+    scan: &ScanResult,
+    force: bool,
+    owners: Vec<RegistryOwner>,
+    acquire: AcquireFn<'_>,
+    refresh: Option<RefreshFn<'_>>,
+    registry_dir: Option<&Path>,
+    pr_heads: PrHeadsFn<'_>,
+) -> Result<i32> {
     let mut claims = Claims::new(owners, scan.alive_ids.clone(), acquire);
     if let Some(refresh) = refresh {
         claims = claims.with_refresh(refresh);
@@ -1488,16 +1576,23 @@ async fn remove_worktrees(
             }
         };
 
-        // Merged/PrMerged branches are done by definition (their work is in the
-        // base branch or on GitHub, even if squash merged); everything else may
-        // hold unpushed work.
-        let guarded = !matches!(
-            status,
-            worktree_scanner::WorktreeStatus::Merged | worktree_scanner::WorktreeStatus::PrMerged
-        );
-        if !force && guarded {
+        // Every status is guarded, `Merged` included: the scan ran before the
+        // confirmation prompt and the minion lock, so the minion may have
+        // committed since.
+        if !force {
             let stale_remote = matches!(status, worktree_scanner::WorktreeStatus::RemoteDeleted);
-            match has_unpreserved_commits(&wt.bare_repo_path, &wt.branch, stale_remote).await {
+            let verdict =
+                match has_unpreserved_commits(&wt.bare_repo_path, &wt.branch, stale_remote).await {
+                    // A squash-merged PR leaves the tip on no other ref: accept it
+                    // only if the merged PR's head covers the current tip.
+                    Ok(true) if matches!(status, worktree_scanner::WorktreeStatus::PrMerged) => {
+                        tip_covered_by_merged_pr(wt, pr_heads)
+                            .await
+                            .map(|covered| !covered)
+                    }
+                    other => other,
+                };
+            match verdict {
                 Ok(false) => {}
                 Ok(true) => {
                     println!("skipped");
@@ -2838,22 +2933,140 @@ mod tests {
         assert!(checkout.exists(), "stale tracking ref is not preservation");
     }
 
+    /// Run `remove_worktrees_with` (no force) using fake merged-PR heads.
+    async fn clean_with_pr_heads(
+        ws: &workspace::Workspace,
+        scan: ScanResult,
+        state: &Path,
+        heads: Result<Vec<String>, String>,
+    ) {
+        let acquire = locker(state);
+        let fake = move |_: &worktree_scanner::Worktree| {
+            let heads = heads.clone();
+            Box::pin(async move { heads.map_err(|e| anyhow::anyhow!(e)) })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>>> + Send>>
+        };
+        let code = remove_worktrees_with(
+            ws,
+            &scan,
+            false,
+            Vec::new(),
+            &acquire,
+            None,
+            Some(state),
+            &fake,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+    }
+
+    fn branch_tip(bare: &Path, branch: &str) -> String {
+        let out = std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .arg("-C")
+            .arg(bare)
+            .args(["rev-parse", &format!("refs/heads/{}", branch)])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
     #[tokio::test]
-    async fn test_remove_worktrees_cleans_pr_merged_without_reachability_guard() {
+    async fn test_remove_worktrees_cleans_pr_merged_when_pr_head_covers_tip() {
         let root = tempfile::tempdir().unwrap();
         let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
         // Squash-merged work: commits are unreachable from any other ref.
         commit_file(&wt.path, "work.rs");
+        let tip = branch_tip(&wt.bare_repo_path, &wt.branch);
         let checkout = wt.path.clone();
         let state = tempfile::tempdir().unwrap();
-        clean_one(
+        clean_with_pr_heads(
             &ws,
             scan_with(vec![(wt, worktree_scanner::WorktreeStatus::PrMerged)]),
             state.path(),
+            Ok(vec![tip]),
         )
         .await;
         assert!(!checkout.exists());
         assert!(!minion_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_keeps_pr_merged_branch_with_newer_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, _minion_dir) = setup_minion_worktree(root.path());
+        commit_file(&wt.path, "merged.rs");
+        let merged_head = branch_tip(&wt.bare_repo_path, &wt.branch);
+        // Work added after the PR's head: not covered by the merge.
+        commit_file(&wt.path, "after.rs");
+        let checkout = wt.path.clone();
+        let state = tempfile::tempdir().unwrap();
+        clean_with_pr_heads(
+            &ws,
+            scan_with(vec![(wt, worktree_scanner::WorktreeStatus::PrMerged)]),
+            state.path(),
+            Ok(vec![merged_head]),
+        )
+        .await;
+        assert!(checkout.exists(), "newer unpushed commits must be kept");
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_keeps_pr_merged_branch_when_heads_unavailable() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, _minion_dir) = setup_minion_worktree(root.path());
+        commit_file(&wt.path, "work.rs");
+        let checkout = wt.path.clone();
+        let state = tempfile::tempdir().unwrap();
+        clean_with_pr_heads(
+            &ws,
+            scan_with(vec![(wt, worktree_scanner::WorktreeStatus::PrMerged)]),
+            state.path(),
+            Err("gh unavailable".to_string()),
+        )
+        .await;
+        assert!(checkout.exists());
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_checks_merged_status_for_new_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, _minion_dir) = setup_minion_worktree(root.path());
+        // Scanned as Merged (no new work), then the minion committed.
+        commit_file(&wt.path, "late.rs");
+        let checkout = wt.path.clone();
+        let state = tempfile::tempdir().unwrap();
+        clean_one(
+            &ws,
+            scan_with(vec![(wt, worktree_scanner::WorktreeStatus::Merged)]),
+            state.path(),
+        )
+        .await;
+        assert!(
+            checkout.exists(),
+            "stale Merged status must not bypass the guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_trusts_other_remote_tracking_ref_when_remote_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, _minion_dir) = setup_minion_worktree(root.path());
+        commit_file(&wt.path, "work.rs");
+        let checkout = wt.path.clone();
+        run_git(
+            &wt.bare_repo_path,
+            &[
+                "update-ref",
+                "refs/remotes/backup/minion/issue-1-M001",
+                "refs/heads/minion/issue-1-M001",
+            ],
+        );
+        let state = tempfile::tempdir().unwrap();
+        // Origin lacks the branch, but a backup remote still has it.
+        clean_one(&ws, scan_of(wt), state.path()).await;
+        assert!(!checkout.exists());
     }
 
     #[tokio::test]
