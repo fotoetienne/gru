@@ -187,6 +187,21 @@ async fn spawn_worker(
     Ok(crate::log_viewer::WorkerProcess { pid, start_time })
 }
 
+/// Fails if a resumable Minion's checkout is gone (e.g. `gru clean` removed it
+/// after the registry snapshot was read). Checks `.git` because
+/// `checkout_path()` falls back to a surviving minion dir.
+fn ensure_checkout_present(minion_id: &str, checkout: &Path) -> Result<()> {
+    if !checkout.join(".git").exists() {
+        bail!(
+            "Cannot resume Minion {}: its worktree no longer exists ({}); \
+             it was probably removed by `gru clean`. Re-run to start fresh.",
+            minion_id,
+            checkout.display()
+        );
+    }
+    Ok(())
+}
+
 /// Adopts the lock the launcher passed via `GRU_MINION_LOCK_FD` (captured at startup), if any.
 ///
 /// Returns `None` (caller falls back to a normal acquire) when the variable is
@@ -647,14 +662,7 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                 // The registry snapshot predates the lock: a `gru clean` that
                 // finished in between leaves the entry but no checkout (`.git` is
                 // checked because the path falls back to a surviving minion dir).
-                if !info.checkout_path().join(".git").exists() {
-                    anyhow::bail!(
-                        "Cannot resume Minion {}: its worktree no longer exists ({}); \
-                         it was probably removed by `gru clean`. Re-run to start fresh.",
-                        minion_id,
-                        info.checkout_path().display()
-                    );
-                }
+                ensure_checkout_present(&minion_id, &info.checkout_path())?;
                 launch_lock = Some(lock);
                 let phase = info.orchestration_phase.clone();
                 println!(
@@ -929,6 +937,15 @@ mod tests {
     use super::*;
     use crate::agent_runner::AgentRunnerError;
     use types::IssueDetails;
+
+    #[test]
+    fn test_ensure_checkout_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = ensure_checkout_present("M001", tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("no longer exists"));
+        std::fs::write(tmp.path().join(".git"), "gitdir: x").unwrap();
+        ensure_checkout_present("M001", tmp.path()).unwrap();
+    }
 
     #[test]
     fn test_worker_outcome() {
