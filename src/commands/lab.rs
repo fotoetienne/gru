@@ -1098,6 +1098,9 @@ async fn handle_quota_exit(
             .find_by_issue(&repo_full, issue)
             .into_iter()
             .filter(|(_, info)| !info.orchestration_phase.is_terminal())
+            // An entry whose checkout is gone can't resume, so its pause must
+            // not delay (or pick the backend for) the retry.
+            .filter(|(_, info)| info.has_resumable_dir())
             .filter_map(|(_, info)| {
                 info.quota_paused_until
                     .map(|until| (until, info.agent_name))
@@ -1399,6 +1402,83 @@ pub(crate) fn within_wake_cooldown(
     elapsed < cooldown
 }
 
+/// A wake was needed but the Minion has no checkout to resume in. Hold the PR
+/// with `gru:needs-human-review` (cancelling any pending auto-merge) so the
+/// auto-merge sweep can't merge it with the feedback unaddressed.
+///
+/// `snapshot` is the head/base captured before the wake data was read, so an
+/// escalation about an outdated head is dropped. `checked_at` is when that data
+/// was read: once the hold is confirmed, the minion's review cursor advances to
+/// it, so clearing the hold releases that feedback instead of re-escalating it
+/// (reviews submitted later still count).
+///
+/// When the hold is already in place nothing is re-posted, but the merge
+/// cancellation is retried (idempotent) in case an earlier attempt failed.
+async fn hold_unwakeable_pr(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    minion_id: &str,
+    snapshot: Option<(String, String)>,
+    checked_at: DateTime<Utc>,
+) {
+    let already_held =
+        match merge_judge::has_needs_human_review_label(host, owner, repo, pr_number).await {
+            Ok(held) => held,
+            Err(e) => {
+                log::warn!("Could not read hold label for PR #{pr_number}: {e:#}");
+                false
+            }
+        };
+    if already_held {
+        if let Err(e) = merge_judge::cancel_github_merge(host, owner, repo, pr_number).await {
+            log::warn!("Failed to cancel auto-merge for held PR #{pr_number}: {e:#}");
+        }
+        return;
+    }
+    let response = JudgeResponse {
+        confidence: 100,
+        action: JudgeAction::Escalate,
+        reasoning: format!(
+            "{minion_id} has unaddressed review feedback or conflicts on this PR, but its \
+             checkout was removed, so it cannot be woken. A human needs to take over."
+        ),
+        policy_rule: None,
+        policy_applied: false,
+    };
+    let (head, base) = match snapshot {
+        Some((h, b)) => (Some(h), Some(b)),
+        None => (None, None),
+    };
+    let mut state = JudgeState::new();
+    merge_judge::escalate_pr_at(
+        host,
+        owner,
+        repo,
+        pr_number,
+        head,
+        base,
+        &response,
+        Some(minion_id),
+        &mut state,
+    )
+    .await;
+    if matches!(
+        merge_judge::has_needs_human_review_label(host, owner, repo, pr_number).await,
+        Ok(true)
+    ) {
+        let mid = minion_id.to_string();
+        if let Err(e) = with_registry(move |reg| {
+            reg.update(&mid, |i| i.last_review_check_time = Some(checked_at))
+        })
+        .await
+        {
+            log::warn!("Failed to advance review cursor for {minion_id}: {e:#}");
+        }
+    }
+}
+
 /// Scan Completed minions for open PRs with new external reviews or merge conflicts,
 /// and flip them back to `MonitoringPr` so the resume chain picks them up.
 ///
@@ -1487,6 +1567,18 @@ async fn find_minions_needing_wake(
         // Record the check time immediately so the cooldown applies even when API calls
         // fail — prevents hammering the GitHub API during transient outages.
         wake_check_times.insert(pr_key.clone(), (Utc::now(), WAKE_COOLDOWN));
+
+        // Captured before the wake data is read: if a human pushes afterwards,
+        // an escalation built from that data must not label the new head. Only
+        // needed (one extra call) when the checkout is gone.
+        let checked_at = Utc::now();
+        let hold_snapshot = if info.has_resumable_dir() {
+            None
+        } else {
+            merge_judge::fetch_head_and_base(&host, &owner, &repo_name, &pr_number)
+                .await
+                .ok()
+        };
 
         // One GraphQL call for PR state and reviews (REST fallback inside).
         let (wake_state, reviews) =
@@ -1604,6 +1696,30 @@ async fn find_minions_needing_wake(
                 )
             }
         };
+        // A woken minion is resumed in its checkout. If cleanup removed it,
+        // flipping to MonitoringPr would strand the minion (the resume chain
+        // skips it and it is no longer Completed, so it can't be woken
+        // again). Leave it Completed and tell the operator instead.
+        if !info.has_resumable_dir() {
+            tprintln!(
+                "⚠️  {} ({}) needs attention on PR #{}, but its checkout was removed; \
+                 holding the PR for human review.",
+                minion_id,
+                info.repo,
+                pr_number
+            );
+            hold_unwakeable_pr(
+                &host,
+                &owner,
+                &repo_name,
+                &pr_number,
+                &minion_id,
+                hold_snapshot.clone(),
+                checked_at,
+            )
+            .await;
+            continue;
+        }
         let mid = minion_id.clone();
         if let Err(e) = with_registry(move |reg| {
             reg.update(&mid, |i| {
@@ -1618,6 +1734,37 @@ async fn find_minions_needing_wake(
                 minion_id,
                 e
             );
+            continue;
+        }
+
+        // Cleanup doesn't coordinate with this scan: it may have removed the
+        // checkout between the check above and the flip. Re-check now that the
+        // phase is MonitoringPr (resume selection will skip a checkout-less
+        // entry) and restore Completed so a later scan can still see it.
+        if !info.has_resumable_dir() {
+            let mid = minion_id.clone();
+            if let Err(e) =
+                with_registry(move |reg| reg.revert_wake_if_monitoring(&mid).map(|_| ())).await
+            {
+                log::warn!("Failed to restore {} to Completed: {}", minion_id, e);
+            }
+            tprintln!(
+                "⚠️  {} ({}): checkout removed while waking for PR #{}; left Completed \
+                 and holding the PR for human review.",
+                minion_id,
+                info.repo,
+                pr_number
+            );
+            hold_unwakeable_pr(
+                &host,
+                &owner,
+                &repo_name,
+                &pr_number,
+                &minion_id,
+                hold_snapshot.clone(),
+                checked_at,
+            )
+            .await;
             continue;
         }
 
@@ -1663,7 +1810,7 @@ async fn find_resumable_minions(config: &LabConfig) -> Result<Vec<ResumableMinio
                     info.mode == MinionMode::Stopped || (info.pid.is_some() && !info.is_running());
                 process_dead
                     && info.orchestration_phase.is_active()
-                    && info.worktree.exists()
+                    && info.has_resumable_dir()
                     && repos.contains(&info.repo)
             })
             .map(|(minion_id, info)| ResumableMinion { minion_id, info })
@@ -2044,7 +2191,7 @@ fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
         .find(|(_, info)| {
             info.quota_paused_until.is_some()
                 && info.orchestration_phase == OrchestrationPhase::RunningAgent
-                && info.worktree.exists()
+                && info.has_resumable_dir()
         })
         .map(|(id, _)| id.clone())
 }
@@ -2844,7 +2991,7 @@ fn resume_target_agent(mut minions: Vec<(String, MinionInfo)>) -> Option<String>
     minions.sort_by_key(|(_, info)| std::cmp::Reverse(info.last_activity));
     minions
         .into_iter()
-        .find(|(_, info)| !info.orchestration_phase.is_terminal() && info.worktree.exists())
+        .find(|(_, info)| !info.orchestration_phase.is_terminal() && info.has_resumable_dir())
         .map(|(_, info)| info.agent_name)
 }
 
@@ -6337,6 +6484,7 @@ esac
             pending_review_sha: None,
             session_established: None,
             run_dir: None,
+            managed_checkout: None,
         }
     }
 
@@ -6775,6 +6923,7 @@ esac
                 pending_review_sha: None,
                 session_established: None,
                 run_dir: None,
+                managed_checkout: None,
             },
         }
     }

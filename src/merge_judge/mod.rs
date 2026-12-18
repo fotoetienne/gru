@@ -205,7 +205,7 @@ fn default_pr_state() -> String {
 }
 
 /// Current head SHA and base branch of a PR, uncached.
-async fn fetch_head_and_base(
+pub(crate) async fn fetch_head_and_base(
     host: &str,
     owner: &str,
     repo: &str,

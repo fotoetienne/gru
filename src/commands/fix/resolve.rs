@@ -228,9 +228,12 @@ fn evaluate_with_own_pid(
     // worktree exists (since Setup is not terminal). In practice, stale Setup
     // entries rarely have worktrees — Lab's prune_stale_entries cleans them up.
     // A minion whose lock is held by cleanup must not be resumed.
+    // Managed checkouts that `gru clean` removed (leaving the metadata dir and
+    // registry entry) are skipped too, so reruns start fresh instead of
+    // selecting the same broken Minion every time.
     let resumable = existing.iter().find(|(id, info)| {
         !info.orchestration_phase.is_terminal()
-            && info.worktree.exists()
+            && info.has_resumable_dir()
             && state_of(id) == LockState::Free
     });
 
@@ -361,6 +364,7 @@ mod tests {
             pending_review_sha: None,
             session_established: None,
             run_dir: None,
+            managed_checkout: None,
         }
     }
 

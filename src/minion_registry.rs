@@ -61,8 +61,13 @@ pub(crate) async fn revert_to_stopped(minion_id: &str) {
 /// Atomically mark a minion as failed: clear the process claim and set the
 /// orchestration phase to [`OrchestrationPhase::Failed`] in a single registry write.
 pub(crate) async fn mark_minion_failed(minion_id: &str) {
+    let _ = try_mark_minion_failed(minion_id).await;
+}
+
+/// Like [`mark_minion_failed`] but reports registry errors to the caller.
+pub(crate) async fn try_mark_minion_failed(minion_id: &str) -> Result<()> {
     let mid = minion_id.to_string();
-    let _ = with_registry(move |reg| {
+    with_registry(move |reg| {
         reg.update(&mid, |info| {
             info.mode = MinionMode::Stopped;
             info.clear_pid();
@@ -70,7 +75,27 @@ pub(crate) async fn mark_minion_failed(minion_id: &str) {
             info.last_activity = Utc::now();
         })
     })
-    .await;
+    .await
+}
+
+/// Retires a Minion whose checkout is unusable: marks it Failed, but only if it
+/// is still non-terminal at write time (Lab can mark it Completed without the
+/// Minion lock, and that result must not be overwritten). An entry that is
+/// already gone counts as retired; real registry I/O errors propagate.
+pub(crate) async fn retire_unusable_minion(minion_id: &str) -> Result<()> {
+    let mid = minion_id.to_string();
+    with_registry(
+        move |reg| match reg.get(&mid).map(|i| i.orchestration_phase.is_terminal()) {
+            None | Some(true) => Ok(()),
+            Some(false) => reg.update(&mid, |info| {
+                info.mode = MinionMode::Stopped;
+                info.clear_pid();
+                info.orchestration_phase = OrchestrationPhase::Failed;
+                info.last_activity = Utc::now();
+            }),
+        },
+    )
+    .await
 }
 
 /// Prune stale registry entries where worktrees no longer exist.
@@ -774,6 +799,12 @@ pub(crate) struct MinionInfo {
     /// never deletes files a running prompt is working in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) run_dir: Option<PathBuf>,
+
+    /// Whether `worktree` is a Gru-created checkout directory (as opposed to
+    /// one `gru prompt` borrowed). Recorded by `gru prompt`; `None` for older
+    /// entries and for `do`/`adopt`/`review`, which are always managed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) managed_checkout: Option<bool>,
 }
 
 /// Initial `session_established` value for a newly registered minion.
@@ -872,6 +903,74 @@ impl MinionInfo {
     /// This method detects the layout at runtime and returns the correct path.
     pub(crate) fn checkout_path(&self) -> PathBuf {
         crate::workspace::resolve_checkout_path(&self.worktree)
+    }
+
+    /// Why this Minion's working directory can't be resumed, if it can't.
+    ///
+    /// Managed Minions (their directory was created by Gru under `work_dir`)
+    /// must still contain a `.git` marker: `checkout_path()` falls back to the
+    /// metadata dir when `checkout/` is gone. Directories the user chose
+    /// (`gru prompt --worktree <dir>` / `--no-worktree`, including
+    /// subdirectories of a checkout) only need to exist.
+    pub(crate) fn missing_checkout_reason(&self, work_dir: &Path) -> Option<String> {
+        if self.is_managed_dir(work_dir) {
+            let checkout = self.checkout_path();
+            (!checkout.join(".git").exists())
+                .then(|| format!("its checkout no longer exists ({})", checkout.display()))
+        } else {
+            (!self.worktree.exists()).then(|| {
+                format!(
+                    "its working directory no longer exists ({})",
+                    self.worktree.display()
+                )
+            })
+        }
+    }
+
+    /// Whether `worktree` is a Gru-created minion directory rather than a
+    /// borrowed one.
+    ///
+    /// `do`, `adopt` and `review` always create `<work_dir>/<owner>/<repo>/<dir>`
+    /// (the directory name need not match the branch: adopt/review use the PR
+    /// branch). `prompt` borrows arbitrary directories, so it counts as managed
+    /// only when its auto-created path ends with its (non-empty) branch. Anything
+    /// inside a `checkout/` component is a borrowed subdirectory. Keep in sync
+    /// with `Workspace::work_dir` and the prompt workspace setup.
+    fn is_managed_dir(&self, work_dir: &Path) -> bool {
+        match self.command.as_str() {
+            "do" | "adopt" | "review" => return self.worktree.starts_with(work_dir),
+            // An explicit flag from `gru prompt` wins, even for a checkout
+            // outside `work_dir` (reused PR worktree).
+            _ if self.managed_checkout.is_some() => return self.managed_checkout == Some(true),
+            _ => {}
+        }
+        // Legacy prompt entries (no flag): infer from the path.
+        let Ok(rel) = self.worktree.strip_prefix(work_dir) else {
+            return false;
+        };
+        // `gru prompt --pr` on a managed checkout registers the minion dir as
+        // `worktree` and `<dir>/checkout` as `run_dir`, even when the branch
+        // name contains `checkout`.
+        if self.run_dir.as_deref() == Some(&self.worktree.join("checkout")) {
+            return true;
+        }
+        // Skip `<owner>/<repo>`: a repo named `checkout` must not make the path
+        // look like a borrowed checkout subdirectory.
+        let inside_checkout = rel
+            .components()
+            .skip(2)
+            .any(|c| c.as_os_str() == "checkout");
+        !inside_checkout && !self.branch.is_empty() && self.worktree.ends_with(&self.branch)
+    }
+
+    /// Whether this Minion's working directory is still usable for a resume,
+    /// using the shared [`missing_checkout_reason`](Self::missing_checkout_reason)
+    /// rule. Falls back to a plain existence check if the workspace is unavailable.
+    pub(crate) fn has_resumable_dir(&self) -> bool {
+        match Workspace::global() {
+            Ok(ws) => self.missing_checkout_reason(ws.work()).is_none(),
+            Err(_) => self.worktree.exists(),
+        }
     }
 
     /// Counts a resume toward `attempt_count` (which `gru lab` caps with
@@ -1302,6 +1401,23 @@ impl MinionRegistry {
         Ok(())
     }
 
+    /// Undoes a review wake-up (`Completed` -> `MonitoringPr`), but only if the
+    /// entry is still `MonitoringPr`: a concurrent resume may already have
+    /// retired it as `Failed`, and that outcome must not be overwritten.
+    /// Returns whether the rollback was applied.
+    pub(crate) fn revert_wake_if_monitoring(&mut self, minion_id: &str) -> Result<bool> {
+        match self.get(minion_id).map(|i| i.orchestration_phase.clone()) {
+            Some(OrchestrationPhase::MonitoringPr) => {
+                self.update(minion_id, |i| {
+                    i.orchestration_phase = OrchestrationPhase::Completed;
+                    i.wake_reason = None;
+                })?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Updates an existing Minion's metadata
     ///
     /// # Arguments
@@ -1571,6 +1687,7 @@ pub(crate) mod test_support {
             pending_review_sha: None,
             session_established: None,
             run_dir: None,
+            managed_checkout: None,
         }
     }
 }
@@ -1586,6 +1703,82 @@ mod tests {
             mode: MinionMode::Autonomous,
             ..test_support::minion_info()
         }
+    }
+
+    #[test]
+    fn test_missing_checkout_reason_managed_and_external() {
+        let tmp = tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let mut info = test_minion_info();
+        info.command = "do".to_string();
+
+        // Managed: metadata dir survives but checkout/ is gone.
+        info.worktree = work.join("o/r/minion/issue-42-M001");
+        std::fs::create_dir_all(&info.worktree).unwrap();
+        assert!(info.missing_checkout_reason(&work).is_some());
+        let checkout = info.worktree.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join(".git"), "gitdir: x").unwrap();
+        assert!(info.missing_checkout_reason(&work).is_none());
+
+        // Managed minion under a repo literally named `checkout`.
+        info.worktree = work.join("o/checkout/minion/issue-9-M003");
+        std::fs::create_dir_all(&info.worktree).unwrap();
+        assert!(info.missing_checkout_reason(&work).is_some());
+        info.worktree = checkout.parent().unwrap().to_path_buf();
+
+        // Borrowed subdir of a checkout (prompt, empty branch): existence only.
+        info.command = "prompt".to_string();
+        info.branch = String::new();
+        info.worktree = checkout.join("src");
+        assert!(info.missing_checkout_reason(&work).is_some());
+        std::fs::create_dir_all(&info.worktree).unwrap();
+        assert!(info.missing_checkout_reason(&work).is_none());
+
+        // Adopt/review dirs are named after the PR, not the minion branch.
+        for cmd in ["adopt", "review"] {
+            info.command = cmd.to_string();
+            info.branch = "feature/x".to_string();
+            info.worktree = work.join("o/r/minion/pr-7-M002");
+            std::fs::create_dir_all(&info.worktree).unwrap();
+            assert!(info.missing_checkout_reason(&work).is_some(), "{cmd}");
+        }
+
+        // Prompt records ownership explicitly: a managed PR checkout whose dir
+        // isn't named after the branch, and a borrowed dir that happens to match.
+        info.command = "prompt".to_string();
+        info.branch = "feature/x".to_string();
+        info.worktree = work.join("o/r/minion/pr-8-M004");
+        std::fs::create_dir_all(&info.worktree).unwrap();
+        info.managed_checkout = Some(true);
+        assert!(info.missing_checkout_reason(&work).is_some());
+        info.managed_checkout = Some(false);
+        assert!(info.missing_checkout_reason(&work).is_none());
+        info.managed_checkout = None;
+        // Explicit flag outside work_dir (reused PR worktree): parent of a
+        // removed `checkout/` must not pass.
+        let outside = tmp.path().join("outside/pr-checkout-parent");
+        std::fs::create_dir_all(&outside).unwrap();
+        info.worktree = outside;
+        info.managed_checkout = Some(true);
+        assert!(info.missing_checkout_reason(&work).is_some());
+        info.managed_checkout = None;
+        // Legacy entry (no flag): `run_dir == worktree/checkout` marks a managed
+        // prompt checkout, even for a branch/path containing `checkout`.
+        info.worktree = work.join("o/r/minion/feature/checkout");
+        std::fs::create_dir_all(&info.worktree).unwrap();
+        info.branch = "feature/checkout".to_string();
+        info.run_dir = Some(info.worktree.join("checkout"));
+        assert!(info.missing_checkout_reason(&work).is_some());
+        info.run_dir = None;
+
+        // External prompt dir: needs to exist, not to contain `.git`.
+        info.command = "prompt".to_string();
+        let ext = tmp.path().join("external");
+        info.worktree = ext.clone();
+        assert!(info.missing_checkout_reason(&work).is_some());
+        std::fs::create_dir_all(&ext).unwrap();
+        assert!(info.missing_checkout_reason(&work).is_none());
     }
 
     #[test]
@@ -2263,6 +2456,34 @@ mod tests {
         assert!(registry.get("M001").unwrap().pid.is_none());
         assert!(registry.get("M001").unwrap().pid_start_time.is_none());
         assert_eq!(registry.get("M003").unwrap().pid, Some(99998));
+    }
+
+    #[test]
+    fn test_revert_wake_only_when_still_monitoring() {
+        let temp_dir = tempdir().unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let mut info = test_minion_info();
+        info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        info.wake_reason = Some("wake".to_string());
+        registry.register("M001".to_string(), info.clone()).unwrap();
+        assert!(registry.revert_wake_if_monitoring("M001").unwrap());
+        let got = registry.get("M001").unwrap();
+        assert_eq!(got.orchestration_phase, OrchestrationPhase::Completed);
+        assert!(got.wake_reason.is_none());
+
+        // A concurrent failure is preserved.
+        registry
+            .update("M001", |i| {
+                i.orchestration_phase = OrchestrationPhase::Failed
+            })
+            .unwrap();
+        assert!(!registry.revert_wake_if_monitoring("M001").unwrap());
+        assert_eq!(
+            registry.get("M001").unwrap().orchestration_phase,
+            OrchestrationPhase::Failed
+        );
+        // Missing entries are a no-op.
+        assert!(!registry.revert_wake_if_monitoring("M999").unwrap());
     }
 
     #[test]

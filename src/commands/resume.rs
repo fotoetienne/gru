@@ -16,7 +16,7 @@ use crate::minion_registry::{
 use crate::minion_resolver;
 use crate::session_claim::{self, SessionClaimError};
 use crate::tmux::TmuxGuard;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use tokio::time::Duration;
 use uuid::Uuid;
@@ -94,6 +94,18 @@ async fn check_resumption_preconditions(
     // Resolve the minion ID (same smart resolution as gru path/attach)
     let minion = minion_resolver::resolve_minion(&id).await?;
 
+    // Acquire the per-minion advisory lock before touching the registry
+    // or checking the worktree (so `gru clean` cannot remove it underneath
+    // us, issue #1031). If another process already owns this minion we bail
+    // out without mutating any shared state. Held for the lifetime of the
+    // resume pipeline; released on drop (issue #865).
+    //
+    // On contention the error is `SessionClaimError::LockContention`;
+    // `handle_resume` downcasts any `SessionClaimError` variant (lock or
+    // registry) to exit with `EXIT_ALREADY_RUNNING`, keeping the retry
+    // contract uniform across both barriers.
+    let minion_lock = MinionLock::try_acquire(&minion.minion_id)?;
+
     // Verify minion directory still exists
     if !minion.worktree_path.exists() {
         bail!(
@@ -103,16 +115,27 @@ async fn check_resumption_preconditions(
         );
     }
 
-    // Acquire the per-minion advisory lock before touching the registry so
-    // that if another process already owns this minion we bail out without
-    // mutating any shared state. Held for the lifetime of the resume
-    // pipeline; released on drop (issue #865).
-    //
-    // On contention the error is `SessionClaimError::LockContention`;
-    // `handle_resume` downcasts any `SessionClaimError` variant (lock or
-    // registry) to exit with `EXIT_ALREADY_RUNNING`, keeping the retry
-    // contract uniform across both barriers.
-    let minion_lock = MinionLock::try_acquire(&minion.minion_id)?;
+    // Validate the checkout under the lock, before claiming the session, so a
+    // `gru clean` that removed it (but kept the metadata dir) can't leave us
+    // running from the wrong directory.
+    let lock_id = minion.minion_id.clone();
+    if let Some(entry) = with_registry(move |reg| Ok(reg.get(&lock_id).cloned())).await? {
+        let ws = crate::workspace::Workspace::global().context("Failed to initialize workspace")?;
+        if let Some(reason) = entry.missing_checkout_reason(ws.work()) {
+            // Retire the invalid entry so Lab/quota logic stops retrying it;
+            // terminal records are left alone (checked at write time).
+            if let Err(e) = crate::minion_registry::retire_unusable_minion(&minion.minion_id).await
+            {
+                log::warn!("Failed to retire Minion {}: {:#}", minion.minion_id, e);
+            }
+            bail!(
+                "Cannot resume Minion {}: {}. It was probably removed by `gru clean`; \
+                 use `gru do <issue> --force-new` to start fresh.",
+                minion.minion_id,
+                reason
+            );
+        }
+    }
 
     // Atomically check registry state and claim as Autonomous with our own
     // PID in a single file-locked write. Passing `claim_pid` here closes the
