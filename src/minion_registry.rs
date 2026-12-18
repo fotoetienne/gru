@@ -874,6 +874,28 @@ impl MinionInfo {
         crate::workspace::resolve_checkout_path(&self.worktree)
     }
 
+    /// Why this Minion's working directory can't be resumed, if it can't.
+    ///
+    /// Minions living under `work_dir` use a managed checkout, which must still
+    /// contain a `.git` marker (`checkout_path()` falls back to the metadata
+    /// dir when `checkout/` is gone). Other Minions (e.g. `gru prompt
+    /// --worktree <dir>` / `--no-worktree`) run in a user-chosen directory
+    /// that need not be a git root, so only its existence is required.
+    pub(crate) fn missing_checkout_reason(&self, work_dir: &Path) -> Option<String> {
+        if self.worktree.starts_with(work_dir) {
+            let checkout = self.checkout_path();
+            (!checkout.join(".git").exists())
+                .then(|| format!("its checkout no longer exists ({})", checkout.display()))
+        } else {
+            (!self.worktree.exists()).then(|| {
+                format!(
+                    "its working directory no longer exists ({})",
+                    self.worktree.display()
+                )
+            })
+        }
+    }
+
     /// Counts a resume toward `attempt_count` (which `gru lab` caps with
     /// `max_resume_attempts`). If the run then stops on a usage quota,
     /// [`record_quota_exit`](Self::record_quota_exit) gives the attempt back.
@@ -1586,6 +1608,30 @@ mod tests {
             mode: MinionMode::Autonomous,
             ..test_support::minion_info()
         }
+    }
+
+    #[test]
+    fn test_missing_checkout_reason_managed_and_external() {
+        let tmp = tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let mut info = test_minion_info();
+
+        // Managed: metadata dir survives but checkout/ is gone.
+        info.worktree = work.join("minion/issue-42-M001");
+        std::fs::create_dir_all(&info.worktree).unwrap();
+        assert!(info.missing_checkout_reason(&work).is_some());
+        // Managed checkout present.
+        let checkout = info.worktree.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join(".git"), "gitdir: x").unwrap();
+        assert!(info.missing_checkout_reason(&work).is_none());
+
+        // External prompt dir: needs to exist, not to contain `.git`.
+        let ext = tmp.path().join("external");
+        info.worktree = ext.clone();
+        assert!(info.missing_checkout_reason(&work).is_some());
+        std::fs::create_dir_all(&ext).unwrap();
+        assert!(info.missing_checkout_reason(&work).is_none());
     }
 
     #[test]

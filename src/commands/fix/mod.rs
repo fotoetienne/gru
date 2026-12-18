@@ -187,19 +187,19 @@ async fn spawn_worker(
     Ok(crate::log_viewer::WorkerProcess { pid, start_time })
 }
 
-/// Fails if a resumable Minion's checkout is gone (e.g. `gru clean` removed it
-/// after the registry snapshot was read). Checks `.git` because
-/// `checkout_path()` falls back to a surviving minion dir.
-fn ensure_checkout_present(minion_id: &str, checkout: &Path) -> Result<()> {
-    if !checkout.join(".git").exists() {
-        bail!(
-            "Cannot resume Minion {}: its worktree no longer exists ({}); \
-             it was probably removed by `gru clean`. Re-run to start fresh.",
-            minion_id,
-            checkout.display()
-        );
+/// Re-validates a resumable Minion under its lock. Returns why it can't be
+/// resumed (registry entry removed by `gru clean`, or checkout gone), or `None`.
+async fn resume_blocker(
+    minion_id: &str,
+    info: &crate::minion_registry::MinionInfo,
+) -> Result<Option<String>> {
+    let id = minion_id.to_string();
+    let current = with_registry(move |reg| Ok(reg.get(&id).cloned())).await?;
+    if current.is_none() {
+        return Ok(Some("its registry entry was removed".to_string()));
     }
-    Ok(())
+    let ws = crate::workspace::Workspace::global().context("Failed to initialize workspace")?;
+    Ok(info.missing_checkout_reason(ws.work()))
 }
 
 /// Adopts the lock the launcher passed via `GRU_MINION_LOCK_FD` (captured at startup), if any.
@@ -660,74 +660,95 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                     Err(e) => return Err(e),
                 };
                 // The registry snapshot predates the lock: a `gru clean` that
-                // finished in between leaves the entry but no checkout (`.git` is
-                // checked because the path falls back to a surviving minion dir).
-                ensure_checkout_present(&minion_id, &info.checkout_path())?;
-                launch_lock = Some(lock);
-                let phase = info.orchestration_phase.clone();
-                println!(
-                    "🔄 Resuming interrupted session {} (phase: {:?})",
-                    minion_id, phase
-                );
-                // The recorded agent always wins on resume (the worker
-                // re-resolves it from the registry); flag a mismatch so the
-                // user knows `--agent` / the config default was not applied.
-                if let Some(msg) = resume_agent_mismatch_warning(&minion_id, &info, agent_name) {
-                    log::warn!("{}", msg);
-                    // Only echo to the terminal when the requested agent isn't
-                    // just the config default (e.g. `gru lab` forwarding its
-                    // default), so routine resumes of non-default Minions
-                    // aren't noisy.
-                    if should_echo_resume_mismatch(explicit_agent, agent_name, || {
-                        agent_registry::resolve_default_agent_name_for_repo(Some(repo_target))
-                    }) {
-                        println!("⚠️  {}", msg);
-                    }
-                }
-                // Check the recorded agent here, before spawning the worker.
-                // If the worker hit the error instead, it would exit early, the
-                // tail would end normally and `gru do` would exit 0. Failing
-                // here returns non-zero and leaves the Minion's phase as it
-                // was, so it can still be resumed once config.toml is fixed.
-                agent_registry::resolve_recorded_agent(
-                    &info.agent_name,
-                    info.agent_profile.as_deref(),
-                )
-                .with_context(|| {
-                    format!(
-                        "Cannot resume Minion {}: failed to resolve its recorded agent '{}'",
-                        minion_id,
-                        info.agent_display_name()
-                    )
-                })?;
-                // Count this auto-resume (refunded if it stops on quota) and
-                // drop the pause from the previous run. Otherwise a worker
-                // that fails before its agent phase clears it would leave
-                // RunningAgent + a pause behind, and `worker_outcome` would
-                // report an ordinary failure as a quota pause (exit 4).
-                let mid = minion_id.clone();
-                with_registry(move |reg| {
-                    reg.update(&mid, |info| {
-                        info.record_resume_attempt();
-                        info.quota_paused_until = None;
+                // finished in between leaves a stale entry. Treat that as
+                // non-resumable and start fresh instead of failing.
+                if let Some(reason) = resume_blocker(&minion_id, &info).await? {
+                    log::warn!("Minion {minion_id} is not resumable ({reason}); starting fresh");
+                    println!("⚠️  Minion {minion_id} can't be resumed ({reason}); starting fresh");
+                    // Retire the stale entry so it isn't selected again.
+                    let mid = minion_id.clone();
+                    with_registry(move |reg| {
+                        reg.update(&mid, |i| {
+                            i.orchestration_phase = OrchestrationPhase::Failed;
+                            i.pid = None;
+                            i.mode = MinionMode::Stopped;
+                        })
                     })
-                })
-                .await
-                .ok();
-                let session_id = Uuid::parse_str(&info.session_id)
-                    .context("Failed to parse session ID from registry")?;
-                let checkout_path = info.checkout_path();
-                (
-                    WorktreeContext {
-                        minion_id,
-                        branch_name: info.branch,
-                        minion_dir: info.worktree,
-                        checkout_path,
-                        session_id,
-                        session_established: info.session_established,
-                    },
-                    false,
-                )
+                    .await
+                    .ok();
+                    drop(lock);
+                    let agent = agent_registry::resolve_agent(agent_name)?;
+                    let (ctx, new_lock) = setup_worktree(&issue_ctx, &agent, &opts).await?;
+                    launch_lock = Some(new_lock);
+                    (ctx, true)
+                } else {
+                    launch_lock = Some(lock);
+                    let phase = info.orchestration_phase.clone();
+                    println!(
+                        "🔄 Resuming interrupted session {} (phase: {:?})",
+                        minion_id, phase
+                    );
+                    // The recorded agent always wins on resume (the worker
+                    // re-resolves it from the registry); flag a mismatch so the
+                    // user knows `--agent` / the config default was not applied.
+                    if let Some(msg) = resume_agent_mismatch_warning(&minion_id, &info, agent_name)
+                    {
+                        log::warn!("{}", msg);
+                        // Only echo to the terminal when the requested agent isn't
+                        // just the config default (e.g. `gru lab` forwarding its
+                        // default), so routine resumes of non-default Minions
+                        // aren't noisy.
+                        if should_echo_resume_mismatch(explicit_agent, agent_name, || {
+                            agent_registry::resolve_default_agent_name_for_repo(Some(repo_target))
+                        }) {
+                            println!("⚠️  {}", msg);
+                        }
+                    }
+                    // Check the recorded agent here, before spawning the worker.
+                    // If the worker hit the error instead, it would exit early, the
+                    // tail would end normally and `gru do` would exit 0. Failing
+                    // here returns non-zero and leaves the Minion's phase as it
+                    // was, so it can still be resumed once config.toml is fixed.
+                    agent_registry::resolve_recorded_agent(
+                        &info.agent_name,
+                        info.agent_profile.as_deref(),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "Cannot resume Minion {}: failed to resolve its recorded agent '{}'",
+                            minion_id,
+                            info.agent_display_name()
+                        )
+                    })?;
+                    // Count this auto-resume (refunded if it stops on quota) and
+                    // drop the pause from the previous run. Otherwise a worker
+                    // that fails before its agent phase clears it would leave
+                    // RunningAgent + a pause behind, and `worker_outcome` would
+                    // report an ordinary failure as a quota pause (exit 4).
+                    let mid = minion_id.clone();
+                    with_registry(move |reg| {
+                        reg.update(&mid, |info| {
+                            info.record_resume_attempt();
+                            info.quota_paused_until = None;
+                        })
+                    })
+                    .await
+                    .ok();
+                    let session_id = Uuid::parse_str(&info.session_id)
+                        .context("Failed to parse session ID from registry")?;
+                    let checkout_path = info.checkout_path();
+                    (
+                        WorktreeContext {
+                            minion_id,
+                            branch_name: info.branch,
+                            minion_dir: info.worktree,
+                            checkout_path,
+                            session_id,
+                            session_established: info.session_established,
+                        },
+                        false,
+                    )
+                }
             }
             ExistingMinionCheck::AlreadyRunning => return Ok(EXIT_ALREADY_RUNNING),
         }
@@ -937,15 +958,6 @@ mod tests {
     use super::*;
     use crate::agent_runner::AgentRunnerError;
     use types::IssueDetails;
-
-    #[test]
-    fn test_ensure_checkout_present() {
-        let tmp = tempfile::tempdir().unwrap();
-        let err = ensure_checkout_present("M001", tmp.path()).unwrap_err();
-        assert!(err.to_string().contains("no longer exists"));
-        std::fs::write(tmp.path().join(".git"), "gitdir: x").unwrap();
-        ensure_checkout_present("M001", tmp.path()).unwrap();
-    }
 
     #[test]
     fn test_worker_outcome() {

@@ -16,7 +16,7 @@ use crate::minion_registry::{
 use crate::minion_resolver;
 use crate::session_claim::{self, SessionClaimError};
 use crate::tmux::TmuxGuard;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use tokio::time::Duration;
 use uuid::Uuid;
@@ -113,6 +113,22 @@ async fn check_resumption_preconditions(
              The worktree may have been removed. Try 'gru status' to see active minions.",
             minion.worktree_path.display()
         );
+    }
+
+    // Validate the checkout under the lock, before claiming the session, so a
+    // `gru clean` that removed it (but kept the metadata dir) can't leave us
+    // running from the wrong directory.
+    let lock_id = minion.minion_id.clone();
+    if let Some(entry) = with_registry(move |reg| Ok(reg.get(&lock_id).cloned())).await? {
+        let ws = crate::workspace::Workspace::global().context("Failed to initialize workspace")?;
+        if let Some(reason) = entry.missing_checkout_reason(ws.work()) {
+            bail!(
+                "Cannot resume Minion {}: {}. It was probably removed by `gru clean`; \
+                 use `gru do <issue> --force-new` to start fresh.",
+                minion.minion_id,
+                reason
+            );
+        }
     }
 
     // Atomically check registry state and claim as Autonomous with our own
