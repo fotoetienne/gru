@@ -6189,6 +6189,14 @@ esac
             "r",
             7
         ));
+        assert!(!candidate_already_tracked(
+            &fresh,
+            &children,
+            "github.com",
+            "o",
+            "other",
+            7
+        ));
 
         children[0].child.kill().await.ok();
         children[0].child.wait().await.ok();
