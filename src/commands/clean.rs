@@ -899,10 +899,10 @@ async fn confirm_removal(total_cleanable: usize, force: bool) -> Result<bool> {
 /// Whether `branch` has commits that no other local branch or remote ref
 /// contains, i.e. work that `git branch -D` would make unreachable.
 ///
-/// Returns `false` when the branch does not exist (nothing to protect). Fails
-/// closed otherwise: if git cannot answer, the branch is treated as holding
-/// unpreserved work and kept.
-async fn has_unpreserved_commits(bare_repo: &Path, branch: &str) -> bool {
+/// `Ok(false)` means the branch does not exist (nothing to protect). If git
+/// cannot answer (the check fails to run, or fails on an unrelated broken ref),
+/// returns `Err` so the caller keeps the entry instead of deleting it.
+async fn has_unpreserved_commits(bare_repo: &Path, branch: &str) -> Result<bool> {
     let git = |args: Vec<String>| {
         let mut cmd = Command::new("git");
         cmd.env_remove("GIT_DIR")
@@ -921,9 +921,17 @@ async fn has_unpreserved_commits(bare_repo: &Path, branch: &str) -> bool {
         full_ref.clone(),
     ])
     .output()
-    .await;
-    if !matches!(exists, Ok(ref o) if o.status.success()) {
-        return false;
+    .await
+    .context("failed to run `git rev-parse`")?;
+    match exists.status.code() {
+        Some(0) => {}
+        // `--verify --quiet` exits 1 with no output when the ref is absent.
+        Some(1) if exists.stderr.is_empty() => return Ok(false),
+        _ => anyhow::bail!(
+            "`git rev-parse` failed for {}: {}",
+            full_ref,
+            String::from_utf8_lossy(&exists.stderr).trim()
+        ),
     }
     let out = git(vec![
         "rev-list".into(),
@@ -935,26 +943,15 @@ async fn has_unpreserved_commits(bare_repo: &Path, branch: &str) -> bool {
         "--remotes".into(),
     ])
     .output()
-    .await;
-    match out {
-        Ok(o) if o.status.success() => !o.stdout.iter().all(u8::is_ascii_whitespace),
-        Ok(o) => {
-            log::warn!(
-                "  Warning: could not check {} for unpushed commits, keeping it: {}",
-                branch,
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            true
-        }
-        Err(e) => {
-            log::warn!(
-                "  Warning: could not check {} for unpushed commits, keeping it: {}",
-                branch,
-                e
-            );
-            true
-        }
+    .await
+    .context("failed to run `git rev-list`")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "`git rev-list` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
+    Ok(!out.stdout.iter().all(u8::is_ascii_whitespace))
 }
 
 /// Print the "skipped" message for a worktree with uncommitted changes.
@@ -1437,15 +1434,30 @@ async fn remove_worktrees(
         // Without --force, keep a branch holding commits that exist nowhere else
         // (never pushed, not merged into another branch): `git branch -D` below
         // would drop them. Checked before any destructive step.
-        if !force && has_unpreserved_commits(&wt.bare_repo_path, &wt.branch).await {
-            println!("skipped");
-            println!(
-                "  ⚠ Branch {} has commits not on any other branch or remote; use 'gru clean --force' to remove anyway",
-                wt.branch
-            );
-            claims.release(&newly_claimed);
-            skipped_kept += 1;
-            continue;
+        if !force {
+            match has_unpreserved_commits(&wt.bare_repo_path, &wt.branch).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    println!("skipped");
+                    println!(
+                        "  ⚠ Branch {} has commits not on any other branch or remote; use 'gru clean --force' to remove anyway",
+                        wt.branch
+                    );
+                    claims.release(&newly_claimed);
+                    skipped_kept += 1;
+                    continue;
+                }
+                Err(e) => {
+                    println!("skipped");
+                    println!(
+                        "  ⚠ Could not verify branch {} has no unpushed commits ({:#}); use 'gru clean --force' to remove anyway",
+                        wt.branch, e
+                    );
+                    claims.release(&newly_claimed);
+                    skipped_kept += 1;
+                    continue;
+                }
+            }
         }
 
         // Decide about the minion dir before touching anything, so the outcome is
@@ -2679,6 +2691,37 @@ mod tests {
             assert!(!checkout.exists(), "{via}: worktree should be cleaned");
             assert!(!minion_dir.exists(), "{via}: minion dir should be cleaned");
         }
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_keeps_branch_when_unpreserved_check_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        let checkout = wt.path.clone();
+        let bare = wt.bare_repo_path.clone();
+        // A ref pointing at a missing object makes `rev-list --branches` fail.
+        std::fs::write(
+            bare.join("refs/heads/broken"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let acquire = locker(state.path());
+        let code = remove_worktrees(
+            &ws,
+            &scan_of(wt),
+            false,
+            Vec::new(),
+            &acquire,
+            None,
+            Some(state.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(checkout.exists(), "unverifiable branch must be kept");
+        assert!(minion_dir.exists());
     }
 
     #[tokio::test]
