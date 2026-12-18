@@ -876,13 +876,16 @@ impl MinionInfo {
 
     /// Why this Minion's working directory can't be resumed, if it can't.
     ///
-    /// Minions living under `work_dir` use a managed checkout, which must still
+    /// Minions whose directory is `<work_dir>/.../<branch>` use a managed checkout, which must still
     /// contain a `.git` marker (`checkout_path()` falls back to the metadata
     /// dir when `checkout/` is gone). Other Minions (e.g. `gru prompt
     /// --worktree <dir>` / `--no-worktree`) run in a user-chosen directory
     /// that need not be a git root, so only its existence is required.
     pub(crate) fn missing_checkout_reason(&self, work_dir: &Path) -> Option<String> {
-        if self.worktree.starts_with(work_dir) {
+        // Managed Minions live at `<work_dir>/<owner>/<repo>/<branch>`; a
+        // directory merely *inside* work_dir (e.g. `--worktree <checkout>/src`
+        // for a prompt) is borrowed and only needs to exist.
+        if self.worktree.starts_with(work_dir) && self.worktree.ends_with(&self.branch) {
             let checkout = self.checkout_path();
             (!checkout.join(".git").exists())
                 .then(|| format!("its checkout no longer exists ({})", checkout.display()))
@@ -1624,6 +1627,13 @@ mod tests {
         let checkout = info.worktree.join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
         std::fs::write(checkout.join(".git"), "gitdir: x").unwrap();
+        assert!(info.missing_checkout_reason(&work).is_none());
+
+        // Borrowed dir inside work_dir (not the branch-named minion dir).
+        let borrowed = work.join("minion/issue-42-M001/checkout/src");
+        info.worktree = borrowed.clone();
+        assert!(info.missing_checkout_reason(&work).is_some());
+        std::fs::create_dir_all(&borrowed).unwrap();
         assert!(info.missing_checkout_reason(&work).is_none());
 
         // External prompt dir: needs to exist, not to contain `.git`.

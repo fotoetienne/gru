@@ -689,22 +689,20 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                         println!(
                             "⚠️  Minion {minion_id} can't be resumed ({reason}); starting fresh"
                         );
-                        // Retire the stale entry so it isn't selected again.
-                        let mid = minion_id.clone();
-                        with_registry(move |reg| {
-                            reg.update(&mid, |i| {
-                                i.orchestration_phase = OrchestrationPhase::Failed;
-                                i.pid = None;
-                                i.mode = MinionMode::Stopped;
-                            })
-                        })
-                        .await
-                        .ok();
+                        // Retire the stale entry so it isn't selected again,
+                        // then re-resolve candidates: another launcher may
+                        // already have replaced it, or an older resumable
+                        // session may exist. Only the `None` path starts fresh,
+                        // so replacement selection stays on one code path.
+                        crate::minion_registry::mark_minion_failed(&minion_id).await;
                         drop(lock);
-                        let agent = agent_registry::resolve_agent(agent_name)?;
-                        let (ctx, new_lock) = setup_worktree(&issue_ctx, &agent, &opts).await?;
-                        launch_lock = Some(new_lock);
-                        (ctx, true)
+                        contention_retries += 1;
+                        if contention_retries > MAX_RESUME_LOCK_RETRIES {
+                            anyhow::bail!(
+                                "Minion {minion_id} is not resumable ({reason}) and could not be retired"
+                            );
+                        }
+                        continue;
                     } else {
                         launch_lock = Some(lock);
                         let phase = info.orchestration_phase.clone();

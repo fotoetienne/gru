@@ -122,6 +122,8 @@ async fn check_resumption_preconditions(
     if let Some(entry) = with_registry(move |reg| Ok(reg.get(&lock_id).cloned())).await? {
         let ws = crate::workspace::Workspace::global().context("Failed to initialize workspace")?;
         if let Some(reason) = entry.missing_checkout_reason(ws.work()) {
+            // Retire the invalid entry so Lab/quota logic stops retrying it.
+            mark_minion_failed(&minion.minion_id).await;
             bail!(
                 "Cannot resume Minion {}: {}. It was probably removed by `gru clean`; \
                  use `gru do <issue> --force-new` to start fresh.",
