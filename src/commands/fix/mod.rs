@@ -190,19 +190,20 @@ async fn spawn_worker(
 /// Max re-resolutions when the resume lock is taken by someone else (~10s).
 const MAX_RESUME_LOCK_RETRIES: u32 = 20;
 
-/// Re-validates a resumable Minion under its lock. Returns why it can't be
-/// resumed (registry entry removed by `gru clean`, or checkout gone), or `None`.
-async fn resume_blocker(
-    minion_id: &str,
-    info: &crate::minion_registry::MinionInfo,
-) -> Result<Option<String>> {
+/// Re-validates a resumable Minion under its lock, using the fresh registry
+/// entry (not the pre-lock snapshot). Returns why it can't be resumed (entry
+/// removed by `gru clean`, already terminal because Lab can finish a Minion
+/// without its lock, or checkout gone), or `None`.
+async fn resume_blocker(minion_id: &str) -> Result<Option<String>> {
     let id = minion_id.to_string();
-    let current = with_registry(move |reg| Ok(reg.get(&id).cloned())).await?;
-    if current.is_none() {
+    let Some(current) = with_registry(move |reg| Ok(reg.get(&id).cloned())).await? else {
         return Ok(Some("its registry entry was removed".to_string()));
+    };
+    if current.orchestration_phase.is_terminal() {
+        return Ok(Some("it already finished".to_string()));
     }
     let ws = crate::workspace::Workspace::global().context("Failed to initialize workspace")?;
-    Ok(info.missing_checkout_reason(ws.work()))
+    Ok(current.missing_checkout_reason(ws.work()))
 }
 
 /// Adopts the lock the launcher passed via `GRU_MINION_LOCK_FD` (captured at startup), if any.
@@ -695,7 +696,7 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                     // The registry snapshot predates the lock: a `gru clean` that
                     // finished in between leaves a stale entry. Treat that as
                     // non-resumable and start fresh instead of failing.
-                    if let Some(reason) = resume_blocker(&minion_id, &info).await? {
+                    if let Some(reason) = resume_blocker(&minion_id).await? {
                         log::warn!(
                             "Minion {minion_id} is not resumable ({reason}); starting fresh"
                         );
