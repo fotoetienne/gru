@@ -1103,11 +1103,14 @@ async fn delete_branch_if_unchanged(
                     branch
                 );
             } else {
+                // Never overwrite a branch someone recreated meanwhile: the
+                // empty old value makes `update-ref` create the ref only if absent.
                 log::error!(
-                    "  Could not restore branch {} after cleanup; recover its commits with: git -C {} update-ref {} {}",
+                    "  Could not restore branch {} after cleanup; recover its commits with: git -C {} update-ref refs/gru/recovered/{}/{} {} ''",
                     branch,
                     bare_repo.display(),
-                    full_ref,
+                    branch,
+                    &tip[..tip.len().min(12)],
                     tip
                 );
             }
@@ -1821,24 +1824,10 @@ async fn remove_worktrees_with(
             }
         }
 
-        // Re-check owners right before the first destructive step: the status
-        // check above awaited, and a lockless owner (e.g. a `gru prompt`) may have
-        // registered on this checkout meanwhile.
-        match claims.claim_ids(&deletion_root, Some(&mut judged), &claim_ids) {
-            // Owners discovered by this re-check are released with the rest if
-            // the removal below fails.
-            Ok(more) => newly_claimed.extend(more),
-            Err(e) => {
-                println!("skipped");
-                println!("  ⚠ {}; not removing", e);
-                claims.release(&newly_claimed);
-                skipped_active += 1;
-                continue;
-            }
-        }
-
         // The lock and PR-head waits above can take a while; re-read the checkout
         // status so auto-force never applies to edits made since the first check.
+        // This must precede the final owner re-check, which is the last await
+        // before removal.
         let (has_modified, only_ephemeral) = match check_worktree_files(&wt.path).await {
             Ok(fresh) => {
                 if !force && fresh.has_modified && !fresh.only_ephemeral {
@@ -1857,6 +1846,22 @@ async fn remove_worktrees_with(
                 continue;
             }
         };
+
+        // Re-check owners right before the first destructive step: the status
+        // check above awaited, and a lockless owner (e.g. a `gru prompt`) may have
+        // registered on this checkout meanwhile.
+        match claims.claim_ids(&deletion_root, Some(&mut judged), &claim_ids) {
+            // Owners discovered by this re-check are released with the rest if
+            // the removal below fails.
+            Ok(more) => newly_claimed.extend(more),
+            Err(e) => {
+                println!("skipped");
+                println!("  ⚠ {}; not removing", e);
+                claims.release(&newly_claimed);
+                skipped_active += 1;
+                continue;
+            }
+        }
 
         // Decide whether to use --force flag
         // If user specified --force, use it; otherwise auto-force if only ephemeral files
@@ -1892,9 +1897,10 @@ async fn remove_worktrees_with(
             removed += 1;
 
             // Also remove the branch from the bare repository
+            let mut branch_kept = false;
             if let Some((tip, needs_ref_proof)) = &checked {
                 // Compare-and-delete: keep the branch if it moved since the check.
-                if let Err(e) = delete_branch_if_unchanged(
+                match delete_branch_if_unchanged(
                     &wt.bare_repo_path,
                     &wt.branch,
                     tip,
@@ -1903,7 +1909,12 @@ async fn remove_worktrees_with(
                 )
                 .await
                 {
-                    log::warn!("  Warning: Failed to delete branch: {:#}", e);
+                    Ok(true) => {}
+                    Ok(false) => branch_kept = true,
+                    Err(e) => {
+                        log::warn!("  Warning: Failed to delete branch: {:#}", e);
+                        branch_kept = true;
+                    }
                 }
             } else if force {
                 // A branch absent during verification is never deleted later
@@ -1934,7 +1945,11 @@ async fn remove_worktrees_with(
             if let Some(parent_dir) = minion_dir {
                 // Only remove the minion dir once git has actually removed the
                 // checkout; never delete a checkout behind git's back.
-                if wt.path.exists() {
+                if branch_kept {
+                    // The branch (maybe unpushed work) stays, so keep the metadata
+                    // and registry entry that let Gru find it again.
+                    dir_kept = Some(format!("branch {} was kept", wt.branch));
+                } else if wt.path.exists() {
                     dir_kept = Some(format!("checkout {} still exists", wt.path.display()));
                 } else if let Err(e) = claims
                     .claim_ids(parent_dir, Some(&mut judged), &claim_ids)
@@ -1966,16 +1981,30 @@ async fn remove_worktrees_with(
             } else {
                 ""
             };
+            if branch_kept {
+                // Printed (not logged) so `--quiet` cannot hide it.
+                println!("✓{} worktree removed, branch kept", mode);
+                println!(
+                    "  ⚠ Branch {} kept: it changed since it was checked, is checked out elsewhere, or no other ref preserves its commits; use 'gru clean --force' to remove it",
+                    wt.branch
+                );
+            }
             match &dir_kept {
                 Some(reason) => {
-                    println!("✓{} worktree and branch removed", mode);
+                    if !branch_kept {
+                        println!("✓{} worktree and branch removed", mode);
+                    }
                     println!("  ⚠ Minion dir kept: {}", reason);
                     if let Some(parent_dir) = minion_dir {
                         println!("    {}", shorten_path(parent_dir));
                     }
                     dirs_kept += 1;
                 }
-                None => println!("✓{}", mode),
+                None => {
+                    if !branch_kept {
+                        println!("✓{}", mode)
+                    }
+                }
             }
 
             // If the minion dir was kept (an owner appeared, it holds other
@@ -1983,7 +2012,7 @@ async fn remove_worktrees_with(
             // later run then finds the dir as an orphan instead of losing track
             // of it. Release this worktree's locks, since nothing else is removed.
             let minion_dir_retained = minion_dir.is_some_and(Path::exists);
-            if minion_dir_retained {
+            if minion_dir_retained || branch_kept {
                 claims.release(&newly_claimed);
                 continue;
             }
@@ -3482,6 +3511,41 @@ mod tests {
         assert!(
             checkout.exists(),
             "alias of a stale ref is not preservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_retains_metadata_when_branch_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        commit_file(&wt.path, "work.rs");
+        let bare = wt.bare_repo_path.clone();
+        let tip = branch_tip(&bare, &wt.branch);
+        run_git(&bare, &["update-ref", "refs/heads/other", &tip]);
+        // A second worktree also has the branch checked out, so deleting it is refused.
+        let other = root.path().join("other-checkout");
+        run_git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--force",
+                other.to_str().unwrap(),
+                &wt.branch,
+            ],
+        );
+        let checkout = wt.path.clone();
+        let state = tempfile::tempdir().unwrap();
+        clean_one(&ws, scan_of(wt), state.path()).await;
+        assert!(!checkout.exists(), "worktree itself is removed");
+        assert!(
+            ref_exists(&bare, "refs/heads/minion/issue-1-M001"),
+            "branch kept"
+        );
+        assert!(
+            minion_dir.join("events.jsonl").exists(),
+            "metadata must be retained while the branch is kept"
         );
     }
 
