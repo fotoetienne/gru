@@ -1400,6 +1400,23 @@ impl MinionRegistry {
         Ok(())
     }
 
+    /// Undoes a review wake-up (`Completed` -> `MonitoringPr`), but only if the
+    /// entry is still `MonitoringPr`: a concurrent resume may already have
+    /// retired it as `Failed`, and that outcome must not be overwritten.
+    /// Returns whether the rollback was applied.
+    pub(crate) fn revert_wake_if_monitoring(&mut self, minion_id: &str) -> Result<bool> {
+        match self.get(minion_id).map(|i| i.orchestration_phase.clone()) {
+            Some(OrchestrationPhase::MonitoringPr) => {
+                self.update(minion_id, |i| {
+                    i.orchestration_phase = OrchestrationPhase::Completed;
+                    i.wake_reason = None;
+                })?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Updates an existing Minion's metadata
     ///
     /// # Arguments
@@ -2430,6 +2447,34 @@ mod tests {
         assert!(registry.get("M001").unwrap().pid.is_none());
         assert!(registry.get("M001").unwrap().pid_start_time.is_none());
         assert_eq!(registry.get("M003").unwrap().pid, Some(99998));
+    }
+
+    #[test]
+    fn test_revert_wake_only_when_still_monitoring() {
+        let temp_dir = tempdir().unwrap();
+        let mut registry = MinionRegistry::load(Some(temp_dir.path())).unwrap();
+        let mut info = test_minion_info();
+        info.orchestration_phase = OrchestrationPhase::MonitoringPr;
+        info.wake_reason = Some("wake".to_string());
+        registry.register("M001".to_string(), info.clone()).unwrap();
+        assert!(registry.revert_wake_if_monitoring("M001").unwrap());
+        let got = registry.get("M001").unwrap();
+        assert_eq!(got.orchestration_phase, OrchestrationPhase::Completed);
+        assert!(got.wake_reason.is_none());
+
+        // A concurrent failure is preserved.
+        registry
+            .update("M001", |i| {
+                i.orchestration_phase = OrchestrationPhase::Failed
+            })
+            .unwrap();
+        assert!(!registry.revert_wake_if_monitoring("M001").unwrap());
+        assert_eq!(
+            registry.get("M001").unwrap().orchestration_phase,
+            OrchestrationPhase::Failed
+        );
+        // Missing entries are a no-op.
+        assert!(!registry.revert_wake_if_monitoring("M999").unwrap());
     }
 
     #[test]

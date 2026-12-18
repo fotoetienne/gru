@@ -1680,13 +1680,8 @@ async fn find_minions_needing_wake(
         // entry) and restore Completed so a later scan can still see it.
         if !info.has_resumable_dir() {
             let mid = minion_id.clone();
-            if let Err(e) = with_registry(move |reg| {
-                reg.update(&mid, |i| {
-                    i.orchestration_phase = OrchestrationPhase::Completed;
-                    i.wake_reason = None;
-                })
-            })
-            .await
+            if let Err(e) =
+                with_registry(move |reg| reg.revert_wake_if_monitoring(&mid).map(|_| ())).await
             {
                 log::warn!("Failed to restore {} to Completed: {}", minion_id, e);
             }

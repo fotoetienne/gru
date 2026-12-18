@@ -718,7 +718,8 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
                         contention_retries += 1;
                         if contention_retries > MAX_RESUME_LOCK_RETRIES {
                             anyhow::bail!(
-                                "Minion {minion_id} is not resumable ({reason}) and could not be retired"
+                                "Gave up re-resolving after {MAX_RESUME_LOCK_RETRIES} attempts (lock contention or \
+non-resumable Minions); last: {minion_id} is not resumable ({reason})"
                             );
                         }
                         continue;
