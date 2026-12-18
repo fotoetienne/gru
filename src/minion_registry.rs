@@ -937,29 +937,30 @@ impl MinionInfo {
     /// inside a `checkout/` component is a borrowed subdirectory. Keep in sync
     /// with `Workspace::work_dir` and the prompt workspace setup.
     fn is_managed_dir(&self, work_dir: &Path) -> bool {
+        match self.command.as_str() {
+            "do" | "adopt" | "review" => return self.worktree.starts_with(work_dir),
+            // An explicit flag from `gru prompt` wins, even for a checkout
+            // outside `work_dir` (reused PR worktree).
+            _ if self.managed_checkout.is_some() => return self.managed_checkout == Some(true),
+            _ => {}
+        }
+        // Legacy prompt entries (no flag): infer from the path.
         let Ok(rel) = self.worktree.strip_prefix(work_dir) else {
             return false;
         };
-        match self.command.as_str() {
-            "do" | "adopt" | "review" => true,
-            // Prompt records whether it created the checkout; older entries
-            // fall back to inferring it from the path.
-            _ => self.managed_checkout.unwrap_or_else(|| {
-                // `gru prompt --pr` on a managed checkout registers the minion
-                // dir as `worktree` and `<dir>/checkout` as `run_dir`. Even
-                // when the branch name contains `checkout`.
-                if self.run_dir.as_deref() == Some(&self.worktree.join("checkout")) {
-                    return true;
-                }
-                // Skip `<owner>/<repo>`: a repo named `checkout` must not make
-                // the path look like a borrowed checkout subdirectory.
-                let inside_checkout = rel
-                    .components()
-                    .skip(2)
-                    .any(|c| c.as_os_str() == "checkout");
-                !inside_checkout && !self.branch.is_empty() && self.worktree.ends_with(&self.branch)
-            }),
+        // `gru prompt --pr` on a managed checkout registers the minion dir as
+        // `worktree` and `<dir>/checkout` as `run_dir`, even when the branch
+        // name contains `checkout`.
+        if self.run_dir.as_deref() == Some(&self.worktree.join("checkout")) {
+            return true;
         }
+        // Skip `<owner>/<repo>`: a repo named `checkout` must not make the path
+        // look like a borrowed checkout subdirectory.
+        let inside_checkout = rel
+            .components()
+            .skip(2)
+            .any(|c| c.as_os_str() == "checkout");
+        !inside_checkout && !self.branch.is_empty() && self.worktree.ends_with(&self.branch)
     }
 
     /// Whether this Minion's working directory is still usable for a resume,
@@ -1753,6 +1754,14 @@ mod tests {
         assert!(info.missing_checkout_reason(&work).is_some());
         info.managed_checkout = Some(false);
         assert!(info.missing_checkout_reason(&work).is_none());
+        info.managed_checkout = None;
+        // Explicit flag outside work_dir (reused PR worktree): parent of a
+        // removed `checkout/` must not pass.
+        let outside = tmp.path().join("outside/pr-checkout-parent");
+        std::fs::create_dir_all(&outside).unwrap();
+        info.worktree = outside;
+        info.managed_checkout = Some(true);
+        assert!(info.missing_checkout_reason(&work).is_some());
         info.managed_checkout = None;
         // Legacy entry (no flag): `run_dir == worktree/checkout` marks a managed
         // prompt checkout, even for a branch/path containing `checkout`.

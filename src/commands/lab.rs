@@ -1404,13 +1404,38 @@ pub(crate) fn within_wake_cooldown(
 
 /// A wake was needed but the Minion has no checkout to resume in. Hold the PR
 /// with `gru:needs-human-review` (cancelling any pending auto-merge) so the
-/// auto-merge sweep can't merge it with the feedback unaddressed. Skipped when
-/// the hold is already in place, so repeated scans don't re-comment.
-async fn hold_unwakeable_pr(host: &str, owner: &str, repo: &str, pr_number: &str, minion_id: &str) {
-    match merge_judge::has_needs_human_review_label(host, owner, repo, pr_number).await {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(e) => log::warn!("Could not read hold label for PR #{pr_number}: {e:#}"),
+/// auto-merge sweep can't merge it with the feedback unaddressed.
+///
+/// `snapshot` is the head/base captured before the wake data was read, so an
+/// escalation about an outdated head is dropped. `checked_at` is when that data
+/// was read: once the hold is confirmed, the minion's review cursor advances to
+/// it, so clearing the hold releases that feedback instead of re-escalating it
+/// (reviews submitted later still count).
+///
+/// When the hold is already in place nothing is re-posted, but the merge
+/// cancellation is retried (idempotent) in case an earlier attempt failed.
+async fn hold_unwakeable_pr(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    minion_id: &str,
+    snapshot: Option<(String, String)>,
+    checked_at: DateTime<Utc>,
+) {
+    let already_held =
+        match merge_judge::has_needs_human_review_label(host, owner, repo, pr_number).await {
+            Ok(held) => held,
+            Err(e) => {
+                log::warn!("Could not read hold label for PR #{pr_number}: {e:#}");
+                false
+            }
+        };
+    if already_held {
+        if let Err(e) = merge_judge::cancel_github_merge(host, owner, repo, pr_number).await {
+            log::warn!("Failed to cancel auto-merge for held PR #{pr_number}: {e:#}");
+        }
+        return;
     }
     let response = JudgeResponse {
         confidence: 100,
@@ -1422,19 +1447,36 @@ async fn hold_unwakeable_pr(host: &str, owner: &str, repo: &str, pr_number: &str
         policy_rule: None,
         policy_applied: false,
     };
+    let (head, base) = match snapshot {
+        Some((h, b)) => (Some(h), Some(b)),
+        None => (None, None),
+    };
     let mut state = JudgeState::new();
     merge_judge::escalate_pr_at(
         host,
         owner,
         repo,
         pr_number,
-        None,
-        None,
+        head,
+        base,
         &response,
         Some(minion_id),
         &mut state,
     )
     .await;
+    if matches!(
+        merge_judge::has_needs_human_review_label(host, owner, repo, pr_number).await,
+        Ok(true)
+    ) {
+        let mid = minion_id.to_string();
+        if let Err(e) = with_registry(move |reg| {
+            reg.update(&mid, |i| i.last_review_check_time = Some(checked_at))
+        })
+        .await
+        {
+            log::warn!("Failed to advance review cursor for {minion_id}: {e:#}");
+        }
+    }
 }
 
 /// Scan Completed minions for open PRs with new external reviews or merge conflicts,
@@ -1525,6 +1567,18 @@ async fn find_minions_needing_wake(
         // Record the check time immediately so the cooldown applies even when API calls
         // fail — prevents hammering the GitHub API during transient outages.
         wake_check_times.insert(pr_key.clone(), (Utc::now(), WAKE_COOLDOWN));
+
+        // Captured before the wake data is read: if a human pushes afterwards,
+        // an escalation built from that data must not label the new head. Only
+        // needed (one extra call) when the checkout is gone.
+        let checked_at = Utc::now();
+        let hold_snapshot = if info.has_resumable_dir() {
+            None
+        } else {
+            merge_judge::fetch_head_and_base(&host, &owner, &repo_name, &pr_number)
+                .await
+                .ok()
+        };
 
         // One GraphQL call for PR state and reviews (REST fallback inside).
         let (wake_state, reviews) =
@@ -1654,7 +1708,16 @@ async fn find_minions_needing_wake(
                 info.repo,
                 pr_number
             );
-            hold_unwakeable_pr(&host, &owner, &repo_name, &pr_number, &minion_id).await;
+            hold_unwakeable_pr(
+                &host,
+                &owner,
+                &repo_name,
+                &pr_number,
+                &minion_id,
+                hold_snapshot.clone(),
+                checked_at,
+            )
+            .await;
             continue;
         }
         let mid = minion_id.clone();
@@ -1692,7 +1755,16 @@ async fn find_minions_needing_wake(
                 info.repo,
                 pr_number
             );
-            hold_unwakeable_pr(&host, &owner, &repo_name, &pr_number, &minion_id).await;
+            hold_unwakeable_pr(
+                &host,
+                &owner,
+                &repo_name,
+                &pr_number,
+                &minion_id,
+                hold_snapshot.clone(),
+                checked_at,
+            )
+            .await;
             continue;
         }
 
