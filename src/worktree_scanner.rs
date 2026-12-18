@@ -796,7 +796,34 @@ mod tests {
         let (bare_path, work_path) = setup_test_repo(temp_dir.path()).await;
         let wl = work_path.to_string_lossy().to_string();
         run_git(&["-C", &wl, "checkout", "-b", "minion/issue-1-M001"]).await;
-        run_git(&["-C", &wl, "push", "origin", "minion/issue-1-M001"]).await;
+
+        // `check_remote_deleted()` runs `ls-remote origin` inside the bare repo, so the
+        // bare repo needs its own origin that holds the branch.
+        let remote_path = temp_dir.path().join("remote.git");
+        run_git(&[
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            &remote_path.to_string_lossy(),
+        ])
+        .await;
+        run_git(&[
+            "-C",
+            &bare_path.to_string_lossy(),
+            "remote",
+            "add",
+            "origin",
+            &remote_path.to_string_lossy(),
+        ])
+        .await;
+        run_git(&[
+            "-C",
+            &wl,
+            "push",
+            &remote_path.to_string_lossy(),
+            "minion/issue-1-M001",
+        ])
+        .await;
 
         let wt = Worktree {
             path: work_path,
