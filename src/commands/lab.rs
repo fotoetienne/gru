@@ -1638,6 +1638,31 @@ async fn find_minions_needing_wake(
             continue;
         }
 
+        // Cleanup doesn't coordinate with this scan: it may have removed the
+        // checkout between the check above and the flip. Re-check now that the
+        // phase is MonitoringPr (resume selection will skip a checkout-less
+        // entry) and restore Completed so a later scan can still see it.
+        if !info.has_resumable_dir() {
+            let mid = minion_id.clone();
+            if let Err(e) = with_registry(move |reg| {
+                reg.update(&mid, |i| {
+                    i.orchestration_phase = OrchestrationPhase::Completed;
+                    i.wake_reason = None;
+                })
+            })
+            .await
+            {
+                log::warn!("Failed to restore {} to Completed: {}", minion_id, e);
+            }
+            tprintln!(
+                "⚠️  {} ({}): checkout removed while waking for PR #{}; left Completed.",
+                minion_id,
+                info.repo,
+                pr_number
+            );
+            continue;
+        }
+
         // Remove from resumed_this_session so the resume chain picks up the re-flipped
         // minion.  In practice a Completed minion should never be in this set (the resume
         // chain only inserts active-phase minions), but removing defensively ensures the
@@ -6354,6 +6379,7 @@ esac
             pending_review_sha: None,
             session_established: None,
             run_dir: None,
+            managed_checkout: None,
         }
     }
 
@@ -6792,6 +6818,7 @@ esac
                 pending_review_sha: None,
                 session_established: None,
                 run_dir: None,
+                managed_checkout: None,
             },
         }
     }

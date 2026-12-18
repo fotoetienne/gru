@@ -364,6 +364,7 @@ mod tests {
             pending_review_sha: None,
             session_established: None,
             run_dir: None,
+            managed_checkout: None,
         }
     }
 

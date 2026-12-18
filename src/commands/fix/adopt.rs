@@ -532,6 +532,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         pending_review_sha: None,
         session_established: initial_session_established(&*agent.backend),
         run_dir: None,
+        managed_checkout: None,
     };
     let mid = minion_id.clone();
     let repo_for_register = repo_name.clone();
@@ -1013,6 +1014,7 @@ mod tests {
             pending_review_sha: None,
             session_established: None,
             run_dir: None,
+            managed_checkout: None,
         }
     }
 

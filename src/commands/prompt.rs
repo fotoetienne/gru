@@ -445,6 +445,8 @@ struct WorkspaceSetup {
     workspace_path: PathBuf,
     branch_name: String,
     run_dir: PathBuf,
+    /// Whether Gru created `workspace_path` (vs. a borrowed directory).
+    managed: bool,
 }
 
 /// Validates the raw prompt input: rejects flag-like and empty prompts,
@@ -596,6 +598,7 @@ async fn setup_prompt_workspace(
         }
         let run_dir = wt_path.clone();
         Ok(WorkspaceSetup {
+            managed: false,
             workspace_path: wt_path,
             branch_name: branch,
             run_dir,
@@ -611,6 +614,7 @@ async fn setup_prompt_workspace(
         fetched.context.branch_name = Some(branch.clone());
         let run_dir = wt_path.clone();
         Ok(WorkspaceSetup {
+            managed: true,
             workspace_path: wt_path,
             branch_name: branch,
             run_dir,
@@ -624,6 +628,7 @@ async fn setup_prompt_workspace(
         fetched.context.worktree_path = Some(checkout_path.clone());
         fetched.context.branch_name = Some(branch.to_string());
         Ok(WorkspaceSetup {
+            managed: true,
             workspace_path: minion_dir,
             branch_name: branch.to_string(),
             run_dir: checkout_path,
@@ -638,6 +643,7 @@ async fn setup_prompt_workspace(
             fetched.context.branch_name = Some(branch.clone());
         }
         Ok(WorkspaceSetup {
+            managed: false,
             workspace_path: wt_path,
             branch_name: branch,
             run_dir,
@@ -651,6 +657,7 @@ async fn setup_prompt_workspace(
             .context("Failed to create workspace directory")?;
         let run_dir = std::env::current_dir().context("Failed to get current working directory")?;
         Ok(WorkspaceSetup {
+            managed: false,
             workspace_path: wt_path,
             branch_name: String::new(),
             run_dir,
@@ -717,6 +724,7 @@ fn build_minion_registry_info(
         pending_review_sha: None,
         session_established,
         run_dir: Some(ws.run_dir.clone()).filter(|d| *d != ws.workspace_path),
+        managed_checkout: Some(ws.managed),
     }
 }
 

@@ -799,6 +799,12 @@ pub(crate) struct MinionInfo {
     /// never deletes files a running prompt is working in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) run_dir: Option<PathBuf>,
+
+    /// Whether `worktree` is a Gru-created checkout directory (as opposed to
+    /// one `gru prompt` borrowed). Recorded by `gru prompt`; `None` for older
+    /// entries and for `do`/`adopt`/`review`, which are always managed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) managed_checkout: Option<bool>,
 }
 
 /// Initial `session_established` value for a newly registered minion.
@@ -936,7 +942,9 @@ impl MinionInfo {
         };
         match self.command.as_str() {
             "do" | "adopt" | "review" => true,
-            _ => {
+            // Prompt records whether it created the checkout; older entries
+            // fall back to inferring it from the path.
+            _ => self.managed_checkout.unwrap_or_else(|| {
                 // Skip `<owner>/<repo>`: a repo named `checkout` must not make
                 // the path look like a borrowed checkout subdirectory.
                 let inside_checkout = rel
@@ -944,7 +952,7 @@ impl MinionInfo {
                     .skip(2)
                     .any(|c| c.as_os_str() == "checkout");
                 !inside_checkout && !self.branch.is_empty() && self.worktree.ends_with(&self.branch)
-            }
+            }),
         }
     }
 
@@ -1655,6 +1663,7 @@ pub(crate) mod test_support {
             pending_review_sha: None,
             session_established: None,
             run_dir: None,
+            managed_checkout: None,
         }
     }
 }
@@ -1710,6 +1719,18 @@ mod tests {
             std::fs::create_dir_all(&info.worktree).unwrap();
             assert!(info.missing_checkout_reason(&work).is_some(), "{cmd}");
         }
+
+        // Prompt records ownership explicitly: a managed PR checkout whose dir
+        // isn't named after the branch, and a borrowed dir that happens to match.
+        info.command = "prompt".to_string();
+        info.branch = "feature/x".to_string();
+        info.worktree = work.join("o/r/minion/pr-8-M004");
+        std::fs::create_dir_all(&info.worktree).unwrap();
+        info.managed_checkout = Some(true);
+        assert!(info.missing_checkout_reason(&work).is_some());
+        info.managed_checkout = Some(false);
+        assert!(info.missing_checkout_reason(&work).is_none());
+        info.managed_checkout = None;
 
         // External prompt dir: needs to exist, not to contain `.git`.
         info.command = "prompt".to_string();
