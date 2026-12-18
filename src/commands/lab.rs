@@ -1402,6 +1402,41 @@ pub(crate) fn within_wake_cooldown(
     elapsed < cooldown
 }
 
+/// A wake was needed but the Minion has no checkout to resume in. Hold the PR
+/// with `gru:needs-human-review` (cancelling any pending auto-merge) so the
+/// auto-merge sweep can't merge it with the feedback unaddressed. Skipped when
+/// the hold is already in place, so repeated scans don't re-comment.
+async fn hold_unwakeable_pr(host: &str, owner: &str, repo: &str, pr_number: &str, minion_id: &str) {
+    match merge_judge::has_needs_human_review_label(host, owner, repo, pr_number).await {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => log::warn!("Could not read hold label for PR #{pr_number}: {e:#}"),
+    }
+    let response = JudgeResponse {
+        confidence: 100,
+        action: JudgeAction::Escalate,
+        reasoning: format!(
+            "{minion_id} has unaddressed review feedback or conflicts on this PR, but its \
+             checkout was removed, so it cannot be woken. A human needs to take over."
+        ),
+        policy_rule: None,
+        policy_applied: false,
+    };
+    let mut state = JudgeState::new();
+    merge_judge::escalate_pr_at(
+        host,
+        owner,
+        repo,
+        pr_number,
+        None,
+        None,
+        &response,
+        Some(minion_id),
+        &mut state,
+    )
+    .await;
+}
+
 /// Scan Completed minions for open PRs with new external reviews or merge conflicts,
 /// and flip them back to `MonitoringPr` so the resume chain picks them up.
 ///
@@ -1614,11 +1649,12 @@ async fn find_minions_needing_wake(
         if !info.has_resumable_dir() {
             tprintln!(
                 "⚠️  {} ({}) needs attention on PR #{}, but its checkout was removed; \
-                 not waking it. Check the PR manually or run `gru do` with --force-new.",
+                 holding the PR for human review.",
                 minion_id,
                 info.repo,
                 pr_number
             );
+            hold_unwakeable_pr(&host, &owner, &repo_name, &pr_number, &minion_id).await;
             continue;
         }
         let mid = minion_id.clone();
@@ -1655,11 +1691,13 @@ async fn find_minions_needing_wake(
                 log::warn!("Failed to restore {} to Completed: {}", minion_id, e);
             }
             tprintln!(
-                "⚠️  {} ({}): checkout removed while waking for PR #{}; left Completed.",
+                "⚠️  {} ({}): checkout removed while waking for PR #{}; left Completed \
+                 and holding the PR for human review.",
                 minion_id,
                 info.repo,
                 pr_number
             );
+            hold_unwakeable_pr(&host, &owner, &repo_name, &pr_number, &minion_id).await;
             continue;
         }
 

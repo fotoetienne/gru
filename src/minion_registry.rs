@@ -945,6 +945,12 @@ impl MinionInfo {
             // Prompt records whether it created the checkout; older entries
             // fall back to inferring it from the path.
             _ => self.managed_checkout.unwrap_or_else(|| {
+                // `gru prompt --pr` on a managed checkout registers the minion
+                // dir as `worktree` and `<dir>/checkout` as `run_dir`. Even
+                // when the branch name contains `checkout`.
+                if self.run_dir.as_deref() == Some(&self.worktree.join("checkout")) {
+                    return true;
+                }
                 // Skip `<owner>/<repo>`: a repo named `checkout` must not make
                 // the path look like a borrowed checkout subdirectory.
                 let inside_checkout = rel
@@ -1731,6 +1737,14 @@ mod tests {
         info.managed_checkout = Some(false);
         assert!(info.missing_checkout_reason(&work).is_none());
         info.managed_checkout = None;
+        // Legacy entry (no flag): `run_dir == worktree/checkout` marks a managed
+        // prompt checkout, even for a branch/path containing `checkout`.
+        info.worktree = work.join("o/r/minion/feature/checkout");
+        std::fs::create_dir_all(&info.worktree).unwrap();
+        info.branch = "feature/checkout".to_string();
+        info.run_dir = Some(info.worktree.join("checkout"));
+        assert!(info.missing_checkout_reason(&work).is_some());
+        info.run_dir = None;
 
         // External prompt dir: needs to exist, not to contain `.git`.
         info.command = "prompt".to_string();
