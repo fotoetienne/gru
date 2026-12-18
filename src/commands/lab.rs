@@ -2442,6 +2442,28 @@ async fn try_spawn_for_issue(
     }
 }
 
+/// True if the issue already has a pending retry or a tracked spawned child,
+/// so ordinary polling must not claim it again (which would reset retry
+/// counts or start a duplicate worker).
+fn candidate_already_tracked(
+    retry_queue: &RetryQueue,
+    children: &[SpawnedChild],
+    host: &str,
+    owner: &str,
+    repo: &str,
+    issue_number: u64,
+) -> bool {
+    retry_queue.has_pending(host, owner, repo, issue_number)
+        || children.iter().any(|child| {
+            child.spawn_meta.as_ref().is_some_and(|meta| {
+                meta.host == host
+                    && meta.owner == owner
+                    && meta.repo == repo
+                    && meta.issue_number == issue_number
+            })
+        })
+}
+
 /// Poll all configured repositories for ready issues and spawn Minions for them.
 ///
 /// Returns the number of minions successfully spawned.
@@ -2520,16 +2542,14 @@ async fn spawn_for_candidate_issues(
 
             // The ready label is restored during backoff. An already-spawned
             // retry may also still be setting up its registry entry.
-            if retry_queue.has_pending(&ctx.host, &ctx.owner, &ctx.repo, candidate.number)
-                || children.iter().any(|child| {
-                    child.spawn_meta.as_ref().is_some_and(|meta| {
-                        meta.host == ctx.host
-                            && meta.owner == ctx.owner
-                            && meta.repo == ctx.repo
-                            && meta.issue_number == candidate.number
-                    })
-                })
-            {
+            if candidate_already_tracked(
+                retry_queue,
+                children,
+                &ctx.host,
+                &ctx.owner,
+                &ctx.repo,
+                candidate.number,
+            ) {
                 continue;
             }
 
@@ -6048,6 +6068,136 @@ esac
         assert_eq!(children.len(), 1, "Running child should not be reaped");
 
         // Clean up
+        children[0].child.kill().await.ok();
+        children[0].child.wait().await.ok();
+    }
+
+    #[tokio::test]
+    async fn test_candidate_already_tracked_skips_pending_retry_and_tracked_child() {
+        let mut queue = RetryQueue::new(3, 300);
+        let empty: Vec<SpawnedChild> = Vec::new();
+        assert!(!candidate_already_tracked(
+            &queue,
+            &empty,
+            "github.com",
+            "o",
+            "r",
+            42
+        ));
+
+        // Pending retry: skipped.
+        queue.enqueue_quota_wait(
+            "github.com",
+            "o",
+            "r",
+            42,
+            1,
+            2,
+            Utc::now() + chrono::Duration::hours(1),
+            "claude",
+            "quota",
+            labels::TODO,
+        );
+        assert!(candidate_already_tracked(
+            &queue,
+            &empty,
+            "github.com",
+            "o",
+            "r",
+            42
+        ));
+        // Other issue / repo / host are not affected.
+        assert!(!candidate_already_tracked(
+            &queue,
+            &empty,
+            "github.com",
+            "o",
+            "r",
+            43
+        ));
+        assert!(!candidate_already_tracked(
+            &queue,
+            &empty,
+            "github.com",
+            "o",
+            "other",
+            42
+        ));
+        assert!(!candidate_already_tracked(
+            &queue,
+            &empty,
+            "ghe.corp.com",
+            "o",
+            "r",
+            42
+        ));
+
+        // Tracked child: skipped without a retry entry.
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut children = vec![SpawnedChild {
+            child,
+            resumed_minion: None,
+            spawn_meta: Some(SpawnMeta {
+                host: "github.com".to_string(),
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+                issue_number: 7,
+                ready_label: labels::TODO.to_string(),
+                spawned_at: Instant::now(),
+                retry_attempt: 0,
+                agent_key: "claude".to_string(),
+                quota_waits: 0,
+            }),
+        }];
+        let fresh = RetryQueue::new(3, 300);
+        assert!(candidate_already_tracked(
+            &fresh,
+            &children,
+            "github.com",
+            "o",
+            "r",
+            7
+        ));
+        assert!(!candidate_already_tracked(
+            &fresh,
+            &children,
+            "github.com",
+            "o",
+            "r",
+            8
+        ));
+        assert!(!candidate_already_tracked(
+            &fresh,
+            &children,
+            "ghe.corp.com",
+            "o",
+            "r",
+            7
+        ));
+        assert!(!candidate_already_tracked(
+            &fresh,
+            &children,
+            "github.com",
+            "other",
+            "r",
+            7
+        ));
+        assert!(!candidate_already_tracked(
+            &fresh,
+            &children,
+            "github.com",
+            "o",
+            "other",
+            7
+        ));
+
         children[0].child.kill().await.ok();
         children[0].child.wait().await.ok();
     }
