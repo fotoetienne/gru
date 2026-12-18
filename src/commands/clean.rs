@@ -896,12 +896,119 @@ async fn confirm_removal(total_cleanable: usize, force: bool) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether `branch` has commits that no other local branch or remote ref
-/// contains, i.e. work that `git branch -D` would make unreachable.
+/// Resolve the current tip of `branch` in the bare repo: `Ok(None)` if the
+/// branch does not exist, `Err` if git cannot say.
+async fn resolve_branch_tip(bare_repo: &Path, branch: &str) -> Result<Option<String>> {
+    let full_ref = format!("refs/heads/{}", branch);
+    let out = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
+        .arg(bare_repo)
+        .args(["rev-parse", "--verify", "--quiet", &full_ref])
+        .output()
+        .await
+        .context("failed to run `git rev-parse`")?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        // `--verify --quiet` exits 1 with no output when the ref is absent.
+        Some(1) if out.stderr.is_empty() => Ok(None),
+        _ => anyhow::bail!(
+            "`git rev-parse` failed for {}: {}",
+            full_ref,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// Delete `branch` only if it still points at `tip` (the commit that was
+/// checked), so a commit made after the check is never dropped. When the check
+/// relied on other refs holding the tip (`needs_ref_proof`), re-verify after
+/// deleting that one still does (a force-fetch may have moved it) and restore
+/// the branch if not. Returns whether the branch was deleted.
+async fn delete_branch_if_unchanged(
+    bare_repo: &Path,
+    branch: &str,
+    tip: &str,
+    needs_ref_proof: bool,
+    ignore_own_remote_ref: bool,
+) -> Result<bool> {
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(bare_repo)
+            .args(args);
+        cmd
+    };
+    let full_ref = format!("refs/heads/{}", branch);
+    let del = git(&["update-ref", "-d", &full_ref, tip])
+        .output()
+        .await
+        .context("failed to run `git update-ref -d`")?;
+    if !del.status.success() {
+        log::warn!(
+            "  Warning: kept branch {}: it changed since it was checked ({})",
+            branch,
+            String::from_utf8_lossy(&del.stderr).trim()
+        );
+        return Ok(false);
+    }
+    if needs_ref_proof {
+        let own_tracking = format!("refs/remotes/origin/{}", branch);
+        let held = git(&[
+            "for-each-ref",
+            "--contains",
+            tip,
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ])
+        .output()
+        .await
+        .context("failed to run `git for-each-ref`")?;
+        let still_held = held.status.success()
+            && String::from_utf8_lossy(&held.stdout)
+                .lines()
+                .any(|r| !(ignore_own_remote_ref && r == own_tracking));
+        if !still_held {
+            // The ref that preserved the tip moved or vanished meanwhile.
+            let restore = git(&["update-ref", &full_ref, tip, ""])
+                .output()
+                .await
+                .context("failed to run `git update-ref`")?;
+            log::warn!(
+                "  Warning: kept branch {}: its only other reference changed during cleanup{}",
+                branch,
+                if restore.status.success() {
+                    ""
+                } else {
+                    " (restoring it failed; recover with `git branch <name> <sha>` using the tip below)"
+                }
+            );
+            log::warn!("  Tip of {} was {}", branch, tip);
+            return Ok(false);
+        }
+    }
+    // Best effort: what `git branch -D` also removes.
+    let _ = git(&["config", "--remove-section", &format!("branch.{}", branch)])
+        .output()
+        .await;
+    Ok(true)
+}
+
+/// Whether `branch` (currently at `tip`) has commits that no other local
+/// branch or remote ref contains, i.e. work that deleting it would make
+/// unreachable.
 ///
-/// `Ok(false)` means the branch does not exist (nothing to protect). If git
-/// cannot answer (the check fails to run, or fails on an unrelated broken ref),
-/// returns `Err` so the caller keeps the entry instead of deleting it.
+/// If git cannot answer (the check fails to run, or fails on an unrelated
+/// broken ref), returns `Err` so the caller keeps the entry instead of
+/// deleting it.
 ///
 /// With `ignore_own_remote_ref`, remote-tracking refs for `branch` itself
 /// (`refs/remotes/origin/<branch>`) are not evidence: the caller knows origin
@@ -910,6 +1017,7 @@ async fn confirm_removal(total_cleanable: usize, force: bool) -> Result<bool> {
 async fn has_unpreserved_commits(
     bare_repo: &Path,
     branch: &str,
+    tip: &str,
     ignore_own_remote_ref: bool,
 ) -> Result<bool> {
     let git = |args: Vec<String>| {
@@ -922,30 +1030,10 @@ async fn has_unpreserved_commits(
             .args(args);
         cmd
     };
-    let full_ref = format!("refs/heads/{}", branch);
-    let exists = git(vec![
-        "rev-parse".into(),
-        "--verify".into(),
-        "--quiet".into(),
-        full_ref.clone(),
-    ])
-    .output()
-    .await
-    .context("failed to run `git rev-parse`")?;
-    match exists.status.code() {
-        Some(0) => {}
-        // `--verify --quiet` exits 1 with no output when the ref is absent.
-        Some(1) if exists.stderr.is_empty() => return Ok(false),
-        _ => anyhow::bail!(
-            "`git rev-parse` failed for {}: {}",
-            full_ref,
-            String::from_utf8_lossy(&exists.stderr).trim()
-        ),
-    }
     let mut args = vec![
         "rev-list".into(),
         "-n1".into(),
-        full_ref,
+        tip.to_string(),
         "--not".into(),
         format!("--exclude={}", branch),
         "--branches".into(),
@@ -988,6 +1076,7 @@ fn github_pr_heads(
 /// base branch, so this is what proves the branch holds nothing unmerged.
 async fn tip_covered_by_merged_pr(
     wt: &worktree_scanner::Worktree,
+    tip: &str,
     pr_heads: PrHeadsFn<'_>,
 ) -> Result<bool> {
     let heads = pr_heads(wt).await?;
@@ -1001,28 +1090,12 @@ async fn tip_covered_by_merged_pr(
             .args(args);
         cmd
     };
-    let tip_out = git(&[
-        "rev-parse",
-        "--verify",
-        &format!("refs/heads/{}", wt.branch),
-    ])
-    .output()
-    .await
-    .context("failed to run `git rev-parse`")?;
-    if !tip_out.status.success() {
-        anyhow::bail!(
-            "could not resolve tip of {}: {}",
-            wt.branch,
-            String::from_utf8_lossy(&tip_out.stderr).trim()
-        );
-    }
-    let tip = String::from_utf8_lossy(&tip_out.stdout).trim().to_string();
     for head in heads {
         if head == tip {
             return Ok(true);
         }
         // Exit 0: ancestor. Exit 1 or an unknown object: not provably covered.
-        let status = git(&["merge-base", "--is-ancestor", &tip, &head])
+        let status = git(&["merge-base", "--is-ancestor", tip, &head])
             .output()
             .await
             .context("failed to run `git merge-base`")?;
@@ -1036,7 +1109,8 @@ async fn tip_covered_by_merged_pr(
 /// Attempts to take the per-repository cleanup lock before giving up.
 const REPO_LOCK_ATTEMPTS: u32 = if cfg!(test) { 2 } else { 20 };
 
-/// Take an exclusive per-repository cleanup lock (a file inside the bare repo).
+/// Take an exclusive per-repository cleanup lock (`gru-clean.lock` inside the
+/// bare repo; the file is left in place, only the `flock` on it matters).
 ///
 /// The unpushed-commit check treats other branches as proof a commit is
 /// preserved, so two concurrent cleanups of branches sharing a tip must not
@@ -1579,19 +1653,43 @@ async fn remove_worktrees_with(
         // Every status is guarded, `Merged` included: the scan ran before the
         // confirmation prompt and the minion lock, so the minion may have
         // committed since.
+        // Tip the checks below were made against; deletion only proceeds if the
+        // branch still points here, and whether other refs vouched for it.
+        let mut checked: Option<(String, bool)> = None;
+        let stale_remote = matches!(status, worktree_scanner::WorktreeStatus::RemoteDeleted);
         if !force {
-            let stale_remote = matches!(status, worktree_scanner::WorktreeStatus::RemoteDeleted);
-            let verdict =
-                match has_unpreserved_commits(&wt.bare_repo_path, &wt.branch, stale_remote).await {
-                    // A squash-merged PR leaves the tip on no other ref: accept it
-                    // only if the merged PR's head covers the current tip.
-                    Ok(true) if matches!(status, worktree_scanner::WorktreeStatus::PrMerged) => {
-                        tip_covered_by_merged_pr(wt, pr_heads)
-                            .await
-                            .map(|covered| !covered)
-                    }
-                    other => other,
-                };
+            let verdict = match resolve_branch_tip(&wt.bare_repo_path, &wt.branch).await {
+                Ok(None) => Ok(false),
+                Ok(Some(tip)) => {
+                    let by_refs =
+                        has_unpreserved_commits(&wt.bare_repo_path, &wt.branch, &tip, stale_remote)
+                            .await;
+                    let verdict = match by_refs {
+                        // A squash-merged PR leaves the tip on no other ref:
+                        // accept it only if the merged PR's head covers the tip.
+                        Ok(true)
+                            if matches!(status, worktree_scanner::WorktreeStatus::PrMerged) =>
+                        {
+                            match tip_covered_by_merged_pr(wt, &tip, pr_heads).await {
+                                Ok(covered) => {
+                                    if covered {
+                                        checked = Some((tip.clone(), false));
+                                    }
+                                    Ok(!covered)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Ok(false) => {
+                            checked = Some((tip.clone(), true));
+                            Ok(false)
+                        }
+                        other => other,
+                    };
+                    verdict
+                }
+                Err(e) => Err(e),
+            };
             match verdict {
                 Ok(false) => {}
                 Ok(true) => {
@@ -1687,20 +1785,35 @@ async fn remove_worktrees_with(
             removed += 1;
 
             // Also remove the branch from the bare repository
-            let branch_result = Command::new("git")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .arg("-C")
-                .arg(&wt.bare_repo_path)
-                .arg("branch")
-                .arg("-D")
-                .arg(&wt.branch)
-                .output()
-                .await;
+            if let Some((tip, needs_ref_proof)) = &checked {
+                // Compare-and-delete: keep the branch if it moved since the check.
+                if let Err(e) = delete_branch_if_unchanged(
+                    &wt.bare_repo_path,
+                    &wt.branch,
+                    tip,
+                    *needs_ref_proof,
+                    stale_remote,
+                )
+                .await
+                {
+                    log::warn!("  Warning: Failed to delete branch: {:#}", e);
+                }
+            } else {
+                let branch_result = Command::new("git")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .arg("-C")
+                    .arg(&wt.bare_repo_path)
+                    .arg("branch")
+                    .arg("-D")
+                    .arg(&wt.branch)
+                    .output()
+                    .await;
 
-            if let Err(e) = branch_result {
-                log::warn!("  Warning: Failed to delete branch: {}", e);
+                if let Err(e) = branch_result {
+                    log::warn!("  Warning: Failed to delete branch: {}", e);
+                }
             }
 
             // For new-style layouts (checkout/ subdir), clean up the parent minion_dir
@@ -3134,6 +3247,71 @@ mod tests {
         .await;
         assert!(!checkout_a.exists(), "first is preserved by the second");
         assert!(checkout_b.exists(), "last holder of the commit is kept");
+    }
+
+    fn ref_exists(bare: &Path, r: &str) -> bool {
+        std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .arg("-C")
+            .arg(bare)
+            .args(["rev-parse", "--verify", "--quiet", r])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[tokio::test]
+    async fn test_delete_branch_if_unchanged_keeps_branch_whose_tip_moved() {
+        let root = tempfile::tempdir().unwrap();
+        let (_ws, wt, _dir) = setup_minion_worktree(root.path());
+        let checked = branch_tip(&wt.bare_repo_path, &wt.branch);
+        // A commit lands after the check (plain git, no gru lock involved).
+        commit_file(&wt.path, "late.rs");
+        let deleted =
+            delete_branch_if_unchanged(&wt.bare_repo_path, &wt.branch, &checked, false, false)
+                .await
+                .unwrap();
+        assert!(!deleted);
+        assert!(ref_exists(
+            &wt.bare_repo_path,
+            "refs/heads/minion/issue-1-M001"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_delete_branch_if_unchanged_restores_when_preserving_ref_vanished() {
+        let root = tempfile::tempdir().unwrap();
+        let (_ws, wt, _dir) = setup_minion_worktree(root.path());
+        commit_file(&wt.path, "work.rs");
+        let tip = branch_tip(&wt.bare_repo_path, &wt.branch);
+        // The check saw no other ref holding the tip (simulates a preserving
+        // ref moved by a force-fetch after the check).
+        let deleted = delete_branch_if_unchanged(&wt.bare_repo_path, &wt.branch, &tip, true, false)
+            .await
+            .unwrap();
+        assert!(!deleted);
+        assert_eq!(branch_tip(&wt.bare_repo_path, &wt.branch), tip);
+    }
+
+    #[tokio::test]
+    async fn test_delete_branch_if_unchanged_deletes_when_still_preserved() {
+        let root = tempfile::tempdir().unwrap();
+        let (_ws, wt, _dir) = setup_minion_worktree(root.path());
+        commit_file(&wt.path, "work.rs");
+        let tip = branch_tip(&wt.bare_repo_path, &wt.branch);
+        run_git(
+            &wt.bare_repo_path,
+            &["update-ref", "refs/heads/other", &tip],
+        );
+        let deleted = delete_branch_if_unchanged(&wt.bare_repo_path, &wt.branch, &tip, true, false)
+            .await
+            .unwrap();
+        assert!(deleted);
+        assert!(!ref_exists(
+            &wt.bare_repo_path,
+            "refs/heads/minion/issue-1-M001"
+        ));
     }
 
     #[tokio::test]
