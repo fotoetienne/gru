@@ -143,14 +143,17 @@ async fn fetch_pr_context(pr_str: &str) -> Result<(PromptContext, String, String
 }
 
 /// Sets up a worktree for a PR by finding an existing one or creating a new one for the branch.
-/// Returns `(minion_dir, checkout_path)` where `minion_dir` holds metadata (events, prompt)
-/// and `checkout_path` is the git working directory.
+/// Returns `(minion_dir, checkout_path, startup_guard)` where `minion_dir` holds metadata
+/// (events, prompt), `checkout_path` is the git working directory, and `startup_guard`
+/// (present when reusing an existing checkout) keeps `gru clean` from deleting it until
+/// this minion's registry entry is written (issue #1032).
 async fn setup_pr_worktree(
     owner: &str,
     repo: &str,
     host: &str,
     branch_name: &str,
-) -> Result<(PathBuf, PathBuf)> {
+    minion_id: &str,
+) -> Result<(PathBuf, PathBuf, Option<crate::minion_lock::CleanBarrier>)> {
     let workspace = workspace::Workspace::new().context("Failed to initialize Gru workspace")?;
 
     let bare_path = workspace.repos().join(owner).join(format!("{}.git", repo));
@@ -158,10 +161,12 @@ async fn setup_pr_worktree(
     // Only look for existing worktrees if the bare repo exists
     if bare_path.exists() {
         let git_repo = git::GitRepo::new(owner, repo, host, bare_path.clone());
+        let startup_guard = crate::minion_lock::CleanBarrier::enter_startup_async().await?;
         if let Some(existing_path) = git_repo
             .find_worktree_for_branch(branch_name)
             .await
             .context("Failed to check for existing worktree")?
+            .filter(|p| p.exists())
         {
             println!(
                 "♻️  Found existing worktree at: {}",
@@ -180,8 +185,10 @@ async fn setup_pr_worktree(
             } else {
                 existing_path.clone()
             };
-            return Ok((minion_dir, existing_path));
+            return Ok((minion_dir, existing_path, Some(startup_guard)));
         }
+        // Not reusing an existing checkout: release the barrier before network I/O.
+        drop(startup_guard);
     }
 
     // No existing worktree found — clone/update bare repo and create one
@@ -199,11 +206,21 @@ async fn setup_pr_worktree(
         .await
         .context("Failed to fetch PR branch")?;
 
+    // Name the directory with `minion_id` (matching `gru review`) so `gru clean`
+    // immediately recognizes our held per-minion lock before registration (#1032).
+    // Re-acquire the shared clean barrier after network fetches and hold it
+    // through creation and registration so `gru clean` cannot delete an ancestor
+    // directory (e.g. a stopped prompt's `work/<owner>/<repo>`) underneath us.
+    let startup_guard = crate::minion_lock::CleanBarrier::enter_startup_async().await?;
     let repo_slug = github::repo_slug(owner, repo);
     let minion_dir = workspace
-        .work_dir(&repo_slug, branch_name)
+        .work_dir(&repo_slug, minion_id)
         .context("Failed to compute worktree path")?;
     let checkout_path = minion_dir.join("checkout");
+
+    tokio::fs::create_dir_all(&minion_dir)
+        .await
+        .context("Failed to create minion directory")?;
 
     println!("🌿 Creating worktree for branch: {}", branch_name);
     git_repo
@@ -213,7 +230,7 @@ async fn setup_pr_worktree(
 
     println!("📂 Worktree created at: {}", checkout_path.display());
 
-    Ok((minion_dir, checkout_path))
+    Ok((minion_dir, checkout_path, Some(startup_guard)))
 }
 
 /// Sets up a worktree for an issue, returning the worktree path and branch name
@@ -579,12 +596,15 @@ async fn setup_prompt_workspace(
     opts: &PromptOptions,
     minion_id: &str,
     workspace: &workspace::Workspace,
-) -> Result<WorkspaceSetup> {
+) -> Result<(WorkspaceSetup, Option<crate::minion_lock::CleanBarrier>)> {
     fetched.context.minion_id = Some(minion_id.to_string());
     let has_context = opts.issue.is_some() || opts.pr.is_some();
     let use_auto_worktree = !opts.no_worktree && opts.worktree.is_none();
 
     if let Some(ref explicit_path) = opts.worktree {
+        // Hold the shared clean barrier while validating an explicit worktree
+        // path through registration so `gru clean` cannot delete it (issue #1032).
+        let startup_guard = crate::minion_lock::CleanBarrier::enter_startup_async().await?;
         let wt_path = PathBuf::from(explicit_path)
             .canonicalize()
             .with_context(|| format!("Failed to resolve worktree path: {}", explicit_path))?;
@@ -597,12 +617,15 @@ async fn setup_prompt_workspace(
             fetched.context.branch_name = Some(branch.clone());
         }
         let run_dir = wt_path.clone();
-        Ok(WorkspaceSetup {
-            managed: false,
-            workspace_path: wt_path,
-            branch_name: branch,
-            run_dir,
-        })
+        Ok((
+            WorkspaceSetup {
+                managed: false,
+                workspace_path: wt_path,
+                branch_name: branch,
+                run_dir,
+            },
+            Some(startup_guard),
+        ))
     } else if opts.issue.is_some() && use_auto_worktree {
         let owner = fetched.owner.as_deref().unwrap();
         let repo = fetched.repo.as_deref().unwrap();
@@ -613,28 +636,36 @@ async fn setup_prompt_workspace(
         fetched.context.worktree_path = Some(wt_path.clone());
         fetched.context.branch_name = Some(branch.clone());
         let run_dir = wt_path.clone();
-        Ok(WorkspaceSetup {
-            managed: true,
-            workspace_path: wt_path,
-            branch_name: branch,
-            run_dir,
-        })
+        Ok((
+            WorkspaceSetup {
+                managed: true,
+                workspace_path: wt_path,
+                branch_name: branch,
+                run_dir,
+            },
+            None,
+        ))
     } else if opts.pr.is_some() && use_auto_worktree {
         let owner = fetched.pr_owner.as_deref().unwrap();
         let repo = fetched.pr_repo.as_deref().unwrap();
         let branch = fetched.pr_branch.as_deref().unwrap();
         let host = fetched.pr_host.as_deref().unwrap_or("github.com");
-        let (minion_dir, checkout_path) = setup_pr_worktree(owner, repo, host, branch).await?;
+        let (minion_dir, checkout_path, startup_guard) =
+            setup_pr_worktree(owner, repo, host, branch, minion_id).await?;
         fetched.context.worktree_path = Some(checkout_path.clone());
         fetched.context.branch_name = Some(branch.to_string());
-        Ok(WorkspaceSetup {
-            managed: true,
-            workspace_path: minion_dir,
-            branch_name: branch.to_string(),
-            run_dir: checkout_path,
-        })
+        Ok((
+            WorkspaceSetup {
+                managed: true,
+                workspace_path: minion_dir,
+                branch_name: branch.to_string(),
+                run_dir: checkout_path,
+            },
+            startup_guard,
+        ))
     } else if opts.no_worktree && has_context {
         println!("ℹ️  Running without worktree - agent will work in the current directory");
+        let startup_guard = crate::minion_lock::CleanBarrier::enter_startup_async().await?;
         let run_dir = std::env::current_dir().context("Failed to get current working directory")?;
         let wt_path = run_dir.clone();
         fetched.context.worktree_path = Some(wt_path.clone());
@@ -642,13 +673,17 @@ async fn setup_prompt_workspace(
         if !branch.is_empty() {
             fetched.context.branch_name = Some(branch.clone());
         }
-        Ok(WorkspaceSetup {
-            managed: false,
-            workspace_path: wt_path,
-            branch_name: branch,
-            run_dir,
-        })
+        Ok((
+            WorkspaceSetup {
+                managed: false,
+                workspace_path: wt_path,
+                branch_name: branch,
+                run_dir,
+            },
+            Some(startup_guard),
+        ))
     } else {
+        let startup_guard = crate::minion_lock::CleanBarrier::enter_startup_async().await?;
         let wt_path = workspace
             .work_dir(AD_HOC_REPO_DIR, minion_id)
             .context("Failed to compute workspace path")?;
@@ -656,12 +691,15 @@ async fn setup_prompt_workspace(
             .await
             .context("Failed to create workspace directory")?;
         let run_dir = std::env::current_dir().context("Failed to get current working directory")?;
-        Ok(WorkspaceSetup {
-            managed: false,
-            workspace_path: wt_path,
-            branch_name: String::new(),
-            run_dir,
-        })
+        Ok((
+            WorkspaceSetup {
+                managed: false,
+                workspace_path: wt_path,
+                branch_name: String::new(),
+                run_dir,
+            },
+            Some(startup_guard),
+        ))
     }
 }
 
@@ -797,12 +835,15 @@ async fn register_and_run_agent(
     cfg: &AgentRunConfig<'_>,
     fetched: &FetchedContext,
     ws: &WorkspaceSetup,
+    startup_guard: Option<crate::minion_lock::CleanBarrier>,
 ) -> Result<i32> {
     let agent = agent_registry::resolve_agent(cfg.agent_name)?;
     let registry_info = build_minion_registry_info(cfg, fetched, ws, &agent);
     let backend = agent.backend;
     let minion_id_owned = cfg.minion_id.to_string();
     with_registry(move |registry| registry.register(minion_id_owned, registry_info)).await?;
+    // Our own registry entry (and held `_minion_lock`) now protects the checkout.
+    drop(startup_guard);
 
     println!("🤖 Launching {}...\n", backend.name());
 
@@ -987,7 +1028,8 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
         crate::minion_lock::MinionLock::try_acquire(&minion_id).context("Failed to lock Minion")?;
     let session_id = Uuid::new_v4();
     let workspace = workspace::Workspace::new().context("Failed to initialize Gru workspace")?;
-    let ws = setup_prompt_workspace(&mut fetched, &opts, &minion_id, &workspace).await?;
+    let (ws, startup_guard) =
+        setup_prompt_workspace(&mut fetched, &opts, &minion_id, &workspace).await?;
 
     // Phase 5: Render prompt template
     let rendered_prompt = render_and_save_prompt(&resolved_prompt, &mut fetched, &ws).await?;
@@ -1001,7 +1043,7 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
         timeout_opt: opts.timeout.as_deref(),
         quiet: opts.quiet,
     };
-    register_and_run_agent(&run_cfg, &fetched, &ws).await
+    register_and_run_agent(&run_cfg, &fetched, &ws, startup_guard).await
 }
 
 #[cfg(test)]
