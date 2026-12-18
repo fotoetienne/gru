@@ -25,7 +25,7 @@ pub(crate) fn lock_with_timeout(file: &File) -> io::Result<()> {
     lock_with_attempts(file, MAX_LOCK_ATTEMPTS)
 }
 
-fn lock_with_attempts(file: &File, max_attempts: u32) -> io::Result<()> {
+pub(crate) fn lock_with_attempts(file: &File, max_attempts: u32) -> io::Result<()> {
     if max_attempts == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

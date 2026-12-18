@@ -313,7 +313,7 @@ When making changes, keep docs in sync:
 ~/.gru/
 ├── repos/              # Bare git repositories
 │   └── owner/
-│       └── repo.git/
+│       └── repo.git/       # incl. gru-clean.lock (per-repo `gru clean` flock)
 ├── work/               # Active Minion workspaces
 │   └── owner/
 │       └── repo/
