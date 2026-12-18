@@ -899,8 +899,9 @@ async fn confirm_removal(total_cleanable: usize, force: bool) -> Result<bool> {
 /// Whether `branch` has commits that no other local branch or remote ref
 /// contains, i.e. work that `git branch -D` would make unreachable.
 ///
-/// Returns `false` when the branch does not exist or git fails: there is
-/// nothing identifiable to protect.
+/// Returns `false` when the branch does not exist (nothing to protect). Fails
+/// closed otherwise: if git cannot answer, the branch is treated as holding
+/// unpreserved work and kept.
 async fn has_unpreserved_commits(bare_repo: &Path, branch: &str) -> bool {
     let git = |args: Vec<String>| {
         let mut cmd = Command::new("git");
@@ -927,7 +928,7 @@ async fn has_unpreserved_commits(bare_repo: &Path, branch: &str) -> bool {
     let out = git(vec![
         "rev-list".into(),
         "-n1".into(),
-        full_ref.clone(),
+        full_ref,
         "--not".into(),
         format!("--exclude={}", branch),
         "--branches".into(),
@@ -937,7 +938,22 @@ async fn has_unpreserved_commits(bare_repo: &Path, branch: &str) -> bool {
     .await;
     match out {
         Ok(o) if o.status.success() => !o.stdout.iter().all(u8::is_ascii_whitespace),
-        _ => false,
+        Ok(o) => {
+            log::warn!(
+                "  Warning: could not check {} for unpushed commits, keeping it: {}",
+                branch,
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            true
+        }
+        Err(e) => {
+            log::warn!(
+                "  Warning: could not check {} for unpushed commits, keeping it: {}",
+                branch,
+                e
+            );
+            true
+        }
     }
 }
 
@@ -2609,6 +2625,59 @@ mod tests {
                 assert!(branch_exists, "unpushed commits must survive");
                 assert!(checkout.exists(), "worktree kept with its branch");
             }
+        }
+    }
+
+    /// Commit in `checkout`, then make the commit reachable from `via`:
+    /// "branch" (another local branch) or "remote" (a remote-tracking ref).
+    #[tokio::test]
+    async fn test_remove_worktrees_cleans_branch_preserved_elsewhere() {
+        for via in ["branch", "remote"] {
+            let root = tempfile::tempdir().unwrap();
+            let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+            let checkout = wt.path.clone();
+            let bare = wt.bare_repo_path.clone();
+            std::fs::write(checkout.join("work.rs"), "// work\n").unwrap();
+            run_git(&checkout, &["add", "work.rs"]);
+            run_git(
+                &checkout,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "work",
+                ],
+            );
+            let target = if via == "branch" {
+                "refs/heads/merged-elsewhere"
+            } else {
+                "refs/remotes/origin/minion/issue-1-M001"
+            };
+            run_git(
+                &bare,
+                &["update-ref", target, "refs/heads/minion/issue-1-M001"],
+            );
+
+            let state = tempfile::tempdir().unwrap();
+            let acquire = locker(state.path());
+            let code = remove_worktrees(
+                &ws,
+                &scan_of(wt),
+                false,
+                Vec::new(),
+                &acquire,
+                None,
+                Some(state.path()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0);
+            assert!(!checkout.exists(), "{via}: worktree should be cleaned");
+            assert!(!minion_dir.exists(), "{via}: minion dir should be cleaned");
         }
     }
 
