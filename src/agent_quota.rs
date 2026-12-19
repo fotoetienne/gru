@@ -315,9 +315,9 @@ fn parse_duration_prefix(text: &str) -> Option<ChronoDuration> {
 }
 
 /// Parses a leading wall-clock time such as `3pm`, `3:04 pm`, `3 p.m.` or
-/// `15:00`, returning its next occurrence after `now` in local time. A bare
-/// number with neither minutes nor am/pm is rejected as ambiguous.
-fn parse_clock_prefix(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>> {
+/// `15:00`, without tying it to a date. A bare number with neither minutes
+/// nor am/pm is rejected as ambiguous.
+fn parse_time_prefix(text: &str) -> Option<NaiveTime> {
     let text = text.trim_start();
     let hour_digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
     if hour_digits.is_empty() || hour_digits.len() > 2 {
@@ -364,7 +364,13 @@ fn parse_clock_prefix(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>>
         None => {}
     }
 
-    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+    NaiveTime::from_hms_opt(hour, minute, 0)
+}
+
+/// Parses a leading wall-clock time (see [`parse_time_prefix`]) as its next
+/// occurrence after `now` in local time.
+fn parse_clock_prefix(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>> {
+    let time = parse_time_prefix(text)?;
     let today = now.date_naive().and_time(time);
     // `earliest()` is `None` for a time in a DST spring-forward gap; the
     // caller then falls back to the default pause, which is fine.
@@ -414,9 +420,7 @@ fn parse_weekday_clock(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>
     }
     let (_, weekday) = DAYS.iter().find(|(prefix, _)| word.starts_with(prefix))?;
     let rest = text[word.len()..].trim_start_matches([',', ' ', '.']);
-    // Read the time as if for today, then move it to the target weekday.
-    let today_at = parse_clock_prefix(rest, now)?.with_timezone(&Local);
-    let time = today_at.time();
+    let time = parse_time_prefix(rest)?;
     let ahead = (weekday.num_days_from_monday() + 7 - now.weekday().num_days_from_monday()) % 7;
     let mut date = now.date_naive() + ChronoDuration::days(ahead as i64);
     // `None` in a DST gap; falls back to the default pause (see above).
@@ -471,8 +475,7 @@ fn parse_date_clock(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>> {
         rest = rest[4..].trim_start_matches(SEPARATORS);
     }
     let rest = rest.strip_prefix("at ").unwrap_or(rest);
-    // Read the time as if for today, then move it to the target date.
-    let time = parse_clock_prefix(rest, now)?.with_timezone(&Local).time();
+    let time = parse_time_prefix(rest)?;
 
     let on_year = |y: i32| {
         let date = chrono::NaiveDate::from_ymd_opt(y, month, day)?;
@@ -1106,6 +1109,28 @@ mod tests {
         // Same weekday, time already past: next week.
         let hit = detect_quota_text_at("Weekly limit reached ∙ resets Mon 9am", now).unwrap();
         assert_eq!(secs_until(&hit, now), 7 * 86400 - 3600);
+    }
+
+    /// In US time zones 2:30am doesn't exist on 2026-03-08, the day after
+    /// `now`. That must not affect resets on a later day. (In zones without
+    /// that gap this is an ordinary parse.)
+    #[test]
+    fn dst_gap_before_the_reset_day_is_harmless() {
+        let on = |d, h, mi| {
+            let naive = chrono::NaiveDate::from_ymd_opt(2026, 3, d)
+                .unwrap()
+                .and_hms_opt(h, mi, 0)
+                .unwrap();
+            Local.from_local_datetime(&naive).earliest().unwrap()
+        };
+        let now = on(7, 12, 0);
+        for msg in [
+            "You've hit your weekly limit · resets Mar 10 at 2:30am",
+            "Weekly limit reached ∙ resets Tue 2:30am",
+        ] {
+            let hit = detect_quota_text_at(msg, now).unwrap();
+            assert_eq!(hit.reset_at, Some(on(10, 2, 30).to_utc()), "{msg}");
+        }
     }
 
     #[test]
