@@ -1111,9 +1111,9 @@ mod tests {
         assert_eq!(secs_until(&hit, now), 7 * 86400 - 3600);
     }
 
-    /// In US time zones 2:30am doesn't exist on 2026-03-08, the day after
-    /// `now`. That must not affect resets on a later day. (In zones without
-    /// that gap this is an ordinary parse.)
+    /// In US time zones 2:30am doesn't exist on 2026-03-08. With that day as
+    /// tomorrow or today, resets on a later day must still parse. (In zones
+    /// without that gap this is an ordinary parse.)
     #[test]
     fn dst_gap_before_the_reset_day_is_harmless() {
         let on = |d, h, mi| {
@@ -1123,13 +1123,15 @@ mod tests {
                 .unwrap();
             Local.from_local_datetime(&naive).earliest().unwrap()
         };
-        let now = on(7, 12, 0);
-        for msg in [
-            "You've hit your weekly limit · resets Mar 10 at 2:30am",
-            "Weekly limit reached ∙ resets Tue 2:30am",
-        ] {
-            let hit = detect_quota_text_at(msg, now).unwrap();
-            assert_eq!(hit.reset_at, Some(on(10, 2, 30).to_utc()), "{msg}");
+        for now in [on(7, 12, 0), on(8, 0, 30), on(8, 12, 0)] {
+            for msg in [
+                "You've hit your weekly limit · resets Mar 12 at 2:30am",
+                "Weekly limit reached ∙ resets Thu 2:30am",
+            ] {
+                let hit = detect_quota_text_at(msg, now).unwrap();
+                let want = Some(on(12, 2, 30).to_utc());
+                assert_eq!(hit.reset_at, want, "{msg} at {now}");
+            }
         }
     }
 
