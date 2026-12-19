@@ -3,8 +3,8 @@
 //! The silence watchdog (`silence_watchdog.rs`) compares two samples to tell
 //! an agent waiting on a long, silent build from one that is wedged.
 //!
-//! Linux reads `/proc`. Other Unixes run `ps`, plus `proc_pid_rusage` for disk
-//! I/O on macOS. On other platforms sampling always fails, and callers fall
+//! Linux reads `/proc`. Other Unixes run `ps`, plus `proc_pid_rusage` on macOS
+//! for disk I/O and the CPU time of exited children. On other platforms sampling always fails, and callers fall
 //! back to judging by output alone.
 
 use std::collections::{HashMap, HashSet};
@@ -27,13 +27,15 @@ struct ProcessRow {
     pid: u32,
     ppid: u32,
     pgid: u32,
-    cpu: Duration,
+    usage: Usage,
 }
 
 /// Cumulative resource usage of one process.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Usage {
     cpu: Duration,
+    /// CPU time of child processes that have exited and been waited for.
+    reaped_cpu: Duration,
     io_bytes: u64,
 }
 
@@ -49,6 +51,7 @@ impl TreeSample {
     /// `previous`.
     pub(crate) fn is_active_since(&self, previous: &TreeSample) -> bool {
         let mut cpu = Duration::ZERO;
+        let mut reaped_cpu = Duration::ZERO;
         let mut io_bytes = 0u64;
         for (pid, now) in &self.processes {
             // A process missing from `previous` started since then, so all of
@@ -57,12 +60,26 @@ impl TreeSample {
             let before = previous
                 .processes
                 .get(pid)
-                .filter(|b| b.cpu <= now.cpu && b.io_bytes <= now.io_bytes)
+                .filter(|b| {
+                    b.cpu <= now.cpu && b.reaped_cpu <= now.reaped_cpu && b.io_bytes <= now.io_bytes
+                })
                 .copied()
                 .unwrap_or_default();
             cpu += now.cpu - before.cpu;
+            reaped_cpu += now.reaped_cpu - before.reaped_cpu;
             io_bytes = io_bytes.saturating_add(now.io_bytes - before.io_bytes);
         }
+        // Reaped time is how a build made of many short processes shows up:
+        // few of them are alive at any sample. A process that was in
+        // `previous` and has exited since brings its older usage along with
+        // it, so take that part out.
+        let already_seen: Duration = previous
+            .processes
+            .iter()
+            .filter(|(pid, _)| !self.processes.contains_key(pid))
+            .map(|(_, usage)| usage.cpu + usage.reaped_cpu)
+            .sum();
+        cpu += reaped_cpu.saturating_sub(already_seen);
         let interval = self.taken_at.saturating_duration_since(previous.taken_at);
         cpu > interval.mul_f64(ACTIVE_CPU_FRACTION) || io_bytes > ACTIVE_IO_BYTES
     }
@@ -94,13 +111,7 @@ fn sample_tree_blocking(root: u32) -> Option<TreeSample> {
     let processes = rows
         .iter()
         .filter(|row| members.contains(&row.pid))
-        .map(|row| {
-            let usage = Usage {
-                cpu: row.cpu,
-                io_bytes: platform::disk_io_bytes(row.pid),
-            };
-            (row.pid, usage)
-        })
+        .map(|row| (row.pid, platform::complete_usage(row)))
         .collect();
     Some(TreeSample {
         taken_at: Instant::now(),
@@ -150,11 +161,19 @@ fn parse_proc_stat(stat: &str, ticks_per_sec: u64) -> Option<ProcessRow> {
     // `fields[0]` is field 3 (state) in proc(5) numbering.
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
+    let cutime: u64 = fields.get(13)?.parse().ok()?;
+    let cstime: u64 = fields.get(14)?.parse().ok()?;
+    let to_duration =
+        |ticks: u64| Duration::from_secs_f64(ticks as f64 / ticks_per_sec.max(1) as f64);
     Some(ProcessRow {
         pid: pid.trim().parse().ok()?,
         ppid: fields.get(1)?.parse().ok()?,
         pgid: fields.get(2)?.parse().ok()?,
-        cpu: Duration::from_secs_f64((utime + stime) as f64 / ticks_per_sec.max(1) as f64),
+        usage: Usage {
+            cpu: to_duration(utime + stime),
+            reaped_cpu: to_duration(cutime + cstime),
+            io_bytes: 0,
+        },
     })
 }
 
@@ -166,7 +185,10 @@ fn parse_ps_line(line: &str) -> Option<ProcessRow> {
         pid: fields.next()?.parse().ok()?,
         ppid: fields.next()?.parse().ok()?,
         pgid: fields.next()?.parse().ok()?,
-        cpu: parse_ps_time(fields.next()?)?,
+        usage: Usage {
+            cpu: parse_ps_time(fields.next()?)?,
+            ..Usage::default()
+        },
     })
 }
 
@@ -199,7 +221,7 @@ fn unix_process_group() -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{parse_proc_stat, ProcessRow};
+    use super::{parse_proc_stat, ProcessRow, Usage};
 
     pub(super) use super::unix_process_group as own_process_group;
 
@@ -220,21 +242,24 @@ mod platform {
         Some(rows)
     }
 
-    pub(super) fn disk_io_bytes(pid: u32) -> u64 {
-        let Ok(io) = std::fs::read_to_string(format!("/proc/{pid}/io")) else {
-            return 0;
-        };
-        io.lines()
-            .filter_map(|line| line.split_once(':'))
-            .filter(|(key, _)| matches!(*key, "read_bytes" | "write_bytes"))
-            .filter_map(|(_, value)| value.trim().parse::<u64>().ok())
-            .sum()
+    /// Adds the disk I/O that `/proc/<pid>/stat` doesn't report.
+    pub(super) fn complete_usage(row: &ProcessRow) -> Usage {
+        let io = std::fs::read_to_string(format!("/proc/{}/io", row.pid)).unwrap_or_default();
+        Usage {
+            io_bytes: io
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(key, _)| matches!(*key, "read_bytes" | "write_bytes"))
+                .filter_map(|(_, value)| value.trim().parse::<u64>().ok())
+                .sum(),
+            ..row.usage
+        }
     }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
 mod platform {
-    use super::{parse_ps_line, ProcessRow};
+    use super::{parse_ps_line, ProcessRow, Usage};
 
     pub(super) use super::unix_process_group as own_process_group;
 
@@ -256,33 +281,59 @@ mod platform {
         Some(rows)
     }
 
+    /// Adds the disk I/O and reaped children's CPU time that `ps` doesn't
+    /// report.
     #[cfg(target_os = "macos")]
-    pub(super) fn disk_io_bytes(pid: u32) -> u64 {
-        let Ok(pid) = libc::c_int::try_from(pid) else {
-            return 0;
+    pub(super) fn complete_usage(row: &ProcessRow) -> Usage {
+        let Ok(pid) = libc::c_int::try_from(row.pid) else {
+            return row.usage;
         };
         // SAFETY: rusage_info_v2 is plain integers, so all-zero is valid, and
         // the buffer is the type RUSAGE_INFO_V2 asks the kernel to fill.
-        unsafe {
+        let info = unsafe {
             let mut info: libc::rusage_info_v2 = std::mem::zeroed();
             let buffer = (&mut info as *mut libc::rusage_info_v2).cast();
             if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, buffer) != 0 {
-                return 0;
+                return row.usage;
             }
-            info.ri_diskio_bytesread
-                .saturating_add(info.ri_diskio_byteswritten)
+            info
+        };
+        Usage {
+            reaped_cpu: mach_ticks_to_duration(
+                info.ri_child_user_time
+                    .saturating_add(info.ri_child_system_time),
+            ),
+            io_bytes: info
+                .ri_diskio_bytesread
+                .saturating_add(info.ri_diskio_byteswritten),
+            ..row.usage
         }
     }
 
+    /// `proc_pid_rusage` reports times in mach ticks, which are nanoseconds on
+    /// Intel but not on Apple silicon.
+    #[cfg(target_os = "macos")]
+    #[allow(deprecated)] // libc points to the `mach2` crate for these.
+    fn mach_ticks_to_duration(ticks: u64) -> std::time::Duration {
+        let mut timebase = libc::mach_timebase_info { numer: 0, denom: 0 };
+        // SAFETY: the pointer is to a valid, writable timebase struct.
+        let status = unsafe { libc::mach_timebase_info(&mut timebase) };
+        if status != 0 || timebase.denom == 0 {
+            return std::time::Duration::ZERO;
+        }
+        let nanos = u128::from(ticks) * u128::from(timebase.numer) / u128::from(timebase.denom);
+        std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
+
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn disk_io_bytes(_pid: u32) -> u64 {
-        0
+    pub(super) fn complete_usage(row: &ProcessRow) -> Usage {
+        row.usage
     }
 }
 
 #[cfg(not(unix))]
 mod platform {
-    use super::ProcessRow;
+    use super::{ProcessRow, Usage};
 
     pub(super) fn process_table() -> Option<Vec<ProcessRow>> {
         None
@@ -292,8 +343,8 @@ mod platform {
         None
     }
 
-    pub(super) fn disk_io_bytes(_pid: u32) -> u64 {
-        0
+    pub(super) fn complete_usage(row: &ProcessRow) -> Usage {
+        row.usage
     }
 }
 
@@ -306,7 +357,7 @@ mod tests {
             pid,
             ppid,
             pgid,
-            cpu: Duration::ZERO,
+            usage: Usage::default(),
         }
     }
 
@@ -317,7 +368,12 @@ mod tests {
                 .iter()
                 .map(|&(pid, cpu_ms, io_bytes)| {
                     let cpu = Duration::from_millis(cpu_ms);
-                    (pid, Usage { cpu, io_bytes })
+                    let usage = Usage {
+                        cpu,
+                        io_bytes,
+                        ..Usage::default()
+                    };
+                    (pid, usage)
                 })
                 .collect(),
         }
@@ -379,6 +435,26 @@ mod tests {
     }
 
     #[test]
+    fn test_is_active_since_counts_reaped_children_once() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(30);
+        let with_reaped = |mut sample: TreeSample, reaped_secs| {
+            sample.processes.get_mut(&1).unwrap().reaped_cpu = Duration::from_secs(reaped_secs);
+            sample
+        };
+
+        // Children that started and exited between the samples.
+        let before = with_reaped(sample(start, &[(1, 0, 0)]), 10);
+        assert!(with_reaped(sample(later, &[(1, 0, 0)]), 12).is_active_since(&before));
+        assert!(!with_reaped(sample(later, &[(1, 0, 0)]), 11).is_active_since(&before));
+
+        // Process 2 had already used 60s, then sat idle and exited.
+        let before = with_reaped(sample(start, &[(1, 0, 0), (2, 60_000, 0)]), 10);
+        assert!(!with_reaped(sample(later, &[(1, 0, 0)]), 70).is_active_since(&before));
+        assert!(with_reaped(sample(later, &[(1, 0, 0)]), 72).is_active_since(&before));
+    }
+
+    #[test]
     fn test_parse_proc_stat() {
         let stat = "42 (a) (b c) S 7 40 40 0 -1 4194304 1 2 3 4 150 50 9 9 20 0 1 0 100";
         assert_eq!(
@@ -387,7 +463,11 @@ mod tests {
                 pid: 42,
                 ppid: 7,
                 pgid: 40,
-                cpu: Duration::from_secs(2),
+                usage: Usage {
+                    cpu: Duration::from_secs(2),
+                    reaped_cpu: Duration::from_millis(180),
+                    io_bytes: 0,
+                },
             })
         );
         assert_eq!(parse_proc_stat("42 (x) S 7", 100), None);
@@ -397,7 +477,7 @@ mod tests {
     fn test_parse_ps_line() {
         let parsed = parse_ps_line("  42     7    40   1:02.50").unwrap();
         assert_eq!((parsed.pid, parsed.ppid, parsed.pgid), (42, 7, 40));
-        assert_eq!(parsed.cpu, Duration::from_millis(62_500));
+        assert_eq!(parsed.usage.cpu, Duration::from_millis(62_500));
         assert_eq!(parse_ps_line("42 7"), None);
     }
 
@@ -423,5 +503,43 @@ mod tests {
         let sample = sample_tree(own).await.expect("own process is sampled");
         assert!(sample.processes.contains_key(&own));
         assert!(sample_tree(u32::MAX).await.is_none());
+    }
+
+    /// Checks the platform's reaped-children counter, including its units,
+    /// against what the shell's `times` reports for the same children.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_reaped_children_cpu_matches_shell_times() {
+        use std::io::BufRead;
+
+        let script = "sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done'; times; read x";
+        let mut shell = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The second line of `times` is the children's user and system time,
+        // each like `0m0.930s`.
+        let lines = std::io::BufReader::new(shell.stdout.take().unwrap()).lines();
+        let children = lines.map(Result::unwrap).nth(1).unwrap();
+        let expected: f64 = children
+            .split_whitespace()
+            .map(|time| {
+                let (minutes, seconds) = time.trim_end_matches('s').split_once('m').unwrap();
+                minutes.parse::<f64>().unwrap() * 60.0 + seconds.parse::<f64>().unwrap()
+            })
+            .sum();
+
+        let sample = sample_tree_blocking(shell.id()).unwrap();
+        let reaped = sample.processes[&shell.id()].reaped_cpu.as_secs_f64();
+        drop(shell.stdin.take());
+        shell.wait().unwrap();
+
+        assert!(expected > 0.05, "the child used measurable CPU: {children}");
+        assert!(
+            (reaped - expected).abs() < 0.05 + expected * 0.1,
+            "sampled {reaped}s, shell reported {expected}s"
+        );
     }
 }

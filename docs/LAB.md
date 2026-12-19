@@ -167,7 +167,7 @@ Gru stops and asks for help instead of looping. There are three outcomes.
 The issue gets `gru:blocked` and a comment when:
 
 - CI still fails after 2 auto-fix attempts.
-- The agent gets stuck, or hits the `--timeout` passed to `gru do`. Stuck means no output for 5 minutes (10 while waiting on the model) with the agent's processes idle too, or no output but blank lines for 20 minutes even if its processes are busy. A long, silent build or test run keeps the agent alive up to that 20-minute cap. This applies to resumed runs too.
+- The agent gets stuck, or hits the `--timeout` passed to `gru do`. Stuck means no output for 5 minutes (10 while waiting on the model) with the agent's processes idle too, or no output but blank lines for 20 minutes even if its processes are busy. A long, silent build or test run keeps the agent alive up to that 20-minute cap. Work done by a background daemon the agent didn't start itself (a Docker build, a warm Gradle daemon) isn't visible to Gru, so it doesn't count as activity. This applies to resumed runs too.
 - The agent finishes without making any commits.
 - Gru can't push the Minion's commits to the PR. The PR also gets `gru:needs-human-review`, so the auto-merge sweep won't merge it without the fix.
 - A `gru do` process started by the Lab fails more than `daemon.max_retry_attempts` times (default 3). This includes setup errors and workers that record a failed phase. The Lab retries with backoff before giving up, unless the issue already has `gru:done`, `gru:failed`, or `gru:blocked`.

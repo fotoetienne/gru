@@ -86,6 +86,8 @@ pub(crate) struct SilenceWatchdog {
     base_phase: Phase,
     /// Tool calls whose result hasn't arrived.
     running_tools: HashSet<String>,
+    /// Whether a tool result has arrived that the model hasn't responded to.
+    result_unanswered: bool,
     warned: bool,
 }
 
@@ -99,6 +101,7 @@ impl SilenceWatchdog {
             sample: None,
             base_phase: Phase::Startup,
             running_tools: HashSet::new(),
+            result_unanswered: false,
             warned: false,
         }
     }
@@ -121,6 +124,11 @@ impl SilenceWatchdog {
     pub(crate) fn on_line(&mut self, now: Instant) {
         self.last_event = now;
         self.warned = false;
+        // Output means the CLI is up, so the model request comes next. Claude
+        // has no event for this: its first one arrives with the response.
+        if self.base_phase == Phase::Startup {
+            self.base_phase = Phase::WaitingOnModel;
+        }
     }
 
     /// Updates the phase from a parsed event.
@@ -131,18 +139,27 @@ impl SilenceWatchdog {
             }
             AgentEvent::ToolResult { tool_use_id, .. } => {
                 self.running_tools.remove(tool_use_id);
+                self.result_unanswered = true;
                 self.base_phase = Phase::WaitingOnModel;
             }
             AgentEvent::Started { .. } => {
                 // A new message means earlier tool calls are over, even if a
                 // result was never reported for one of them.
                 self.running_tools.clear();
+                self.result_unanswered = false;
                 self.base_phase = Phase::WaitingOnModel;
             }
             AgentEvent::Thinking { .. } | AgentEvent::TextDelta { .. } => {
+                self.result_unanswered = false;
                 self.base_phase = Phase::WaitingOnModel;
             }
-            AgentEvent::MessageComplete { .. } => self.base_phase = Phase::BetweenTurns,
+            AgentEvent::MessageComplete { .. } => {
+                // Claude can finish a quick tool before the message that
+                // called it is complete. The next model request follows.
+                if !self.result_unanswered {
+                    self.base_phase = Phase::BetweenTurns;
+                }
+            }
             AgentEvent::Finished { .. } => {
                 self.running_tools.clear();
                 self.base_phase = Phase::BetweenTurns;
@@ -282,6 +299,9 @@ mod tests {
             (AgentEvent::Ping, Phase::RunningTool),
             (tool_result("a"), Phase::RunningTool),
             (tool_result("b"), Phase::WaitingOnModel),
+            // A fast tool can finish before its message does.
+            (complete.clone(), Phase::WaitingOnModel),
+            (AgentEvent::Started { usage: None }, Phase::WaitingOnModel),
             (complete, Phase::BetweenTurns),
             (AgentEvent::Thinking { text: None }, Phase::WaitingOnModel),
             (tool_use("no result"), Phase::RunningTool),
@@ -292,6 +312,15 @@ mod tests {
             dog.on_event(&event);
             assert_eq!(dog.phase(), expected, "after {event:?}");
         }
+    }
+
+    #[test]
+    fn test_first_line_ends_startup() {
+        let (mut dog, start) = watchdog(&[]);
+        dog.on_output(start);
+        assert_eq!(dog.phase(), Phase::Startup, "blank lines don't count");
+        dog.on_line(start);
+        assert_eq!(dog.phase(), Phase::WaitingOnModel);
     }
 
     #[test]

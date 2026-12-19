@@ -1724,7 +1724,11 @@ mod tests {
     }
 
     /// Runs `script` with limits short enough to test.
-    async fn run_with_short_limits(script: &str, hard_cap: Duration) -> Result<AgentRunResult> {
+    async fn run_with_short_limits(
+        script: &str,
+        idle: Duration,
+        hard_cap: Duration,
+    ) -> Result<AgentRunResult> {
         let events_dir = tempfile::tempdir().unwrap();
         run_agent_with_limits(
             sh(script),
@@ -1736,9 +1740,9 @@ mod tests {
             None,
             SilenceLimits {
                 poll: Duration::from_millis(250),
-                idle: Duration::from_millis(1500),
-                model_idle: Duration::from_millis(1500),
-                warning: Duration::from_millis(1500),
+                idle,
+                model_idle: idle,
+                warning: idle,
                 hard_cap,
             },
         )
@@ -1748,15 +1752,20 @@ mod tests {
     #[tokio::test]
     async fn test_stdin_is_closed() {
         // `cat` returns at once on a closed stdin and hangs on an open one.
-        let result = run_with_short_limits("cat", Duration::from_secs(30)).await;
+        let result =
+            run_with_short_limits("cat", Duration::from_secs(20), Duration::from_secs(30)).await;
         assert!(result.unwrap().status.success());
     }
 
     #[tokio::test]
     async fn test_silent_idle_agent_is_stopped() {
-        let err = run_with_short_limits("sleep 60; true", Duration::from_secs(30))
-            .await
-            .unwrap_err();
+        let err = run_with_short_limits(
+            "sleep 60; true",
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(
             err.downcast_ref::<AgentRunnerError>(),
             Some(AgentRunnerError::StreamTimeout { .. })
@@ -1773,16 +1782,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_silent_agent_with_busy_child_is_kept_alive() {
-        let script = format!("{BUSY_CHILD} 4; true");
-        let result = run_with_short_limits(&script, Duration::from_secs(60)).await;
+        let script = format!("{BUSY_CHILD} 8; true");
+        let result =
+            run_with_short_limits(&script, Duration::from_secs(5), Duration::from_secs(60)).await;
         assert!(result.unwrap().status.success());
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn test_busy_agent_is_stopped_at_hard_cap() {
-        let script = format!("{BUSY_CHILD} 8; true");
-        let err = run_with_short_limits(&script, Duration::from_secs(3))
+        let script = format!("{BUSY_CHILD} 14; true");
+        let err = run_with_short_limits(&script, Duration::from_secs(5), Duration::from_secs(7))
             .await
             .unwrap_err();
         assert!(matches!(

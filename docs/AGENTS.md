@@ -11,6 +11,10 @@ Gru uses a pluggable agent architecture. Each backend implements the `AgentBacke
 | Pi | `pi` | `--agent pi` | Supported |
 | Antigravity | `agy` | `--agent antigravity` | Supported |
 
+## Agent Environment
+
+Headless agents run with stdin closed, `GIT_TERMINAL_PROMPT=0`, and `CI=1`, so a command that would prompt fails instead of hanging. Some tools change other behavior when `CI` is set; for example, `pnpm install` defaults to a frozen lockfile. To choose a different value, set `CI` yourself (such as `CI=false`) in the environment you start Gru from.
+
 ## Claude Code (default)
 
 [Claude Code](https://github.com/anthropics/claude-code) is the default backend.
