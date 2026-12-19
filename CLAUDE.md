@@ -142,6 +142,8 @@ git commit --no-verify
 - `src/merge_readiness.rs` - PR merge readiness assessment
 - `src/session_claim.rs` - Session/workspace claiming logic
 - `src/version_check.rs` - Latest-release lookup and startup "new version available" notice
+- `src/silence_watchdog.rs` - Decides when a silent agent is stuck (phase-aware idle limits, hard cap)
+- `src/process_activity.rs` - CPU and disk usage sampling for an agent's process tree
 - `src/shutdown.rs` - Process-wide shutdown signal; lets long sleeps (e.g. rate-limit backoff) return early on Ctrl-C
 - `src/agent_quota.rs` - Agent usage-quota detection (reset-time parsing) and shared per-backend pause state used by `gru lab`, `gru status`, and auxiliary-run fallback
 
@@ -194,10 +196,12 @@ claude --print \
 - Built-in backends: Claude Code CLI (`claude_backend.rs`), OpenAI Codex CLI (`codex_backend.rs`), Pi CLI (`pi_backend.rs`), Antigravity CLI (`antigravity_backend.rs`)
 - `AgentRunner` provides backend-agnostic execution and monitoring
 
-**Timeout & Stuck Detection** (constants in `agent_runner.rs`):
-- Stream timeout: 5 minutes per line (`STREAM_TIMEOUT_SECS = 300`)
+**Timeout & Stuck Detection** (constants in `silence_watchdog.rs`):
+- While the agent prints nothing, Gru samples its process tree every 30 seconds; CPU or disk activity restarts the idle clock
+- Idle limit: 5 minutes with no output and no process activity (`STREAM_TIMEOUT_SECS = 300`)
+- Idle limit while waiting on the model or a Claude subagent: 10 minutes (`MODEL_IDLE_TIMEOUT_SECS = 600`)
 - Inactivity warning: 5 minutes (`INACTIVITY_WARNING_SECS = 300`)
-- Stuck threshold: 15 minutes (`INACTIVITY_STUCK_SECS = 900`)
+- Hard cap: 20 minutes without an event, even if processes are busy (`INACTIVITY_STUCK_SECS = 1200`)
 - Optional timeout flag: `gru do 42 --timeout 10m` (exits if task exceeds duration)
 
 ### Design Philosophy

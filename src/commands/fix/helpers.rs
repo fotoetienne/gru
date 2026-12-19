@@ -518,28 +518,40 @@ mod tests {
     #[test]
     fn test_blocked_reason_inactivity_stuck() {
         let minion_id = "M042";
-        let err = AgentRunnerError::InactivityStuck { minutes: 15 };
+        let err = AgentRunnerError::InactivityStuck {
+            minutes: 20,
+            context: crate::silence_watchdog::SilenceContext {
+                phase: crate::silence_watchdog::Phase::RunningTool,
+                activity: crate::silence_watchdog::TreeActivity::LastActive { seconds: 4 },
+            },
+        };
         let reason = format!(
             "Minion `{}` stopped: {}. Human intervention required.",
             minion_id, err
         );
         assert_eq!(
             reason,
-            "Minion `M042` stopped: No activity for 15 minutes - task appears stuck. Human intervention required."
+            "Minion `M042` stopped: No activity for 20 minutes while running a tool (its processes were last active 4 seconds ago) - task appears stuck. Human intervention required."
         );
     }
 
     #[test]
     fn test_blocked_reason_stream_timeout() {
         let minion_id = "M042";
-        let err = AgentRunnerError::StreamTimeout { seconds: 300 };
+        let err = AgentRunnerError::StreamTimeout {
+            seconds: 300,
+            context: crate::silence_watchdog::SilenceContext {
+                phase: crate::silence_watchdog::Phase::RunningTool,
+                activity: crate::silence_watchdog::TreeActivity::Idle,
+            },
+        };
         let reason = format!(
             "Minion `{}` stopped: {}. Human intervention required.",
             minion_id, err
         );
         assert_eq!(
             reason,
-            "Minion `M042` stopped: Timeout: agent process hasn't produced output in 300 seconds. Human intervention required."
+            "Minion `M042` stopped: Timeout: agent process hasn't produced output in 300 seconds while running a tool (its processes were idle). Human intervention required."
         );
     }
 

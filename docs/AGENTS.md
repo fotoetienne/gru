@@ -11,6 +11,10 @@ Gru uses a pluggable agent architecture. Each backend implements the `AgentBacke
 | Pi | `pi` | `--agent pi` | Supported |
 | Antigravity | `agy` | `--agent antigravity` | Supported |
 
+## Agent Environment
+
+Headless agents run with stdin closed, `GIT_TERMINAL_PROMPT=0`, and `CI=1`, so a command that would prompt fails instead of hanging. Some tools change other behavior when `CI` is set; for example, `pnpm install` defaults to a frozen lockfile. To choose a different value, set `CI` yourself (such as `CI=false`) in the environment you start Gru from.
+
 ## Claude Code (default)
 
 [Claude Code](https://github.com/anthropics/claude-code) is the default backend.
@@ -279,11 +283,12 @@ system-prompt flag or setting.
 
 ### Caveats
 
-- **5-minute per-step silence.** Gru treats 5 minutes without a stdout line as a stuck stream
-  (`STREAM_TIMEOUT_SECS`). `agy` emits one line when a tool step starts and another when it
-  finishes, with nothing in between, so a single shell command or `--effort xhigh`/`max`
-  reasoning step that runs longer than 5 minutes will trip the timeout. This applies to every
-  headless run: initial `gru do`, review responses, CI auto-fix, and `gru lab` resumes.
+- **Silent steps.** `agy` emits one line when a tool step starts and another when it finishes,
+  with nothing in between. Gru stops a silent agent after 5 minutes if its processes are idle too
+  (10 minutes while it waits on the model), and after 20 minutes regardless. A single shell
+  command that runs longer than 20 minutes, or that waits more than 5 minutes without using CPU
+  or disk, will trip the limit. This applies to every headless run: initial `gru do`, review
+  responses, CI auto-fix, and `gru lab` resumes.
 - `ps` shows the process as `antigravity` (the Homebrew `agy` is a symlink), so `gru stop`
   matches both `agy` and `antigravity`, plus the basename of any `[agent.antigravity] binary`.
 - On Linux, the Antigravity IDE binary is usually also named `antigravity`. `gru stop`'s
