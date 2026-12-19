@@ -1561,9 +1561,15 @@ exit 1"#;
 
         // `gru do` exits with EXIT_QUOTA_EXHAUSTED when this is set, which
         // Lab requeues without counting a failure.
-        let reset_at = result.quota.expect("quota detected").reset_at;
+        let hit = result.quota.expect("quota detected");
         let pause = crate::agent_quota::paused_until("claude").expect("pause recorded");
-        assert_eq!(Some(pause.until), reset_at);
+        assert_eq!(pause.message, hit.message);
+        // The runner reads the real clock, so `reset_at` is `None` (default
+        // pause) if 3:40am next falls in a daylight-saving gap. Parsing is
+        // covered with a fixed clock in `agent_quota` and `claude_backend`.
+        if let Some(reset_at) = hit.reset_at {
+            assert_eq!(pause.until, reset_at);
+        }
     }
 
     #[tokio::test]

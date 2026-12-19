@@ -1219,7 +1219,9 @@ mod tests {
     /// fields trimmed).
     #[test]
     fn test_quota_error_text_from_five_hour_limit_records() {
-        use chrono::Timelike;
+        use chrono::{Local, TimeZone};
+        // A fixed date, so the test can't land on a daylight-saving gap.
+        let local = |h, m| Local.with_ymd_and_hms(2026, 6, 15, h, m, 0).unwrap();
         let b = backend();
         let msg = "You've hit your 5-hour limit · resets 3:40am (America/New_York)";
         let assistant = r#"{"type":"assistant","message":{"id":"m","model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","stop_sequence":"","type":"message","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 3:40am (America/New_York)"}]},"parent_tool_use_id":null,"session_id":"s","error":"rate_limit","is_api_error_message":true,"api_error_status":429,"api_error":"usage_limit_reached"}"#;
@@ -1227,9 +1229,8 @@ mod tests {
         for line in [assistant, result] {
             let text = b.quota_error_text(line).expect("limit text");
             assert_eq!(text, msg);
-            let hit = crate::agent_quota::detect_quota_text(&text).expect("quota");
-            let reset = hit.reset_at.unwrap().with_timezone(&chrono::Local);
-            assert_eq!((reset.hour(), reset.minute()), (3, 40));
+            let hit = crate::agent_quota::detect_quota_text_at(&text, local(1, 0)).expect("quota");
+            assert_eq!(hit.reset_at, Some(local(3, 40).to_utc()));
         }
     }
 
