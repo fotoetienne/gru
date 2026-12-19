@@ -7,6 +7,7 @@
 //! ⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h18m13s.
 //! Claude AI usage limit reached|1760000000
 //! You've hit your usage limit. ... try again in 2 hours 13 minutes.
+//! You've hit your 5-hour limit · resets 3:40am (America/New_York)
 //! ```
 //!
 //! [`detect_quota_text`] recognizes these messages and pulls out the reset
@@ -67,6 +68,12 @@ const QUOTA_PHRASES: &[&str] = &[
     "weekly limit reached",
     "session limit reached",
 ];
+
+/// Window names accepted in "You've hit your <window> limit", besides
+/// `<n>-hour` and `<n>-day`. An allowlist, so "hit your rate limit" (a
+/// transient 429) and Claude's "hit your fast limit" (fast mode only) don't
+/// pause the backend.
+const LIMIT_WINDOWS: &[&str] = &["session", "daily", "weekly", "monthly"];
 
 /// Lowercase phrases that mark a warning about an approaching limit rather
 /// than an exhausted one ("Approaching usage limit · resets 3pm"). Lines
@@ -141,7 +148,7 @@ pub(crate) fn detect_quota_text(text: &str) -> Option<QuotaExhausted> {
 /// [`detect_quota_text`] with an explicit clock, for tests.
 pub(crate) fn detect_quota_text_at(text: &str, now: DateTime<Local>) -> Option<QuotaExhausted> {
     let lower = text.to_lowercase();
-    if !QUOTA_PHRASES.iter().any(|p| lower.contains(p))
+    if !(QUOTA_PHRASES.iter().any(|p| lower.contains(p)) || reports_window_limit_hit(&lower))
         || NOT_YET_PHRASES.iter().any(|p| lower.contains(p))
         || reports_partial_usage(&lower)
     {
@@ -151,6 +158,34 @@ pub(crate) fn detect_quota_text_at(text: &str, now: DateTime<Local>) -> Option<Q
         reset_at: parse_reset_time(text, now),
         message: text.trim().to_string(),
     })
+}
+
+/// Whether `lower` says a named usage window is exhausted ("You've hit your
+/// 5-hour limit"). Requires "have hit", so "about to hit your weekly limit"
+/// and "haven't hit your weekly limit" don't count.
+fn reports_window_limit_hit(lower: &str) -> bool {
+    const HIT: &str = " hit your ";
+    lower.match_indices(HIT).any(|(i, _)| {
+        let before = &lower[..i];
+        if !["'ve", "’ve", "have"].iter().any(|h| before.ends_with(h)) {
+            return false;
+        }
+        let Some((window, rest)) = lower[i + HIT.len()..].split_once(' ') else {
+            return false;
+        };
+        let is_word_end = |r: &str| !r.starts_with(|c: char| c.is_alphanumeric());
+        rest.strip_prefix("limit").is_some_and(is_word_end) && is_limit_window(window)
+    })
+}
+
+/// Whether `word` names a usage window: one of [`LIMIT_WINDOWS`], `5-hour`,
+/// `7-day`.
+fn is_limit_window(word: &str) -> bool {
+    LIMIT_WINDOWS.contains(&word)
+        || word
+            .strip_suffix("-hour")
+            .or_else(|| word.strip_suffix("-day"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether `lower` reports usage below 100% ("You've used 90% of your weekly
@@ -173,9 +208,10 @@ fn reports_partial_usage(lower: &str) -> bool {
 ///
 /// Recognizes Claude's legacy `usage limit reached|<epoch>` form, relative
 /// durations ("resets in 4h18m13s", "try again in 2 hours 13 minutes") and
-/// wall-clock times ("resets 3pm", "try again at 3:04 PM"). Wall-clock times
-/// are read in the local time zone (any zone name the CLI prints after them
-/// is ignored) and roll over to tomorrow if already past. Returns `None` for
+/// wall-clock times ("resets 3pm", "try again at 3:04 PM", "resets Thu 9am",
+/// "resets Dec 22 at 7:28am"). Wall-clock times are read in the local time
+/// zone (any zone name the CLI prints after them is ignored), and a time
+/// without a day rolls over to tomorrow if already past. Returns `None` for
 /// anything unparseable, in the past, or implausibly far out.
 pub(crate) fn parse_reset_time(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>> {
     let now_utc = now.with_timezone(&Utc);
@@ -190,7 +226,9 @@ pub(crate) fn parse_reset_time(text: &str, now: DateTime<Local>) -> Option<DateT
         .or_else(|| {
             ABSOLUTE_MARKERS.iter().find_map(|marker| {
                 let rest = after_marker(&lower, marker)?;
-                parse_clock_prefix(rest, now).or_else(|| parse_weekday_clock(rest, now))
+                parse_clock_prefix(rest, now)
+                    .or_else(|| parse_weekday_clock(rest, now))
+                    .or_else(|| parse_date_clock(rest, now))
             })
         })?;
     let ahead = candidate.signed_duration_since(now_utc).num_seconds();
@@ -375,6 +413,66 @@ fn parse_weekday_clock(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>
         date += ChronoDuration::days(7);
         candidate = Local.from_local_datetime(&date.and_time(time)).earliest()?;
     }
+    Some(candidate.with_timezone(&Utc))
+}
+
+/// Parses `<month> <day>[, <year>] [at] <time>` (e.g. `dec 22 at 7:28am`,
+/// `jan 2, 2027, 9am`) in local time. Claude Code prints this form when the
+/// reset is more than a day away. Without a year, a date already past is
+/// read as next year's.
+fn parse_date_clock(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>> {
+    use chrono::Datelike;
+    const MONTHS: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    const SEPARATORS: [char; 3] = [',', ' ', '.'];
+    let leading_digits = |s: &str| s.chars().take_while(|c| c.is_ascii_digit()).count();
+
+    let text = text.trim_start();
+    let word_len = text.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    let word = &text[..word_len];
+    let month = MONTHS
+        .iter()
+        .position(|m| word == *m || word == &m[..3] || (*m == "september" && word == "sept"))?
+        as u32
+        + 1;
+
+    let rest = text[word_len..].trim_start_matches(SEPARATORS);
+    let (day, rest) = rest.split_at(leading_digits(rest));
+    let day: u32 = day.parse().ok()?;
+
+    let mut rest = rest.trim_start_matches(SEPARATORS);
+    let mut year = None;
+    if leading_digits(rest) == 4 {
+        year = Some(rest[..4].parse::<i32>().ok()?);
+        rest = rest[4..].trim_start_matches(SEPARATORS);
+    }
+    let rest = rest.strip_prefix("at ").unwrap_or(rest);
+    // Read the time as if for today, then move it to the target date.
+    let time = parse_clock_prefix(rest, now)?.with_timezone(&Local).time();
+
+    let on_year = |y: i32| {
+        let date = chrono::NaiveDate::from_ymd_opt(y, month, day)?;
+        // `None` in a DST gap; falls back to the default pause (see above).
+        Local.from_local_datetime(&date.and_time(time)).earliest()
+    };
+    let candidate = match year {
+        Some(y) => on_year(y)?,
+        None => on_year(now.year())
+            .filter(|c| *c > now)
+            .or_else(|| on_year(now.year() + 1))?,
+    };
     Some(candidate.with_timezone(&Utc))
 }
 
@@ -770,6 +868,87 @@ mod tests {
             let hit = detect_quota_text_at(msg, now).unwrap_or_else(|| panic!("{msg}"));
             let local = hit.reset_at.unwrap().with_timezone(&Local);
             assert_eq!((local.hour(), local.minute()), (15, 0), "{msg}");
+        }
+    }
+
+    #[test]
+    fn claude_named_window_limits() {
+        let now = at(1, 0);
+        for msg in [
+            "You've hit your 5-hour limit · resets 3:40am (America/New_York)",
+            "You’ve hit your 5-hour limit · resets 3:40am (America/New_York)",
+            "You've hit your weekly limit · resets 3:40am (America/New_York)",
+            "You've hit your session limit · resets 3:40am (America/New_York)",
+            "You have hit your 7-day limit. Resets at 3:40am",
+        ] {
+            let hit = detect_quota_text_at(msg, now).unwrap_or_else(|| panic!("{msg}"));
+            let local = hit.reset_at.unwrap().with_timezone(&Local);
+            assert_eq!((local.hour(), local.minute()), (3, 40), "{msg}");
+        }
+        assert!(detect_quota_text_at("You've hit your weekly limit", now).is_some());
+    }
+
+    #[test]
+    fn other_hit_your_limit_wordings_are_ignored() {
+        let now = at(10, 0);
+        for msg in [
+            "You've hit your rate limit, retrying in 5s",
+            "You've hit your fast limit",
+            "You're about to hit your weekly limit · resets 3pm",
+            "You haven't hit your weekly limit",
+            "You've almost hit your 5-hour limit · resets 3pm",
+            "You've hit your weekly limiter",
+            "You've hit your -hour limit",
+            "You've hit your ",
+        ] {
+            assert!(detect_quota_text_at(msg, now).is_none(), "{msg}");
+        }
+    }
+
+    #[test]
+    fn weekly_limit_with_date_reset() {
+        let expect = |y, mo, d, h, mi| {
+            let naive = chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, 0)
+                .unwrap();
+            Local.from_local_datetime(&naive).earliest().unwrap()
+        };
+        // 2026-06-15, 10:00.
+        let now = at(10, 0);
+        for (msg, want) in [
+            (
+                "You've hit your weekly limit · resets Jun 18 at 7:28am (America/New_York)",
+                expect(2026, 6, 18, 7, 28),
+            ),
+            (
+                "You've hit your weekly limit · resets June 18, 9pm",
+                expect(2026, 6, 18, 21, 0),
+            ),
+        ] {
+            let hit = detect_quota_text_at(msg, now).unwrap_or_else(|| panic!("{msg}"));
+            assert_eq!(hit.reset_at.unwrap(), want, "{msg}");
+        }
+
+        // Across the year boundary, with and without a year.
+        let now = expect(2026, 12, 30, 10, 0);
+        for msg in [
+            "You've hit your weekly limit · resets Jan 2 at 9am",
+            "You've hit your weekly limit · resets Jan 2, 2027, 9am",
+        ] {
+            let hit = detect_quota_text_at(msg, now).unwrap();
+            assert_eq!(hit.reset_at.unwrap(), expect(2027, 1, 2, 9, 0), "{msg}");
+        }
+
+        // Invalid, past or implausibly far dates use the default pause.
+        for msg in [
+            "You've hit your weekly limit · resets Feb 31 at 9am",
+            "You've hit your weekly limit · resets Dec 29 at 9am",
+            "You've hit your weekly limit · resets Jan 2",
+            "You've hit your weekly limit · resets Janet 2 at 9am",
+        ] {
+            let hit = detect_quota_text_at(msg, now).unwrap();
+            assert_eq!(hit.reset_at, None, "{msg}");
         }
     }
 
