@@ -33,7 +33,7 @@ pub(crate) fn build_claude_command(
         cmd.arg("--model").arg(model);
     }
     cmd.arg(prompt)
-        .stdin(std::process::Stdio::inherit())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .current_dir(worktree_path)
@@ -70,7 +70,7 @@ pub(crate) fn build_claude_resume_command(
         cmd.arg("--model").arg(model);
     }
     cmd.arg(prompt)
-        .stdin(std::process::Stdio::inherit())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .current_dir(worktree_path)

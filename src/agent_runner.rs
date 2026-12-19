@@ -7,6 +7,7 @@
 
 use crate::agent::{AgentBackend, AgentEvent, TimestampedEventRef, TokenUsage};
 use crate::agent_quota::{QuotaExhausted, QuotaTracker};
+use crate::silence_watchdog::{SilenceContext, SilenceLimits, SilenceWatchdog};
 use anyhow::{Context, Result};
 use std::future::Future;
 use std::path::Path;
@@ -16,16 +17,6 @@ use tokio::fs::OpenOptions;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
-
-/// Timeout in seconds for each line read from the agent's output stream.
-/// Set to 5 minutes to accommodate long-running LLM operations.
-pub(crate) const STREAM_TIMEOUT_SECS: u64 = 300;
-
-/// Duration of inactivity before warning the user.
-pub(crate) const INACTIVITY_WARNING_SECS: u64 = 300; // 5 minutes
-
-/// Duration of inactivity before considering the task stuck.
-pub(crate) const INACTIVITY_STUCK_SECS: u64 = 900; // 15 minutes
 
 /// Exit code returned when a process is terminated by a signal (shell convention).
 pub(crate) const EXIT_CODE_SIGNAL_TERMINATED: i32 = 128;
@@ -83,28 +74,6 @@ pub(crate) fn non_reserved_exit_code(code: i32) -> i32 {
 /// grandchild that inherited the pipe can hold it open indefinitely.
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Classification of inactivity state based on elapsed time since last event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InactivityState {
-    /// Activity is within normal bounds.
-    Normal,
-    /// Inactivity has reached the warning threshold but not the stuck threshold.
-    Warning,
-    /// Inactivity has reached the stuck threshold — the task should be terminated.
-    Stuck,
-}
-
-/// Classifies the inactivity state given the elapsed seconds since the last event.
-pub(crate) fn classify_inactivity(elapsed_secs: u64) -> InactivityState {
-    if elapsed_secs >= INACTIVITY_STUCK_SECS {
-        InactivityState::Stuck
-    } else if elapsed_secs >= INACTIVITY_WARNING_SECS {
-        InactivityState::Warning
-    } else {
-        InactivityState::Normal
-    }
-}
-
 /// Errors from the agent runner that indicate the task is stuck or timed out.
 ///
 /// These are typed errors so callers can reliably detect blocked states via
@@ -113,10 +82,18 @@ pub(crate) fn classify_inactivity(elapsed_secs: u64) -> InactivityState {
 pub(crate) enum AgentRunnerError {
     /// The task exceeded its configured maximum timeout (--timeout flag).
     MaxTimeout(Duration),
-    /// No activity (no stream events) for INACTIVITY_STUCK_SECS.
-    InactivityStuck { minutes: u64 },
-    /// No output from the agent process for STREAM_TIMEOUT_SECS.
-    StreamTimeout { seconds: u64 },
+    /// No stream events for `INACTIVITY_STUCK_SECS`, whether or not the
+    /// agent's processes were still working.
+    InactivityStuck {
+        minutes: u64,
+        context: SilenceContext,
+    },
+    /// No output from the agent process for `seconds`, and no process-tree
+    /// activity for the current phase's idle limit (see `silence_watchdog`).
+    StreamTimeout {
+        seconds: u64,
+        context: SilenceContext,
+    },
 }
 
 impl std::fmt::Display for AgentRunnerError {
@@ -125,18 +102,18 @@ impl std::fmt::Display for AgentRunnerError {
             AgentRunnerError::MaxTimeout(d) => {
                 write!(f, "Task exceeded maximum timeout of {:?}", d)
             }
-            AgentRunnerError::InactivityStuck { minutes } => {
+            AgentRunnerError::InactivityStuck { minutes, context } => {
                 write!(
                     f,
-                    "No activity for {} minutes - task appears stuck",
-                    minutes
+                    "No activity for {} minutes {} - task appears stuck",
+                    minutes, context
                 )
             }
-            AgentRunnerError::StreamTimeout { seconds } => {
+            AgentRunnerError::StreamTimeout { seconds, context } => {
                 write!(
                     f,
-                    "Timeout: agent process hasn't produced output in {} seconds",
-                    seconds
+                    "Timeout: agent process hasn't produced output in {} seconds {}",
+                    seconds, context
                 )
             }
         }
@@ -253,6 +230,43 @@ async fn log_event(dir: &Path, event: &AgentEvent) -> Result<()> {
 /// `backend.captured_session_id()` first returns `Some` after parsing a line.
 /// If it returns `Err`, the child is killed and the error is returned.
 pub(crate) async fn run_agent_with_stream_monitoring<F>(
+    cmd: TokioCommand,
+    backend: &dyn AgentBackend,
+    events_dir: &Path,
+    timeout_opt: Option<&str>,
+    output_callback: Option<F>,
+    on_spawn: Option<Box<dyn FnOnce(u32) + Send>>,
+    on_session_id: Option<SessionIdCallback>,
+) -> Result<AgentRunResult>
+where
+    F: FnMut(&AgentEvent),
+{
+    run_agent_with_limits(
+        cmd,
+        backend,
+        events_dir,
+        timeout_opt,
+        output_callback,
+        on_spawn,
+        on_session_id,
+        SilenceLimits::default(),
+    )
+    .await
+}
+
+/// Makes commands the agent runs fail fast instead of waiting for input nobody
+/// will give. A `CI` value from the user's own environment is kept.
+fn make_non_interactive(cmd: &mut TokioCommand) {
+    cmd.stdin(std::process::Stdio::null());
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("CI").is_none() {
+        cmd.env("CI", "1");
+    }
+}
+
+/// [`run_agent_with_stream_monitoring`] with explicit silence limits.
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_with_limits<F>(
     mut cmd: TokioCommand,
     backend: &dyn AgentBackend,
     events_dir: &Path,
@@ -260,10 +274,12 @@ pub(crate) async fn run_agent_with_stream_monitoring<F>(
     mut output_callback: Option<F>,
     on_spawn: Option<Box<dyn FnOnce(u32) + Send>>,
     mut on_session_id: Option<SessionIdCallback>,
+    limits: SilenceLimits,
 ) -> Result<AgentRunResult>
 where
     F: FnMut(&AgentEvent),
 {
+    make_non_interactive(&mut cmd);
     // Ensure stdout is piped so we can read the agent's event stream.
     // This is defensive — backends should already set this in build_command(),
     // but forcing it here prevents silent failures from misconfigured commands.
@@ -372,9 +388,8 @@ where
 
     // Process stream output asynchronously with timeout and error handling
     let stream_result: Result<()> = async {
-        let mut last_event_time = Instant::now();
-        let mut inactivity_warning_shown = false;
-        let mut line = String::new();
+        let mut watchdog = SilenceWatchdog::new(limits, Instant::now());
+        let mut buf = Vec::new();
 
         loop {
             // Check overall task timeout
@@ -387,64 +402,53 @@ where
                 }
             }
 
-            // Check inactivity - time since last event
-            let inactivity = last_event_time.elapsed();
+            // Keep up with the process tree while output is arriving too, so
+            // that a worker whose launcher exits meanwhile isn't lost.
+            watchdog.track_tree(child.id(), Instant::now()).await;
 
-            match classify_inactivity(inactivity.as_secs()) {
-                InactivityState::Stuck => {
-                    log::error!(
-                        "❌ Task appears stuck (no activity for {} minutes)",
-                        INACTIVITY_STUCK_SECS / 60
-                    );
-                    log::info!("📝 Events saved to events.jsonl");
-                    return Err(AgentRunnerError::InactivityStuck {
-                        minutes: INACTIVITY_STUCK_SECS / 60,
+            // Read the next line, waking up regularly to check on a silent
+            // agent. `read_until` leaves a partly read line in `buf` when the
+            // timeout drops it, so the next read continues that line.
+            // (`read_line` would lose it.)
+            let buffered = buf.len();
+            let read = timeout(watchdog.poll_interval(), reader.read_until(b'\n', &mut buf)).await;
+            match read {
+                Ok(result) => {
+                    result.context("Failed to read line from agent stream")?;
+                }
+                Err(_) => {
+                    if buf.len() > buffered {
+                        watchdog.on_output(Instant::now());
+                    } else {
+                        watchdog.sample_activity(child.id()).await;
                     }
-                    .into());
+                    watchdog.check(Instant::now())?;
+                    continue;
                 }
-                InactivityState::Warning if !inactivity_warning_shown => {
-                    log::warn!(
-                        "⚠️  No activity for {} minutes",
-                        INACTIVITY_WARNING_SECS / 60
-                    );
-                    inactivity_warning_shown = true;
-                }
-                _ => {}
             }
 
-            // Try to read next line with timeout
-            line.clear();
-            let bytes_read = timeout(
-                Duration::from_secs(STREAM_TIMEOUT_SECS),
-                reader.read_line(&mut line),
-            )
-            .await
-            .map_err(|_| -> anyhow::Error {
-                AgentRunnerError::StreamTimeout {
-                    seconds: STREAM_TIMEOUT_SECS,
-                }
-                .into()
-            })?
-            .context("Failed to read line from agent stream")?;
-
-            if bytes_read == 0 {
+            if buf.is_empty() {
                 // Stream ended normally
                 break;
             }
+            let line = String::from_utf8(std::mem::take(&mut buf))
+                .context("Failed to read line from agent stream")?;
 
+            watchdog.on_output(Instant::now());
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                watchdog.check(Instant::now())?;
                 continue;
             }
 
             // Any non-empty line counts as activity for inactivity detection.
             // This ensures we don't treat the task as stuck when the backend
             // chooses to skip certain lines (e.g., logs, banners, non-JSON).
-            last_event_time = Instant::now();
-            inactivity_warning_shown = false;
+            watchdog.on_line(Instant::now());
 
             // Parse the line through the backend
             let events = backend.parse_events(trimmed);
+            watchdog.on_scope(backend.line_scope(trimmed));
 
             // Tool activity after a quota message on stdout means the CLI
             // recovered (extra usage, an internal retry) and kept working,
@@ -465,6 +469,8 @@ where
             }
 
             for event in events {
+                watchdog.on_event(&event);
+
                 // Log the event to events.jsonl
                 log_event(events_dir, &event).await?;
 
@@ -1025,10 +1031,24 @@ mod tests {
 
     #[test]
     fn test_is_stuck_or_timeout_error() {
-        let err: anyhow::Error = AgentRunnerError::InactivityStuck { minutes: 15 }.into();
+        let err: anyhow::Error = AgentRunnerError::InactivityStuck {
+            minutes: 20,
+            context: crate::silence_watchdog::SilenceContext {
+                phase: crate::silence_watchdog::Phase::RunningTool,
+                activity: crate::silence_watchdog::TreeActivity::LastActive { seconds: 4 },
+            },
+        }
+        .into();
         assert!(is_stuck_or_timeout_error(&err));
 
-        let err: anyhow::Error = AgentRunnerError::StreamTimeout { seconds: 300 }.into();
+        let err: anyhow::Error = AgentRunnerError::StreamTimeout {
+            seconds: 300,
+            context: crate::silence_watchdog::SilenceContext {
+                phase: crate::silence_watchdog::Phase::RunningTool,
+                activity: crate::silence_watchdog::TreeActivity::Idle,
+            },
+        }
+        .into();
         assert!(is_stuck_or_timeout_error(&err));
 
         let err: anyhow::Error = AgentRunnerError::MaxTimeout(Duration::from_secs(600)).into();
@@ -1036,68 +1056,6 @@ mod tests {
 
         let err = anyhow::anyhow!("some other error");
         assert!(!is_stuck_or_timeout_error(&err));
-    }
-
-    // --- T8: Inactivity classification tests ---
-
-    #[test]
-    fn test_classify_inactivity_normal() {
-        assert_eq!(classify_inactivity(0), InactivityState::Normal);
-        assert_eq!(classify_inactivity(60), InactivityState::Normal);
-        assert_eq!(
-            classify_inactivity(INACTIVITY_WARNING_SECS - 1),
-            InactivityState::Normal
-        );
-    }
-
-    #[test]
-    fn test_classify_inactivity_warning_at_threshold() {
-        assert_eq!(
-            classify_inactivity(INACTIVITY_WARNING_SECS),
-            InactivityState::Warning
-        );
-    }
-
-    #[test]
-    fn test_classify_inactivity_warning_between_thresholds() {
-        let mid = (INACTIVITY_WARNING_SECS + INACTIVITY_STUCK_SECS) / 2;
-        assert_eq!(classify_inactivity(mid), InactivityState::Warning);
-        assert_eq!(
-            classify_inactivity(INACTIVITY_STUCK_SECS - 1),
-            InactivityState::Warning
-        );
-    }
-
-    #[test]
-    fn test_classify_inactivity_stuck_at_threshold() {
-        assert_eq!(
-            classify_inactivity(INACTIVITY_STUCK_SECS),
-            InactivityState::Stuck
-        );
-    }
-
-    #[test]
-    fn test_classify_inactivity_stuck_above_threshold() {
-        assert_eq!(
-            classify_inactivity(INACTIVITY_STUCK_SECS + 100),
-            InactivityState::Stuck
-        );
-        assert_eq!(
-            classify_inactivity(INACTIVITY_STUCK_SECS * 4),
-            InactivityState::Stuck
-        );
-    }
-
-    #[test]
-    fn test_classify_inactivity_boundary_between_warning_and_stuck() {
-        assert_eq!(
-            classify_inactivity(INACTIVITY_STUCK_SECS - 1),
-            InactivityState::Warning
-        );
-        assert_eq!(
-            classify_inactivity(INACTIVITY_STUCK_SECS),
-            InactivityState::Stuck
-        );
     }
 
     /// Stub backend simulating a CLI (like Codex, if `thread.completed` turns
@@ -1810,5 +1768,122 @@ exit 1"#;
             started.elapsed()
         );
         assert!(result.quota.is_some());
+    }
+
+    #[test]
+    fn test_make_non_interactive_sets_env() {
+        let mut cmd = sh("true");
+        make_non_interactive(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        let get = |key: &str| envs.get(std::ffi::OsStr::new(key)).copied().flatten();
+        assert_eq!(get("GIT_TERMINAL_PROMPT"), Some(std::ffi::OsStr::new("0")));
+        if std::env::var_os("CI").is_none() {
+            assert_eq!(get("CI"), Some(std::ffi::OsStr::new("1")));
+        } else {
+            assert_eq!(get("CI"), None, "the user's value is inherited");
+        }
+    }
+
+    /// Runs `script` with limits short enough to test.
+    async fn run_with_short_limits(
+        script: &str,
+        idle: Duration,
+        hard_cap: Duration,
+    ) -> Result<AgentRunResult> {
+        let events_dir = tempfile::tempdir().unwrap();
+        run_agent_with_limits(
+            sh(script),
+            &ScriptBackend::new("", false),
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+            SilenceLimits {
+                poll: Duration::from_millis(250),
+                idle,
+                model_idle: idle,
+                warning: idle,
+                hard_cap,
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_stdin_is_closed() {
+        // `cat` returns at once on a closed stdin and hangs on an open one.
+        let result =
+            run_with_short_limits("cat", Duration::from_secs(20), Duration::from_secs(30)).await;
+        assert!(result.unwrap().status.success());
+    }
+
+    #[tokio::test]
+    async fn test_silent_idle_agent_is_stopped() {
+        let err = run_with_short_limits(
+            "sleep 60; true",
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<AgentRunnerError>(),
+            Some(AgentRunnerError::StreamTimeout { .. })
+        ));
+    }
+
+    /// Keeps a child shell busy, printing nothing, for the number of seconds
+    /// given after it.
+    #[cfg(unix)]
+    const BUSY_CHILD: &str =
+        "sh -c 'end=$(($(date +%s) + $0)); while [ $(date +%s) -lt $end ]; do i=0; \
+         while [ $i -lt 20000 ]; do i=$((i+1)); done; done'";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_silent_agent_with_busy_child_is_kept_alive() {
+        let script = format!("{BUSY_CHILD} 8; true");
+        let result =
+            run_with_short_limits(&script, Duration::from_secs(5), Duration::from_secs(60)).await;
+        assert!(result.unwrap().status.success());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_busy_agent_is_stopped_at_hard_cap() {
+        let script = format!("{BUSY_CHILD} 14; true");
+        let err = run_with_short_limits(&script, Duration::from_secs(5), Duration::from_secs(7))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<AgentRunnerError>(),
+            Some(AgentRunnerError::InactivityStuck { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_line_split_across_polls_is_not_lost() {
+        // The line arrives in two halves with several polls in between.
+        let backend = NoFinishedEventBackend {
+            accumulated: std::sync::Mutex::new(TokenUsage::default()),
+        };
+        let events_dir = tempfile::tempdir().unwrap();
+        let result = run_agent_with_limits(
+            sh("printf '1000,5'; sleep 1; printf '00,200\\n'"),
+            &backend,
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+            SilenceLimits {
+                poll: Duration::from_millis(100),
+                ..SilenceLimits::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.token_usage.output_tokens, 500);
     }
 }

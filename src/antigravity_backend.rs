@@ -6,6 +6,7 @@
 //!
 //! - `init` → `AgentEvent::Started` (+ `AgentEvent::ModelInfo` when `init.model` is set)
 //! - `step_update` (`agent_response`, `ACTIVE`) → `AgentEvent::TextDelta`
+//! - `step_update` (`agent_response`, first `ACTIVE` without text) → `AgentEvent::Thinking`
 //! - `step_update` (`agent_response`, `DONE`) → final `TextDelta` + `AgentEvent::MessageComplete`
 //! - `step_update` (`tool`, `ACTIVE`) → `AgentEvent::ToolUse` (deduplicated per `step_index`)
 //! - `step_update` (`tool`, `DONE` / `ERROR`) → `AgentEvent::ToolResult`
@@ -71,6 +72,8 @@ struct StreamState {
     finished_tool_steps: HashSet<u64>,
     /// `step_index` values whose usage has already been folded in.
     usage_steps: HashSet<u64>,
+    /// `agent_response` steps whose start has been reported.
+    started_response_steps: HashSet<u64>,
     /// `agent_response` `step_index` values that already reached `DONE`.
     finished_response_steps: HashSet<u64>,
     /// Whether any non-empty `TextDelta` has been emitted (gates the
@@ -270,6 +273,10 @@ impl AntigravityBackend {
                         }
                     }
                 }
+                // `map_or(true, ..)` as above, for Rust 1.73.
+                #[allow(clippy::unnecessary_map_or)]
+                let first_update =
+                    step_index.map_or(true, |i| state.started_response_steps.insert(i));
                 let mut events = Vec::with_capacity(2);
                 if step_state == "ACTIVE" || step_state == "DONE" {
                     if let Some(text) = non_empty_str(step.get("text_delta")) {
@@ -277,6 +284,11 @@ impl AntigravityBackend {
                         events.push(AgentEvent::TextDelta {
                             text: text.to_string(),
                         });
+                    } else if step_state == "ACTIVE" && first_update {
+                        // The model is working but has no text yet. Reported
+                        // once per step, so the silence watchdog knows the
+                        // agent is waiting on the model.
+                        events.push(AgentEvent::Thinking { text: None });
                     }
                 }
                 if step_state == "DONE" {
@@ -1179,6 +1191,25 @@ mod tests {
         );
         // thinking_tokens (62) is a subset of output_tokens, not added on top.
         assert_eq!(b.final_usage(), Some(usage(2197, 138, 12613)));
+    }
+
+    #[test]
+    fn test_textless_agent_response_start_is_thinking() {
+        let b = backend();
+        let response = |index: u64, state: &str| {
+            step(&format!(
+                r#""step_index":{index},"state":"{state}","step_type":"agent_response""#
+            ))
+        };
+        let thinking = vec![AgentEvent::Thinking { text: None }];
+        assert_eq!(b.parse_events(&response(4, "ACTIVE")), thinking);
+        assert!(b.parse_events(&response(4, "ACTIVE")).is_empty());
+        assert_eq!(b.parse_events(&response(4, "DONE")).len(), 1);
+        assert!(
+            b.parse_events(&response(4, "ACTIVE")).is_empty(),
+            "a replay must not look like a new response"
+        );
+        assert_eq!(b.parse_events(&response(5, "ACTIVE")), thinking);
     }
 
     #[test]
