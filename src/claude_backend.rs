@@ -1214,6 +1214,26 @@ mod tests {
         assert!(hit.reset_at.is_some());
     }
 
+    /// Records Claude Code 2.1.352 writes to stdout when the 5-hour quota is
+    /// exhausted (captured with `--output-format stream-json`; usage and ID
+    /// fields trimmed).
+    #[test]
+    fn test_quota_error_text_from_five_hour_limit_records() {
+        use chrono::{Local, TimeZone};
+        // A fixed date, so the test can't land on a daylight-saving gap.
+        let local = |h, m| Local.with_ymd_and_hms(2026, 6, 15, h, m, 0).unwrap();
+        let b = backend();
+        let msg = "You've hit your 5-hour limit · resets 3:40am (America/New_York)";
+        let assistant = r#"{"type":"assistant","message":{"id":"m","model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","stop_sequence":"","type":"message","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 3:40am (America/New_York)"}]},"parent_tool_use_id":null,"session_id":"s","error":"rate_limit","is_api_error_message":true,"api_error_status":429,"api_error":"usage_limit_reached"}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"terminal_reason":"api_error","api_error_status":429,"api_error":"usage_limit_reached","result":"You've hit your 5-hour limit · resets 3:40am (America/New_York)","session_id":"s"}"#;
+        for line in [assistant, result] {
+            let text = b.quota_error_text(line).expect("limit text");
+            assert_eq!(text, msg);
+            let hit = crate::agent_quota::detect_quota_text_at(&text, local(1, 0)).expect("quota");
+            assert_eq!(hit.reset_at, Some(local(3, 40).to_utc()));
+        }
+    }
+
     #[test]
     fn test_quota_error_text_ignores_successful_results_and_real_messages() {
         let b = backend();

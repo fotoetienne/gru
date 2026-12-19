@@ -1537,6 +1537,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_claude_five_hour_limit_pauses_backend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+
+        let backend = crate::claude_backend::ClaudeBackend::default();
+        let script = r#"cat <<'EOF'
+{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 3:40am (America/New_York)"}]},"error":"rate_limit"}
+{"type":"result","subtype":"success","is_error":true,"result":"You've hit your 5-hour limit · resets 3:40am (America/New_York)"}
+EOF
+exit 1"#;
+        let result = run_agent_with_stream_monitoring(
+            sh(script),
+            &backend,
+            tmp.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // `gru do` exits with EXIT_QUOTA_EXHAUSTED when this is set, which
+        // Lab requeues without counting a failure.
+        let hit = result.quota.expect("quota detected");
+        let pause = crate::agent_quota::paused_until("claude").expect("pause recorded");
+        assert_eq!(pause.message, hit.message);
+        // The runner reads the real clock, so `reset_at` is `None` (default
+        // pause) if 3:40am next falls in a daylight-saving gap. Parsing is
+        // covered with a fixed clock in `agent_quota` and `claude_backend`.
+        if let Some(reset_at) = hit.reset_at {
+            assert_eq!(pause.until, reset_at);
+        }
+    }
+
+    #[tokio::test]
     async fn test_pi_zero_exit_other_failure_fails_without_quota() {
         let tmp = tempfile::tempdir().unwrap();
         let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
