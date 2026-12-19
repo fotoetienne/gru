@@ -1033,8 +1033,6 @@ mod tests {
         assert!(!is_stuck_or_timeout_error(&err));
     }
 
-    // --- T8: Inactivity classification tests ---
-
     /// Stub backend simulating a CLI (like Codex, if `thread.completed` turns
     /// out not to be real) that reports per-turn input/cache usage via
     /// `MessageComplete` but exits without ever emitting a `Finished` event.

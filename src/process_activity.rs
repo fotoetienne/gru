@@ -122,7 +122,7 @@ fn tree_members(rows: &[ProcessRow], root: u32, own_pgid: Option<u32>) -> HashSe
     members.insert(root);
     let mut groups = HashSet::new();
     loop {
-        let before = members.len();
+        let before = (members.len(), groups.len());
         for row in rows {
             if members.contains(&row.ppid) || groups.contains(&row.pgid) {
                 members.insert(row.pid);
@@ -132,9 +132,8 @@ fn tree_members(rows: &[ProcessRow], root: u32, own_pgid: Option<u32>) -> HashSe
             }
         }
         // Parents can be listed after their children, so repeat until a pass
-        // adds nothing. A group found late in a pass always has its finder
-        // as a new member, so that pass is never the last one.
-        if members.len() == before {
+        // adds nothing.
+        if (members.len(), groups.len()) == before {
             return members;
         }
     }
@@ -348,6 +347,12 @@ mod tests {
             tree_members(&rows, 10, Some(5)),
             HashSet::from([10, 20, 21, 22, 23])
         );
+    }
+
+    #[test]
+    fn test_tree_members_expands_root_group_found_late() {
+        let rows = [row(20, 1, 10), row(10, 1, 10)];
+        assert_eq!(tree_members(&rows, 10, Some(5)), HashSet::from([10, 20]));
     }
 
     #[test]
