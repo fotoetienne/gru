@@ -255,6 +255,17 @@ pub(crate) fn spawn_error_context(
     )
 }
 
+/// Subagent details of one output line (see `AgentBackend::line_scope`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LineScope {
+    /// ID of the tool call that started the subagent this line belongs to.
+    /// `None` for the main conversation.
+    pub(crate) subagent: Option<String>,
+    /// Whether subagents are running in the background, on lines that report
+    /// it.
+    pub(crate) background_agents: Option<bool>,
+}
+
 /// Trait abstracting agent backend interaction.
 ///
 /// Implementations of this trait allow Gru to work with different agent CLIs
@@ -305,6 +316,15 @@ pub(crate) trait AgentBackend: Send + Sync {
     /// Backends should silently skip unrecognized lines rather than returning
     /// errors, since agent output commonly includes non-event lines.
     fn parse_events(&self, line: &str) -> Vec<AgentEvent>;
+
+    /// Reports which conversation a line of output belongs to, and whether
+    /// subagents are running in the background. Used by the silence watchdog
+    /// so that a subagent's events aren't taken for the main agent's.
+    ///
+    /// The default suits backends that don't report subagent output.
+    fn line_scope(&self, _line: &str) -> LineScope {
+        LineScope::default()
+    }
 
     /// Build the command to resume an existing agent session.
     ///

@@ -402,6 +402,10 @@ where
                 }
             }
 
+            // Keep up with the process tree while output is arriving too, so
+            // that a worker whose launcher exits meanwhile isn't lost.
+            watchdog.track_tree(child.id(), Instant::now()).await;
+
             // Read the next line, waking up regularly to check on a silent
             // agent. `read_until` leaves a partly read line in `buf` when the
             // timeout drops it, so the next read continues that line.
@@ -444,6 +448,7 @@ where
 
             // Parse the line through the backend
             let events = backend.parse_events(trimmed);
+            watchdog.on_scope(backend.line_scope(trimmed));
 
             // Tool activity after a quota message on stdout means the CLI
             // recovered (extra usage, an internal retry) and kept working,

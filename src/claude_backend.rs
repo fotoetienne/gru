@@ -7,7 +7,7 @@
 //!
 //! Now consumed by `agent_runner.rs` and the command modules.
 
-use crate::agent::{AgentBackend, AgentEvent, TokenUsage as AgentTokenUsage};
+use crate::agent::{AgentBackend, AgentEvent, LineScope, TokenUsage as AgentTokenUsage};
 use crate::claude_runner;
 use crate::display_utils::{shorten_path, truncate_string};
 use crate::stream::{self, ClaudeEvent, ContentBlock, ContentDelta, StreamOutput};
@@ -262,6 +262,36 @@ impl AgentBackend for ClaudeBackend {
                 }
             })
             .collect()
+    }
+
+    /// Claude Code marks subagent lines with `parent_tool_use_id`, and lists
+    /// every live background task in `background_tasks_changed` each time the
+    /// set changes.
+    fn line_scope(&self, line: &str) -> LineScope {
+        if !line.contains("parent_tool_use_id") && !line.contains("background_tasks_changed") {
+            return LineScope::default();
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return LineScope::default();
+        };
+        let text = |value: &serde_json::Value, key: &str| {
+            value.get(key).and_then(|v| v.as_str()).map(str::to_string)
+        };
+        let background_agents = (text(&value, "subtype").as_deref()
+            == Some("background_tasks_changed"))
+        .then(|| value.get("tasks").and_then(|t| t.as_array()))
+        .flatten()
+        .map(|tasks| {
+            // Background shells are `local_bash`; their work shows up in the
+            // process tree.
+            tasks
+                .iter()
+                .any(|task| text(task, "task_type").is_some_and(|t| t.ends_with("_agent")))
+        });
+        LineScope {
+            subagent: text(&value, "parent_tool_use_id"),
+            background_agents,
+        }
     }
 
     fn build_resume_command(
@@ -1240,5 +1270,33 @@ mod tests {
             "x".repeat(400)
         );
         assert!(b.quota_error_text(&long).is_none());
+    }
+
+    #[test]
+    fn test_line_scope() {
+        let backend = ClaudeBackend::default();
+        let scope = |line: &str| backend.line_scope(line);
+
+        let main =
+            r#"{"type":"stream_event","event":{"type":"message_start"},"parent_tool_use_id":null}"#;
+        assert_eq!(scope(main), LineScope::default());
+        assert_eq!(scope("not json: parent_tool_use_id"), LineScope::default());
+
+        let subagent = r#"{"type":"user","message":{"role":"user","content":[]},"parent_tool_use_id":"toolu_1"}"#;
+        assert_eq!(scope(subagent).subagent.as_deref(), Some("toolu_1"));
+
+        let tasks = |types: &[&str]| {
+            let tasks: Vec<_> = types
+                .iter()
+                .map(|t| serde_json::json!({"task_id": "x", "task_type": t}))
+                .collect();
+            let line = serde_json::json!({
+                "type": "system", "subtype": "background_tasks_changed", "tasks": tasks,
+            });
+            scope(&line.to_string()).background_agents
+        };
+        assert_eq!(tasks(&["local_bash", "local_agent"]), Some(true));
+        assert_eq!(tasks(&["local_bash"]), Some(false));
+        assert_eq!(tasks(&[]), Some(false));
     }
 }

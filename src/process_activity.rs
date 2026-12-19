@@ -8,6 +8,7 @@
 //! sampling always fails, and callers fall back to judging by output alone.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 /// Share of one CPU core, averaged between two samples, above which a tree
@@ -52,6 +53,12 @@ impl TreeSample {
     /// Whether the tree used a meaningful amount of CPU or disk since
     /// `previous`.
     pub(crate) fn is_active_since(&self, previous: &TreeSample) -> bool {
+        self.is_active(previous, platform::IO_INCLUDES_REAPED)
+    }
+
+    /// `io_includes_reaped` says whether a process's I/O count takes in its
+    /// children's when they are reaped.
+    fn is_active(&self, previous: &TreeSample, io_includes_reaped: bool) -> bool {
         let mut cpu = Duration::ZERO;
         let mut reaped_cpu = Duration::ZERO;
         let mut io_bytes = 0u64;
@@ -75,15 +82,31 @@ impl TreeSample {
         // few of them are alive at any sample. A process that was in
         // `previous` and has exited since brings its older usage along with
         // it, so take that part out.
-        let already_seen: Duration = previous
-            .processes
-            .iter()
-            .filter(|(pid, _)| !self.processes.contains_key(pid))
-            .map(|(_, usage)| usage.cpu + usage.reaped_cpu)
-            .sum();
-        cpu += reaped_cpu.saturating_sub(already_seen);
+        let exited = || {
+            previous
+                .processes
+                .iter()
+                .filter(|(pid, _)| !self.processes.contains_key(pid))
+                .map(|(_, usage)| usage)
+        };
+        let seen_cpu: Duration = exited().map(|u| u.cpu + u.reaped_cpu).sum();
+        cpu += reaped_cpu.saturating_sub(seen_cpu);
+        if io_includes_reaped {
+            let seen_io: u64 = exited().map(|u| u.io_bytes).sum();
+            io_bytes = io_bytes.saturating_sub(seen_io);
+        }
         let interval = self.taken_at.saturating_duration_since(previous.taken_at);
         cpu > interval.mul_f64(ACTIVE_CPU_FRACTION) || io_bytes > ACTIVE_IO_BYTES
+    }
+}
+
+async fn with_sample_timeout<T>(sampling: impl Future<Output = Option<T>>) -> Option<T> {
+    match tokio::time::timeout(SAMPLE_TIMEOUT, sampling).await {
+        Ok(sample) => sample,
+        Err(_) => {
+            log::debug!("Process tree sampling timed out");
+            None
+        }
     }
 }
 
@@ -109,12 +132,7 @@ impl ProcessTree {
     /// process table can't be read in time or `root` is gone.
     pub(crate) async fn sample(&mut self, root: u32) -> Option<TreeSample> {
         let sampling = async {
-            let mut rows = platform::process_table().await?;
-            let members = self.update(&rows, root, platform::own_process_group());
-            if members.is_empty() {
-                return None;
-            }
-            rows.retain(|row| members.contains(&row.pid));
+            let rows = self.live_members(root).await?;
             // Reading per-process usage can touch `/proc`, so keep it off the
             // runtime's worker threads.
             tokio::task::spawn_blocking(move || TreeSample {
@@ -127,13 +145,19 @@ impl ProcessTree {
             .await
             .ok()
         };
-        match tokio::time::timeout(SAMPLE_TIMEOUT, sampling).await {
-            Ok(sample) => sample,
-            Err(_) => {
-                log::debug!("Process tree sampling timed out");
-                None
-            }
-        }
+        with_sample_timeout(sampling).await
+    }
+
+    /// Notes which processes are in the tree now, without reading their usage.
+    pub(crate) async fn track(&mut self, root: u32) {
+        with_sample_timeout(self.live_members(root)).await;
+    }
+
+    async fn live_members(&mut self, root: u32) -> Option<Vec<ProcessRow>> {
+        let mut rows = platform::process_table().await?;
+        let members = self.update(&rows, root, platform::own_process_group());
+        rows.retain(|row| members.contains(&row.pid));
+        (!rows.is_empty()).then_some(rows)
     }
 
     /// Returns the PIDs of `root`, every process seen in the tree before, all
@@ -268,6 +292,9 @@ fn unix_process_group() -> Option<u32> {
 mod platform {
     use super::{parse_proc_stat, ProcessRow, Usage};
 
+    /// `/proc/<pid>/io` adds a child's counts to its parent's on reaping.
+    pub(super) const IO_INCLUDES_REAPED: bool = true;
+
     pub(super) use super::unix_process_group as own_process_group;
 
     pub(super) async fn process_table() -> Option<Vec<ProcessRow>> {
@@ -309,6 +336,8 @@ mod platform {
 #[cfg(all(unix, not(target_os = "linux")))]
 mod platform {
     use super::{parse_ps_line, ProcessRow, Usage};
+
+    pub(super) const IO_INCLUDES_REAPED: bool = false;
 
     pub(super) use super::unix_process_group as own_process_group;
 
@@ -388,6 +417,8 @@ mod platform {
 #[cfg(not(unix))]
 mod platform {
     use super::{ProcessRow, Usage};
+
+    pub(super) const IO_INCLUDES_REAPED: bool = false;
 
     pub(super) async fn process_table() -> Option<Vec<ProcessRow>> {
         None
@@ -578,6 +609,22 @@ mod tests {
         let before = with_reaped(sample(start, &[(1, 0, 0), (2, 60_000, 0)]), 10);
         assert!(!with_reaped(sample(later, &[(1, 0, 0)]), 70).is_active_since(&before));
         assert!(with_reaped(sample(later, &[(1, 0, 0)]), 72).is_active_since(&before));
+    }
+
+    #[test]
+    fn test_is_active_counts_inherited_io_once() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(30);
+        let mib = 1024 * 1024;
+        let before = sample(start, &[(1, 0, 0), (2, 0, 2 * mib)]);
+
+        // Process 2 exited without further I/O, and 1 inherited its count.
+        let inherited = sample(later, &[(1, 0, 2 * mib)]);
+        assert!(!inherited.is_active(&before, true));
+        // Where counts aren't inherited, those bytes are 1's own.
+        assert!(inherited.is_active(&before, false));
+        // New I/O on top of the inherited count is still seen.
+        assert!(sample(later, &[(1, 0, 4 * mib)]).is_active(&before, true));
     }
 
     #[test]

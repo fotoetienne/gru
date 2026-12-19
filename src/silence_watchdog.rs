@@ -5,7 +5,7 @@
 //! the agent has been silent, what it was doing when it went silent, and
 //! whether its process tree is still using CPU or disk.
 
-use crate::agent::AgentEvent;
+use crate::agent::{AgentEvent, LineScope};
 use crate::agent_runner::AgentRunnerError;
 use crate::process_activity::{ProcessTree, TreeSample};
 use std::collections::HashMap;
@@ -53,9 +53,17 @@ impl Default for SilenceLimits {
 
 /// Tools that run no local process of their own, so an idle process tree says
 /// nothing about them. `Agent` and `Task` (its older name) are Claude
-/// subagents, which spend their time on model requests. `todo_list` is Codex's
-/// plan, an item that can stay open while the turn goes on.
-const MODEL_BOUND_TOOLS: &[&str] = &["Agent", "Task", "todo_list"];
+/// subagents, which spend their time on model requests. `collab_tool_call` and
+/// `sub_agent_activity` are Codex starting or waiting on a subagent.
+/// `todo_list` is Codex's plan, an item that can stay open while the turn goes
+/// on.
+const MODEL_BOUND_TOOLS: &[&str] = &[
+    "Agent",
+    "Task",
+    "collab_tool_call",
+    "sub_agent_activity",
+    "todo_list",
+];
 
 /// What the agent was last seen doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +116,15 @@ impl std::fmt::Display for SilenceContext {
     }
 }
 
+/// A tool call whose result hasn't arrived.
+#[derive(Debug)]
+struct RunningTool {
+    /// Whether the tool is one of `MODEL_BOUND_TOOLS`.
+    model_bound: bool,
+    /// The subagent that made the call, or `None` for the main agent.
+    subagent: Option<String>,
+}
+
 /// Tracks one agent run's output, phase, and process-tree activity.
 pub(crate) struct SilenceWatchdog {
     limits: SilenceLimits,
@@ -126,9 +143,15 @@ pub(crate) struct SilenceWatchdog {
     activity_known: bool,
     /// Phase when no tool is running.
     base_phase: Phase,
-    /// Tool calls whose result hasn't arrived, by ID. The value is whether the
-    /// tool is one of `MODEL_BOUND_TOOLS`.
-    running_tools: HashMap<String, bool>,
+    /// When the process tree was last looked up.
+    tree_tracked_at: Instant,
+    /// Tool calls whose result hasn't arrived, by ID.
+    running_tools: HashMap<String, RunningTool>,
+    /// The subagent that wrote the current line, or `None` for the main agent.
+    subagent: Option<String>,
+    /// Whether subagents are running in the background. Their tool calls
+    /// return at once, so they aren't in `running_tools`.
+    background_agents: bool,
     /// Whether a tool result has arrived that the model hasn't responded to.
     result_unanswered: bool,
     warned: bool,
@@ -145,7 +168,10 @@ impl SilenceWatchdog {
             sample: None,
             activity_known: false,
             base_phase: Phase::Startup,
+            tree_tracked_at: now,
             running_tools: HashMap::new(),
+            subagent: None,
+            background_agents: false,
             result_unanswered: false,
             warned: false,
         }
@@ -177,30 +203,43 @@ impl SilenceWatchdog {
         }
     }
 
+    /// Records which conversation the current line belongs to. Call before
+    /// `on_event` for the line's events.
+    pub(crate) fn on_scope(&mut self, scope: LineScope) {
+        self.subagent = scope.subagent;
+        if let Some(running) = scope.background_agents {
+            self.background_agents = running;
+        }
+    }
+
     /// Updates the phase from a parsed event.
     pub(crate) fn on_event(&mut self, event: &AgentEvent) {
+        if self.subagent.is_some() {
+            self.on_subagent_event(event);
+            return;
+        }
         match event {
             AgentEvent::ToolUse {
                 tool_name,
                 tool_use_id,
                 ..
             } => {
-                let model_bound = MODEL_BOUND_TOOLS.contains(&tool_name.as_str());
-                self.running_tools.insert(tool_use_id.clone(), model_bound);
+                self.add_tool(tool_name, tool_use_id);
             }
             AgentEvent::ToolResult { tool_use_id, .. } => {
-                self.running_tools.remove(tool_use_id);
+                self.remove_tool(tool_use_id);
                 self.result_unanswered = true;
                 self.base_phase = Phase::WaitingOnModel;
             }
-            AgentEvent::Started { .. } => {
-                // A new message means earlier tool calls are over, even if a
-                // result was never reported for one of them.
-                self.running_tools.clear();
+            AgentEvent::Started { .. } | AgentEvent::Thinking { .. } => {
+                // A new message (Claude) or turn (the other backends) means
+                // the agent's earlier tool calls are over, even if a result
+                // was never reported for one of them.
+                self.clear_tools_in_scope();
                 self.result_unanswered = false;
                 self.base_phase = Phase::WaitingOnModel;
             }
-            AgentEvent::Thinking { .. } | AgentEvent::TextDelta { .. } => {
+            AgentEvent::TextDelta { .. } => {
                 self.result_unanswered = false;
                 self.base_phase = Phase::WaitingOnModel;
             }
@@ -219,12 +258,62 @@ impl SilenceWatchdog {
         }
     }
 
+    /// Updates a subagent's tool calls. The main agent's phase is unaffected:
+    /// the subagent counts as running through its own open tool call or
+    /// `background_agents`.
+    fn on_subagent_event(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::ToolUse {
+                tool_name,
+                tool_use_id,
+                ..
+            } => self.add_tool(tool_name, tool_use_id),
+            AgentEvent::ToolResult { tool_use_id, .. } => self.remove_tool(tool_use_id),
+            AgentEvent::Started { .. } => self.clear_tools_in_scope(),
+            _ => {}
+        }
+    }
+
+    fn add_tool(&mut self, name: &str, id: &str) {
+        let tool = RunningTool {
+            model_bound: MODEL_BOUND_TOOLS.contains(&name),
+            subagent: self.subagent.clone(),
+        };
+        self.running_tools.insert(id.to_string(), tool);
+    }
+
+    fn remove_tool(&mut self, id: &str) {
+        self.running_tools.remove(id);
+    }
+
+    /// Forgets the open tool calls of whoever wrote the current line.
+    fn clear_tools_in_scope(&mut self) {
+        let subagent = &self.subagent;
+        self.running_tools
+            .retain(|_, tool| tool.subagent != *subagent);
+    }
+
+    /// Looks up the process tree if that hasn't happened for a poll interval.
+    /// Only notes which processes belong to it; usage is compared within one
+    /// silence, by `sample_activity`.
+    pub(crate) async fn track_tree(&mut self, pid: Option<u32>, now: Instant) {
+        if now.saturating_duration_since(self.tree_tracked_at) < self.limits.poll {
+            return;
+        }
+        self.tree_tracked_at = now;
+        if let Some(pid) = pid {
+            self.tree.track(pid).await;
+        }
+    }
+
     /// Samples the process tree and records whether it worked since the
     /// previous sample. A failed sample counts as no activity, which leaves
     /// the idle limit measured from the agent's last output.
     pub(crate) async fn sample_activity(&mut self, pid: Option<u32>) {
         let Some(pid) = pid else { return };
-        let Some(sample) = self.tree.sample(pid).await else {
+        let sample = self.tree.sample(pid).await;
+        self.tree_tracked_at = Instant::now();
+        let Some(sample) = sample else {
             self.activity_known = false;
             return;
         };
@@ -291,12 +380,12 @@ impl SilenceWatchdog {
     }
 
     fn phase(&self) -> Phase {
-        if self.running_tools.is_empty() {
-            self.base_phase
-        } else if self.running_tools.values().all(|&model_bound| model_bound) {
+        if self.running_tools.values().any(|tool| !tool.model_bound) {
+            Phase::RunningTool
+        } else if self.background_agents || !self.running_tools.is_empty() {
             Phase::WaitingOnModel
         } else {
-            Phase::RunningTool
+            self.base_phase
         }
     }
 
@@ -393,6 +482,83 @@ mod tests {
             dog.on_event(&tool_result("b"));
             assert_eq!(dog.phase(), Phase::WaitingOnModel, "{name}");
         }
+    }
+
+    fn scope(subagent: Option<&str>, background_agents: Option<bool>) -> LineScope {
+        LineScope {
+            subagent: subagent.map(str::to_string),
+            background_agents,
+        }
+    }
+
+    #[test]
+    fn test_subagent_events_leave_other_tools_alone() {
+        let started = AgentEvent::Started { usage: None };
+        let complete = AgentEvent::MessageComplete {
+            stop_reason: None,
+            usage: None,
+        };
+        let (mut dog, _) = watchdog(&[
+            named_tool_use("Agent", "a"),
+            named_tool_use("Agent", "b"),
+            complete.clone(),
+        ]);
+
+        // Subagent a runs a tool whose result is lost, then starts another
+        // message and finishes. b is still open throughout.
+        dog.on_scope(scope(Some("a"), None));
+        dog.on_event(&started);
+        dog.on_event(&tool_use("a1"));
+        assert_eq!(dog.phase(), Phase::RunningTool);
+        dog.on_event(&started);
+        assert_eq!(dog.phase(), Phase::WaitingOnModel);
+        dog.on_event(&complete);
+        dog.on_scope(scope(None, None));
+        dog.on_event(&tool_result("a"));
+        dog.on_event(&complete);
+        assert!(dog.running_tools.contains_key("b"));
+        assert_eq!(dog.phase(), Phase::WaitingOnModel);
+    }
+
+    #[test]
+    fn test_background_agents_count_as_waiting_on_model() {
+        // The call returns at once and the main turn ends.
+        let (mut dog, _) = watchdog(&[AgentEvent::Started { usage: None }]);
+        dog.on_scope(scope(None, Some(true)));
+        dog.on_event(&named_tool_use("Agent", "a"));
+        dog.on_event(&tool_result("a"));
+        dog.on_scope(scope(None, None));
+        dog.on_event(&AgentEvent::TextDelta {
+            text: "waiting".to_string(),
+        });
+        dog.on_event(&AgentEvent::MessageComplete {
+            stop_reason: None,
+            usage: None,
+        });
+        assert_eq!(dog.phase(), Phase::WaitingOnModel);
+        dog.on_scope(scope(None, Some(false)));
+        assert_eq!(dog.phase(), Phase::BetweenTurns);
+    }
+
+    #[test]
+    fn test_new_turn_clears_lost_tool_call() {
+        // Pi and Codex mark a turn with `Thinking`, not `Started`.
+        let (dog, _) = watchdog(&[tool_use("lost"), AgentEvent::Thinking { text: None }]);
+        assert_eq!(dog.phase(), Phase::WaitingOnModel);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_track_tree_waits_for_poll_interval() {
+        let (mut dog, start) = watchdog(&[]);
+        let pid = Some(std::process::id());
+        dog.track_tree(pid, start + secs(POLL_INTERVAL_SECS - 1))
+            .await;
+        assert_eq!(dog.tree_tracked_at, start);
+        let due = start + secs(POLL_INTERVAL_SECS);
+        dog.track_tree(pid, due).await;
+        assert_eq!(dog.tree_tracked_at, due);
+        assert!(dog.sample.is_none(), "usage is only compared in a silence");
     }
 
     #[test]
