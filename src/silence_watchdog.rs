@@ -8,7 +8,7 @@
 use crate::agent::AgentEvent;
 use crate::agent_runner::AgentRunnerError;
 use crate::process_activity::{sample_tree, TreeSample};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Idle limit at startup, between turns, and while a tool runs: no output and
@@ -51,9 +51,15 @@ impl Default for SilenceLimits {
     }
 }
 
+/// Tools that run no local process of their own, so an idle process tree says
+/// nothing about them. `Agent` and `Task` (its older name) are Claude
+/// subagents, which spend their time on model requests. `todo_list` is Codex's
+/// plan, an item that can stay open while the turn goes on.
+const MODEL_BOUND_TOOLS: &[&str] = &["Agent", "Task", "todo_list"];
+
 /// What the agent was last seen doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(crate) enum Phase {
     Startup,
     WaitingOnModel,
     RunningTool,
@@ -71,6 +77,37 @@ impl std::fmt::Display for Phase {
     }
 }
 
+/// What the process tree did during a silence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeActivity {
+    /// The tree couldn't be sampled.
+    Unknown,
+    /// No activity was seen.
+    Idle,
+    /// Activity was last seen this many seconds ago.
+    LastActive { seconds: u64 },
+}
+
+/// What the agent was doing when it went silent, for error messages and logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SilenceContext {
+    pub(crate) phase: Phase,
+    pub(crate) activity: TreeActivity,
+}
+
+impl std::fmt::Display for SilenceContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "while {} ", self.phase)?;
+        match self.activity {
+            TreeActivity::Unknown => f.write_str("(process activity unknown)"),
+            TreeActivity::Idle => f.write_str("(its processes were idle)"),
+            TreeActivity::LastActive { seconds } => {
+                write!(f, "(its processes were last active {seconds} seconds ago)")
+            }
+        }
+    }
+}
+
 /// Tracks one agent run's output, phase, and process-tree activity.
 pub(crate) struct SilenceWatchdog {
     limits: SilenceLimits,
@@ -82,10 +119,13 @@ pub(crate) struct SilenceWatchdog {
     last_tree_activity: Option<Instant>,
     /// Previous process-tree sample from this silence.
     sample: Option<TreeSample>,
+    /// Whether the latest sample could be compared with an earlier one.
+    activity_known: bool,
     /// Phase when no tool is running.
     base_phase: Phase,
-    /// Tool calls whose result hasn't arrived.
-    running_tools: HashSet<String>,
+    /// Tool calls whose result hasn't arrived, by ID. The value is whether the
+    /// tool is one of `MODEL_BOUND_TOOLS`.
+    running_tools: HashMap<String, bool>,
     /// Whether a tool result has arrived that the model hasn't responded to.
     result_unanswered: bool,
     warned: bool,
@@ -99,8 +139,9 @@ impl SilenceWatchdog {
             last_event: now,
             last_tree_activity: None,
             sample: None,
+            activity_known: false,
             base_phase: Phase::Startup,
-            running_tools: HashSet::new(),
+            running_tools: HashMap::new(),
             result_unanswered: false,
             warned: false,
         }
@@ -118,6 +159,7 @@ impl SilenceWatchdog {
         // Activity is only compared within one silence.
         self.last_tree_activity = None;
         self.sample = None;
+        self.activity_known = false;
     }
 
     /// Records a non-blank line.
@@ -134,8 +176,13 @@ impl SilenceWatchdog {
     /// Updates the phase from a parsed event.
     pub(crate) fn on_event(&mut self, event: &AgentEvent) {
         match event {
-            AgentEvent::ToolUse { tool_use_id, .. } => {
-                self.running_tools.insert(tool_use_id.clone());
+            AgentEvent::ToolUse {
+                tool_name,
+                tool_use_id,
+                ..
+            } => {
+                let model_bound = MODEL_BOUND_TOOLS.contains(&tool_name.as_str());
+                self.running_tools.insert(tool_use_id.clone(), model_bound);
             }
             AgentEvent::ToolResult { tool_use_id, .. } => {
                 self.running_tools.remove(tool_use_id);
@@ -174,9 +221,11 @@ impl SilenceWatchdog {
     pub(crate) async fn sample_activity(&mut self, pid: Option<u32>) {
         let Some(pid) = pid else { return };
         let Some(sample) = sample_tree(pid).await else {
+            self.activity_known = false;
             return;
         };
         if let Some(previous) = &self.sample {
+            self.activity_known = true;
             if sample.is_active_since(previous) {
                 self.last_tree_activity = Some(Instant::now());
             }
@@ -195,46 +244,53 @@ impl SilenceWatchdog {
             None => since_output,
         };
 
-        if since_event >= self.limits.hard_cap {
-            log::error!(
-                "❌ Task appears stuck (no activity for {} minutes while {})",
-                since_event.as_secs() / 60,
-                phase
-            );
-            return Err(AgentRunnerError::InactivityStuck {
+        let stuck = if since_event >= self.limits.hard_cap {
+            Some(AgentRunnerError::InactivityStuck {
                 minutes: since_event.as_secs() / 60,
-            });
-        }
-        if idle_for >= self.idle_limit(phase) {
-            log::error!(
-                "❌ Task appears stuck (no output for {}s and no process activity for {}s while {})",
-                since_output.as_secs(),
-                idle_for.as_secs(),
-                phase
-            );
-            return Err(AgentRunnerError::StreamTimeout {
+                context: self.context(now),
+            })
+        } else if idle_for >= self.idle_limit(phase) {
+            Some(AgentRunnerError::StreamTimeout {
                 seconds: since_output.as_secs(),
-            });
+                context: self.context(now),
+            })
+        } else {
+            None
+        };
+        if let Some(err) = stuck {
+            log::error!("❌ {}", err);
+            return Err(err);
         }
         if since_event >= self.limits.warning && !self.warned {
             log::warn!(
-                "⚠️  No activity for {} minutes while {}{}",
+                "⚠️  No activity for {} minutes {}",
                 since_event.as_secs() / 60,
-                phase,
-                if self.last_tree_activity.is_some() {
-                    "; its processes are still working"
-                } else {
-                    ""
-                }
+                self.context(now)
             );
             self.warned = true;
         }
         Ok(())
     }
 
+    fn context(&self, now: Instant) -> SilenceContext {
+        let activity = match self.last_tree_activity {
+            Some(at) => TreeActivity::LastActive {
+                seconds: now.saturating_duration_since(at).as_secs(),
+            },
+            None if self.activity_known => TreeActivity::Idle,
+            None => TreeActivity::Unknown,
+        };
+        SilenceContext {
+            phase: self.phase(),
+            activity,
+        }
+    }
+
     fn phase(&self) -> Phase {
         if self.running_tools.is_empty() {
             self.base_phase
+        } else if self.running_tools.values().all(|&model_bound| model_bound) {
+            Phase::WaitingOnModel
         } else {
             Phase::RunningTool
         }
@@ -257,8 +313,12 @@ mod tests {
     }
 
     fn tool_use(id: &str) -> AgentEvent {
+        named_tool_use("Bash", id)
+    }
+
+    fn named_tool_use(name: &str, id: &str) -> AgentEvent {
         AgentEvent::ToolUse {
-            tool_name: "Bash".to_string(),
+            tool_name: name.to_string(),
             tool_use_id: id.to_string(),
             input_summary: None,
         }
@@ -315,6 +375,41 @@ mod tests {
     }
 
     #[test]
+    fn test_model_bound_tools_count_as_waiting_on_model() {
+        let complete = AgentEvent::MessageComplete {
+            stop_reason: None,
+            usage: None,
+        };
+        for name in MODEL_BOUND_TOOLS {
+            let (mut dog, _) = watchdog(&[named_tool_use(name, "a"), complete.clone()]);
+            assert_eq!(dog.phase(), Phase::WaitingOnModel, "{name}");
+            // A process-backed tool running alongside takes over.
+            dog.on_event(&tool_use("b"));
+            assert_eq!(dog.phase(), Phase::RunningTool, "{name}");
+            dog.on_event(&tool_result("b"));
+            assert_eq!(dog.phase(), Phase::WaitingOnModel, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_context_reports_phase_and_activity() {
+        let (mut dog, start) = watchdog(&[tool_use("a")]);
+        let now = start + secs(100);
+        let text = |dog: &SilenceWatchdog| dog.context(now).to_string();
+        assert_eq!(
+            text(&dog),
+            "while running a tool (process activity unknown)"
+        );
+        dog.activity_known = true;
+        assert_eq!(text(&dog), "while running a tool (its processes were idle)");
+        dog.last_tree_activity = Some(start + secs(90));
+        assert_eq!(
+            text(&dog),
+            "while running a tool (its processes were last active 10 seconds ago)"
+        );
+    }
+
+    #[test]
     fn test_first_line_ends_startup() {
         let (mut dog, start) = watchdog(&[]);
         dog.on_output(start);
@@ -329,7 +424,7 @@ mod tests {
         assert!(dog.check(start + secs(STREAM_TIMEOUT_SECS - 1)).is_ok());
         assert!(matches!(
             dog.check(start + secs(STREAM_TIMEOUT_SECS)),
-            Err(AgentRunnerError::StreamTimeout { seconds }) if seconds == STREAM_TIMEOUT_SECS
+            Err(AgentRunnerError::StreamTimeout { seconds, .. }) if seconds == STREAM_TIMEOUT_SECS
         ));
     }
 
@@ -348,14 +443,14 @@ mod tests {
         // Reports the whole silence, not just the idle part.
         assert!(matches!(
             dog.check(start + secs(800)),
-            Err(AgentRunnerError::StreamTimeout { seconds: 800 })
+            Err(AgentRunnerError::StreamTimeout { seconds: 800, .. })
         ));
 
         dog.last_tree_activity = Some(start + secs(INACTIVITY_STUCK_SECS));
         assert!(dog.check(start + secs(INACTIVITY_STUCK_SECS - 1)).is_ok());
         assert!(matches!(
             dog.check(start + secs(INACTIVITY_STUCK_SECS)),
-            Err(AgentRunnerError::InactivityStuck { minutes }) if minutes == INACTIVITY_STUCK_SECS / 60
+            Err(AgentRunnerError::InactivityStuck { minutes, .. }) if minutes == INACTIVITY_STUCK_SECS / 60
         ));
     }
 

@@ -1223,7 +1223,14 @@ CUSTOM: Fix #{{ issue_number }} - {{ issue_title }}"#,
 
     #[test]
     fn test_is_stuck_or_timeout_error_stuck() {
-        let err: anyhow::Error = AgentRunnerError::InactivityStuck { minutes: 15 }.into();
+        let err: anyhow::Error = AgentRunnerError::InactivityStuck {
+            minutes: 20,
+            context: crate::silence_watchdog::SilenceContext {
+                phase: crate::silence_watchdog::Phase::RunningTool,
+                activity: crate::silence_watchdog::TreeActivity::LastActive { seconds: 4 },
+            },
+        }
+        .into();
         assert!(is_stuck_or_timeout_error(&err));
     }
 
@@ -1236,7 +1243,14 @@ CUSTOM: Fix #{{ issue_number }} - {{ issue_title }}"#,
 
     #[test]
     fn test_is_stuck_or_timeout_error_stream_timeout() {
-        let err: anyhow::Error = AgentRunnerError::StreamTimeout { seconds: 300 }.into();
+        let err: anyhow::Error = AgentRunnerError::StreamTimeout {
+            seconds: 300,
+            context: crate::silence_watchdog::SilenceContext {
+                phase: crate::silence_watchdog::Phase::RunningTool,
+                activity: crate::silence_watchdog::TreeActivity::Idle,
+            },
+        }
+        .into();
         assert!(is_stuck_or_timeout_error(&err));
     }
 
@@ -1249,7 +1263,14 @@ CUSTOM: Fix #{{ issue_number }} - {{ issue_title }}"#,
     #[test]
     fn test_is_stuck_or_timeout_error_wrapped_in_context() {
         // Typed errors survive context wrapping, unlike string matching
-        let err: anyhow::Error = AgentRunnerError::InactivityStuck { minutes: 15 }.into();
+        let err: anyhow::Error = AgentRunnerError::InactivityStuck {
+            minutes: 20,
+            context: crate::silence_watchdog::SilenceContext {
+                phase: crate::silence_watchdog::Phase::RunningTool,
+                activity: crate::silence_watchdog::TreeActivity::LastActive { seconds: 4 },
+            },
+        }
+        .into();
         let wrapped = err.context("Claude session failed");
         assert!(is_stuck_or_timeout_error(&wrapped));
     }

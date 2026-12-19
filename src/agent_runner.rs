@@ -7,7 +7,7 @@
 
 use crate::agent::{AgentBackend, AgentEvent, TimestampedEventRef, TokenUsage};
 use crate::agent_quota::{QuotaExhausted, QuotaTracker};
-use crate::silence_watchdog::{SilenceLimits, SilenceWatchdog};
+use crate::silence_watchdog::{SilenceContext, SilenceLimits, SilenceWatchdog};
 use anyhow::{Context, Result};
 use std::future::Future;
 use std::path::Path;
@@ -84,10 +84,16 @@ pub(crate) enum AgentRunnerError {
     MaxTimeout(Duration),
     /// No stream events for `INACTIVITY_STUCK_SECS`, whether or not the
     /// agent's processes were still working.
-    InactivityStuck { minutes: u64 },
+    InactivityStuck {
+        minutes: u64,
+        context: SilenceContext,
+    },
     /// No output from the agent process for `seconds`, and no process-tree
     /// activity for the current phase's idle limit (see `silence_watchdog`).
-    StreamTimeout { seconds: u64 },
+    StreamTimeout {
+        seconds: u64,
+        context: SilenceContext,
+    },
 }
 
 impl std::fmt::Display for AgentRunnerError {
@@ -96,18 +102,18 @@ impl std::fmt::Display for AgentRunnerError {
             AgentRunnerError::MaxTimeout(d) => {
                 write!(f, "Task exceeded maximum timeout of {:?}", d)
             }
-            AgentRunnerError::InactivityStuck { minutes } => {
+            AgentRunnerError::InactivityStuck { minutes, context } => {
                 write!(
                     f,
-                    "No activity for {} minutes - task appears stuck",
-                    minutes
+                    "No activity for {} minutes {} - task appears stuck",
+                    minutes, context
                 )
             }
-            AgentRunnerError::StreamTimeout { seconds } => {
+            AgentRunnerError::StreamTimeout { seconds, context } => {
                 write!(
                     f,
-                    "Timeout: agent process hasn't produced output in {} seconds",
-                    seconds
+                    "Timeout: agent process hasn't produced output in {} seconds {}",
+                    seconds, context
                 )
             }
         }
@@ -1020,10 +1026,24 @@ mod tests {
 
     #[test]
     fn test_is_stuck_or_timeout_error() {
-        let err: anyhow::Error = AgentRunnerError::InactivityStuck { minutes: 15 }.into();
+        let err: anyhow::Error = AgentRunnerError::InactivityStuck {
+            minutes: 20,
+            context: crate::silence_watchdog::SilenceContext {
+                phase: crate::silence_watchdog::Phase::RunningTool,
+                activity: crate::silence_watchdog::TreeActivity::LastActive { seconds: 4 },
+            },
+        }
+        .into();
         assert!(is_stuck_or_timeout_error(&err));
 
-        let err: anyhow::Error = AgentRunnerError::StreamTimeout { seconds: 300 }.into();
+        let err: anyhow::Error = AgentRunnerError::StreamTimeout {
+            seconds: 300,
+            context: crate::silence_watchdog::SilenceContext {
+                phase: crate::silence_watchdog::Phase::RunningTool,
+                activity: crate::silence_watchdog::TreeActivity::Idle,
+            },
+        }
+        .into();
         assert!(is_stuck_or_timeout_error(&err));
 
         let err: anyhow::Error = AgentRunnerError::MaxTimeout(Duration::from_secs(600)).into();

@@ -4,8 +4,8 @@
 //! an agent waiting on a long, silent build from one that is wedged.
 //!
 //! Linux reads `/proc`. Other Unixes run `ps`, plus `proc_pid_rusage` on macOS
-//! for disk I/O and the CPU time of exited children. On other platforms sampling always fails, and callers fall
-//! back to judging by output alone.
+//! for disk I/O and the CPU time of exited children. On other platforms
+//! sampling always fails, and callers fall back to judging by output alone.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -88,13 +88,16 @@ impl TreeSample {
 /// Samples the process tree rooted at `root`. Returns `None` if the process
 /// table can't be read in time or `root` is gone.
 pub(crate) async fn sample_tree(root: u32) -> Option<TreeSample> {
-    let task = tokio::task::spawn_blocking(move || sample_tree_blocking(root));
-    match tokio::time::timeout(SAMPLE_TIMEOUT, task).await {
-        Ok(Ok(sample)) => sample,
-        Ok(Err(e)) => {
-            log::debug!("Process tree sampling failed: {}", e);
-            None
-        }
+    let sampling = async {
+        let rows = platform::process_table().await?;
+        // Reading per-process usage can touch `/proc`, so keep it off the
+        // runtime's worker threads.
+        tokio::task::spawn_blocking(move || build_sample(&rows, root))
+            .await
+            .ok()?
+    };
+    match tokio::time::timeout(SAMPLE_TIMEOUT, sampling).await {
+        Ok(sample) => sample,
         Err(_) => {
             log::debug!("Process tree sampling timed out");
             None
@@ -102,9 +105,8 @@ pub(crate) async fn sample_tree(root: u32) -> Option<TreeSample> {
     }
 }
 
-fn sample_tree_blocking(root: u32) -> Option<TreeSample> {
-    let rows = platform::process_table()?;
-    let members = tree_members(&rows, root, platform::own_process_group());
+fn build_sample(rows: &[ProcessRow], root: u32) -> Option<TreeSample> {
+    let members = tree_members(rows, root, platform::own_process_group());
     if members.is_empty() {
         return None;
     }
@@ -225,7 +227,11 @@ mod platform {
 
     pub(super) use super::unix_process_group as own_process_group;
 
-    pub(super) fn process_table() -> Option<Vec<ProcessRow>> {
+    pub(super) async fn process_table() -> Option<Vec<ProcessRow>> {
+        tokio::task::spawn_blocking(read_proc).await.ok()?
+    }
+
+    fn read_proc() -> Option<Vec<ProcessRow>> {
         // SAFETY: sysconf only reads a system constant.
         let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
         let rows = std::fs::read_dir("/proc")
@@ -263,13 +269,16 @@ mod platform {
 
     pub(super) use super::unix_process_group as own_process_group;
 
-    pub(super) fn process_table() -> Option<Vec<ProcessRow>> {
-        let output = std::process::Command::new("ps")
+    pub(super) async fn process_table() -> Option<Vec<ProcessRow>> {
+        let output = tokio::process::Command::new("ps")
             .args(["-axo", "pid=,ppid=,pgid=,time="])
             // Keeps the decimal separator a '.'.
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())
+            // A hung `ps` is killed when the sampling timeout drops this.
+            .kill_on_drop(true)
             .output()
+            .await
             .ok()?;
         if !output.status.success() {
             return None;
@@ -335,7 +344,7 @@ mod platform {
 mod platform {
     use super::{ProcessRow, Usage};
 
-    pub(super) fn process_table() -> Option<Vec<ProcessRow>> {
+    pub(super) async fn process_table() -> Option<Vec<ProcessRow>> {
         None
     }
 
@@ -508,8 +517,8 @@ mod tests {
     /// Checks the platform's reaped-children counter, including its units,
     /// against what the shell's `times` reports for the same children.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn test_reaped_children_cpu_matches_shell_times() {
+    #[tokio::test]
+    async fn test_reaped_children_cpu_matches_shell_times() {
         use std::io::BufRead;
 
         let script = "sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done'; times; read x";
@@ -531,7 +540,7 @@ mod tests {
             })
             .sum();
 
-        let sample = sample_tree_blocking(shell.id()).unwrap();
+        let sample = sample_tree(shell.id()).await.unwrap();
         let reaped = sample.processes[&shell.id()].reaped_cpu.as_secs_f64();
         drop(shell.stdin.take());
         shell.wait().unwrap();

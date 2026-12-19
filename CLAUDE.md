@@ -199,7 +199,7 @@ claude --print \
 **Timeout & Stuck Detection** (constants in `silence_watchdog.rs`):
 - While the agent prints nothing, Gru samples its process tree every 30 seconds; CPU or disk activity restarts the idle clock
 - Idle limit: 5 minutes with no output and no process activity (`STREAM_TIMEOUT_SECS = 300`)
-- Idle limit while waiting on the model: 10 minutes (`MODEL_IDLE_TIMEOUT_SECS = 600`)
+- Idle limit while waiting on the model or a Claude subagent: 10 minutes (`MODEL_IDLE_TIMEOUT_SECS = 600`)
 - Inactivity warning: 5 minutes (`INACTIVITY_WARNING_SECS = 300`)
 - Hard cap: 20 minutes without an event, even if processes are busy (`INACTIVITY_STUCK_SECS = 1200`)
 - Optional timeout flag: `gru do 42 --timeout 10m` (exits if task exceeds duration)
