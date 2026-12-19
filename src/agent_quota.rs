@@ -39,9 +39,14 @@ use crate::workspace::Workspace;
 pub(crate) const DEFAULT_QUOTA_PAUSE_MINS: u64 = 60;
 
 /// Reset times further out than this are treated as a parse error and
-/// replaced by the default pause. Weekly limits are the longest window any
-/// supported CLI reports.
+/// replaced by the default pause. Covers weekly limits; resets given as a
+/// calendar date may be further out (see [`MAX_DATED_PAUSE_SECS`]).
 const MAX_PAUSE_SECS: i64 = 8 * 24 * 60 * 60;
+
+/// Like [`MAX_PAUSE_SECS`], for resets given as a calendar date ("resets Jan
+/// 15 at 9am"). Long enough for a monthly limit: a month and day are hard to
+/// misparse, unlike a bare number or duration.
+const MAX_DATED_PAUSE_SECS: i64 = 32 * 24 * 60 * 60;
 
 /// Upper bound for `[agent] quota_default_pause_mins`.
 pub(crate) const MAX_QUOTA_PAUSE_MINS: u64 = (MAX_PAUSE_SECS / 60) as u64;
@@ -216,7 +221,11 @@ fn reports_partial_usage(lower: &str) -> bool {
 pub(crate) fn parse_reset_time(text: &str, now: DateTime<Local>) -> Option<DateTime<Utc>> {
     let now_utc = now.with_timezone(&Utc);
     let lower = text.to_lowercase();
-    let candidate = parse_epoch_suffix(&lower)
+    let within = |candidate: DateTime<Utc>, max_secs: i64| {
+        let ahead = candidate.signed_duration_since(now_utc).num_seconds();
+        (ahead > 0 && ahead <= max_secs).then_some(candidate)
+    };
+    let undated = parse_epoch_suffix(&lower)
         .or_else(|| {
             RELATIVE_MARKERS.iter().find_map(|marker| {
                 let rest = after_marker(&lower, marker)?;
@@ -226,13 +235,16 @@ pub(crate) fn parse_reset_time(text: &str, now: DateTime<Local>) -> Option<DateT
         .or_else(|| {
             ABSOLUTE_MARKERS.iter().find_map(|marker| {
                 let rest = after_marker(&lower, marker)?;
-                parse_clock_prefix(rest, now)
-                    .or_else(|| parse_weekday_clock(rest, now))
-                    .or_else(|| parse_date_clock(rest, now))
+                parse_clock_prefix(rest, now).or_else(|| parse_weekday_clock(rest, now))
             })
-        })?;
-    let ahead = candidate.signed_duration_since(now_utc).num_seconds();
-    (ahead > 0 && ahead <= MAX_PAUSE_SECS).then_some(candidate)
+        });
+    if let Some(candidate) = undated {
+        return within(candidate, MAX_PAUSE_SECS);
+    }
+    let dated = ABSOLUTE_MARKERS
+        .iter()
+        .find_map(|marker| parse_date_clock(after_marker(&lower, marker)?, now))?;
+    within(dated, MAX_DATED_PAUSE_SECS)
 }
 
 /// Returns the text after the first occurrence of `marker` in `lower`.
@@ -902,6 +914,31 @@ mod tests {
             "You've hit your ",
         ] {
             assert!(detect_quota_text_at(msg, now).is_none(), "{msg}");
+        }
+    }
+
+    #[test]
+    fn monthly_limit_with_date_reset() {
+        let on = |y, mo, d, h| {
+            let naive = chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap();
+            Local.from_local_datetime(&naive).earliest().unwrap()
+        };
+        let now = on(2026, 12, 19, 10);
+        let msg = "You've hit your monthly limit · resets Jan 15 at 9am";
+        let hit = detect_quota_text_at(msg, now).unwrap();
+        assert_eq!(hit.reset_at.unwrap(), on(2027, 1, 15, 9));
+
+        // Over a month out is implausible, and resets without a calendar
+        // date keep the shorter cap.
+        for msg in [
+            "You've hit your monthly limit · resets Feb 15 at 9am",
+            "You've hit your monthly limit. Resets in 27 days.",
+        ] {
+            let hit = detect_quota_text_at(msg, now).unwrap();
+            assert_eq!(hit.reset_at, None, "{msg}");
         }
     }
 
