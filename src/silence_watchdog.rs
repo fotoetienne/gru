@@ -7,7 +7,7 @@
 
 use crate::agent::AgentEvent;
 use crate::agent_runner::AgentRunnerError;
-use crate::process_activity::{sample_tree, TreeSample};
+use crate::process_activity::{ProcessTree, TreeSample};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -117,6 +117,9 @@ pub(crate) struct SilenceWatchdog {
     last_event: Instant,
     /// Last time the process tree was seen working during this silence.
     last_tree_activity: Option<Instant>,
+    /// The agent's processes, followed for the whole run so that one whose
+    /// parent exits stays in view.
+    tree: ProcessTree,
     /// Previous process-tree sample from this silence.
     sample: Option<TreeSample>,
     /// Whether the latest sample could be compared with an earlier one.
@@ -138,6 +141,7 @@ impl SilenceWatchdog {
             last_output: now,
             last_event: now,
             last_tree_activity: None,
+            tree: ProcessTree::default(),
             sample: None,
             activity_known: false,
             base_phase: Phase::Startup,
@@ -220,7 +224,7 @@ impl SilenceWatchdog {
     /// the idle limit measured from the agent's last output.
     pub(crate) async fn sample_activity(&mut self, pid: Option<u32>) {
         let Some(pid) = pid else { return };
-        let Some(sample) = sample_tree(pid).await else {
+        let Some(sample) = self.tree.sample(pid).await else {
             self.activity_known = false;
             return;
         };

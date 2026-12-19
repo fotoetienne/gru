@@ -27,6 +27,8 @@ struct ProcessRow {
     pid: u32,
     ppid: u32,
     pgid: u32,
+    /// Start time in the platform's own format, only compared for equality.
+    started: String,
     usage: Usage,
 }
 
@@ -85,70 +87,103 @@ impl TreeSample {
     }
 }
 
-/// Samples the process tree rooted at `root`. Returns `None` if the process
-/// table can't be read in time or `root` is gone.
-pub(crate) async fn sample_tree(root: u32) -> Option<TreeSample> {
-    let sampling = async {
-        let rows = platform::process_table().await?;
-        // Reading per-process usage can touch `/proc`, so keep it off the
-        // runtime's worker threads.
-        tokio::task::spawn_blocking(move || build_sample(&rows, root))
-            .await
-            .ok()?
-    };
-    match tokio::time::timeout(SAMPLE_TIMEOUT, sampling).await {
-        Ok(sample) => sample,
-        Err(_) => {
-            log::debug!("Process tree sampling timed out");
-            None
-        }
-    }
-}
-
-fn build_sample(rows: &[ProcessRow], root: u32) -> Option<TreeSample> {
-    let members = tree_members(rows, root, platform::own_process_group());
-    if members.is_empty() {
-        return None;
-    }
-    let processes = rows
-        .iter()
-        .filter(|row| members.contains(&row.pid))
-        .map(|row| (row.pid, platform::complete_usage(row)))
-        .collect();
-    Some(TreeSample {
-        taken_at: Instant::now(),
-        processes,
-    })
-}
-
-/// PIDs of `root`, its descendants, and the other members of any process
-/// group they lead or joined. The groups catch processes whose parent exited
-/// and left them reparented to init.
+/// Follows one agent's processes across samples.
 ///
-/// `own_pgid` is Gru's group. The agent is spawned into it, so it also holds
-/// processes that have nothing to do with the agent and is never expanded.
-fn tree_members(rows: &[ProcessRow], root: u32, own_pgid: Option<u32>) -> HashSet<u32> {
-    let mut members = HashSet::new();
-    if !rows.iter().any(|row| row.pid == root) {
-        return members;
+/// A process stays in the tree once seen, even if its parent exits and it is
+/// reparented to init. That includes processes in Gru's own group, which can't
+/// be traced by group.
+#[derive(Debug, Default)]
+pub(crate) struct ProcessTree {
+    /// Start time of each live process seen in the tree, by PID. A different
+    /// start time means the PID was reused.
+    known: HashMap<u32, String>,
+    /// Start time of the leader of each process group seen in the tree, by
+    /// group ID. `None` if the leader had already exited. A PID isn't reused
+    /// while its group has members, so a new process with the group's ID means
+    /// the group seen earlier is gone.
+    groups: HashMap<u32, Option<String>>,
+}
+
+impl ProcessTree {
+    /// Samples the process tree rooted at `root`. Returns `None` if the
+    /// process table can't be read in time or `root` is gone.
+    pub(crate) async fn sample(&mut self, root: u32) -> Option<TreeSample> {
+        let sampling = async {
+            let mut rows = platform::process_table().await?;
+            let members = self.update(&rows, root, platform::own_process_group());
+            if members.is_empty() {
+                return None;
+            }
+            rows.retain(|row| members.contains(&row.pid));
+            // Reading per-process usage can touch `/proc`, so keep it off the
+            // runtime's worker threads.
+            tokio::task::spawn_blocking(move || TreeSample {
+                processes: rows
+                    .iter()
+                    .map(|row| (row.pid, platform::complete_usage(row)))
+                    .collect(),
+                taken_at: Instant::now(),
+            })
+            .await
+            .ok()
+        };
+        match tokio::time::timeout(SAMPLE_TIMEOUT, sampling).await {
+            Ok(sample) => sample,
+            Err(_) => {
+                log::debug!("Process tree sampling timed out");
+                None
+            }
+        }
     }
-    members.insert(root);
-    let mut groups = HashSet::new();
-    loop {
-        let before = (members.len(), groups.len());
-        for row in rows {
-            if members.contains(&row.ppid) || groups.contains(&row.pgid) {
-                members.insert(row.pid);
+
+    /// Returns the PIDs of `root`, every process seen in the tree before, all
+    /// their descendants, and the other members of their process groups, and
+    /// remembers them for the next call.
+    ///
+    /// `own_pgid` is Gru's group. The agent is spawned into it, so it also
+    /// holds processes that have nothing to do with the agent and is never
+    /// expanded.
+    fn update(&mut self, rows: &[ProcessRow], root: u32, own_pgid: Option<u32>) -> HashSet<u32> {
+        let started: HashMap<u32, &String> =
+            rows.iter().map(|row| (row.pid, &row.started)).collect();
+        if !started.contains_key(&root) {
+            return HashSet::new();
+        }
+        self.known
+            .retain(|pid, seen| started.get(pid).is_some_and(|now| *now == seen));
+        self.groups.retain(|pgid, leader| match started.get(pgid) {
+            Some(now) => leader.as_ref() == Some(*now),
+            None => true,
+        });
+
+        let mut members: HashSet<u32> = self.known.keys().copied().collect();
+        members.insert(root);
+        let mut groups: HashSet<u32> = self.groups.keys().copied().collect();
+        loop {
+            let before = (members.len(), groups.len());
+            for row in rows {
+                if members.contains(&row.ppid) || groups.contains(&row.pgid) {
+                    members.insert(row.pid);
+                }
+                if members.contains(&row.pid) && Some(row.pgid) != own_pgid {
+                    groups.insert(row.pgid);
+                }
             }
-            if members.contains(&row.pid) && Some(row.pgid) != own_pgid {
-                groups.insert(row.pgid);
+            // Parents can be listed after their children, so repeat until a
+            // pass adds nothing.
+            if (members.len(), groups.len()) == before {
+                break;
             }
         }
-        // Parents can be listed after their children, so repeat until a pass
-        // adds nothing.
-        if (members.len(), groups.len()) == before {
-            return members;
-        }
+
+        // Rebuilding from live rows also forgets groups with no members left.
+        let live = || rows.iter().filter(|row| members.contains(&row.pid));
+        self.known = live().map(|row| (row.pid, row.started.clone())).collect();
+        self.groups = live()
+            .filter(|row| Some(row.pgid) != own_pgid)
+            .map(|row| (row.pgid, started.get(&row.pgid).map(|s| s.to_string())))
+            .collect();
+        members
     }
 }
 
@@ -171,6 +206,7 @@ fn parse_proc_stat(stat: &str, ticks_per_sec: u64) -> Option<ProcessRow> {
         pid: pid.trim().parse().ok()?,
         ppid: fields.get(1)?.parse().ok()?,
         pgid: fields.get(2)?.parse().ok()?,
+        started: fields.get(19)?.to_string(),
         usage: Usage {
             cpu: to_duration(utime + stime),
             reaped_cpu: to_duration(cutime + cstime),
@@ -179,16 +215,23 @@ fn parse_proc_stat(stat: &str, ticks_per_sec: u64) -> Option<ProcessRow> {
     })
 }
 
-/// Parses one line of `ps -o pid=,ppid=,pgid=,time=`.
+/// Parses one line of `ps -o pid=,ppid=,pgid=,time=,lstart=`.
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
 fn parse_ps_line(line: &str) -> Option<ProcessRow> {
     let mut fields = line.split_whitespace();
-    Some(ProcessRow {
-        pid: fields.next()?.parse().ok()?,
-        ppid: fields.next()?.parse().ok()?,
-        pgid: fields.next()?.parse().ok()?,
+    let pid = fields.next()?.parse().ok()?;
+    let ppid = fields.next()?.parse().ok()?;
+    let pgid = fields.next()?.parse().ok()?;
+    let cpu = parse_ps_time(fields.next()?)?;
+    // `lstart` is the rest of the line, like `Fri Dec 18 23:02:01 2026`.
+    let started = fields.collect::<Vec<_>>().join(" ");
+    (!started.is_empty()).then(|| ProcessRow {
+        pid,
+        ppid,
+        pgid,
+        started,
         usage: Usage {
-            cpu: parse_ps_time(fields.next()?)?,
+            cpu,
             ..Usage::default()
         },
     })
@@ -271,9 +314,11 @@ mod platform {
 
     pub(super) async fn process_table() -> Option<Vec<ProcessRow>> {
         let output = tokio::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid=,pgid=,time="])
+            .args(["-axo", "pid=,ppid=,pgid=,time=,lstart="])
             // Keeps the decimal separator a '.'.
             .env("LC_ALL", "C")
+            // Keeps start times the same across a clock change.
+            .env("TZ", "UTC")
             .stdin(std::process::Stdio::null())
             // A hung `ps` is killed when the sampling timeout drops this.
             .kill_on_drop(true)
@@ -366,8 +411,19 @@ mod tests {
             pid,
             ppid,
             pgid,
+            started: "t0".to_string(),
             usage: Usage::default(),
         }
+    }
+
+    fn started(mut row: ProcessRow, started: &str) -> ProcessRow {
+        row.started = started.to_string();
+        row
+    }
+
+    /// Members found by a tree with no history.
+    fn tree_members(rows: &[ProcessRow], root: u32, own_pgid: Option<u32>) -> HashSet<u32> {
+        ProcessTree::default().update(rows, root, own_pgid)
     }
 
     fn sample(taken_at: Instant, processes: &[(u32, u64, u64)]) -> TreeSample {
@@ -426,6 +482,67 @@ mod tests {
     }
 
     #[test]
+    fn test_tree_keeps_seen_processes_after_reparenting() {
+        // 30 is in Gru's own group (5) and 31 is in the launcher's (20).
+        let mut tree = ProcessTree::default();
+        let launcher = [
+            row(10, 1, 5),
+            row(20, 10, 20),
+            row(30, 20, 5),
+            row(31, 20, 20),
+        ];
+        assert_eq!(
+            tree.update(&launcher, 10, Some(5)),
+            HashSet::from([10, 20, 30, 31])
+        );
+
+        // The launcher exits. New children, and new members of its group, are
+        // still found; an unrelated process in Gru's group is not.
+        let reparented = [
+            row(10, 1, 5),
+            row(30, 1, 5),
+            row(31, 1, 20),
+            row(32, 30, 5),
+            row(33, 1, 20),
+            row(40, 1, 5),
+        ];
+        let expected = HashSet::from([10, 30, 31, 32, 33]);
+        assert_eq!(tree.update(&reparented, 10, Some(5)), expected);
+        assert_eq!(tree.update(&reparented, 10, Some(5)), expected);
+    }
+
+    #[test]
+    fn test_tree_finds_new_group_members_after_seen_ones_exit() {
+        let mut tree = ProcessTree::default();
+        tree.update(&[row(10, 1, 5), row(20, 10, 20)], 10, Some(5));
+        assert_eq!(
+            tree.update(&[row(10, 1, 5), row(21, 1, 20)], 10, Some(5)),
+            HashSet::from([10, 21])
+        );
+    }
+
+    #[test]
+    fn test_tree_drops_reused_pids_and_groups() {
+        let mut tree = ProcessTree::default();
+        let first = [row(10, 1, 5), row(20, 10, 20), row(30, 20, 5)];
+        tree.update(&first, 10, Some(5));
+
+        // 30 is now another process, and so is 20, leading a new group.
+        let reused = [
+            row(10, 1, 5),
+            started(row(20, 1, 20), "t1"),
+            started(row(21, 20, 20), "t1"),
+            started(row(30, 1, 5), "t1"),
+        ];
+        assert_eq!(tree.update(&reused, 10, Some(5)), HashSet::from([10]));
+
+        // The same when the leader was already gone when the group was seen.
+        let mut tree = ProcessTree::default();
+        tree.update(&[row(10, 1, 5), row(21, 10, 20)], 10, Some(5));
+        assert_eq!(tree.update(&reused, 10, Some(5)), HashSet::from([10]));
+    }
+
+    #[test]
     fn test_is_active_since() {
         let start = Instant::now();
         let before = sample(start, &[(1, 5_000, 0), (2, 90_000, 0)]);
@@ -465,13 +582,14 @@ mod tests {
 
     #[test]
     fn test_parse_proc_stat() {
-        let stat = "42 (a) (b c) S 7 40 40 0 -1 4194304 1 2 3 4 150 50 9 9 20 0 1 0 100";
+        let stat = "42 (a) (b c) S 7 40 40 0 -1 4194304 1 2 3 4 150 50 9 9 20 0 1 0 777 100";
         assert_eq!(
             parse_proc_stat(stat, 100),
             Some(ProcessRow {
                 pid: 42,
                 ppid: 7,
                 pgid: 40,
+                started: "777".to_string(),
                 usage: Usage {
                     cpu: Duration::from_secs(2),
                     reaped_cpu: Duration::from_millis(180),
@@ -484,10 +602,12 @@ mod tests {
 
     #[test]
     fn test_parse_ps_line() {
-        let parsed = parse_ps_line("  42     7    40   1:02.50").unwrap();
+        let parsed = parse_ps_line("  42     7    40   1:02.50 Fri Dec 18 23:02:01 2026 ").unwrap();
         assert_eq!((parsed.pid, parsed.ppid, parsed.pgid), (42, 7, 40));
         assert_eq!(parsed.usage.cpu, Duration::from_millis(62_500));
+        assert_eq!(parsed.started, "Fri Dec 18 23:02:01 2026");
         assert_eq!(parse_ps_line("42 7"), None);
+        assert_eq!(parse_ps_line("42 7 40 1:02.50"), None);
     }
 
     #[test]
@@ -509,9 +629,47 @@ mod tests {
     #[tokio::test]
     async fn test_sample_tree_reads_live_processes() {
         let own = std::process::id();
-        let sample = sample_tree(own).await.expect("own process is sampled");
+        let sample = ProcessTree::default()
+            .sample(own)
+            .await
+            .expect("own process is sampled");
         assert!(sample.processes.contains_key(&own));
-        assert!(sample_tree(u32::MAX).await.is_none());
+        assert!(ProcessTree::default().sample(u32::MAX).await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sample_keeps_worker_whose_launcher_exited() {
+        use std::io::{BufRead, Write};
+
+        // The inner shell starts a worker in this test's own process group,
+        // then exits once it reads a line.
+        let script = "sh -c 'sleep 60 >/dev/null 2>&1 & echo $!; read x'; echo exited; read y";
+        let mut shell = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = shell.stdin.take().unwrap();
+        let mut lines = std::io::BufReader::new(shell.stdout.take().unwrap()).lines();
+        let worker: u32 = lines.next().unwrap().unwrap().trim().parse().unwrap();
+
+        let mut tree = ProcessTree::default();
+        let before = tree.sample(shell.id()).await;
+        stdin.write_all(b"\n").unwrap();
+        let exited = lines.next().unwrap().unwrap();
+        let after = tree.sample(shell.id()).await;
+
+        // Clean up before asserting, so a failure leaves nothing running.
+        // SAFETY: signals the worker started above, which is still asleep.
+        unsafe { libc::kill(worker as libc::pid_t, libc::SIGKILL) };
+        drop(stdin);
+        shell.wait().unwrap();
+
+        assert_eq!(exited, "exited");
+        assert!(before.unwrap().processes.contains_key(&worker));
+        assert!(after.unwrap().processes.contains_key(&worker));
     }
 
     /// Checks the platform's reaped-children counter, including its units,
@@ -540,7 +698,7 @@ mod tests {
             })
             .sum();
 
-        let sample = sample_tree(shell.id()).await.unwrap();
+        let sample = ProcessTree::default().sample(shell.id()).await.unwrap();
         let reaped = sample.processes[&shell.id()].reaped_cpu.as_secs_f64();
         drop(shell.stdin.take());
         shell.wait().unwrap();
