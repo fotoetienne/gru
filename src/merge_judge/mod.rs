@@ -993,9 +993,24 @@ async fn fetch_pr_context(
     )
     .await?;
 
+    // Without a Minion signature (e.g. a sweep of a non-Minion branch) the
+    // missed-review note is recognized by its author instead.
+    let bot_login = if results[1].contains(MISSED_REVIEW_MARKER) {
+        match github::get_authenticated_user(host).await {
+            Ok(login) => Some(login),
+            Err(e) => {
+                log::warn!("Could not identify Gru's own comments: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let comments = drop_missed_review_notes(&results[1], bot_login.as_deref());
+
     Ok(PrContext {
         diff: results[0].clone(),
-        comments: filter_bookkeeping_ndjson(results[1].as_bytes()),
+        comments: filter_bookkeeping_ndjson(comments.as_bytes()),
         reviews: filter_bookkeeping_ndjson(results[2].as_bytes()),
         review_comments: filter_bookkeeping_ndjson(results[3].as_bytes()),
     })
@@ -3021,9 +3036,18 @@ mod tests {
             );
             return;
         }
-        let err = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
-            .await
-            .unwrap_err();
+        let err = finish_merge(
+            "github.com",
+            "o",
+            "r",
+            "9",
+            &direct_pending(),
+            None,
+            "abc",
+            true,
+        )
+        .await
+        .unwrap_err();
         assert!(format!("{err:#}").contains("BLOCKED"), "{err:#}");
     }
 
@@ -3053,9 +3077,18 @@ mod tests {
             );
             return;
         }
-        let outcome = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
-            .await
-            .unwrap();
+        let outcome = finish_merge(
+            "github.com",
+            "o",
+            "r",
+            "9",
+            &direct_pending(),
+            None,
+            "abc",
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, MergeOutcome::Queued);
     }
 
@@ -3086,9 +3119,18 @@ mod tests {
             );
             return;
         }
-        let outcome = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
-            .await
-            .unwrap();
+        let outcome = finish_merge(
+            "github.com",
+            "o",
+            "r",
+            "9",
+            &direct_pending(),
+            None,
+            "abc",
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, MergeOutcome::Merged);
     }
 
@@ -3119,9 +3161,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(merge_state_failure(&early), None);
-        let err = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
-            .await
-            .unwrap_err();
+        let err = finish_merge(
+            "github.com",
+            "o",
+            "r",
+            "9",
+            &direct_pending(),
+            None,
+            "abc",
+            true,
+        )
+        .await
+        .unwrap_err();
         assert!(format!("{err:#}").contains("BLOCKED"), "{err:#}");
     }
 

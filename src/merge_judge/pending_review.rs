@@ -16,6 +16,9 @@ const COPILOT_REVIEW_WAIT_MINUTES: i64 = 30;
 /// bookkeeping filter so the judge never sees it.
 pub(super) const MISSED_REVIEW_MARKER: &str = "<!-- gru-copilot-review-missed requested=";
 
+/// First words of the same comment.
+const MISSED_REVIEW_OPENING: &str = "⌛ Copilot was asked to review this PR at";
+
 const PENDING_REVIEWS_QUERY: &str =
     "query PrPendingReviews($owner: String!, $repo: String!, $number: Int!) { \
      repository(owner: $owner, name: $repo) { pullRequest(number: $number) { \
@@ -302,12 +305,33 @@ pub(super) fn format_missed_review_note(
     minion_id: Option<&str>,
 ) -> String {
     format!(
-        "⌛ Copilot was asked to review this PR at {}, but no review arrived within \
+        "{MISSED_REVIEW_OPENING} {}, but no review arrived within \
          {COPILOT_REVIEW_WAIT_MINUTES} minutes. Gru is continuing without it.\n{}{}",
         requested_at.format("%Y-%m-%d %H:%M UTC"),
         missed_review_marker(requested_at),
         signature(minion_id),
     )
+}
+
+/// Remove missed-review notes written by `bot_login` from PR comments (one
+/// JSON object per line). Gru may share its account with a human, so a
+/// comment that merely quotes the note is kept.
+pub(super) fn drop_missed_review_notes(comments: &str, bot_login: Option<&str>) -> String {
+    let is_note = |line: &str| {
+        let Ok(c) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        bot_login.is_some()
+            && c["user"]["login"].as_str() == bot_login
+            && c["body"].as_str().is_some_and(|b| {
+                b.starts_with(MISSED_REVIEW_OPENING) && b.contains(MISSED_REVIEW_MARKER)
+            })
+    };
+    comments
+        .lines()
+        .filter(|line| !is_note(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Returns whether a comment was posted (`false` if the PR already has it).
@@ -475,6 +499,23 @@ mod tests {
         assert!(is_bookkeeping_body(&note));
     }
 
+    #[test]
+    fn unsigned_missed_review_note_is_hidden_by_author() {
+        let note = format_missed_review_note(Utc::now(), None);
+        let line = |login: &str, body: &str| {
+            serde_json::json!({"user": {"login": login}, "body": body}).to_string()
+        };
+        let ours = line("gru-bot", &note);
+        let spoof = line("mallory", &note);
+        let quote = line("gru-bot", &format!("> {note}\n\nPlease wait for it."));
+        let all = [ours.as_str(), &spoof, &quote].join("\n");
+        assert_eq!(
+            drop_missed_review_notes(&all, Some("gru-bot")),
+            [spoof.as_str(), &quote].join("\n")
+        );
+        assert_eq!(drop_missed_review_notes(&all, None), all);
+    }
+
     #[cfg(unix)]
     mod end_to_end {
         use super::*;
@@ -519,13 +560,13 @@ mod tests {
             .unwrap()
         }
 
-        async fn merge() -> MergeOutcome {
+        async fn merge(judged: Option<&JudgeState>) -> MergeOutcome {
             let pending = PendingMerge {
                 head_sha: "abc".to_string(),
                 base_ref: "main".to_string(),
                 direct: true,
             };
-            finish_merge("github.com", "o", "r", "9", &pending, "abc", true)
+            finish_merge("github.com", "o", "r", "9", &pending, judged, "abc", true)
                 .await
                 .unwrap()
         }
@@ -622,7 +663,32 @@ mod tests {
                 assert_eq!(count(&calls, "pulls/9/merge"), 0, "{calls:#?}");
                 return;
             }
-            assert_eq!(merge().await, MergeOutcome::ReviewPending);
+            assert_eq!(merge(None).await, MergeOutcome::ApprovalOutdated);
+        }
+
+        /// A review that lands after the caller's own feedback check settles
+        /// its request, but the judge never saw it.
+        #[tokio::test]
+        async fn feedback_after_the_verdict_holds_a_judged_merge() {
+            let test = "feedback_after_the_verdict_holds_a_judged_merge";
+            let clean = ("FAKE_MERGE_STATE", "CLEAN");
+            if let Some(calls) = run(test, &[clean, ("FAKE_COMMENT_COUNT", "1")]) {
+                assert_eq!(count(&calls, "pulls/9/merge"), 0, "{calls:#?}");
+                let calls = run(test, &[clean]).unwrap();
+                assert_eq!(count(&calls, "pulls/9/merge"), 1, "{calls:#?}");
+                return;
+            }
+            let mut state = JudgeState::new();
+            state.set_fingerprint_for_test(PrStateFingerprint {
+                head_sha: "abc".to_string(),
+                comment_count: 0,
+                ci_label_hash: 0,
+            });
+            let expected = match std::env::var_os("FAKE_COMMENT_COUNT") {
+                Some(_) => MergeOutcome::ApprovalOutdated,
+                None => MergeOutcome::Merged,
+            };
+            assert_eq!(merge(Some(&state)).await, expected);
         }
 
         #[tokio::test]
@@ -637,7 +703,7 @@ mod tests {
                 assert_eq!(count(&calls, "pulls/9/merge"), 1, "{calls:#?}");
                 return;
             }
-            assert_eq!(merge().await, MergeOutcome::Merged);
+            assert_eq!(merge(None).await, MergeOutcome::Merged);
         }
 
         /// A merge already queued on Gru's behalf is cancelled when a review

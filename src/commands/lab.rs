@@ -4502,7 +4502,9 @@ async fn sweep_orphaned_auto_merge_prs(
                 repo_spec,
             );
 
-            match merge_judge::merge_pr(&host, &owner, &repo, &pr_num_str, &pending).await {
+            // Only a direct merge went through the judge.
+            let judged = pending.direct.then_some(&*judge_state);
+            match merge_judge::merge_pr(&host, &owner, &repo, &pr_num_str, &pending, judged).await {
                 Ok(merge_judge::MergeOutcome::Queued) => {
                     // Keep the approval so a later sweep re-queues the PR
                     // (same head and base) if GitHub drops it from the queue.
@@ -4517,7 +4519,7 @@ async fn sweep_orphaned_auto_merge_prs(
                     // Nothing was attempted: keep the approval (not a failure).
                     judge_state.set_queued_merge(pending);
                 }
-                Ok(merge_judge::MergeOutcome::ReviewPending) => {
+                Ok(merge_judge::MergeOutcome::ApprovalOutdated) => {
                     merge_judge::withdraw_superseded_approval(
                         &host,
                         &owner,

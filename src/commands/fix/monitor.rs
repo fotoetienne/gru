@@ -1711,6 +1711,7 @@ async fn try_judged_merge(
         &ctx.issue_ctx.repo,
         ctx.pr_number,
         &pending,
+        Some(&state.judge_state),
     )
     .await
     {
@@ -1731,7 +1732,7 @@ async fn try_judged_merge(
             state.judge_state.set_queued_merge(pending);
             false
         }
-        Ok(merge_judge::MergeOutcome::ReviewPending) => {
+        Ok(merge_judge::MergeOutcome::ApprovalOutdated) => {
             merge_judge::withdraw_superseded_approval(
                 &ctx.issue_ctx.host,
                 &ctx.issue_ctx.owner,

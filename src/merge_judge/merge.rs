@@ -38,12 +38,17 @@ pub(super) fn auto_merge_command_args(
 /// branches that require a merge queue, enqueues with `expectedHeadOid`.
 /// Both either act on the approved head or fail; the caller retries while
 /// the head is unchanged. GitHub drops a queued PR when new commits land.
+///
+/// `judged` is the state holding the verdict behind this merge, or `None` if
+/// no judge was needed. With it, feedback newer than the verdict also stops
+/// the merge.
 pub(crate) async fn merge_pr(
     host: &str,
     owner: &str,
     repo: &str,
     pr_number: &str,
     pending: &PendingMerge,
+    judged: Option<&JudgeState>,
 ) -> Result<MergeOutcome> {
     // Final gate, right before merging or enqueueing. The judge can run for
     // minutes after the caller's readiness check, so re-check everything
@@ -90,6 +95,7 @@ pub(crate) async fn merge_pr(
         repo,
         pr_number,
         pending,
+        judged,
         &readiness_head,
         readiness.is_ready(),
     )
@@ -97,18 +103,20 @@ pub(crate) async fn merge_pr(
 }
 
 /// The last steps of [`merge_pr`], after the readiness check: re-read the
-/// merge state, check for pending reviews, validate the PR gate, then merge
+/// merge state, check for pending reviews and unseen feedback, validate the PR gate, then merge
 /// or enqueue.
 ///
 /// The gate is fetched last, after the final merge-state read, so a base
 /// change or hold label that lands during that request is still seen. Only a
 /// head change after the gate is left to the SHA pin on the merge itself.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_merge(
     host: &str,
     owner: &str,
     repo: &str,
     pr_number: &str,
     pending: &PendingMerge,
+    judged: Option<&JudgeState>,
     readiness_head: &str,
     ready: bool,
 ) -> Result<MergeOutcome> {
@@ -134,7 +142,15 @@ pub(super) async fn finish_merge(
             "⏳ Holding merge of PR #{pr_number}: waiting for a requested review from {}",
             who.join(", ")
         );
-        return Ok(MergeOutcome::ReviewPending);
+        return Ok(MergeOutcome::ApprovalOutdated);
+    }
+    // After the check above, not before: a review submitted in between would
+    // settle its request without being counted.
+    if let Some(state) = judged {
+        if !comments_unchanged_since_verdict(host, owner, repo, pr_number, state).await? {
+            println!("💬 PR #{pr_number} got new comments or reviews before merging; re-judging");
+            return Ok(MergeOutcome::ApprovalOutdated);
+        }
     }
     // Fetched last, immediately before acting.
     let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
@@ -181,10 +197,10 @@ pub(crate) enum MergeOutcome {
     /// Not a failure: callers keep the approval and re-check later without
     /// counting it against the merge.
     Deferred,
-    /// No merge was attempted: a requested review is pending. The verdict
-    /// predates that review, so callers withdraw the approval
-    /// ([`withdraw_superseded_approval`]) and judge again once it is settled.
-    ReviewPending,
+    /// No merge was attempted: a requested review is pending, or feedback
+    /// arrived after the verdict. Callers withdraw the approval
+    /// ([`withdraw_superseded_approval`]) and judge again.
+    ApprovalOutdated,
 }
 
 /// Drop an approval whose verdict predates a review or comment, so the PR is
