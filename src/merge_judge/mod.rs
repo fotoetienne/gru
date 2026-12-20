@@ -1643,6 +1643,12 @@ pub(crate) async fn evaluate(
         ReviewCheck::Proceed { commented: true } => fingerprint.comment_count += 1,
         ReviewCheck::Proceed { commented: false } => {}
     }
+    // A review that landed since the snapshot settles its request. Leave it
+    // for the next poll, which hands it to the Minion before judging.
+    if current_comment_count(host, owner, repo, pr_number).await? > fingerprint.comment_count {
+        log::info!("PR #{pr_number} got new feedback before judging; re-evaluating next poll");
+        return Ok(None);
+    }
 
     println!("🧑‍⚖️ Invoking merge-readiness judge for PR #{}...", pr_number);
     if let Some(p) = &policy {
@@ -2169,6 +2175,12 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
             state.clear_pending_merge();
             return;
         }
+        PendingAuthorization::ReviewPending => {
+            if let Some(pending) = state.pending_merge().filter(|p| !p.direct).cloned() {
+                withdraw_superseded_approval(host, owner, repo, pr_number, &pending, state).await;
+                return;
+            }
+        }
         PendingAuthorization::Withdrawn => {}
     }
     let cancelled = tokio::time::timeout(
@@ -2203,6 +2215,8 @@ enum PendingAuthorization {
     Unknown,
     Closed,
     Authorized,
+    /// Authorized, except that a requested review is pending.
+    ReviewPending,
     Withdrawn,
 }
 
@@ -2227,25 +2241,11 @@ async fn pending_merge_authorization(
     // A push or retarget supersedes the approval: what GitHub would merge
     // now was never judged.
     let superseded = state.pending_merge_superseded_by(&gate.head, &gate.base);
-    // A review requested since the verdict holds a merge already in GitHub's
-    // queue too. Unreadable counts as pending.
-    let review_pending = || async {
-        match fetch_pending_reviews(host, owner, repo, pr_number).await {
-            Ok(p) => matches!(p.hold(Utc::now()), ReviewHold::Waiting(_)),
-            Err(e) => {
-                log::warn!(
-                    "Could not check PR #{pr_number} for pending reviews with a merge pending: {e:#}"
-                );
-                true
-            }
-        }
-    };
     // Feedback last: a comment or COMMENTED review doesn't clear an
     // approval. Unreadable counts as changed.
     if !superseded
         && !merge_authorization_withdrawn(&gate.labels)
         && !approval_lost(host, owner, repo, pr_number).await
-        && !review_pending().await
         && comments_unchanged_since_verdict(host, owner, repo, pr_number, state)
             .await
             .unwrap_or_else(|e| {
@@ -2255,7 +2255,20 @@ async fn pending_merge_authorization(
                 false
             })
     {
-        return PendingAuthorization::Authorized;
+        // A review requested since the verdict holds a merge already in
+        // GitHub's queue too. Unreadable counts as pending.
+        return match fetch_pending_reviews(host, owner, repo, pr_number).await {
+            Ok(p) if !matches!(p.hold(Utc::now()), ReviewHold::Waiting(_)) => {
+                PendingAuthorization::Authorized
+            }
+            Ok(_) => PendingAuthorization::ReviewPending,
+            Err(e) => {
+                log::warn!(
+                    "Could not check PR #{pr_number} for pending reviews with a merge pending: {e:#}"
+                );
+                PendingAuthorization::ReviewPending
+            }
+        };
     }
     PendingAuthorization::Withdrawn
 }

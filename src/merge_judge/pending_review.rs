@@ -559,6 +559,29 @@ mod tests {
             assert!(state.last_fingerprint().is_none());
         }
 
+        /// A review that settles its request after the snapshot goes to the
+        /// Minion first; a policy-file change escalates despite a pending one.
+        #[tokio::test]
+        async fn judge_skips_unseen_feedback_but_policy_change_escalates() {
+            let test = "judge_skips_unseen_feedback_but_policy_change_escalates";
+            if let Some(calls) = run(test, &[("FAKE_COMMENT_COUNT", "1")]) {
+                assert_eq!(count(&calls, "pr diff"), 0, "{calls:#?}");
+                let alice = person("alice");
+                let env = [
+                    ("FAKE_REVIEW_REQUESTS", alice.as_str()),
+                    ("FAKE_FILES", r#"["MERGE_POLICY.md",null]"#),
+                ];
+                run(test, &env).unwrap();
+                return;
+            }
+            let mut state = JudgeState::new();
+            let action = judge(&mut state).await.map(|r| r.action);
+            let expected = std::env::var("FAKE_FILES")
+                .is_ok()
+                .then_some(JudgeAction::Escalate);
+            assert_eq!(action, expected);
+        }
+
         #[tokio::test]
         async fn judge_runs_after_copilot_misses_the_limit_with_one_note() {
             let test = "judge_runs_after_copilot_misses_the_limit_with_one_note";
@@ -640,6 +663,10 @@ mod tests {
                     1,
                     "{calls:#?}"
                 );
+                // Not direct: the auto-merge on GitHub is a maintainer's.
+                let env = [env[0], env[1], env[2], ("FAKE_DIRECT", "no")];
+                let calls = run(test, &env).unwrap();
+                assert_eq!(count(&calls, "disablePullRequestAutoMerge"), 0);
                 return;
             }
             let mut state = JudgeState::new();
@@ -651,7 +678,7 @@ mod tests {
             state.set_queued_merge(PendingMerge {
                 head_sha: "abc".to_string(),
                 base_ref: "main".to_string(),
-                direct: true,
+                direct: std::env::var_os("FAKE_DIRECT").is_none(),
             });
             revoke_pending_merge_if_withdrawn("github.com", "o", "r", "9", &mut state).await;
             let kept = std::env::var("FAKE_EXPECT").as_deref() == Ok("kept");
@@ -680,7 +707,7 @@ mod tests {
                 let mut state = JudgeState::new();
                 judge(&mut state).await.unwrap();
                 state.set_queued_merge(pending.clone());
-                withdraw_for_pending_review("github.com", "o", "r", "9", &pending, &mut state)
+                withdraw_superseded_approval("github.com", "o", "r", "9", &pending, &mut state)
                     .await;
                 assert!(!state.has_pending_merge());
                 assert!(state.last_fingerprint().is_none());

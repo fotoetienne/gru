@@ -183,13 +183,15 @@ pub(crate) enum MergeOutcome {
     Deferred,
     /// No merge was attempted: a requested review is pending. The verdict
     /// predates that review, so callers withdraw the approval
-    /// ([`withdraw_for_pending_review`]) and judge again once it is settled.
+    /// ([`withdraw_superseded_approval`]) and judge again once it is settled.
     ReviewPending,
 }
 
-/// Drop an approval after [`MergeOutcome::ReviewPending`]. A direct merge may
-/// already sit in the merge queue, so that entry is cancelled too.
-pub(crate) async fn withdraw_for_pending_review(
+/// Drop an approval whose verdict predates a review or comment, so the PR is
+/// judged again. A direct merge may already sit in the merge queue, so that
+/// entry is cancelled too. Any other GitHub merge isn't Gru's (its approval is
+/// dropped as soon as Gru enables auto-merge) and is left alone.
+pub(crate) async fn withdraw_superseded_approval(
     host: &str,
     owner: &str,
     repo: &str,

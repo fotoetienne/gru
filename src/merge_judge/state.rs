@@ -359,7 +359,6 @@ impl JudgeState {
 
     /// The approved merge to retry, if any, ignoring backoff. Only valid
     /// while the PR state matches the evaluated one; new evaluations clear it.
-    #[cfg(test)]
     pub(crate) fn pending_merge(&self) -> Option<&PendingMerge> {
         self.merge.as_ref().map(|m| &m.pending)
     }

@@ -4518,7 +4518,7 @@ async fn sweep_orphaned_auto_merge_prs(
                     judge_state.set_queued_merge(pending);
                 }
                 Ok(merge_judge::MergeOutcome::ReviewPending) => {
-                    merge_judge::withdraw_for_pending_review(
+                    merge_judge::withdraw_superseded_approval(
                         &host,
                         &owner,
                         &repo,

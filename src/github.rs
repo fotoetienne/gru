@@ -4350,7 +4350,8 @@ pub(crate) mod fake_gh {
     /// JSON list of each review's inline comments (or `fail`). `FAKE_REVIEW_REQUESTS`
     /// and `FAKE_REVIEW_TIMELINE` are the GraphQL nodes of the pending-reviews
     /// query (or its REST output with `FAKE_GRAPHQL=fail`), and
-    /// `FAKE_COMMENTS` the PR's comments. `FAKE_READY=yes` answers the
+    /// `FAKE_COMMENTS` the PR's comments. `FAKE_COMMENT_COUNT` is the live
+    /// comment count (the snapshot always reports 0). `FAKE_READY=yes` answers the
     /// merge-readiness query with an approved PR that has no checks. No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
@@ -4397,7 +4398,7 @@ case "$*" in
             echo 'HTTP 404: Not Found' >&2
             exit 1
         fi
-        printf '%s\n' '{"data":{"repository":{"pullRequest":{"comments":{"totalCount":0},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"comments":{"totalCount":'"${FAKE_COMMENT_COUNT:-0}"'},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
     *disablePullRequestAutoMerge*|*dequeuePullRequest*)
         [ "$FAKE_CANCEL" = fail ] && exit 1
         # `fail_once`: the first cancel fails, later ones succeed.

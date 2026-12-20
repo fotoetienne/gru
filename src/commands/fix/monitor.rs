@@ -1642,6 +1642,9 @@ async fn handle_ready_to_merge(
                 // retries it (head-checked) via retry_pending_escalation, so
                 // this failure cap must not escalate again.
                 state.judge_state.mark_failure_escalated();
+            } else if state.judge_state.consecutive_failures() == 0 {
+                // Failed before judging (e.g. reading the PR's state).
+                println!("🔄 Could not check PR #{}; will retry...", ctx.pr_number);
             } else {
                 let backoff = state.judge_state.retry_backoff_minutes();
                 println!(
@@ -1663,41 +1666,40 @@ async fn try_judged_merge(
     ctx: &MonitorContext<'_>,
     pending: merge_judge::PendingMerge,
 ) -> bool {
-    // A judged (policy) merge must not take feedback the judge never saw: a
-    // comment or COMMENTED review added while it ran changes no pin. On a
-    // change, or if that can't be checked, withdraw the approval and any
-    // queue entry; the next poll re-judges.
-    if pending.direct {
-        let unchanged = merge_judge::comments_unchanged_since_verdict(
+    // The merge must not take feedback the judge never saw: a comment or
+    // COMMENTED review added while it ran (such as a late Copilot review)
+    // changes no pin. On a change, or if that can't be checked, withdraw the
+    // approval and any queue entry; the next poll re-judges.
+    let unchanged = merge_judge::comments_unchanged_since_verdict(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        &state.judge_state,
+    )
+    .await;
+    if !matches!(unchanged, Ok(true)) {
+        match unchanged {
+            Ok(_) => println!(
+                "💬 PR #{} got new comments or reviews during judging; re-judging",
+                ctx.pr_number
+            ),
+            Err(e) => log::warn!(
+                "Could not re-check comments on PR #{} before merging: {e:#}",
+                ctx.pr_number
+            ),
+        }
+        merge_judge::withdraw_superseded_approval(
             &ctx.issue_ctx.host,
             &ctx.issue_ctx.owner,
             &ctx.issue_ctx.repo,
             ctx.pr_number,
-            &state.judge_state,
+            &pending,
+            &mut state.judge_state,
         )
         .await;
-        if !matches!(unchanged, Ok(true)) {
-            match unchanged {
-                Ok(_) => println!(
-                    "💬 PR #{} got new comments or reviews during judging; re-judging",
-                    ctx.pr_number
-                ),
-                Err(e) => log::warn!(
-                    "Could not re-check comments on PR #{} before merging: {e:#}",
-                    ctx.pr_number
-                ),
-            }
-            merge_judge::withdraw_approval(
-                &ctx.issue_ctx.host,
-                &ctx.issue_ctx.owner,
-                &ctx.issue_ctx.repo,
-                ctx.pr_number,
-                &mut state.judge_state,
-            )
-            .await;
-            state.reset_ready_to_merge_backoff();
-            return false;
-        }
+        state.reset_ready_to_merge_backoff();
+        return false;
     }
     // merge_pr re-checks head, base, the human-review hold, and readiness
     // for the approved head right before merging. On any mismatch it fails
@@ -1730,7 +1732,7 @@ async fn try_judged_merge(
             false
         }
         Ok(merge_judge::MergeOutcome::ReviewPending) => {
-            merge_judge::withdraw_for_pending_review(
+            merge_judge::withdraw_superseded_approval(
                 &ctx.issue_ctx.host,
                 &ctx.issue_ctx.owner,
                 &ctx.issue_ctx.repo,
@@ -5037,6 +5039,72 @@ mod tests {
     async fn test_local_work_pending_fails_safe_outside_a_repo() {
         let dir = tempfile::tempdir().unwrap();
         assert!(local_work_pending(dir.path(), Some("main")).await);
+    }
+
+    /// In a repo without a merge policy too, a merge is dropped (leaving
+    /// GitHub's own auto-merge alone) when a review is pending or arrived
+    /// after the verdict.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_judged_merge_dropped_for_pending_or_unseen_review() {
+        use crate::github::fake_gh::{count, run_in_child};
+        let test =
+            "commands::fix::monitor::tests::test_judged_merge_dropped_for_pending_or_unseen_review";
+        let base = [("FAKE_PR", "9"), ("FAKE_READY", "yes")];
+        let run = |extra: &[(&str, &str)]| run_in_child(test, &[&base, extra].concat());
+        if let Some(calls) = run(&[("FAKE_EXPECT", "merged")]) {
+            assert_eq!(count(&calls, "pr merge 9"), 1, "{calls:#?}");
+            for env in [
+                (
+                    "FAKE_REVIEW_REQUESTS",
+                    r#"{"requestedReviewer":{"login":"alice"}}"#,
+                ),
+                ("FAKE_COMMENT_COUNT", "1"),
+            ] {
+                let calls = run(&[env]).unwrap();
+                assert_eq!(count(&calls, "pr merge 9"), 0, "{calls:#?}");
+                assert_eq!(count(&calls, "disablePullRequestAutoMerge"), 0);
+            }
+            return;
+        }
+        let backend = DummyBackend;
+        let (mut issue_ctx, wt_ctx) = make_test_fixtures();
+        issue_ctx.owner = "o".to_string();
+        issue_ctx.repo = "r".to_string();
+        let ctx = MonitorContext {
+            backend: &backend,
+            judge_backend: None,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "9",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let mut state = MonitorLoopState::new(Utc::now(), 8, PolicyMode::Enforce);
+        state.judge_state.record_response(
+            merge_judge::PrStateFingerprint {
+                head_sha: "abc".to_string(),
+                comment_count: 0,
+                ci_label_hash: 0,
+            },
+            &JudgeResponse {
+                confidence: 9,
+                action: JudgeAction::Merge,
+                reasoning: String::new(),
+                policy_rule: None,
+                policy_applied: false,
+            },
+        );
+        let pending = merge_judge::PendingMerge {
+            head_sha: "abc".to_string(),
+            base_ref: "main".to_string(),
+            direct: false,
+        };
+        let merged = try_judged_merge(&mut state, &ctx, pending).await;
+        assert_eq!(merged, std::env::var("FAKE_EXPECT").is_ok());
+        assert!(!state.judge_state.has_pending_merge());
+        // The verdict is forgotten unless the merge went through.
+        assert_eq!(state.judge_state.last_head_sha().is_some(), merged);
     }
 
     /// Baseline must be advanced on the `Err(e)` path of `auto_rebase_pr` so
