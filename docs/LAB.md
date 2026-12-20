@@ -114,7 +114,7 @@ After the agent commits, it runs a code-reviewer subagent and addresses what it 
 
 1. **Self-review.** The Minion posts a review on its own PR, then addresses that review like any other.
 2. **Polling.** It polls the PR right away, then waits 60 seconds, doubling the wait each time nothing happens, up to 5 minutes. Any event resets the wait. Each poll checks, in order, for new reviews, new PR comments, merge conflicts, and failed CI checks, then for merge readiness.
-3. **Reviews and comments.** New review feedback or PR comments from anyone go back to the agent, which pushes fixes and replies.
+3. **Reviews and comments.** New review feedback or PR comments from anyone go back to the agent, which pushes fixes and replies. The exception is a GitHub Copilot review that recommends approval with no open issues, inline comments, or caveats: the Minion skips it, and it doesn't count as a round of review feedback.
 4. **Merge conflicts.** The Minion rebases onto the base branch, resolves conflicts, and force-pushes.
 5. **CI failures.** The failing logs go back to the agent, up to 2 fix attempts.
 6. **Merge readiness.** When the PR passes the checks below, it gets `gru:ready-to-merge`. If it also has `gru:auto-merge`, the merge judge runs.

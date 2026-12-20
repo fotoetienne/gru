@@ -125,6 +125,7 @@ git commit --no-verify
 - `src/progress.rs` - Terminal progress display (spinner, tool status)
 - `src/ci.rs` - CI monitoring, failure analysis, and auto-fix via Claude
 - `src/pr_monitor.rs` - PR polling for reviews, CI status, and merge state
+- `src/copilot_review.rs` - Recognizes Copilot reviews that approve and raise nothing, so they don't use a review round
 - `src/pr_state.rs` - PR state persistence (`.gru_pr_state.json`)
 - `src/worktree_scanner.rs` - Discovers and checks status of worktrees
 - `src/github.rs` - GitHub API functions (gh CLI wrappers)

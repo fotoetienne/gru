@@ -4346,7 +4346,8 @@ pub(crate) mod fake_gh {
     /// merge-state and PR-gate queries (as on a GHES without GraphQL: the gate
     /// query reports `HTTP 404: Not Found`). `FAKE_MERGE_STATE`
     /// (and `FAKE_MERGE_STATE_2` for later reads) and `FAKE_MERGE_QUEUE=yes`
-    /// script the `mergeStateStatus` query. No repo has a merge policy.
+    /// script the `mergeStateStatus` query. `FAKE_REVIEW_COMMENTS` is the
+    /// JSON list of each review's inline comments (or `fail`). No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
@@ -4413,6 +4414,9 @@ case "$*" in
         gate_labels='"gru:auto-merge"'
         [ "$FAKE_OPT_IN" = no ] && gate_labels=''
         printf '%s\n' '{"head":"abc","base":"main","labels":['"$gate_labels"'],"state":"open"}' ;;
+    *pulls/"$FAKE_PR"/reviews/*/comments*)
+        [ "$FAKE_REVIEW_COMMENTS" = fail ] && exit 1
+        printf '%s\n' "$FAKE_REVIEW_COMMENTS" ;;
     "api user"*)
         printf 'gru-bot\n' ;;
     *) ;;

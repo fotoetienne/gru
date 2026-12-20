@@ -760,7 +760,16 @@ async fn post_exit_notification_if_needed(
         }
     };
 
-    let count = pr_monitor::count_unaddressed_reviews(&reviews, minion_id, review_baseline);
+    let count = pr_monitor::count_reviews_needing_response(
+        host,
+        owner,
+        repo,
+        pr_number,
+        &reviews,
+        minion_id,
+        review_baseline,
+    )
+    .await;
 
     if !pr_monitor::should_post_exit_notification(is_open, count) {
         return;
@@ -1805,10 +1814,11 @@ async fn apply_bot_reply_idempotency_filter(
 /// without spinning up the monitor loop.
 #[derive(Debug, PartialEq, Eq)]
 enum PostFilterAction {
-    /// Feedback is empty with no fetch failures — advance the baseline and
-    /// skip the agent invocation.
+    /// Nothing needs a response (empty, or only clean automated approvals)
+    /// and no fetches failed — advance the baseline and skip the agent
+    /// invocation.
     SkipAdvance,
-    /// Feedback is empty but some upstream fetches failed — hold the
+    /// Nothing fetched needs a response but some fetches failed — hold the
     /// baseline and retry on the next poll cycle.
     SkipHold,
     /// Feedback still contains items to address — invoke the agent.
@@ -1816,7 +1826,7 @@ enum PostFilterAction {
 }
 
 fn decide_post_filter_action(feedback: &pr_monitor::ReviewFeedback) -> PostFilterAction {
-    if !feedback.is_empty() {
+    if !feedback.needs_no_response() {
         return PostFilterAction::Invoke;
     }
     if feedback.had_fetch_failures {
@@ -1825,6 +1835,11 @@ fn decide_post_filter_action(feedback: &pr_monitor::ReviewFeedback) -> PostFilte
         PostFilterAction::SkipAdvance
     }
 }
+
+/// Wait before re-polling when review comments could not be fetched.
+/// `monitor_pr` polls again at once after an event, so without this a lasting
+/// failure would re-fetch the same reviews in a tight loop.
+const REVIEW_FETCH_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Longest sleep between re-checks while agent runs are deferred for quota.
 const QUOTA_DEFER_POLL: Duration = Duration::from_secs(300);
@@ -1915,20 +1930,26 @@ async fn handle_new_reviews(
 
     match decide_post_filter_action(&feedback) {
         PostFilterAction::SkipHold => {
-            // Some reviews failed to fetch upstream. The comments we did
-            // fetch are all already-replied, but the unfetched ones may
+            // Some reviews failed to fetch upstream. Nothing we did fetch
+            // needs a response, but the unfetched comments may
             // still contain unhandled threads — leave the baseline alone so
             // poll_once retries on the next cycle. review_round has not
             // been incremented, so repeated retries cannot burn the round
             // budget.
             log::warn!(
-                "⚠️  All fetched review threads already have bot replies, but some \
+                "⚠️  Nothing in the fetched reviews needs a response, but some \
                  review fetches failed — will retry on the next poll cycle"
             );
-            return LoopAction::Continue;
+            return sleep_with_timeout(REVIEW_FETCH_RETRY_DELAY, state, ctx)
+                .await
+                .unwrap_or(LoopAction::Continue);
         }
         PostFilterAction::SkipAdvance => {
-            println!("✅ All review threads already have a bot reply; nothing to address");
+            if feedback.bodies.is_empty() {
+                println!("✅ All review threads already have a bot reply; nothing to address");
+            } else {
+                println!("✅ Automated review approved with no open issues; nothing to address");
+            }
             state.review_baseline = Some(check_time);
             // Handled: keep these deliveries deduplicated even if the cursor
             // could not move past them.
@@ -5309,6 +5330,93 @@ mod tests {
             decide_post_filter_action(&feedback),
             PostFilterAction::Invoke
         );
+    }
+
+    // Clean automated approvals (#1045)
+
+    fn body_feedback(reviewer: &str, body: &str) -> pr_monitor::ReviewFeedback {
+        pr_monitor::ReviewFeedback {
+            comments: Vec::new(),
+            bodies: vec![pr_monitor::ReviewBody {
+                body: body.to_string(),
+                reviewer: reviewer.to_string(),
+                reviewer_display_name: reviewer.to_string(),
+                state: "COMMENTED".to_string(),
+            }],
+            had_fetch_failures: false,
+        }
+    }
+
+    #[test]
+    fn test_decide_post_filter_action_clean_copilot_approval() {
+        use crate::copilot_review::fixtures::{APPROVAL, CLOSER_LOOK, LOGIN};
+
+        let clean = body_feedback(LOGIN, APPROVAL);
+        assert_eq!(
+            decide_post_filter_action(&clean),
+            PostFilterAction::SkipAdvance
+        );
+
+        // Its inline comments couldn't be fetched, so it may not be clean.
+        let mut unfetched = clean.clone();
+        unfetched.had_fetch_failures = true;
+        assert_eq!(
+            decide_post_filter_action(&unfetched),
+            PostFilterAction::SkipHold
+        );
+
+        let mut with_comment = clean.clone();
+        with_comment.comments.push(make_review_comment(1));
+        assert_eq!(
+            decide_post_filter_action(&with_comment),
+            PostFilterAction::Invoke
+        );
+
+        // A clean approval doesn't hide another review in the same batch.
+        for other in [
+            body_feedback(LOGIN, CLOSER_LOOK),
+            body_feedback("alice", "LGTM"),
+        ] {
+            assert_eq!(decide_post_filter_action(&other), PostFilterAction::Invoke);
+            let mut mixed = clean.clone();
+            mixed.bodies.extend(other.bodies);
+            assert_eq!(decide_post_filter_action(&mixed), PostFilterAction::Invoke);
+        }
+    }
+
+    /// With every round used, a clean approval keeps monitoring going (so the
+    /// next poll reaches the merge-readiness check); other feedback stops it.
+    #[tokio::test]
+    async fn test_clean_approval_continues_after_all_rounds_used() {
+        use crate::copilot_review::fixtures::{APPROVAL, CLOSER_LOOK, LOGIN};
+
+        let backend = DummyBackend;
+        let (issue_ctx, wt_ctx) = make_test_fixtures();
+        let ctx = MonitorContext {
+            backend: &backend,
+            judge_backend: None,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "123",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let baseline = Utc::now() - chrono::Duration::seconds(60);
+        let check_time = Utc::now();
+        let mut state = MonitorLoopState::new(baseline, 0, PolicyMode::Enforce);
+        state.review_baseline = Some(baseline);
+        state.review_round = MAX_REVIEW_ROUNDS;
+
+        let feedback = body_feedback(LOGIN, APPROVAL);
+        let action = handle_new_reviews(&mut state, &ctx, feedback, check_time).await;
+        assert!(matches!(action, LoopAction::Continue));
+        assert_eq!(state.review_round, MAX_REVIEW_ROUNDS);
+        assert_eq!(state.review_baseline, Some(check_time));
+
+        let feedback = body_feedback(LOGIN, CLOSER_LOOK);
+        let action = handle_new_reviews(&mut state, &ctx, feedback, Utc::now()).await;
+        assert!(matches!(action, LoopAction::Break));
+        assert_eq!(state.review_baseline, Some(check_time));
     }
 
     // ------------------------------------------------------------------
