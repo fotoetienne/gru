@@ -1,4 +1,5 @@
 use crate::ci::{self, CheckRun};
+use crate::copilot_review;
 use crate::github;
 use crate::github::DEFAULT_MAX_RETRIES;
 use crate::graphql;
@@ -118,6 +119,17 @@ pub(crate) struct ReviewFeedback {
 impl ReviewFeedback {
     pub(crate) fn is_empty(&self) -> bool {
         self.comments.is_empty() && self.bodies.is_empty()
+    }
+
+    /// Whether nothing here needs a response: no inline comments, and every
+    /// body (if any) is a clean automated approval. Says nothing about
+    /// comments that failed to fetch; check `had_fetch_failures` for those.
+    pub(crate) fn needs_no_response(&self) -> bool {
+        self.comments.is_empty()
+            && self
+                .bodies
+                .iter()
+                .all(|b| copilot_review::is_clean_approval(&b.reviewer, &b.state, &b.body))
     }
 }
 
@@ -2314,12 +2326,83 @@ pub(crate) fn count_unaddressed_reviews(
     minion_id: &str,
     since: DateTime<Utc>,
 ) -> usize {
+    unaddressed_reviews(reviews, minion_id, since).count()
+}
+
+fn unaddressed_reviews<'a>(
+    reviews: &'a [Review],
+    minion_id: &'a str,
+    since: DateTime<Utc>,
+) -> impl Iterator<Item = &'a Review> {
     // Same whole-second boundary as the poll cursor (see `floor_to_second`).
     let since = floor_to_second(since);
     reviews
         .iter()
-        .filter(|r| r.submitted_at > since && !has_minion_signature_for(&r.body, minion_id))
-        .count()
+        .filter(move |r| r.submitted_at > since && !has_minion_signature_for(&r.body, minion_id))
+}
+
+/// Total time [`count_reviews_needing_response`] may spend fetching inline
+/// comments. `gh_api_with_retry` can back off for over a minute, which would
+/// use up the exit notification's own time limit and lose the comment.
+const CLEAN_REVIEW_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Like [`count_unaddressed_reviews`], but leaves out clean automated
+/// approvals, which need no response. Used for the monitoring-paused comment.
+///
+/// A review that reads as clean is only left out once its inline comments have
+/// been fetched and there are none; if that fails or takes too long, it is
+/// counted.
+///
+/// The lab's wake scan keeps using the plain count. The woken Minion skips the
+/// approval itself, then resumes monitoring (with a self-review if the latest
+/// commit has none) and can go on to merge the PR.
+pub(crate) async fn count_reviews_needing_response(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    reviews: &[Review],
+    minion_id: &str,
+    since: DateTime<Utc>,
+) -> usize {
+    let deadline = Instant::now() + CLEAN_REVIEW_CHECK_TIMEOUT;
+    let mut count = 0;
+    for review in unaddressed_reviews(reviews, minion_id, since) {
+        let reads_clean =
+            copilot_review::is_clean_approval(&review.user.login, &review.state, &review.body);
+        let skip = reads_clean && {
+            let fetch = get_review_feedback(
+                host,
+                owner,
+                repo,
+                pr_number,
+                std::slice::from_ref(review),
+                minion_id,
+            );
+            match tokio::time::timeout_at(deadline, fetch).await {
+                Ok(Ok(feedback)) => !feedback.had_fetch_failures && feedback.needs_no_response(),
+                Ok(Err(e)) => {
+                    log::warn!(
+                        "Could not check review {} for inline comments: {:#}",
+                        review.id,
+                        e
+                    );
+                    false
+                }
+                Err(_) => {
+                    log::warn!(
+                        "Timed out checking review {} for inline comments",
+                        review.id
+                    );
+                    false
+                }
+            }
+        };
+        if !skip {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Returns true if a monitoring-paused notification should be posted.
@@ -4646,6 +4729,47 @@ mod tests {
             make_review_with_body(2, "2024-01-10T00:00:00Z", "reviewer", Some("at baseline")), // equal — excluded (uses >)
         ];
         assert_eq!(count_unaddressed_reviews(&reviews, "M1by", since), 0);
+    }
+
+    /// The monitoring-paused count leaves out a clean Copilot approval, but
+    /// only when its inline comments are known to be empty.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_count_reviews_needing_response_skips_clean_approval() {
+        use crate::copilot_review::fixtures::{APPROVAL, CLOSER_LOOK, LOGIN};
+        use crate::github::fake_gh;
+
+        let test = "pr_monitor::tests::test_count_reviews_needing_response_skips_clean_approval";
+        let inline = r#"[{"id":5,"path":"a.rs","line":1,"body":"Bug","user":{"login":"Copilot"}}]"#;
+        let cases = [("[]", "2"), (inline, "3"), ("fail", "3")];
+        for (comments, expected) in cases {
+            let env = [
+                ("FAKE_PR", "9"),
+                ("FAKE_REVIEW_COMMENTS", comments),
+                ("FAKE_EXPECT", expected),
+            ];
+            let Some(calls) = fake_gh::run_in_child(test, &env) else {
+                break; // In the child: run the body below.
+            };
+            // Only the clean-looking review needs its comments checked.
+            assert_eq!(fake_gh::count(&calls, "/reviews/1/comments"), 1);
+            assert_eq!(fake_gh::count(&calls, "/reviews/"), 1, "{calls:#?}");
+        }
+        let Ok(expected) = std::env::var("FAKE_EXPECT") else {
+            return;
+        };
+
+        let at = "2024-01-02T00:00:00Z";
+        let reviews = [
+            make_review_with_body(1, at, LOGIN, Some(APPROVAL)),
+            make_review_with_body(2, at, LOGIN, Some(CLOSER_LOOK)),
+            make_review_with_body(3, at, "alice", Some("LGTM")),
+        ];
+        let since = "2024-01-01T00:00:00Z".parse().unwrap();
+        let count =
+            count_reviews_needing_response("github.com", "o", "r", "9", &reviews, "M1by", since)
+                .await;
+        assert_eq!(count.to_string(), expected);
     }
 
     #[test]

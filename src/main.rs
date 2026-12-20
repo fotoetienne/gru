@@ -9,6 +9,7 @@ mod claude_runner;
 mod codex_backend;
 mod commands;
 mod config;
+mod copilot_review;
 mod dependencies;
 mod display_utils;
 mod file_lock;
