@@ -5,9 +5,9 @@
 //! review round on them.
 //!
 //! The match is an allowlist over the whole body: text in an unknown place, an
-//! unknown collapsible section, or a hedged summary makes the review "not
-//! clean", so it goes to the agent. If Copilot changes its format, the cost is
-//! an unneeded agent run, never a dropped concern.
+//! unknown collapsible section, or an unfamiliar or hedged summary makes the
+//! review "not clean", so it goes to the agent. If Copilot changes its format or
+//! phrasing, the cost is an unneeded agent run.
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -33,11 +33,22 @@ static INFORMATIONAL_SECTION: Lazy<Regex> = Lazy::new(|| {
 static REVIEW_EFFORT: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^<sub>Review effort: [\w ()]+</sub>$").unwrap());
 
-/// Wording that suggests the one-line summary carries a caveat or a request,
-/// e.g. "No blocking issues; only a minor documentation nit remains".
+/// The sentence Copilot uses when it has nothing to raise, e.g. "No active
+/// review issues remain for the X changes." or "The X has no active review
+/// issues." It must be a single clause: a comma, semicolon or second sentence
+/// could introduce a concern. "No blocking issues" isn't accepted, since it
+/// leaves room for non-blocking ones.
+static CLEAN_SUMMARY: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"^(?:(?:No|There are no) (?:active review|actionable|active|open) issues\b[^,;:.!?()]*|[^,;:.!?()]+ (?:has|have) no active review issues)\.$",
+    )
+    .unwrap()
+});
+
+/// Wording that turns even a clean-looking sentence into a caveat or request.
 static SUMMARY_CAVEAT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)\b(?:but|however|although|though|except|unless|despite|nits?|minor|concerns?|caveats?|consider|should|recommend(?:s|ed)?|suggest(?:s|ed|ions?)?|verify|may|might|could|remaining)\b",
+        r"(?i)\b(?:but|yet|while|however|although|though|except|unless|despite|nits?|minor|concerns?|caveats?|consider|should|recommend(?:s|ed)?|suggest(?:s|ed|ions?)?|verify|confirm|please|may|might|could|remaining)\b|[–—]",
     )
     .unwrap()
 });
@@ -72,7 +83,7 @@ pub(crate) fn is_clean_approval(login: &str, state: &str, body: &str) -> bool {
         }
         _ => return false,
     };
-    !SUMMARY_CAVEAT.is_match(summary)
+    CLEAN_SUMMARY.is_match(summary) && !SUMMARY_CAVEAT.is_match(summary)
 }
 
 /// Review bodies from real PRs, shared with the monitor's tests.
@@ -136,6 +147,21 @@ mod tests {
     }
 
     #[test]
+    fn clean_approval_matches_observed_summaries() {
+        for summary in [
+            "No active review issues were identified for the Claude quota-handling changes.",
+            "There are no active review issues for the CI polling migration.",
+            "The dependency lookup migration has no active review issues.",
+            "The Antigravity configuration changes have no active review issues.",
+            "No active review issues block the named agent profile changes.",
+            "No actionable issues were found in the reviewed changes.",
+        ] {
+            let body = format!("{APPROVAL_HEADING}\n\n{summary}\n\n{NO_OPEN_ISSUES}");
+            assert!(is_clean(&body), "{summary}");
+        }
+    }
+
+    #[test]
     fn clean_approval_allows_informational_sections() {
         assert!(is_clean(&approval_with(
             "<details>\n<summary><strong>1 resolved since last review</strong></summary>\n\n\
@@ -168,6 +194,12 @@ mod tests {
             "No blocking issues were identified; remaining feedback is limited to a documentation nit.",
             "Only a minor documentation nit remains; it does not block approval.",
             "No active review issues remain, but the retry path is untested.",
+            "No active review issues remain; the retry path is untested.",
+            "No active review issues remain. The retry path is untested.",
+            "No active review issues remain while the lock leaks on errors.",
+            "No blocking issues were found, yet the lock is never released on the error path.",
+            "One documentation issue remains and does not block approval.",
+            "The change looks safe; please confirm the migration was run on staging.",
         ] {
             let body = format!("{APPROVAL_HEADING}\n\n{summary}\n\n{NO_OPEN_ISSUES}");
             assert!(!is_clean(&body), "{summary}");

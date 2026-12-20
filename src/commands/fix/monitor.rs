@@ -1836,11 +1836,6 @@ fn decide_post_filter_action(feedback: &pr_monitor::ReviewFeedback) -> PostFilte
     }
 }
 
-/// Wait before re-polling when review comments could not be fetched.
-/// `monitor_pr` polls again at once after an event, so without this a lasting
-/// failure would re-fetch the same reviews in a tight loop.
-const REVIEW_FETCH_RETRY_DELAY: Duration = Duration::from_secs(30);
-
 /// Longest sleep between re-checks while agent runs are deferred for quota.
 const QUOTA_DEFER_POLL: Duration = Duration::from_secs(300);
 
@@ -1940,7 +1935,9 @@ async fn handle_new_reviews(
                 "⚠️  Nothing in the fetched reviews needs a response, but some \
                  review fetches failed — will retry on the next poll cycle"
             );
-            return sleep_with_timeout(REVIEW_FETCH_RETRY_DELAY, state, ctx)
+            // `monitor_pr` polls again at once after an event, so without a
+            // wait a lasting failure would re-fetch in a tight loop.
+            return sleep_with_timeout(MONITOR_SLEEP_UNIT * 30, state, ctx)
                 .await
                 .unwrap_or(LoopAction::Continue);
         }

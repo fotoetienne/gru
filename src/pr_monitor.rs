@@ -2341,14 +2341,21 @@ fn unaddressed_reviews<'a>(
         .filter(move |r| r.submitted_at > since && !has_minion_signature_for(&r.body, minion_id))
 }
 
+/// Total time [`count_reviews_needing_response`] may spend fetching inline
+/// comments. `gh_api_with_retry` can back off for over a minute, which would
+/// use up the exit notification's own time limit and lose the comment.
+const CLEAN_REVIEW_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Like [`count_unaddressed_reviews`], but leaves out clean automated
 /// approvals, which need no response. Used for the monitoring-paused comment.
 ///
 /// A review that reads as clean is only left out once its inline comments have
-/// been fetched and there are none; if that fetch fails, it is counted.
+/// been fetched and there are none; if that fails or takes too long, it is
+/// counted.
 ///
-/// The lab's wake scan keeps using the plain count: waking on a clean approval
-/// runs no agent for it, and lets the Minion go on to merge the PR.
+/// The lab's wake scan keeps using the plain count. The woken Minion skips the
+/// approval itself, then resumes monitoring (with a self-review if the latest
+/// commit has none) and can go on to merge the PR.
 pub(crate) async fn count_reviews_needing_response(
     host: &str,
     owner: &str,
@@ -2358,30 +2365,39 @@ pub(crate) async fn count_reviews_needing_response(
     minion_id: &str,
     since: DateTime<Utc>,
 ) -> usize {
+    let deadline = Instant::now() + CLEAN_REVIEW_CHECK_TIMEOUT;
     let mut count = 0;
     for review in unaddressed_reviews(reviews, minion_id, since) {
-        let skip =
-            copilot_review::is_clean_approval(&review.user.login, &review.state, &review.body)
-                && match get_review_feedback(
-                    host,
-                    owner,
-                    repo,
-                    pr_number,
-                    std::slice::from_ref(review),
-                    minion_id,
-                )
-                .await
-                {
-                    Ok(feedback) => !feedback.had_fetch_failures && feedback.needs_no_response(),
-                    Err(e) => {
-                        log::warn!(
-                            "Could not check review {} for inline comments: {:#}",
-                            review.id,
-                            e
-                        );
-                        false
-                    }
-                };
+        let reads_clean =
+            copilot_review::is_clean_approval(&review.user.login, &review.state, &review.body);
+        let skip = reads_clean && {
+            let fetch = get_review_feedback(
+                host,
+                owner,
+                repo,
+                pr_number,
+                std::slice::from_ref(review),
+                minion_id,
+            );
+            match tokio::time::timeout_at(deadline, fetch).await {
+                Ok(Ok(feedback)) => !feedback.had_fetch_failures && feedback.needs_no_response(),
+                Ok(Err(e)) => {
+                    log::warn!(
+                        "Could not check review {} for inline comments: {:#}",
+                        review.id,
+                        e
+                    );
+                    false
+                }
+                Err(_) => {
+                    log::warn!(
+                        "Timed out checking review {} for inline comments",
+                        review.id
+                    );
+                    false
+                }
+            }
+        };
         if !skip {
             count += 1;
         }
