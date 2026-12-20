@@ -4385,6 +4385,17 @@ async fn sweep_orphaned_auto_merge_prs(
             // added, opt-in removed, head moved) on a bounded cadence while
             // it runs, instead of after the whole sweep.
             let mut this_state = judge_states.remove(&judge_key).unwrap_or_default();
+            // An unchanged PR doesn't re-run the judge, and its merge retry
+            // can be 15 minutes off. Withdraw a queued approval now if, say,
+            // a review was requested since.
+            merge_judge::revoke_pending_merge_if_withdrawn(
+                &host,
+                &owner,
+                &repo,
+                &pr_num_str,
+                &mut this_state,
+            )
+            .await;
             let verdict = with_pending_merge_reconcile(
                 sweep_policy_allows_merge(
                     config,

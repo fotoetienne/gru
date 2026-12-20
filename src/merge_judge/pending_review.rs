@@ -24,7 +24,7 @@ const PENDING_REVIEWS_QUERY: &str =
      repository(owner: $owner, name: $repo) { pullRequest(number: $number) { \
      reviewRequests(first: 100) { nodes { requestedReviewer { ... on Actor { login } } } } \
      timelineItems(last: 100, itemTypes: [REVIEW_REQUESTED_EVENT, \
-     REVIEW_REQUEST_REMOVED_EVENT, PULL_REQUEST_REVIEW]) { nodes { __typename \
+     REVIEW_REQUEST_REMOVED_EVENT, PULL_REQUEST_REVIEW]) { pageInfo { hasPreviousPage } nodes { __typename \
      ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on Actor { login } } } \
      ... on ReviewRequestRemovedEvent { requestedReviewer { ... on Actor { login } } } \
      ... on PullRequestReview { author { login } } } } } } }";
@@ -127,12 +127,25 @@ struct GqlNodes<T> {
     nodes: Vec<Option<T>>,
 }
 
+#[derive(Deserialize, Default)]
+struct GqlBackwardPageInfo {
+    #[serde(rename = "hasPreviousPage", default)]
+    has_previous_page: bool,
+}
+
+#[derive(Deserialize)]
+struct GqlTimeline {
+    #[serde(rename = "pageInfo", default)]
+    page_info: GqlBackwardPageInfo,
+    nodes: Vec<Option<GqlTimelineItem>>,
+}
+
 #[derive(Deserialize)]
 pub(super) struct GqlPendingReviews {
     #[serde(rename = "reviewRequests")]
     review_requests: GqlNodes<GqlReviewRequest>,
     #[serde(rename = "timelineItems")]
-    timeline: GqlNodes<GqlTimelineItem>,
+    timeline: GqlTimeline,
 }
 
 impl From<GqlPendingReviews> for PendingReviews {
@@ -175,7 +188,8 @@ impl From<GqlPendingReviews> for PendingReviews {
 }
 
 /// Uncached pending reviews: one GraphQL call, with REST fallback when
-/// GraphQL is unavailable.
+/// GraphQL is unavailable or the timeline has more review events than one
+/// page (other activity could push out an open Copilot request).
 pub(super) async fn fetch_pending_reviews(
     host: &str,
     owner: &str,
@@ -186,8 +200,12 @@ pub(super) async fn fetch_pending_reviews(
         run_pr_graphql(host, owner, repo, pr_number, PENDING_REVIEWS_QUERY, false)
             .await
             .with_context(|| format!("Failed to fetch pending reviews of PR #{pr_number}"))?;
-    if let Some(pr) = pr {
-        return Ok(pr.into());
+    match pr {
+        Some(pr) if !pr.timeline.page_info.has_previous_page => return Ok(pr.into()),
+        Some(_) => {
+            log::info!("PR #{pr_number} has more review events than one GraphQL page; using REST")
+        }
+        None => {}
     }
     let repo_full = github::repo_slug(owner, repo);
     let outputs = run_gh_parallel(
@@ -588,6 +606,21 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(count(&calls, "requested_reviewers"), 2, "{calls:#?}");
+                // A full GraphQL timeline page may have pushed out an open
+                // Copilot request: REST, which pages through it all, finds it.
+                let rest = format!(
+                    r#"["review_requested","Copilot","{}"]"#,
+                    minutes_ago(5).to_rfc3339()
+                );
+                let calls = run(
+                    test,
+                    &[
+                        ("FAKE_TIMELINE_MORE", "true"),
+                        ("FAKE_REST_TIMELINE", rest.as_str()),
+                    ],
+                )
+                .unwrap();
+                assert_eq!(count(&calls, "issues/9/timeline"), 2, "{calls:#?}");
                 return;
             }
             let mut state = JudgeState::new();

@@ -4350,6 +4350,8 @@ pub(crate) mod fake_gh {
     /// JSON list of each review's inline comments (or `fail`). `FAKE_REVIEW_REQUESTS`
     /// and `FAKE_REVIEW_TIMELINE` are the GraphQL nodes of the pending-reviews
     /// query (or its REST output with `FAKE_GRAPHQL=fail`), and
+    /// `FAKE_TIMELINE_MORE=true` marks that GraphQL timeline page as truncated,
+    /// and `FAKE_REST_TIMELINE` overrides the REST timeline output.
     /// `FAKE_COMMENTS` the PR's comments. `FAKE_COMMENT_COUNT` is the live
     /// comment count (the snapshot always reports 0). `FAKE_READY=yes` answers the
     /// merge-readiness query with an approved PR that has no checks. No repo has a merge policy.
@@ -4362,7 +4364,7 @@ case "$*" in
             echo 'HTTP 404: Not Found' >&2
             exit 1
         fi
-        printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewRequests":{"nodes":['"$FAKE_REVIEW_REQUESTS"']},"timelineItems":{"nodes":['"$FAKE_REVIEW_TIMELINE"']}}}}}' ;;
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewRequests":{"nodes":['"$FAKE_REVIEW_REQUESTS"']},"timelineItems":{"pageInfo":{"hasPreviousPage":'"${FAKE_TIMELINE_MORE:-false}"'},"nodes":['"$FAKE_REVIEW_TIMELINE"']}}}}}' ;;
     *isDraft*)
         if [ "$FAKE_READY" = yes ]; then
             printf '%s\n' '{"data":{"repository":{"pullRequest":{"isDraft":false,"mergeable":"MERGEABLE","headRefOid":"abc","author":{"login":"gru-bot"},"labels":{"nodes":[{"name":"gru:auto-merge"}],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[{"state":"APPROVED","author":{"login":"alice"}}],"pageInfo":{"hasNextPage":false}},"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}}}}'
@@ -4370,7 +4372,7 @@ case "$*" in
     *pulls/"$FAKE_PR"/requested_reviewers*)
         printf '%s\n' "$FAKE_REVIEW_REQUESTS" ;;
     *issues/"$FAKE_PR"/timeline*)
-        printf '%s\n' "$FAKE_REVIEW_TIMELINE" ;;
+        printf '%s\n' "${FAKE_REST_TIMELINE:-$FAKE_REVIEW_TIMELINE}" ;;
     *issues/"$FAKE_PR"/comments*)
         printf '%s\n' "$FAKE_COMMENTS" ;;
     *PrGate*)
