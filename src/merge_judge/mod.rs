@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 
 mod merge;
 mod observe;
+mod pending_review;
 mod policy;
 #[cfg(test)]
 mod reconcile_tests;
@@ -27,6 +28,7 @@ mod state;
 
 pub(crate) use merge::*;
 pub(crate) use observe::*;
+pub(crate) use pending_review::*;
 pub(crate) use policy::*;
 
 #[cfg(test)]
@@ -1038,6 +1040,11 @@ pub(crate) fn is_bookkeeping_body(body: &str) -> bool {
     if body.contains(MERGE_READINESS_MARKER) {
         return true;
     }
+    // Notes that Copilot's review never arrived: waiting for it is decided in
+    // code, not by the judge.
+    if body.contains(MISSED_REVIEW_MARKER) {
+        return true;
+    }
     // Minion progress updates from progress_comments.rs (contain "progress update").
     if body.contains("🤖 **Minion ") && body.contains("progress update**") {
         return true;
@@ -1499,10 +1506,11 @@ fn extract_json(text: &str) -> Option<&str> {
 ///
 /// This is the main entry point. It:
 /// 1. Fetches a lightweight fingerprint to check if invocation is needed
-/// 2. If needed, fetches full PR context
-/// 3. Builds the judge prompt and invokes the LLM
-/// 4. Enforces max consecutive waits (coerces to escalate)
-/// 5. Returns the response
+/// 2. Returns `Ok(None)`, recording nothing, while a requested review is pending
+/// 3. If needed, fetches full PR context
+/// 4. Builds the judge prompt and invokes the LLM
+/// 5. Enforces max consecutive waits (coerces to escalate)
+/// 6. Returns the response
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate(
     backend: &dyn AgentBackend,
@@ -1514,9 +1522,10 @@ pub(crate) async fn evaluate(
     state: &mut JudgeState,
     confidence_threshold: u8,
     preloaded: PolicyInputs,
+    minion_id: Option<&str>,
 ) -> Result<Option<JudgeResponse>> {
     // Lightweight snapshot check first to avoid fetching full context.
-    let (fingerprint, facts) = match get_pr_snapshot(host, owner, repo, pr_number).await {
+    let (mut fingerprint, facts) = match get_pr_snapshot(host, owner, repo, pr_number).await {
         Ok(snapshot) => snapshot,
         Err(e) => {
             // We can't tell which head we're on, so an earlier head's
@@ -1560,8 +1569,6 @@ pub(crate) async fn evaluate(
     // Unknown until this evaluation determines it, so any failure before
     // then keeps observe mode from labeling.
     state.set_policy_applies(None);
-
-    println!("🧑‍⚖️ Invoking merge-readiness judge for PR #{}...", pr_number);
 
     // The policy file is protected: a PR that changes it always escalates,
     // whatever the policy (old or new) says. Checked before loading the
@@ -1625,6 +1632,19 @@ pub(crate) async fn evaluate(
         // Reconciled: earlier failed cancel work is done.
         state.note_cancel_result(true);
     }
+
+    // Checked after the policy steps above so a policy-file change still
+    // escalates, and an unapproved GitHub merge is still cancelled, while a
+    // review is pending. The fingerprint isn't recorded, so the next poll
+    // checks again without using up a wait verdict or a failure.
+    match check_pending_reviews(host, owner, repo, pr_number, minion_id).await? {
+        ReviewCheck::Hold => return Ok(None),
+        // Gru's own comment isn't a change worth another judge run.
+        ReviewCheck::Proceed { commented: true } => fingerprint.comment_count += 1,
+        ReviewCheck::Proceed { commented: false } => {}
+    }
+
+    println!("🧑‍⚖️ Invoking merge-readiness judge for PR #{}...", pr_number);
     if let Some(p) = &policy {
         println!(
             "📜 Applying repo merge policy from {} (default branch)",
@@ -2161,7 +2181,7 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
         Ok(()) => {
             log::info!(
                 "PR #{pr_number}: merge authorization withdrawn (hold added, opt-in removed, \
-                 approval lost, or new feedback); cancelled the queued merge"
+                 approval lost, review requested, or new feedback); cancelled the queued merge"
             );
             state.clear_pending_merge();
             // The Merge verdict no longer stands. Forget its fingerprint so
@@ -2207,11 +2227,25 @@ async fn pending_merge_authorization(
     // A push or retarget supersedes the approval: what GitHub would merge
     // now was never judged.
     let superseded = state.pending_merge_superseded_by(&gate.head, &gate.base);
+    // A review requested since the verdict holds a merge already in GitHub's
+    // queue too. Unreadable counts as pending.
+    let review_pending = || async {
+        match fetch_pending_reviews(host, owner, repo, pr_number).await {
+            Ok(p) => matches!(p.hold(Utc::now()), ReviewHold::Waiting(_)),
+            Err(e) => {
+                log::warn!(
+                    "Could not check PR #{pr_number} for pending reviews with a merge pending: {e:#}"
+                );
+                true
+            }
+        }
+    };
     // Feedback last: a comment or COMMENTED review doesn't clear an
     // approval. Unreadable counts as changed.
     if !superseded
         && !merge_authorization_withdrawn(&gate.labels)
         && !approval_lost(host, owner, repo, pr_number).await
+        && !review_pending().await
         && comments_unchanged_since_verdict(host, owner, repo, pr_number, state)
             .await
             .unwrap_or_else(|e| {

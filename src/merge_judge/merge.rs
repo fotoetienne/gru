@@ -97,7 +97,8 @@ pub(crate) async fn merge_pr(
 }
 
 /// The last steps of [`merge_pr`], after the readiness check: re-read the
-/// merge state, validate the PR gate, then merge or enqueue.
+/// merge state, check for pending reviews, validate the PR gate, then merge
+/// or enqueue.
 ///
 /// The gate is fetched last, after the final merge-state read, so a base
 /// change or hold label that lands during that request is still seen. Only a
@@ -126,6 +127,15 @@ pub(super) async fn finish_merge(
     } else {
         None
     };
+    // A review may have been requested after the verdict.
+    let reviews = fetch_pending_reviews(host, owner, repo, pr_number).await?;
+    if let ReviewHold::Waiting(who) = reviews.hold(Utc::now()) {
+        println!(
+            "⏳ Holding merge of PR #{pr_number}: waiting for a requested review from {}",
+            who.join(", ")
+        );
+        return Ok(MergeOutcome::ReviewPending);
+    }
     // Fetched last, immediately before acting.
     let gate = fetch_pr_gate(host, owner, repo, pr_number).await?;
     if let Some(reason) = merge_gate_failure(pending, &gate, readiness_head, ready) {
@@ -171,6 +181,28 @@ pub(crate) enum MergeOutcome {
     /// Not a failure: callers keep the approval and re-check later without
     /// counting it against the merge.
     Deferred,
+    /// No merge was attempted: a requested review is pending. The verdict
+    /// predates that review, so callers withdraw the approval
+    /// ([`withdraw_for_pending_review`]) and judge again once it is settled.
+    ReviewPending,
+}
+
+/// Drop an approval after [`MergeOutcome::ReviewPending`]. A direct merge may
+/// already sit in the merge queue, so that entry is cancelled too.
+pub(crate) async fn withdraw_for_pending_review(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    pending: &PendingMerge,
+    state: &mut JudgeState,
+) {
+    if pending.direct {
+        withdraw_approval(host, owner, repo, pr_number, state).await;
+    } else {
+        state.clear_pending_merge();
+        state.invalidate_verdict();
+    }
 }
 
 /// GitHub's live merge state for a PR, as seen by a direct merge.

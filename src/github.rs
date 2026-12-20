@@ -4347,11 +4347,31 @@ pub(crate) mod fake_gh {
     /// query reports `HTTP 404: Not Found`). `FAKE_MERGE_STATE`
     /// (and `FAKE_MERGE_STATE_2` for later reads) and `FAKE_MERGE_QUEUE=yes`
     /// script the `mergeStateStatus` query. `FAKE_REVIEW_COMMENTS` is the
-    /// JSON list of each review's inline comments (or `fail`). No repo has a merge policy.
+    /// JSON list of each review's inline comments (or `fail`). `FAKE_REVIEW_REQUESTS`
+    /// and `FAKE_REVIEW_TIMELINE` are the GraphQL nodes of the pending-reviews
+    /// query (or its REST output with `FAKE_GRAPHQL=fail`), and
+    /// `FAKE_COMMENTS` the PR's comments. `FAKE_READY=yes` answers the
+    /// merge-readiness query with an approved PR that has no checks. No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
 case "$*" in
+    *PrPendingReviews*)
+        if [ "$FAKE_GRAPHQL" = fail ]; then
+            echo 'HTTP 404: Not Found' >&2
+            exit 1
+        fi
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewRequests":{"nodes":['"$FAKE_REVIEW_REQUESTS"']},"timelineItems":{"nodes":['"$FAKE_REVIEW_TIMELINE"']}}}}}' ;;
+    *isDraft*)
+        if [ "$FAKE_READY" = yes ]; then
+            printf '%s\n' '{"data":{"repository":{"pullRequest":{"isDraft":false,"mergeable":"MERGEABLE","headRefOid":"abc","author":{"login":"gru-bot"},"labels":{"nodes":[{"name":"gru:auto-merge"}],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[{"state":"APPROVED","author":{"login":"alice"}}],"pageInfo":{"hasNextPage":false}},"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}}}}'
+        fi ;;
+    *pulls/"$FAKE_PR"/requested_reviewers*)
+        printf '%s\n' "$FAKE_REVIEW_REQUESTS" ;;
+    *issues/"$FAKE_PR"/timeline*)
+        printf '%s\n' "$FAKE_REVIEW_TIMELINE" ;;
+    *issues/"$FAKE_PR"/comments*)
+        printf '%s\n' "$FAKE_COMMENTS" ;;
     *PrGate*)
         if [ "$FAKE_GRAPHQL" = fail ]; then
             echo 'HTTP 404: Not Found' >&2

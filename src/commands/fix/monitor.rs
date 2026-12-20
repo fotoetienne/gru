@@ -1431,6 +1431,7 @@ async fn handle_ready_to_merge(
             observe: state.policy_mode == PolicyMode::Observe,
             ..Default::default()
         },
+        Some(&ctx.wt_ctx.minion_id),
     )
     .await
     {
@@ -1526,8 +1527,9 @@ async fn handle_ready_to_merge(
             }
         },
         Ok(None) => {
-            // Judge invocation skipped (same state, no timer expired).
-            log::debug!("Judge invocation skipped — PR state unchanged");
+            // Judge invocation skipped (same state with no timer expired, or
+            // a requested review is pending).
+            log::debug!("Judge invocation skipped — PR unchanged or review pending");
             // Retry an approved merge GitHub didn't accept yet. The PR is
             // unchanged, so the approval still covers this head.
             if let Some(pending) = state.judge_state.due_pending_merge().cloned() {
@@ -1725,6 +1727,18 @@ async fn try_judged_merge(
             // No merge attempted (rate-limit pause or stale validation): keep
             // the approval and retry with backoff, without counting a failure.
             state.judge_state.set_queued_merge(pending);
+            false
+        }
+        Ok(merge_judge::MergeOutcome::ReviewPending) => {
+            merge_judge::withdraw_for_pending_review(
+                &ctx.issue_ctx.host,
+                &ctx.issue_ctx.owner,
+                &ctx.issue_ctx.repo,
+                ctx.pr_number,
+                &pending,
+                &mut state.judge_state,
+            )
+            .await;
             false
         }
         Ok(outcome) => {
