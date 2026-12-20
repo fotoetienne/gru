@@ -33,25 +33,38 @@ static INFORMATIONAL_SECTION: Lazy<Regex> = Lazy::new(|| {
 static REVIEW_EFFORT: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^<sub>Review effort: [\w ()]+</sub>$").unwrap());
 
-/// The sentence Copilot uses when it has nothing to raise, e.g. "No active
-/// review issues remain for the X changes." or "The X has no active review
-/// issues." It must be a single clause: a comma, semicolon or second sentence
-/// could introduce a concern. "No blocking issues" isn't accepted, since it
-/// leaves room for non-blocking ones.
+/// The sentences Copilot uses when it has nothing to raise: "No active review
+/// issues remain for the X changes." or "The X has no active review issues."
+///
+/// Only known verb phrases may follow "issues". "No ... issues block X" isn't
+/// one of them, since it leaves room for non-blocking issues. `desc` is the
+/// free-text description of the change; [`DESCRIPTION_CAVEAT`] vets it. A dot
+/// is allowed only inside a name such as `monitor.rs`.
 static CLEAN_SUMMARY: Lazy<Regex> = Lazy::new(|| {
+    const DESC: &str = r"(?:[^,;:.!?()]|\.[a-z0-9])+";
+    Regex::new(&format!(
+        r"^(?:(?:No|There are no) (?:active review|actionable|active) issues(?: remain| (?:are|were) (?:identified|found|reported|recorded))?(?: (?:for|in) (?P<desc>{DESC}))?|The (?P<subject>{DESC}) (?:has|have) no active review issues)\.$",
+    ))
+    .unwrap()
+});
+
+/// Wording that a plain description of a change doesn't need, and that could
+/// add a claim, caveat or request to it: "... for the X changes and the retry
+/// path is untested". "and" alone is fine: "... that detect X and pause Y".
+static DESCRIPTION_CAVEAT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"^(?:(?:No|There are no) (?:active review|actionable|active|open) issues\b[^,;:.!?()]*|[^,;:.!?()]+ (?:has|have) no active review issues)\.$",
+        r"(?i)\b(?:is|are|was|were|be|been|has|have|had|does|do|did|not|cannot|needs?|lacks?|leaks?|fails?|remains?|remaining|still|untested|because|since|so|but|yet|while|whereas|however|although|though|except|unless|until|despite|nits?|minor|concerns?|caveats?|consider|should|must|recommend(?:s|ed)?|suggest(?:s|ed|ions?)?|verify|confirm|please|may|might|can|could|would)\b|n['’]t\b|[–—]",
     )
     .unwrap()
 });
 
-/// Wording that turns even a clean-looking sentence into a caveat or request.
-static SUMMARY_CAVEAT: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?i)\b(?:but|yet|while|however|although|though|except|unless|despite|nits?|minor|concerns?|caveats?|consider|should|recommend(?:s|ed)?|suggest(?:s|ed|ions?)?|verify|confirm|please|may|might|could|remaining)\b|[–—]",
-    )
-    .unwrap()
-});
+fn is_clean_summary(summary: &str) -> bool {
+    CLEAN_SUMMARY.captures(summary).is_some_and(|c| {
+        c.name("desc")
+            .or_else(|| c.name("subject"))
+            .map_or(true, |d| !DESCRIPTION_CAVEAT.is_match(d.as_str()))
+    })
+}
 
 /// Whether this is a Copilot review that recommends approval, lists no open
 /// issues, and says nothing else that might need a response.
@@ -83,7 +96,7 @@ pub(crate) fn is_clean_approval(login: &str, state: &str, body: &str) -> bool {
         }
         _ => return false,
     };
-    CLEAN_SUMMARY.is_match(summary) && !SUMMARY_CAVEAT.is_match(summary)
+    is_clean_summary(summary)
 }
 
 /// Review bodies from real PRs, shared with the monitor's tests.
@@ -153,7 +166,8 @@ mod tests {
             "There are no active review issues for the CI polling migration.",
             "The dependency lookup migration has no active review issues.",
             "The Antigravity configuration changes have no active review issues.",
-            "No active review issues block the named agent profile changes.",
+            "No active review issues remain for the change protecting never-pushed branches from cleanup.",
+            "No active review issues remain for the `monitor.rs` changes.",
             "No actionable issues were found in the reviewed changes.",
         ] {
             let body = format!("{APPROVAL_HEADING}\n\n{summary}\n\n{NO_OPEN_ISSUES}");
@@ -198,6 +212,13 @@ mod tests {
             "No active review issues remain. The retry path is untested.",
             "No active review issues remain while the lock leaks on errors.",
             "No blocking issues were found, yet the lock is never released on the error path.",
+            "No active review issues remain and the retry path is untested.",
+            "No active review issues remain because the lock leak was deferred to a follow-up.",
+            "No active review issues remain for the monitor changes and the retry path is untested.",
+            "No active review issues remain for the monitor changes because the leak was deferred.",
+            "The retry path is untested and the changes have no active review issues.",
+            "No open issues block merging.",
+            "No active review issues block the named agent profile changes.",
             "One documentation issue remains and does not block approval.",
             "The change looks safe; please confirm the migration was run on staging.",
         ] {

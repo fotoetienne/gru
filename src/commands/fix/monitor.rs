@@ -1907,8 +1907,13 @@ async fn handle_new_reviews(
     feedback: pr_monitor::ReviewFeedback,
     check_time: DateTime<Utc>,
 ) -> LoopAction {
-    if let Some(action) = defer_for_quota(state, ctx).await {
-        return action;
+    // A pause can start between the poll and this call. It only matters when
+    // the agent is needed, which a clean approval doesn't.
+    let needs_agent = feedback.had_fetch_failures || !feedback.needs_no_response();
+    if needs_agent {
+        if let Some(action) = defer_for_quota(state, ctx).await {
+            return action;
+        }
     }
 
     let count = feedback.comments.len() + feedback.bodies.len();
@@ -5410,10 +5415,66 @@ mod tests {
         assert_eq!(state.review_round, MAX_REVIEW_ROUNDS);
         assert_eq!(state.review_baseline, Some(check_time));
 
+        // Comments that couldn't be fetched hold the baseline for a retry.
+        let mut feedback = body_feedback(LOGIN, APPROVAL);
+        feedback.had_fetch_failures = true;
+        let action = handle_new_reviews(&mut state, &ctx, feedback, Utc::now()).await;
+        assert!(matches!(action, LoopAction::Continue));
+        assert_eq!(state.review_round, MAX_REVIEW_ROUNDS);
+        assert_eq!(state.review_baseline, Some(check_time));
+
         let feedback = body_feedback(LOGIN, CLOSER_LOOK);
         let action = handle_new_reviews(&mut state, &ctx, feedback, Utc::now()).await;
         assert!(matches!(action, LoopAction::Break));
         assert_eq!(state.review_baseline, Some(check_time));
+    }
+
+    /// A clean approval is skipped even while the agent's quota is paused;
+    /// feedback that needs the agent is deferred with the baseline unchanged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_clean_approval_is_not_deferred_by_quota_pause() {
+        use crate::copilot_review::fixtures::{APPROVAL, CLOSER_LOOK, LOGIN};
+
+        // The child has its own HOME, so the pause can't affect other tests.
+        let test =
+            "commands::fix::monitor::tests::test_clean_approval_is_not_deferred_by_quota_pause";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+
+        let backend = DummyBackend;
+        let until = Utc::now() + chrono::Duration::hours(4);
+        crate::agent_quota::record_pause(backend.config_key(), until, "limit");
+        assert!(crate::agent_quota::paused_until(backend.config_key()).is_some());
+
+        let (issue_ctx, wt_ctx) = make_test_fixtures();
+        let ctx = MonitorContext {
+            backend: &backend,
+            judge_backend: None,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "123",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let baseline = Utc::now() - chrono::Duration::seconds(60);
+        let check_time = Utc::now();
+        let mut state = MonitorLoopState::new(baseline, 0, PolicyMode::Enforce);
+        state.review_baseline = Some(baseline);
+        // Virtual time, so the deferral's sleep completes immediately.
+        tokio::time::pause();
+
+        let feedback = body_feedback(LOGIN, CLOSER_LOOK);
+        let action = handle_new_reviews(&mut state, &ctx, feedback, check_time).await;
+        assert!(matches!(action, LoopAction::Continue));
+        assert_eq!(state.review_baseline, Some(baseline));
+
+        let feedback = body_feedback(LOGIN, APPROVAL);
+        let action = handle_new_reviews(&mut state, &ctx, feedback, check_time).await;
+        assert!(matches!(action, LoopAction::Continue));
+        assert_eq!(state.review_baseline, Some(check_time));
+        assert_eq!(state.review_round, 0);
     }
 
     // ------------------------------------------------------------------
