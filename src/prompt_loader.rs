@@ -125,8 +125,10 @@ When your implementation is complete and ready for human review:
 - Read review comments
 - Determine which comments require changes. Sometimes reviewers are wrong!
 - Make the necessary changes
-- For any comments that you've determined don't require changes, acknowledge them
-- Make a reply that addresses each comment and includes a summary of the changes made
+- Reply to each comment with its outcome:
+  - **Fixed**: name the commit and the test that covers it
+  - **Declined**: give the reason
+  - **Needs a person**: say what has to be decided
 - Repeat until the PR is ready to merge
 "#,
     },

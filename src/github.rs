@@ -4356,7 +4356,10 @@ pub(crate) mod fake_gh {
     /// and `FAKE_REST_TIMELINE` overrides the REST timeline output.
     /// `FAKE_COMMENTS` the PR's comments. `FAKE_COMMENT_COUNT` is the live
     /// comment count (the snapshot always reports 0). `FAKE_READY=yes` answers the
-    /// merge-readiness query with an approved PR that has no checks. No repo has a merge policy.
+    /// merge-readiness query with an approved PR that has no checks. `FAKE_THREADS`
+    /// is the GraphQL nodes of the PR's review threads (or `fail`), which `main`
+    /// requires to be resolved; `FAKE_RULES=fail` makes reading that rule fail, and
+    /// `FAKE_AUTO_MERGE=off` turns the repo's auto-merge off. No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
@@ -4377,6 +4380,30 @@ case "$*" in
         printf '%s\n' "${FAKE_REST_TIMELINE:-$FAKE_REVIEW_TIMELINE}" ;;
     *issues/"$FAKE_PR"/comments*)
         printf '%s\n' "$FAKE_COMMENTS" ;;
+    *PrOpenThreads*)
+        if [ "$FAKE_THREADS" = fail ]; then
+            echo 'GraphQL: bad query' >&2
+            exit 1
+        fi
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":['"$FAKE_THREADS"']}}}}}' ;;
+    *PrThreadFiles*)
+        printf '%s\n' '{"data":{"repository":{"f0":{"text":"let current = 1;","isBinary":false,"isTruncated":false}}}}' ;;
+    *PrMergeConditions*)
+        case "$*" in
+            *branchProtectionRule*)
+                if [ "$FAKE_RULES" = fail ]; then
+                    echo "Field 'rules' doesn't exist on type 'Ref'" >&2
+                    exit 1
+                fi ;;
+        esac
+        am=true
+        [ "$FAKE_AUTO_MERGE" = off ] && am=false
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"mergeStateStatus":"'"${FAKE_MERGE_STATE_2:-$FAKE_MERGE_STATE}"'","baseRefName":"main","reviewDecision":"APPROVED","repository":{"autoMergeAllowed":'"$am"'},"mergeQueue":null,"baseRef":{"branchProtectionRule":null,"rules":{"nodes":[{"parameters":{"requiredReviewThreadResolution":true}}]}},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":['"$FAKE_THREADS"']}}}}}' ;;
+    "pr merge"*)
+        if [ "$FAKE_AUTO_MERGE" = off ]; then
+            echo 'GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)' >&2
+            exit 1
+        fi ;;
     *PrGate*)
         if [ "$FAKE_GRAPHQL" = fail ]; then
             echo 'HTTP 404: Not Found' >&2

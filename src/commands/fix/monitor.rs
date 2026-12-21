@@ -1532,8 +1532,18 @@ async fn handle_ready_to_merge(
             log::debug!("Judge invocation skipped — PR unchanged or review pending");
             // Retry an approved merge GitHub didn't accept yet. The PR is
             // unchanged, so the approval still covers this head.
+            // One it refused until something changes is only checked.
             if let Some(pending) = state.judge_state.due_pending_merge().cloned() {
-                if try_judged_merge(state, ctx, pending).await {
+                let still_blocked = merge_judge::merge_still_blocked(
+                    &ctx.issue_ctx.host,
+                    &ctx.issue_ctx.owner,
+                    &ctx.issue_ctx.repo,
+                    ctx.pr_number,
+                    &pending,
+                    &mut state.judge_state,
+                )
+                .await;
+                if !still_blocked && try_judged_merge(state, ctx, pending).await {
                     return LoopAction::Break;
                 }
             }
@@ -1760,9 +1770,15 @@ async fn try_judged_merge(
             true
         }
         Err(e) => {
-            log::warn!("⚠️  Merge failed for PR #{}: {:#}", ctx.pr_number, e);
-            println!("🔄 Will retry on next poll cycle...");
-            state.judge_state.set_pending_merge(pending);
+            if state.judge_state.note_merge_failure(pending, &e, true) {
+                println!(
+                    "⛔ PR #{} is approved but can't merge yet; {e:#}",
+                    ctx.pr_number
+                );
+            } else {
+                log::warn!("⚠️  Merge failed for PR #{}: {:#}", ctx.pr_number, e);
+                println!("🔄 Will retry the merge...");
+            }
             false
         }
     }

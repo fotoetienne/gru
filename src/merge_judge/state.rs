@@ -10,7 +10,10 @@
 
 use chrono::{DateTime, Utc};
 
-use super::{JudgeAction, JudgeResponse, PrStateFingerprint, MAX_CONSECUTIVE_FAILURES};
+use super::{
+    JudgeAction, JudgeResponse, MergeBlocked, PrStateFingerprint, BLOCKED_RECHECK_MINUTES,
+    MAX_CONSECUTIVE_FAILURES,
+};
 
 /// After this many failed attempts at an approved merge, log an error.
 const PENDING_MERGE_ERROR_AFTER: u32 = 5;
@@ -168,6 +171,10 @@ pub(crate) struct JudgeState {
     policy: PolicyTracking,
     cancel: CancelWork,
     merge: Option<MergeRetry>,
+    /// The merge GitHub last refused until something changes, and why. Kept
+    /// apart from `merge` because the Lab also merges PRs no judge approved,
+    /// and those must not look like an approval.
+    blocked: Option<(PendingMerge, String)>,
     observed: Observed,
 }
 
@@ -381,6 +388,55 @@ impl JudgeState {
 
     pub(crate) fn clear_pending_merge(&mut self) {
         self.merge = None;
+        self.blocked = None;
+    }
+
+    // ---- blocked merge ----
+
+    /// Record a failed merge. `approved` keeps it as an approved merge to
+    /// retry. Returns whether it is blocked until something changes; such a
+    /// merge isn't tried again until [`super::merge_still_blocked`] says so.
+    pub(crate) fn note_merge_failure(
+        &mut self,
+        pending: PendingMerge,
+        error: &anyhow::Error,
+        approved: bool,
+    ) -> bool {
+        let Some(blocked) = error.downcast_ref::<MergeBlocked>() else {
+            self.blocked = None;
+            if approved {
+                self.set_pending_merge(pending);
+            }
+            return false;
+        };
+        if approved {
+            self.record_pending_merge(pending.clone(), false);
+        }
+        self.blocked = Some((pending, String::new()));
+        self.recheck_blocked_merge(blocked.reason.clone());
+        true
+    }
+
+    /// Why `pending` was blocked, if it was.
+    pub(super) fn blocked_reason(&self, pending: &PendingMerge) -> Option<&str> {
+        self.blocked
+            .as_ref()
+            .filter(|(p, _)| p == pending)
+            .map(|(_, reason)| reason.as_str())
+    }
+
+    /// The merge is still blocked, because of `reason`: check again later.
+    pub(super) fn recheck_blocked_merge(&mut self, reason: String) {
+        if let Some(blocked) = &mut self.blocked {
+            blocked.1 = reason;
+        }
+        if let Some(m) = &mut self.merge {
+            m.retry_after = Utc::now() + chrono::Duration::minutes(BLOCKED_RECHECK_MINUTES);
+        }
+    }
+
+    pub(super) fn clear_blocked_merge(&mut self) {
+        self.blocked = None;
     }
 
     // ---- observe mode ----

@@ -4424,6 +4424,19 @@ async fn sweep_orphaned_auto_merge_prs(
                 return;
             }
 
+            if merge_judge::merge_still_blocked(
+                &host,
+                &owner,
+                &repo,
+                &pr_num_str,
+                &pending,
+                judge_state,
+            )
+            .await
+            {
+                continue;
+            }
+
             // The registry was checked before a judge run that can take
             // minutes. A Minion that adopted or resumed the PR meanwhile owns
             // it now and may have fixes that aren't pushed yet (which the
@@ -4564,11 +4577,15 @@ async fn sweep_orphaned_auto_merge_prs(
                         repo_spec,
                         e,
                     );
-                    if pending.direct {
-                        // Judge-approved: retry the merge on later sweeps
-                        // while the PR is unchanged, without re-judging.
-                        judge_state.set_pending_merge(pending);
-                    } else if !judge_state.has_pending_cancel()
+                    // Judge-approved (direct): retry the merge on later sweeps
+                    // while the PR is unchanged, without re-judging. A blocked
+                    // merge is remembered either way, so it isn't tried again
+                    // until something changes.
+                    let approved = pending.direct;
+                    let blocked = judge_state.note_merge_failure(pending, &e, approved);
+                    if !blocked
+                        && !approved
+                        && !judge_state.has_pending_cancel()
                         && !judge_state.has_pending_escalation()
                     {
                         judge_states.remove(&judge_key);

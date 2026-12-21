@@ -72,9 +72,7 @@ pub(crate) async fn merge_pr(
     if pending.direct {
         let state =
             fetch_merge_state(host, owner, repo, pr_number, MERGE_STATE_UNKNOWN_ATTEMPTS).await?;
-        if let Some(reason) = merge_state_failure(&state) {
-            anyhow::bail!("Not merging PR #{pr_number}: {reason}");
-        }
+        require_mergeable_state(host, owner, repo, pr_number, pending, &state).await?;
     }
     let validation_started = std::time::Instant::now();
     let crate::merge_readiness::ReadinessAtHead {
@@ -128,9 +126,7 @@ pub(super) async fn finish_merge(
     // caller retries.
     let merge_state = if pending.direct {
         let state = fetch_merge_state(host, owner, repo, pr_number, 1).await?;
-        if let Some(reason) = merge_state_failure(&state) {
-            anyhow::bail!("Not merging PR #{pr_number}: {reason}");
-        }
+        require_mergeable_state(host, owner, repo, pr_number, pending, &state).await?;
         Some(state)
     } else {
         None
@@ -174,12 +170,34 @@ pub(super) async fn finish_merge(
         .await
         .context("Failed to run gh pr merge")?;
     if !output.status.success() {
-        anyhow::bail!(
+        let failure = format!(
             "gh pr merge failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
+        return Err(explain_merge_failure(host, owner, repo, pr_number, pending, failure).await);
     }
+    report_held_auto_merge(host, owner, repo, pr_number).await;
     Ok(MergeOutcome::AutoMergeQueued)
+}
+
+/// Fail if `state` holds a direct merge. A `BLOCKED` PR's error says what is
+/// blocking it.
+async fn require_mergeable_state(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    pending: &PendingMerge,
+    state: &LiveMergeState,
+) -> Result<()> {
+    let Some(reason) = merge_state_failure(state) else {
+        return Ok(());
+    };
+    let failure = format!("Not merging PR #{pr_number}: {reason}");
+    if state.status == "BLOCKED" {
+        return Err(explain_merge_failure(host, owner, repo, pr_number, pending, failure).await);
+    }
+    anyhow::bail!(failure)
 }
 
 /// What a successful [`merge_pr`] call did.
@@ -359,7 +377,8 @@ pub(super) async fn fetch_merge_state(
 /// that status for a queue-only branch; the enqueue path is then taken and
 /// GitHub still enforces its rules on the queue entry. Anything else (`BEHIND`,
 /// `DIRTY`, `UNSTABLE`, `DRAFT`, `UNKNOWN`) holds the merge, and the caller
-/// retries while the head is unchanged.
+/// retries while the head is unchanged (a `BLOCKED` PR only once
+/// [`merge_still_blocked`] sees a change).
 pub(super) fn merge_state_failure(state: &LiveMergeState) -> Option<String> {
     match state.status.as_str() {
         "CLEAN" | "HAS_HOOKS" => None,
