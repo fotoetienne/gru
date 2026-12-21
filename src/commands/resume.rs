@@ -1,7 +1,7 @@
 use crate::agent::AgentBackend;
 use crate::agent_registry;
 use crate::agent_runner::{
-    is_stuck_or_timeout_error, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
+    is_stuck_or_timeout_error, parse_timeout, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
     EXIT_QUOTA_EXHAUSTED,
 };
 use crate::commands::fix::{
@@ -89,6 +89,13 @@ async fn check_resumption_preconditions(
     additional_prompt: Option<String>,
     timeout_opt: Option<String>,
 ) -> Result<ResumeContext> {
+    // Reject a bad `--timeout` before claiming or changing anything.
+    let extended_deadline = timeout_opt
+        .as_deref()
+        .map(deadline_after)
+        .transpose()
+        .context("Invalid --timeout value")?;
+
     // Resolve the minion ID (same smart resolution as gru path/attach)
     let minion = minion_resolver::resolve_minion(&id).await?;
 
@@ -233,16 +240,21 @@ async fn check_resumption_preconditions(
     // `should_resume_candidate()` for daemon-driven retries.  User-initiated
     // paths (`gru resume`, `gru attach` auto-resume) should not be blocked
     // by max_resume_attempts since the human made an explicit decision.
+    //
+    // The same write stores the extra time from `--timeout`, so later resumes
+    // (by hand, or by Lab after a quota pause or crash) don't see the old
+    // deadline and fail the Minion.
     let mid = minion.minion_id.clone();
     if let Err(e) = with_registry(move |reg| {
         reg.update(&mid, |info| {
             info.record_resume_attempt();
+            info.timeout_deadline = extend_deadline(info.timeout_deadline, extended_deadline);
         })
     })
     .await
     {
         log::warn!(
-            "Failed to increment attempt_count for {}: {:#}",
+            "Failed to record the resume attempt for {}: {:#}",
             minion.minion_id,
             e
         );
@@ -372,6 +384,24 @@ async fn check_resumption_preconditions(
         stored_prompt,
         _minion_lock: minion_lock,
     })
+}
+
+/// The time `timeout` (a `--timeout` value) from now.
+fn deadline_after(timeout: &str) -> Result<DateTime<Utc>> {
+    chrono::TimeDelta::from_std(parse_timeout(timeout)?)
+        .ok()
+        .and_then(|delta| Utc::now().checked_add_signed(delta))
+        .context("--timeout value is too large to represent")
+}
+
+/// The deadline to store after a resume with `--timeout`. A Minion without a
+/// deadline doesn't gain one, and an existing one never moves earlier: a short
+/// `--timeout` limits only this run, not when the Minion expires.
+fn extend_deadline(
+    current: Option<DateTime<Utc>>,
+    extended: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    current.map(|current| extended.map_or(current, |extended| current.max(extended)))
 }
 
 /// Rejects `--prompt` when resuming from `start_phase` won't run the agent, so
@@ -803,6 +833,16 @@ mod tests {
     }
 
     #[test]
+    fn test_extend_deadline_only_moves_later() {
+        let early = Utc::now();
+        let late = early + chrono::Duration::hours(1);
+        assert_eq!(extend_deadline(Some(early), Some(late)), Some(late));
+        assert_eq!(extend_deadline(Some(late), Some(early)), Some(late));
+        assert_eq!(extend_deadline(Some(early), None), Some(early));
+        assert_eq!(extend_deadline(None, Some(late)), None);
+    }
+
+    #[test]
     fn test_check_prompt_reaches_agent() {
         for phase in [OrchestrationPhase::Setup, OrchestrationPhase::RunningAgent] {
             assert!(check_prompt_reaches_agent("do", &phase, "M001").is_ok());
@@ -993,10 +1033,18 @@ case "$*" in "pr create"*) echo https://github.com/o/r/pull/7 ;; esac"#,
             assert!(err.to_string().contains("--timeout"), "{err}");
             assert_eq!(fx.claude_runs(), 0);
 
-            let timeout = Some("10m".to_string());
-            let code = handle_resume("M001".to_string(), None, timeout, true).await;
-            assert_eq!(code.unwrap(), 0);
+            let resume = |timeout: &str| {
+                handle_resume("M001".to_string(), None, Some(timeout.to_string()), true)
+            };
+            let err = resume("soon").await.unwrap_err();
+            assert!(format!("{err:#}").contains("Invalid --timeout"), "{err:#}");
+            assert!(fx.info().await.timeout_deadline.unwrap() < Utc::now());
+
+            assert_eq!(resume("10m").await.unwrap(), 0);
             assert_eq!(fx.claude_runs(), 1);
+            // Stored, so later resumes (by hand or by Lab) aren't refused.
+            assert!(fx.info().await.timeout_deadline.unwrap() > Utc::now());
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
         }
 
         #[tokio::test]
