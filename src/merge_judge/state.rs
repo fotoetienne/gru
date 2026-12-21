@@ -674,7 +674,7 @@ impl JudgeState {
             .map_or((0, 0), |m| (m.attempts, m.failures))
     }
 
-    pub(super) fn expire_pending_merge_backoff_for_test(&mut self) {
+    pub(crate) fn expire_pending_merge_backoff_for_test(&mut self) {
         if let Some(m) = &mut self.merge {
             m.retry_after = Utc::now() - chrono::Duration::seconds(1);
         }

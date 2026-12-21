@@ -7727,6 +7727,34 @@ esac
         crate::github::fake_gh::run_in_child(&format!("commands::lab::tests::{test}"), &env)
     }
 
+    /// With auto-merge off, the sweep tries a merge once, then leaves the PR
+    /// alone while it stays blocked, even though no judge approved it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_does_not_retry_a_blocked_merge() {
+        let env = [
+            ("FAKE_READY", "yes"),
+            ("FAKE_FILES", r#"["a.rs",null]"#),
+            ("FAKE_AUTO_MERGE", "off"),
+            ("FAKE_MERGE_STATE", "BLOCKED"),
+        ];
+        let test = "test_sweep_does_not_retry_a_blocked_merge";
+        if let Some(calls) = with_fake_sweep_gh(test, &env) {
+            let count = |needle| crate::github::fake_gh::count(&calls, needle);
+            assert_eq!(count("pr list"), 3, "{calls:#?}");
+            assert_eq!(count("pr merge 7"), 1, "{calls:#?}");
+            // Once to explain the failure, then once per later sweep.
+            assert_eq!(count("PrMergeConditions"), 3, "{calls:#?}");
+            return;
+        }
+        let mut config = sweep_test_config(PolicyMode::Enforce);
+        config.daemon.repos = vec!["o/r".to_string()];
+        let mut states = HashMap::new();
+        for _ in 0..3 {
+            sweep_orphaned_auto_merge_prs(&config, &mut states).await;
+        }
+    }
+
     #[cfg(unix)]
     fn sweep_test_config(mode: PolicyMode) -> LabConfig {
         let mut config = LabConfig::default();

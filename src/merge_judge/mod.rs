@@ -1191,7 +1191,7 @@ Check every claim in a reply against the code shown below instead of accepting i
 
 - **Fixed**: find the change in the current code or the diff, and check that it solves the problem raised. If a test is named, look for it.
 - **Declined**: check that the reason is true of the code and is good enough to leave the problem as it is.
-- **Needs a person**: choose "escalate".
+- **Needs a person**: choose "escalate", unless a person has since answered in the thread. Then check that the code follows their answer.
 - **No reply**: the feedback counts as addressed only if the code shows that it was handled.
 
 If a claim is false, or the code you would need to check it isn't shown, don't choose "merge".

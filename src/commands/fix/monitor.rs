@@ -5058,6 +5058,54 @@ mod tests {
         assert!(local_work_pending(dir.path(), Some("main")).await);
     }
 
+    /// With auto-merge off, an approved merge is tried once, then left alone
+    /// while the PR stays blocked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_blocked_merge_is_not_retried_on_later_polls() {
+        use crate::github::fake_gh::{count, run_in_child};
+        let test =
+            "commands::fix::monitor::tests::test_blocked_merge_is_not_retried_on_later_polls";
+        let env = [
+            ("FAKE_PR", "9"),
+            ("FAKE_READY", "yes"),
+            ("FAKE_FILES", r#"["a.rs",null]"#),
+            ("FAKE_AUTO_MERGE", "off"),
+            ("FAKE_MERGE_STATE", "BLOCKED"),
+        ];
+        if let Some(calls) = run_in_child(test, &env) {
+            assert_eq!(count(&calls, "pr merge 9"), 1, "{calls:#?}");
+            assert_eq!(count(&calls, "PrMergeConditions"), 3, "{calls:#?}");
+            return;
+        }
+        // The child's PATH holds only the fake `gh`; add a shell for the judge.
+        let path = std::env::var("PATH").unwrap();
+        std::os::unix::fs::symlink("/bin/sh", std::path::Path::new(&path).join("sh")).unwrap();
+        let backend = crate::agent::test_support::ScriptBackend::new(
+            r#"echo '{"confidence":9,"action":"merge","reasoning":"ok"}'"#,
+            false,
+        );
+        let (mut issue_ctx, wt_ctx) = make_test_fixtures();
+        issue_ctx.owner = "o".to_string();
+        issue_ctx.repo = "r".to_string();
+        let ctx = MonitorContext {
+            backend: &backend,
+            judge_backend: None,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "9",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let mut state = MonitorLoopState::new(Utc::now(), 8, PolicyMode::Enforce);
+        for _ in 0..3 {
+            let action = handle_ready_to_merge(&mut state, &ctx, Some(false), false).await;
+            assert!(matches!(action, LoopAction::Continue));
+            assert!(state.judge_state.has_pending_merge());
+            state.judge_state.expire_pending_merge_backoff_for_test();
+        }
+    }
+
     /// In a repo without a merge policy too, a merge is dropped (leaving
     /// GitHub's own auto-merge alone) when a review is pending or arrived
     /// after the verdict.

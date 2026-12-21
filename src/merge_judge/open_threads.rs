@@ -624,6 +624,24 @@ mod tests {
         use crate::agent::test_support::ScriptBackend;
         use crate::github::fake_gh::{count, run_in_child};
 
+        #[tokio::test]
+        async fn reads_every_page_of_threads() {
+            let test = "merge_judge::open_threads::tests::end_to_end::reads_every_page_of_threads";
+            let first = thread(serde_json::json!({"isResolved": true})).to_string();
+            let second = thread(serde_json::json!({"path": "src/second.rs"})).to_string();
+            let env = [("FAKE_THREADS", &*first), ("FAKE_THREADS_2", &*second)];
+            if let Some(calls) = run_in_child(test, &env) {
+                assert_eq!(count(&calls, r#"after: "CURSOR""#), 1, "{calls:#?}");
+                return;
+            }
+            let open = fetch_open_threads("github.com", "o", "r", "9")
+                .await
+                .unwrap();
+            assert_eq!(open.resolved, 1);
+            assert_eq!(open.threads.len(), 1);
+            assert_eq!(open.threads[0].path, "src/second.rs");
+        }
+
         /// The judge gets the open thread and its current code. When a thread
         /// can't be shown in full, the PR is escalated without asking the
         /// judge, and when threads can't be read there is no verdict.

@@ -45,6 +45,7 @@ pub(super) struct MergeConditions {
 fn conditions_query(with_rules: bool, after: &str) -> String {
     let rules = if with_rules {
         "mergeQueue { id } baseRef { branchProtectionRule { requiresConversationResolution } \
+         refUpdateRule { requiresConversationResolution } \
          rules(first: 100) { nodes { parameters { \
          ... on PullRequestParameters { requiredReviewThreadResolution } } } } }"
     } else {
@@ -80,7 +81,10 @@ impl GqlConditions {
         let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
         let base_ref = &pr["baseRef"];
         let threads_required = with_rules.then(|| {
+            // `branchProtectionRule` is null without admin access;
+            // `refUpdateRule` is what other tokens see of the same rule.
             base_ref["branchProtectionRule"]["requiresConversationResolution"] == true
+                || base_ref["refUpdateRule"]["requiresConversationResolution"] == true
                 || base_ref["rules"]["nodes"].as_array().is_some_and(|rules| {
                     rules
                         .iter()
@@ -144,10 +148,15 @@ impl MergeConditions {
 
     /// Why a merge can't succeed until something changes, if that is so. A
     /// merge that isn't `direct` can wait for requirements as an auto-merge,
-    /// unless the repository has auto-merge turned off.
+    /// unless the repository has auto-merge turned off. A base branch with a
+    /// merge queue is always `BLOCKED`, so that status proves nothing there.
     fn block_reason(&self, direct: bool) -> Option<String> {
+        // `UNKNOWN`: GitHub is still computing it, so an ordinary retry will do.
+        if self.merge_queue || self.status == "UNKNOWN" {
+            return None;
+        }
         if direct {
-            return (self.status == "BLOCKED" && !self.merge_queue).then(|| self.status_reason());
+            return (self.status == "BLOCKED").then(|| self.status_reason());
         }
         // `gh pr merge --auto` merges right away in these states.
         let mergeable_now = matches!(self.status.as_str(), "CLEAN" | "HAS_HOOKS" | "UNSTABLE");
@@ -315,7 +324,10 @@ mod tests {
     fn required_threads_are_reported_with_the_count() {
         let protection =
             serde_json::json!({"branchProtectionRule": {"requiresConversationResolution": true}});
-        for base_ref in [ruleset(), protection] {
+        // Without admin access.
+        let update_rule = serde_json::json!({"branchProtectionRule": null,
+            "refUpdateRule": {"requiresConversationResolution": true}});
+        for base_ref in [ruleset(), protection, update_rule] {
             let reason = parse(response("BLOCKED", true, base_ref), true)
                 .block_reason(true)
                 .unwrap();
@@ -364,7 +376,16 @@ mod tests {
         // A merge queue accepts a BLOCKED PR.
         let mut json = response("BLOCKED", true, ruleset());
         json["mergeQueue"] = serde_json::json!({"id": "MQ_1"});
-        assert_eq!(parse(json, true).block_reason(true), None);
+        let c = parse(json, true);
+        assert_eq!(c.block_reason(true), None);
+        // Auto-merge off doesn't rule out the queue either.
+        let c = MergeConditions {
+            auto_merge_allowed: Some(false),
+            ..c
+        };
+        assert_eq!(c.block_reason(false), None);
+        let c = parse(response("UNKNOWN", false, ruleset()), true);
+        assert_eq!(c.block_reason(false), None);
     }
 
     #[cfg(unix)]
@@ -485,6 +506,24 @@ mod tests {
                 merge(&pending()).await.unwrap(),
                 MergeOutcome::AutoMergeQueued
             );
+        }
+
+        #[tokio::test]
+        async fn counts_threads_on_every_page() {
+            let test = "counts_threads_on_every_page";
+            let env = [
+                ("FAKE_THREADS", OPEN),
+                ("FAKE_THREADS_2", r#"{"isResolved":false}"#),
+                ("FAKE_MERGE_STATE", "BLOCKED"),
+            ];
+            if let Some(calls) = run(test, &env) {
+                assert_eq!(count(&calls, r#"after: "CURSOR""#), 1, "{calls:#?}");
+                return;
+            }
+            let c = fetch_merge_conditions("github.com", "o", "r", "9")
+                .await
+                .unwrap();
+            assert_eq!(c.unresolved_threads, 3);
         }
 
         /// Without the branch rules, the reason still has the count.

@@ -4357,13 +4357,23 @@ pub(crate) mod fake_gh {
     /// `FAKE_COMMENTS` the PR's comments. `FAKE_COMMENT_COUNT` is the live
     /// comment count (the snapshot always reports 0). `FAKE_READY=yes` answers the
     /// merge-readiness query with an approved PR that has no checks. `FAKE_THREADS`
-    /// is the GraphQL nodes of the PR's review threads (or `fail`), which `main`
+    /// is the GraphQL nodes of the PR's review threads (or `fail`; `FAKE_THREADS_2` adds a second page), which `main`
     /// requires to be resolved; `FAKE_RULES=fail` makes reading that rule fail, and
     /// `FAKE_AUTO_MERGE=off` turns the repo's auto-merge off. No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
+# Two pages of threads if `FAKE_THREADS_2` is set.
+threads='{"pageInfo":{"hasNextPage":false},"nodes":['"$FAKE_THREADS"']}'
+if [ -n "$FAKE_THREADS_2" ]; then
+    threads='{"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR"},"nodes":['"$FAKE_THREADS"']}'
+    case "$*" in
+        *'after: "CURSOR"'*) threads='{"pageInfo":{"hasNextPage":false},"nodes":['"$FAKE_THREADS_2"']}' ;;
+    esac
+fi
 case "$*" in
+    "pr list"*)
+        printf '%s\n' '[{"number":'"$FAKE_PR"',"labels":[{"name":"gru:auto-merge"}],"headRefName":"b","headRefOid":"abc","baseRefName":"main"}]' ;;
     *PrPendingReviews*)
         if [ "$FAKE_GRAPHQL" = fail ]; then
             echo 'HTTP 404: Not Found' >&2
@@ -4385,7 +4395,7 @@ case "$*" in
             echo 'GraphQL: bad query' >&2
             exit 1
         fi
-        printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":['"$FAKE_THREADS"']}}}}}' ;;
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":'"$threads"'}}}}' ;;
     *PrThreadFiles*)
         printf '%s\n' '{"data":{"repository":{"f0":{"text":"let current = 1;","isBinary":false,"isTruncated":false}}}}' ;;
     *PrMergeConditions*)
@@ -4398,7 +4408,7 @@ case "$*" in
         esac
         am=true
         [ "$FAKE_AUTO_MERGE" = off ] && am=false
-        printf '%s\n' '{"data":{"repository":{"pullRequest":{"mergeStateStatus":"'"${FAKE_MERGE_STATE_2:-$FAKE_MERGE_STATE}"'","baseRefName":"main","reviewDecision":"APPROVED","repository":{"autoMergeAllowed":'"$am"'},"mergeQueue":null,"baseRef":{"branchProtectionRule":null,"rules":{"nodes":[{"parameters":{"requiredReviewThreadResolution":true}}]}},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":['"$FAKE_THREADS"']}}}}}' ;;
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"mergeStateStatus":"'"${FAKE_MERGE_STATE_2:-$FAKE_MERGE_STATE}"'","baseRefName":"main","reviewDecision":"APPROVED","repository":{"autoMergeAllowed":'"$am"'},"mergeQueue":null,"baseRef":{"branchProtectionRule":null,"rules":{"nodes":[{"parameters":{"requiredReviewThreadResolution":true}}]}},"reviewThreads":'"$threads"'}}}}' ;;
     "pr merge"*)
         if [ "$FAKE_AUTO_MERGE" = off ]; then
             echo 'GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)' >&2
