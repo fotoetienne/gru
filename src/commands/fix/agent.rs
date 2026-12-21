@@ -162,6 +162,26 @@ pub(crate) fn build_fresh_start_prompt(
     prompt
 }
 
+/// Default prompt for resuming a `command` Minion's agent session. Only
+/// implementation commands are told to commit and push: a review must not
+/// change the author's branch, and an ad-hoc prompt has its own instructions.
+pub(crate) fn continuation_prompt(command: &str, issue_num: Option<u64>) -> String {
+    match command {
+        "review" => "Continue the PR review you were working on. Pick up where you left off. \
+                     Review only: don't change, commit or push any code. If you already \
+                     submitted the review, don't submit another one."
+            .to_string(),
+        "prompt" => "Continue the task you were given. Pick up where you left off.".to_string(),
+        _ => format!(
+            "Continue working on issue #{}. Pick up where you left off. \
+             Review any uncommitted changes in the worktree and commit the ones that belong \
+             to this work. Leave alone any that you didn't make or aren't sure about. \
+             If you've already completed the implementation, proceed to push and write PR_DESCRIPTION.md.",
+            issue_num.map_or("?".to_string(), |n| n.to_string())
+        ),
+    }
+}
+
 /// Runs a fresh agent session with stream monitoring and progress tracking.
 ///
 /// Spawns the agent CLI with `prompt`, tracks progress, records PID in
@@ -217,24 +237,14 @@ pub(super) async fn resume_agent_session(
     wt_ctx: &WorktreeContext,
     quiet: bool,
     timeout_opt: Option<&str>,
-    resume_prompt: Option<&str>,
+    prompt: &str,
 ) -> Result<AgentResult> {
     println!("🔄 Resuming {} session...\n", backend.name());
-    let prompt = resume_prompt
-        .map(|p| p.to_string())
-        .unwrap_or_else(|| {
-            format!(
-                "Continue working on issue #{}. Pick up where you left off. \
-                 Review any uncommitted changes in the worktree and commit the ones that belong. \
-                 If you've already completed the implementation, proceed to push and write PR_DESCRIPTION.md.",
-                issue_ctx.issue_num.map_or("?".to_string(), |n| n.to_string())
-            )
-        });
     let mut cmd = backend
         .build_resume_command(
             &wt_ctx.checkout_path,
             &wt_ctx.session_id,
-            &prompt,
+            prompt,
             &issue_ctx.host,
         )
         .context("Agent backend does not support resume")?;

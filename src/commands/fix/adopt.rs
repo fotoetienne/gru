@@ -704,15 +704,7 @@ pub(crate) async fn run_adopted_pipeline(
             .await
         } else {
             let prompt = orientation_resume_prompt(&pr);
-            resume_agent_session(
-                backend,
-                &session_ctx,
-                wt_ctx,
-                quiet,
-                timeout_opt,
-                Some(&prompt),
-            )
-            .await
+            resume_agent_session(backend, &session_ctx, wt_ctx, quiet, timeout_opt, &prompt).await
         };
         // Monitoring's review/comment rounds resume this session, so they
         // must use any ID the backend assigned during orientation (fresh, or

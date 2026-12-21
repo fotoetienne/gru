@@ -1,10 +1,14 @@
-use super::agent::{build_fresh_start_prompt, resume_agent_session, run_agent_session};
+use super::agent::{
+    build_fresh_start_prompt, continuation_prompt, resume_agent_session, run_agent_session,
+};
 use super::helpers::{
     label_eagerly_on_failure, try_mark_issue_blocked, try_mark_issue_failed,
     try_preserve_branch_work, update_orchestration_phase,
 };
 use super::monitor::{monitor_ci_after_fix, monitor_pr_lifecycle};
-use super::pr::{format_changes, handle_pr_creation, needs_agent};
+use super::pr::{
+    ensure_changes_committed, format_changes, handle_pr_creation, is_already_blocked, needs_agent,
+};
 use super::types::{AgentResult, IssueContext, WorktreeContext};
 use crate::agent::AgentBackend;
 use crate::agent_runner::EXIT_CODE_SIGNAL_TERMINATED;
@@ -87,6 +91,10 @@ pub(crate) fn should_resume_session(
 ///
 /// If the backend reports its own session ID during the run, `wt_ctx` is
 /// updated to use it (the registry write happens in the stream runner).
+///
+/// One-shot commands (`review`, `prompt`) don't own the issue or the branch, so
+/// for them the issue is never commented on or relabeled and the branch is
+/// never pushed.
 pub(crate) async fn run_agent_phase(
     backend: &dyn AgentBackend,
     issue_ctx: &IssueContext,
@@ -104,21 +112,33 @@ pub(crate) async fn run_agent_phase(
     update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::RunningAgent).await;
     set_quota_paused_until(&wt_ctx.minion_id, None).await;
 
+    let implements = is_pr_monitoring_command(prompts.command);
+    let detached_ctx;
+    let issue_ctx = if implements {
+        issue_ctx
+    } else {
+        // Every issue comment and label change below needs an issue number.
+        detached_ctx = IssueContext {
+            owner: issue_ctx.owner.clone(),
+            repo: issue_ctx.repo.clone(),
+            host: issue_ctx.host.clone(),
+            issue_num: None,
+            details: None,
+        };
+        &detached_ctx
+    };
+
     let started = Instant::now();
 
     // Resume only if the agent has already run and its session is real.
     // Interrupted during Setup, or never established: start fresh.
     let use_resume = should_resume_session(backend, start_phase, wt_ctx.session_established);
     let mut result = if use_resume {
-        resume_agent_session(
-            backend,
-            issue_ctx,
-            wt_ctx,
-            quiet,
-            timeout_opt,
-            prompts.resume_prompt,
-        )
-        .await
+        let prompt = prompts.resume_prompt.map_or_else(
+            || continuation_prompt(prompts.command, issue_ctx.issue_num),
+            str::to_string,
+        );
+        resume_agent_session(backend, issue_ctx, wt_ctx, quiet, timeout_opt, &prompt).await
     } else {
         let prompt = build_fresh_start_prompt(
             prompts.command,
@@ -140,14 +160,20 @@ pub(crate) async fn run_agent_phase(
 
     // The PR phase refuses to run with uncommitted changes, so give the agent
     // one chance to deal with any it left behind.
+    let mut handback_failure = None;
     if matches!(&result, Ok(r) if r.status.success())
-        && is_pr_monitoring_command(prompts.command)
+        && implements
         && is_session_established(backend, wt_ctx.session_established)
     {
         if let Some(handback) =
             hand_back_uncommitted_changes(backend, issue_ctx, wt_ctx, quiet, timeout_opt, started)
                 .await
         {
+            handback_failure = match &handback {
+                Ok(r) if r.status.success() || r.quota.is_some() => None,
+                Ok(r) => Some(format!("the agent stopped with {}", r.status)),
+                Err(e) => Some(format!("{e:#}")),
+            };
             result = handback;
             if let Ok(AgentResult {
                 captured_session_id: Some(ref sid),
@@ -169,7 +195,7 @@ pub(crate) async fn run_agent_phase(
         Ok(r) => !r.status.success(),
         Err(_) => true,
     };
-    if agent_failed {
+    if agent_failed && implements {
         try_preserve_branch_work(
             &issue_ctx.host,
             &issue_ctx.owner,
@@ -180,6 +206,16 @@ pub(crate) async fn run_agent_phase(
             &wt_ctx.minion_id,
         )
         .await;
+    }
+
+    // A failed hand-back that left changes behind gets the uncommitted-changes
+    // report instead of the generic failure comment and label.
+    let mut reported = false;
+    if let Some(failure) = handback_failure {
+        if let Err(e) = ensure_changes_committed(issue_ctx, wt_ctx, Some(&failure)).await {
+            log::error!("🚨 {:#}", e);
+            reported = is_already_blocked(&e);
+        }
     }
 
     match result {
@@ -195,7 +231,9 @@ pub(crate) async fn run_agent_phase(
         Ok(result) => {
             if !result.status.success() {
                 update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::Failed).await;
-                if label_eagerly_on_failure() {
+                if reported {
+                    // Already commented on and marked gru:blocked.
+                } else if label_eagerly_on_failure() {
                     if let Some(issue_num) = issue_ctx.issue_num {
                         try_mark_issue_failed(
                             &issue_ctx.host,
@@ -222,7 +260,7 @@ pub(crate) async fn run_agent_phase(
             // the issue in gru:in-progress with no live process.
             update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::Failed).await;
             log::error!("🚨 {:#}", e);
-            if let Some(issue_num) = issue_ctx.issue_num {
+            if let Some(issue_num) = issue_ctx.issue_num.filter(|_| !reported) {
                 let description = e
                     .downcast_ref::<crate::agent_runner::AgentRunnerError>()
                     .map(|err| err.to_string())
@@ -251,6 +289,7 @@ pub(crate) async fn run_agent_phase(
 /// Resumes the agent's session to commit or discard the changes to tracked
 /// files it left uncommitted, within what is left of `timeout_opt` since
 /// `started`. Returns `None` if there was nothing to hand back, or no time.
+/// The usage of both runs is added up in the registry.
 async fn hand_back_uncommitted_changes(
     backend: &dyn AgentBackend,
     issue_ctx: &IssueContext,
@@ -280,21 +319,48 @@ async fn hand_back_uncommitted_changes(
     println!("📝 Uncommitted changes to tracked files — handing them back to the agent");
     let prompt = format!(
         "You ended your turn with uncommitted changes to tracked files:\n\n{}\n\n\
-         Gru won't create a PR while they are there. Commit the ones that belong to this work \
-         and push the branch, and discard the rest. If the work isn't finished, finish it first.",
+         Gru won't create a PR while they are there. If the work isn't finished, finish it \
+         first. Commit the changes that belong to this work and push the branch. Revert only \
+         edits you are certain you made yourself and no longer need. Leave everything else as \
+         it is: someone may have edited files while you were stopped, and Gru will ask a human \
+         about whatever is left.",
         format_changes(&changes)
     );
-    Some(
-        resume_agent_session(
-            backend,
-            issue_ctx,
-            wt_ctx,
-            quiet,
-            remaining.as_deref(),
-            Some(&prompt),
-        )
-        .await,
+    // Each run overwrites the stored usage with its own.
+    let mid = wt_ctx.minion_id.clone();
+    let main_usage = crate::minion_registry::with_registry(move |registry| {
+        Ok(registry.get(&mid).and_then(|info| info.token_usage.clone()))
+    })
+    .await
+    .unwrap_or_default();
+    let result = resume_agent_session(
+        backend,
+        issue_ctx,
+        wt_ctx,
+        quiet,
+        remaining.as_deref(),
+        &prompt,
     )
+    .await;
+    // A run that returned an error stored no usage of its own.
+    if let (Ok(_), Some(main_usage)) = (&result, main_usage) {
+        let mid = wt_ctx.minion_id.clone();
+        if let Err(e) = crate::minion_registry::with_registry(move |registry| {
+            registry.update(&mid, |info| {
+                info.token_usage
+                    .get_or_insert_with(Default::default)
+                    .add(&main_usage);
+            })
+        })
+        .await
+        {
+            log::warn!(
+                "Failed to add up token usage for {}: {e:#}",
+                wt_ctx.minion_id
+            );
+        }
+    }
+    Some(result)
 }
 
 /// Records a PR creation failure. If the agent has more to do, the minion is

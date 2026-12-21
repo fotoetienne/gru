@@ -5,8 +5,9 @@ use crate::agent_runner::{
     EXIT_QUOTA_EXHAUSTED,
 };
 use crate::commands::fix::{
-    agent_exit_code, create_pr_phase, effective_start_phase, fetch_issue_details, monitor_pr_phase,
-    run_agent_phase, update_orchestration_phase, AgentPhasePrompts, IssueContext, WorktreeContext,
+    agent_exit_code, continuation_prompt, create_pr_phase, effective_start_phase,
+    fetch_issue_details, monitor_pr_phase, run_agent_phase, update_orchestration_phase,
+    AgentPhasePrompts, IssueContext, WorktreeContext,
 };
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{
@@ -140,6 +141,25 @@ async fn check_resumption_preconditions(
                 reason
             );
         }
+
+        // Refuse a prompt the agent would never see here, since the claim
+        // below already changes the entry (e.g. it un-archives it). A backend
+        // that can't be resolved is reported after the claim.
+        if additional_prompt.is_some() {
+            if let Ok(agent) = agent_registry::resolve_recorded_agent(
+                &entry.agent_name,
+                entry.agent_profile.as_deref(),
+            ) {
+                let start_phase = effective_start_phase(
+                    &*agent.backend,
+                    &entry.orchestration_phase,
+                    entry.failed_phase.as_ref(),
+                    entry.session_established,
+                    entry.pr.is_some(),
+                );
+                check_prompt_reaches_agent(&entry.command, &start_phase, &minion.minion_id)?;
+            }
+        }
     }
 
     // Atomically check registry state and claim as Autonomous with our own
@@ -226,7 +246,7 @@ async fn check_resumption_preconditions(
             (r.backend, start_phase)
         });
 
-    // Refuse a prompt the agent would never see, before changing anything.
+    // Check again in case Lab finished the Minion since the check above.
     if let (Some(_), Ok((_, start_phase))) = (&additional_prompt, &backend) {
         if let Err(e) = check_prompt_reaches_agent(&command, start_phase, &minion.minion_id) {
             revert_to_stopped(&minion.minion_id).await;
@@ -297,10 +317,12 @@ async fn check_resumption_preconditions(
     // WHY the minion was woken, and the actual review response is handled by
     // `monitor_pr_lifecycle`'s own review-detection loop.
     let resume_prompt = if let Some(ref extra) = additional_prompt {
-        Some(format!(
-            "Continue working on this issue. Additional instructions: {}",
-            extra
-        ))
+        let lead = if crate::minion_registry::is_pr_monitoring_command(&command) {
+            "Continue working on this issue.".to_string()
+        } else {
+            continuation_prompt(&command, issue_num)
+        };
+        Some(format!("{lead} Additional instructions: {extra}"))
     } else {
         wake_reason
     };
@@ -1093,6 +1115,93 @@ case "$*" in "pr create"*) echo https://github.com/o/r/pull/7 ;; esac"#,
             assert!(fx.gh_calls().contains("pr create"));
         }
 
+        /// Claude stream events that report `n` input and output tokens.
+        fn usage_script(n: u64) -> String {
+            format!(
+                r#"echo '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m","type":"message","role":"assistant","content":[],"model":"x","usage":{{"input_tokens":{n},"output_tokens":0}}}}}}}}'"#
+            )
+        }
+
+        #[tokio::test]
+        async fn test_handback_adds_up_token_usage() {
+            if ran_in_child("test_handback_adds_up_token_usage") {
+                return;
+            }
+            let script = format!(
+                "if [ -f \"$HOME/ran\" ]; then {COMMIT}; {}; else : > \"$HOME/ran\"; {}; fi",
+                usage_script(5),
+                usage_script(100)
+            );
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &script).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 2);
+            assert_eq!(fx.info().await.token_usage.unwrap().input_tokens, 105);
+        }
+
+        #[tokio::test]
+        async fn test_failed_handback_reports_uncommitted_changes() {
+            if ran_in_child("test_failed_handback_reports_uncommitted_changes") {
+                return;
+            }
+            let script = "[ -f \"$HOME/ran\" ] && exit 7; : > \"$HOME/ran\"";
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, script).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+
+            assert_eq!(fx.claude_runs(), 2);
+            let gh = fx.gh_calls();
+            assert!(gh.contains("file.txt"), "{gh}");
+            assert!(gh.contains("that run failed: the agent stopped"), "{gh}");
+            assert!(gh.contains("--add-label gru:blocked"), "{gh}");
+            assert!(!gh.contains("--add-label gru:failed"), "{gh}");
+            let info = fx.info().await;
+            assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+        }
+
+        #[tokio::test]
+        async fn test_failed_review_leaves_branch_and_issue_alone() {
+            if ran_in_child("test_failed_review_leaves_branch_and_issue_alone") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, "exit 1").await;
+            // A branch ahead of its base, with somewhere to push it.
+            let checkout = fx.home.join(".gru/work/o/r/minion/issue-42-M001/checkout");
+            let remote = fx.home.join("remote.git");
+            let remote = remote.to_str().unwrap();
+            for args in [
+                &["init", "-q", "--bare", remote][..],
+                &["remote", "set-url", "origin", remote],
+                &["branch", "-M", "main"],
+                &["checkout", "-qb", "feature"],
+                &["commit", "-qam", "author's work"],
+            ] {
+                let out = crate::git::git_output(&checkout, args).await.unwrap();
+                assert!(out.status.success(), "{args:?}: {out:?}");
+            }
+            with_registry(|reg| {
+                reg.update("M001", |info| {
+                    info.command = "review".to_string();
+                    info.branch = "feature".to_string();
+                })
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(fx.resume(None).await.unwrap(), 1);
+            assert_eq!(fx.resume(Some("check the tests")).await.unwrap(), 1);
+
+            let claude = fx.claude_calls();
+            assert_eq!(claude.matches("Review only: don't change").count(), 2);
+            assert!(claude.contains("check the tests"), "{claude}");
+            assert!(!claude.contains("Continue working on"), "{claude}");
+            let gh = fx.gh_calls();
+            assert!(!gh.contains("issue edit"), "{gh}");
+            assert!(!gh.contains("issue comment"), "{gh}");
+            let refs = crate::git::git_output(&checkout, &["ls-remote", "origin"])
+                .await
+                .unwrap();
+            assert!(refs.status.success() && refs.stdout.is_empty(), "{refs:?}");
+        }
+
         #[tokio::test]
         async fn test_failure_after_agent_phase_skips_agent() {
             if ran_in_child("test_failure_after_agent_phase_skips_agent") {
@@ -1101,14 +1210,16 @@ case "$*" in "pr create"*) echo https://github.com/o/r/pull/7 ;; esac"#,
             let fx = Fixture::new(OrchestrationPhase::CreatingPr, COMMIT).await;
             fx.commit().await;
 
-            // A prompt can't reach the agent, so nothing runs or changes.
+            // A prompt can't reach the agent, so nothing runs or changes, and an
+            // archived Minion stays archived.
+            with_registry(|reg| reg.update("M001", |info| info.archived_at = Some(Utc::now())))
+                .await
+                .unwrap();
+            let before = serde_json::to_value(fx.info().await).unwrap();
             let err = fx.resume(Some("rerun the tests")).await.unwrap_err();
             assert!(err.to_string().contains("--prompt"), "{err}");
             assert_eq!(fx.gh_calls(), "");
-            let info = fx.info().await;
-            assert_eq!(info.failed_phase, Some(OrchestrationPhase::CreatingPr));
-            assert_eq!(info.mode, MinionMode::Stopped);
-            assert_eq!(info.attempt_count, 0);
+            assert_eq!(serde_json::to_value(fx.info().await).unwrap(), before);
 
             assert_eq!(fx.resume(None).await.unwrap(), 0);
             assert_eq!(fx.claude_runs(), 0);
