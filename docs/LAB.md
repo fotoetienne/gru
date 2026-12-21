@@ -176,7 +176,7 @@ The issue gets `gru:blocked` and a comment when:
 - A `gru do` process started by the Lab fails more than `daemon.max_retry_attempts` times (default 3). This includes setup errors and workers that record a failed phase. The Lab retries with backoff before giving up, unless the issue already has `gru:done`, `gru:failed`, or `gru:blocked`.
 - The issue sits in `gru:in-progress` with no live Minion. Once the issue hasn't been updated for `daemon.recovery_threshold_mins` (default 30), the Lab resets it to `daemon.label` (`gru:todo` by default). The clock runs from the issue's last update on GitHub, so any activity on it, including a comment, starts the wait over. The Lab checks every 5 minutes and skips the first check after it starts, so a reset can come several minutes after the threshold. After `daemon.auto_recovery.max_resets` resets (default 2) within `window_hours` (default 2), the next one marks it `gru:blocked` instead. The Lab keeps this reset count in memory, so restarting the Lab starts the count over.
 
-To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out. After a stuck or timed-out agent, `gru resume <id>` continues its session, unless the `--timeout` deadline has passed.
+To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out. After a stuck or timed-out agent, `gru resume <id>` continues its session. If the `--timeout` deadline from `gru do` has passed, add `--timeout <duration>` to give it more time.
 
 `gru resume` picks up from the phase the Minion failed in, and `--prompt "..."` adds instructions for the agent. If the agent phase is already finished, `--prompt` is an error, because the agent wouldn't see it.
 
@@ -190,7 +190,7 @@ The issue gets `gru:failed` when:
 - The Lab finds a Minion to resume after it has been resumed more than `daemon.max_resume_attempts` times (default 3) without making progress. The Lab posts a comment and labels the issue.
 - The Lab finds a Minion to resume whose `gru do --timeout` deadline has passed. The Lab posts a comment and labels the issue.
 
-Outside the Lab, when a `gru do` Minion's agent exits with a non-zero status, the issue gets `gru:failed` right away. A stuck or timed-out agent gets `gru:blocked` instead, as above. If you run `gru resume` yourself after a Minion's `--timeout` deadline has passed, Gru marks the Minion failed in its registry but doesn't change the issue's labels.
+Outside the Lab, when a `gru do` Minion's agent exits with a non-zero status, the issue gets `gru:failed` right away. A stuck or timed-out agent gets `gru:blocked` instead, as above. If you run `gru resume` yourself, without `--timeout`, after a Minion's `--timeout` deadline has passed, Gru marks the Minion failed in its registry but doesn't change the issue's labels.
 
 ### The Minion stops monitoring without a label change
 

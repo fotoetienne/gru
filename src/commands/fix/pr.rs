@@ -162,6 +162,28 @@ fn truncate_message(message: &str, limit: usize) -> String {
     format!("{truncated}\n\n_[message truncated]_")
 }
 
+/// Renders the agent's final message as a blockquote for an issue comment.
+/// Every line is quoted so long multi-paragraph messages stay visually distinct
+/// from the minion's preamble.
+async fn final_message_block(wt_ctx: &WorktreeContext) -> String {
+    let events_path = wt_ctx.minion_dir.join("events.jsonl");
+    match extract_final_assistant_message(&events_path).await {
+        Some(msg) => msg
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    ">".to_string()
+                } else {
+                    format!("> {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => "_The agent did not produce a final message. Check the minion logs for details._"
+            .to_string(),
+    }
+}
+
 /// Handles the "clean exit, zero commits, no push" outcome described in #850:
 /// posts the agent's final message as an issue comment and applies `gru:blocked`
 /// so auto-recovery does not re-queue the issue.
@@ -169,9 +191,6 @@ async fn handle_no_commits_clean_exit(
     issue_ctx: &IssueContext,
     wt_ctx: &WorktreeContext,
 ) -> Result<()> {
-    let events_path = wt_ctx.minion_dir.join("events.jsonl");
-    let final_message = extract_final_assistant_message(&events_path).await;
-
     let Some(issue_num) = issue_ctx.issue_num else {
         log::warn!(
             "⚠️  Minion {} exited cleanly with no commits, but has no issue to label.",
@@ -180,24 +199,7 @@ async fn handle_no_commits_clean_exit(
         return Ok(());
     };
 
-    let message_block = match final_message.as_deref() {
-        Some(msg) => {
-            // Blockquote every line so long multi-paragraph messages stay
-            // visually distinct from the minion's preamble.
-            msg.lines()
-                .map(|line| {
-                    if line.is_empty() {
-                        ">".to_string()
-                    } else {
-                        format!("> {line}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        None => "_The agent did not produce a final message. Check the minion logs for details._"
-            .to_string(),
-    };
+    let message_block = final_message_block(wt_ctx).await;
 
     let comment = format!(
         "🤖 Minion `{}` ended its turn without making any commits or pushing a branch.\n\n\
@@ -273,9 +275,13 @@ async fn ensure_changes_committed(
             "⚠️  Minion `{id}` has uncommitted changes to tracked files, so no PR was created:\n\n\
              ```\n{changes}\n```\n\n\
              The changes are still in its worktree. Run `gru resume {id}` to hand them back to \
-             the agent.",
+             the agent.\n\n\
+             ---\n\n\
+             **Agent's final message:**\n\n\
+             {message}",
             id = wt_ctx.minion_id,
             changes = format_changes(&changes),
+            message = final_message_block(wt_ctx).await,
         );
         super::helpers::try_post_issue_comment(
             &issue_ctx.host,

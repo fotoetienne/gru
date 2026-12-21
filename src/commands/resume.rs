@@ -189,14 +189,17 @@ async fn check_resumption_preconditions(
     let failed_phase = info.failed_phase;
     let wake_reason = info.wake_reason.clone();
 
-    // Check if timeout_deadline has passed — fail instead of resuming
-    if let Some(deadline) = timeout_deadline {
+    // Check if timeout_deadline has passed — fail instead of resuming, unless
+    // the user granted more time with an explicit `--timeout`.
+    if let Some(deadline) = timeout_deadline.filter(|_| timeout_opt.is_none()) {
         if Utc::now() >= deadline {
             mark_minion_failed(&minion.minion_id).await;
             bail!(
-                "Minion {} has passed its timeout deadline ({}). Marking as failed.",
+                "Minion {} has passed its timeout deadline ({}). Marking as failed.\n\
+                 To continue it anyway, run `gru resume {} --timeout <duration>`.",
                 minion.minion_id,
-                deadline
+                deadline,
+                minion.minion_id
             );
         }
     }
@@ -321,9 +324,11 @@ async fn check_resumption_preconditions(
             // Deadline just passed between the check above and here — treat as expired
             mark_minion_failed(&minion.minion_id).await;
             bail!(
-                "Minion {} has passed its timeout deadline ({}). Marking as failed.",
+                "Minion {} has passed its timeout deadline ({}). Marking as failed.\n\
+                 To continue it anyway, run `gru resume {} --timeout <duration>`.",
                 minion.minion_id,
-                deadline
+                deadline,
+                minion.minion_id
             );
         }
     } else {
@@ -971,12 +976,47 @@ case "$*" in "pr create"*) echo https://github.com/o/r/pull/7 ;; esac"#,
         }
 
         #[tokio::test]
+        async fn test_explicit_timeout_overrides_expired_deadline() {
+            if ran_in_child("test_explicit_timeout_overrides_expired_deadline") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, COMMIT).await;
+            with_registry(|reg| {
+                reg.update("M001", |info| {
+                    info.timeout_deadline = Some(Utc::now() - chrono::Duration::hours(1));
+                })
+            })
+            .await
+            .unwrap();
+
+            let err = fx.resume(None).await.unwrap_err();
+            assert!(err.to_string().contains("--timeout"), "{err}");
+            assert_eq!(fx.claude_runs(), 0);
+
+            let timeout = Some("10m".to_string());
+            let code = handle_resume("M001".to_string(), None, timeout, true).await;
+            assert_eq!(code.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 1);
+        }
+
+        #[tokio::test]
         async fn test_uncommitted_changes_block_pr_creation() {
             if ran_in_child("test_uncommitted_changes_block_pr_creation") {
                 return;
             }
             // The agent exits cleanly but never commits.
             let fx = Fixture::new(OrchestrationPhase::RunningAgent, "").await;
+            let event = serde_json::to_string(&crate::agent::TimestampedEvent {
+                ts: None,
+                event: crate::agent::AgentEvent::TextDelta {
+                    text: "Which schema should I use?".to_string(),
+                },
+            })
+            .unwrap();
+            let events = fx
+                .home
+                .join(".gru/work/o/r/minion/issue-42-M001/events.jsonl");
+            std::fs::write(events, format!("{event}\n")).unwrap();
             let err = fx.resume(None).await.unwrap_err();
             assert!(err.to_string().contains("file.txt"), "{err}");
 
@@ -985,6 +1025,7 @@ case "$*" in "pr create"*) echo https://github.com/o/r/pull/7 ;; esac"#,
             assert!(!gh.contains("pr create"), "{gh}");
             assert!(!gh.contains("--add-label gru:done"), "{gh}");
             assert!(gh.contains("--add-label gru:blocked"), "{gh}");
+            assert!(gh.contains("> Which schema should I use?"), "{gh}");
             // The next resume goes back to the agent.
             let info = fx.info().await;
             assert_eq!(info.orchestration_phase, OrchestrationPhase::Failed);
