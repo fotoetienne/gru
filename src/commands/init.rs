@@ -160,9 +160,9 @@ fn check_prerequisites() -> Result<i32> {
     }
 
     // 2. Check for at least one agent backend
-    // All four backends support a `[agent.<name>].binary` override (see
+    // All five backends support a `[agent.<name>].binary` override (see
     // docs/AGENTS.md); check whatever that resolves to, not just the literal
-    // `claude`/`codex`/`pi`/`agy` on $PATH, so a custom-path-only install doesn't
+    // `claude`/`codex`/`pi`/`agy`/`barehand` on $PATH, so a custom-path-only install doesn't
     // get misreported as "no agent backend found".
     let claude_binary = crate::agent_registry::configured_claude_binary();
     let has_claude = check_binary(&claude_binary);
@@ -172,6 +172,8 @@ fn check_prerequisites() -> Result<i32> {
     let has_pi = check_binary(&pi_binary);
     let antigravity_binary = crate::agent_registry::configured_antigravity_binary();
     let has_antigravity = check_binary(&antigravity_binary);
+    let barehand_binary = crate::agent_registry::configured_barehand_binary();
+    let has_barehand = check_binary(&barehand_binary);
 
     if has_claude {
         println!("  ✓ {} (Claude Code CLI)", claude_binary);
@@ -184,6 +186,9 @@ fn check_prerequisites() -> Result<i32> {
     }
     if has_antigravity {
         println!("  ✓ {} (Antigravity CLI)", antigravity_binary);
+    }
+    if has_barehand {
+        println!("  ✓ {} (Barehand CLI)", barehand_binary);
     }
     // `binary` overrides on [agent.profiles.*] entries (including a profile
     // used as [agent] default) can point at a CLI that isn't on $PATH under
@@ -200,14 +205,21 @@ fn check_prerequisites() -> Result<i32> {
             );
         }
     }
-    if !has_claude && !has_codex && !has_pi && !has_antigravity && !has_profile_binary {
-        println!("  ⚠ No agent backend found (claude, codex, pi, or agy)");
+    if !has_claude
+        && !has_codex
+        && !has_pi
+        && !has_antigravity
+        && !has_barehand
+        && !has_profile_binary
+    {
+        println!("  ⚠ No agent backend found (claude, codex, pi, agy, or barehand)");
         println!(
             "    Install Claude Code: https://docs.anthropic.com/en/docs/claude-code/overview"
         );
         println!("    Install Codex: https://github.com/openai/codex");
         println!("    Install Pi: https://github.com/earendil-works/pi-mono");
         println!("    Install Antigravity: https://antigravity.google/docs/install");
+        println!("    Install Barehand: https://github.com/fotoetienne/barehand");
     }
 
     if has_errors {

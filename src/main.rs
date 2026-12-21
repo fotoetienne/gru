@@ -3,6 +3,7 @@ mod agent_quota;
 mod agent_registry;
 mod agent_runner;
 mod antigravity_backend;
+mod barehand_backend;
 mod ci;
 mod claude_backend;
 mod claude_runner;
@@ -95,7 +96,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend (claude, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml. Only claude and pi (and profiles using them) support interactive sessions."
+            help = "Agent backend (barehand, claude, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml. Only barehand, claude, and pi (and profiles using them) support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -109,7 +110,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend (claude, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml. Only claude and pi (and profiles using them) support interactive sessions."
+            help = "Agent backend (barehand, claude, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml. Only barehand, claude, and pi (and profiles using them) support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -123,7 +124,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend (claude, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml. Only claude and pi (and profiles using them) support interactive sessions."
+            help = "Agent backend (barehand, claude, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml. Only barehand, claude, and pi (and profiles using them) support interactive sessions."
         )]
         agent: Option<String>,
 
@@ -162,7 +163,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent, then [agent] default, in config.toml (falls back to claude if unset). Ignored when resuming an existing Minion, which keeps its recorded agent."
+            help = "Agent backend (antigravity, barehand, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent, then [agent] default, in config.toml (falls back to claude if unset). Ignored when resuming an existing Minion, which keeps its recorded agent."
         )]
         agent: Option<String>,
 
@@ -237,7 +238,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent, then [agent] default, in config.toml (falls back to claude if unset). Ignored when resuming an existing Minion, which keeps its recorded agent."
+            help = "Agent backend (antigravity, barehand, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent, then [agent] default, in config.toml (falls back to claude if unset). Ignored when resuming an existing Minion, which keeps its recorded agent."
         )]
         agent: Option<String>,
 
@@ -317,7 +318,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml."
+            help = "Agent backend (antigravity, barehand, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml."
         )]
         agent: Option<String>,
     },
@@ -474,7 +475,7 @@ be authored by you unless --any-author is given."
 
         #[arg(
             long,
-            help = "Agent backend (antigravity, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml."
+            help = "Agent backend (antigravity, barehand, claude, codex, pi) or [agent.profiles.<name>] profile to use. Overrides [repos.\"<spec>\"] agent and [agent] default in config.toml."
         )]
         agent: Option<String>,
     },

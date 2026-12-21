@@ -10,6 +10,7 @@ Gru uses a pluggable agent architecture. Each backend implements the `AgentBacke
 | OpenAI Codex | `codex` | `--agent codex` | Supported |
 | Pi | `pi` | `--agent pi` | Supported |
 | Antigravity | `agy` | `--agent antigravity` | Supported |
+| Barehand | `barehand` | `--agent barehand` | Supported |
 
 ## Agent Environment
 
@@ -299,6 +300,102 @@ system-prompt flag or setting.
 - Concurrent `agy` processes (e.g. `gru lab` with `max_slots > 1`) share
   `~/.gemini/antigravity-cli/`.
 
+## Barehand
+
+[Barehand](https://github.com/fotoetienne/barehand) is a minimal coding agent harness with a single
+`bash` tool. It works with the Anthropic, OpenAI Responses, and OpenAI Chat Completions APIs.
+
+Barehand supports every Gru command that runs an agent, including `gru attach`, `gru chat`,
+`gru pm`, and `gru tpm`.
+
+### Install
+
+Build it from source by following the
+[quick start](https://github.com/fotoetienne/barehand#quick-start), and put the binary on your
+`$PATH`. Gru needs a version with `--json`, `--no-tools`, and `--append-system-prompt`. API keys and
+custom headers belong to Barehand's own configuration (`barehand login`,
+`~/.barehand/config.json`), not Gru's.
+
+### Verify
+
+```bash
+barehand --version
+barehand --help
+```
+
+### Configure
+
+All keys are optional. Unset keys use the values from `~/.barehand/config.json`:
+
+```toml
+[agent.barehand]
+binary = "/usr/local/bin/barehand"   # defaults to "barehand" on $PATH
+provider = "anthropic"               # anthropic | openai-chat | openai-responses
+model = "claude-opus-5-5"
+effort = "high"                      # none | minimal | low | medium | high | xhigh | max
+api_base = "http://127.0.0.1:11434"
+api_key_env = "ANTHROPIC_API_KEY"    # name of the variable, not the key
+max_turns = 200                      # per run
+max_cost = 5.0                       # USD per session
+```
+
+If you set `provider`, also set `model`, plus `api_base` and `api_key_env` if `[agent.barehand]` or
+`~/.barehand/config.json` sets them for another provider. Those values are inherited separately, so
+requests could otherwise go to the wrong endpoint.
+
+`max_turns` and `max_cost` apply to every run except fresh interactive sessions. A headless run that
+reaches one counts as failed. `max_cost` counts the whole session, including the runs before a
+resume, and it needs a model whose price Barehand knows. Barehand saves both limits in the session,
+so `gru attach` stays under them too: to continue a Minion that reached a limit, raise the value in
+`config.toml` first. Removing it doesn't lift the saved limit.
+
+### How Gru Uses It
+
+Gru spawns Barehand in headless mode with JSONL output:
+
+```bash
+barehand --json [--provider <p>] [--model <m>] [--effort <e>] [--api-base <url>] \
+  [--api-key-env <var>] [--max-turns <n>] [--max-cost <usd>] --prompt=<prompt>
+```
+
+The prompt is attached with `=` because `-p` rejects a value that starts with `-`. One-shot calls
+leave out `--json`, and the merge judge adds `--no-tools` and sends its prompt on stdin
+(`--prompt=-`). Barehand never asks for approval in headless mode, so `gru attach --yolo` adds no
+flag.
+
+Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) use:
+
+```bash
+barehand --append-system-prompt "<role/project prompt>" [--model <m>] [-- "<initial prompt>"]
+```
+
+### Sessions
+
+Barehand assigns its own session ID, such as `20261219-053045-6a118d`, and reports it in its first
+event. Gru stores session IDs as UUIDs, so `gru status` shows that ID packed into one:
+
+```text
+20261219-053045-6a118d  →  20261219-0530-8450-8000-0000006a118d
+```
+
+`gru resume`, review responses, and `gru attach` unpack it and run `barehand --resume <session id>`.
+If Barehand exits before it reports a session (for example, when the API key is missing), there is
+nothing to continue, and Gru handles the Minion as described for
+[Antigravity](#sessions).
+
+### Caveats
+
+- Barehand reads a repository's `AGENTS.md`, `CLAUDE.md`, and project skills only in folders you
+  have trusted. Headless runs never ask, so in a Minion's worktree they are skipped unless
+  `projects` in `~/.barehand/config.json` covers it. Use an absolute path there, such as
+  `"/home/me/.gru/work": true`; `~` isn't expanded.
+- Don't set `workdir` in `~/.barehand/config.json`. It overrides the directory Gru starts Barehand
+  in, so every Minion would work in that directory instead of its own worktree.
+- Barehand edits files through `bash`, so Gru can't tell an edit from any other command, and the
+  Minion's phase in progress comments doesn't advance to implementing or testing.
+- Barehand reports a command's output only when it finishes, so the silence limits described under
+  [Antigravity caveats](#caveats) apply to long commands here too.
+
 ## Selecting a Backend
 
 ### Per-command
@@ -310,6 +407,7 @@ gru do 42 --agent codex
 gru review 42 --agent codex
 gru prompt my-prompt --agent codex
 gru do 42 --agent antigravity
+gru do 42 --agent barehand
 gru chat --agent pi
 gru pm --agent pi "write a PRD for hooks"
 gru tpm --agent pi
@@ -375,12 +473,12 @@ backend = "claude"
 model = "sonnet"
 ```
 
-A profile name works anywhere a backend name does: `[agent] default = "agy-high"`, `[repos."<spec>"] agent = "agy-high"`, or `--agent claude-sonnet` on `gru do`, `gru adopt`, `gru review`, `gru prompt`, `gru chat`, `gru pm`, and `gru tpm`. The built-in names (`antigravity`, `claude`, `codex`, `pi`) always stay valid.
+A profile name works anywhere a backend name does: `[agent] default = "agy-high"`, `[repos."<spec>"] agent = "agy-high"`, or `--agent claude-sonnet` on `gru do`, `gru adopt`, `gru review`, `gru prompt`, `gru chat`, `gru pm`, and `gru tpm`. The built-in names (`antigravity`, `barehand`, `claude`, `codex`, `pi`) always stay valid.
 
 Rules:
 
 - `backend` is required and must be a built-in backend.
-- Optional fields are `binary` and `model` (any backend), `effort` (`antigravity` only), `thinking` (`pi` only), and `ci_fix_max_turns` (`claude` only, `>= 1`). A field the backend doesn't use is a config error.
+- Optional fields are `binary` and `model` (any backend), `effort` (`antigravity` and `barehand`), `thinking` (`pi` only), `ci_fix_max_turns` (`claude` only, `>= 1`), and `provider`, `api_base`, `api_key_env`, `max_turns`, and `max_cost` (`barehand` only). A field the backend doesn't use is a config error.
 - Unset fields inherit from `[agent.<backend>]` (`profile.field.or(base.field)`), so shared settings like `binary` live in one place. A profile can override a base field but can't unset it.
 - For Pi profiles, the effective `model` and `thinking` (after inheritance) are checked together, so an inherited `model = "...:high"` can't conflict with a profile's `thinking`.
 - Names must be non-empty, contain no whitespace, not start with `-`, and not match a built-in backend name. If a future Gru release adds a built-in backend whose name matches one of your profiles, you'll need to rename the profile.
@@ -393,18 +491,18 @@ The legacy `gru attach` fallback for Minions with no recorded session ID still u
 
 ## Feature Comparison
 
-| Feature | Claude Code | Codex | Pi | Antigravity |
-|---------|-------------|-------|----|-------------|
-| Autonomous work (`gru do`) | Yes | Yes | Yes | Yes |
-| PR review responses (watched `gru do`, `gru lab`) | Yes | Yes | Yes | Yes |
-| PR review (`gru review`) | Yes | Yes | Yes | Yes |
-| Custom prompts (`gru prompt`) | Yes | Yes | Yes | Yes |
-| CI auto-fix | Yes | Yes | Yes | Yes |
-| Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes | Yes |
-| Interactive attach (`gru attach`) | Yes | No | Yes | Yes |
-| Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) | Yes | No | Yes | No |
-| Token usage tracking | Yes | Yes | Yes | Yes |
-| Stream monitoring | Yes | Yes | Yes | Yes |
+| Feature | Claude Code | Codex | Pi | Antigravity | Barehand |
+|---------|-------------|-------|----|-------------|----------|
+| Autonomous work (`gru do`) | Yes | Yes | Yes | Yes | Yes |
+| PR review responses (watched `gru do`, `gru lab`) | Yes | Yes | Yes | Yes | Yes |
+| PR review (`gru review`) | Yes | Yes | Yes | Yes | Yes |
+| Custom prompts (`gru prompt`) | Yes | Yes | Yes | Yes | Yes |
+| CI auto-fix | Yes | Yes | Yes | Yes | Yes |
+| Session resume (`gru resume`) | Yes | Yes (non-interactive) | Yes | Yes | Yes |
+| Interactive attach (`gru attach`) | Yes | No | Yes | Yes | Yes |
+| Interactive sessions (`gru chat`, `gru pm`, `gru tpm`) | Yes | No | Yes | No | Yes |
+| Token usage tracking | Yes | Yes | Yes | Yes | Yes |
+| Stream monitoring | Yes | Yes | Yes | Yes | Yes |
 
 ## Adding a New Backend
 
@@ -418,7 +516,7 @@ To add a new agent backend:
    - Add a matching arm in `construct_backend()` — this is the single source of truth that both `resolve_backend()` and `all_process_names()` route through. **A name added to `AVAILABLE_AGENTS` without a `construct_backend` arm compiles fine but breaks at runtime in two different ways, neither of which is a clean error**: `resolve_backend()` passes the `AVAILABLE_AGENTS` check and then panics on the `.expect()` around `construct_backend`'s `None` result, while `all_process_names()` (used by `gru stop`'s process-scan fallback) silently drops that backend's process names via its `filter_map` with no error at all. No compile error either way.
 4. Map the backend's output format to `AgentEvent` variants in `parse_events()`
 5. Update the `do` command's `--agent` help string in `src/main.rs` (`"Agent backend to use (claude, codex). Defaults to claude."`) — it enumerates backends by name but isn't derived from `AVAILABLE_AGENTS`, so a new backend added without touching it leaves `--help` output stale. The `review`/`prompt` commands' help (`"Agent backend to use (e.g., 'claude')."`) is a non-exhaustive example, not an enumeration, so it doesn't need updating for each new backend
-6. If the backend supports interactive sessions, update the three `--agent` help strings for `chat`/`pm`/`tpm` in `src/main.rs` (they enumerate `"(claude, pi)"`) and the suggestion list in `interactive_unsupported_error()` (`src/agent_registry.rs`). Like the `do` command's help, all four are hand-maintained rather than derived from a capability query
+6. If the backend supports interactive sessions, update the three `--agent` help strings for `chat`/`pm`/`tpm` in `src/main.rs` (they enumerate `"(barehand, claude, pi)"`) and the suggestion list in `interactive_unsupported_error()` (`src/agent_registry.rs`). Like the `do` command's help, all four are hand-maintained rather than derived from a capability query
 7. (Optional) Implement `install_url()` so a "binary not found" spawn failure points at install instructions
 
 The `AgentBackend` trait (`src/agent.rs`) currently has fourteen methods:

@@ -514,14 +514,13 @@ impl AgentBackend for AntigravityBackend {
     }
 }
 
-/// Applies the cwd/env settings shared by every command.
-/// Resolves the `agy` binary against the worktree, since the judge runs from a
+/// Resolves an agent binary against the worktree, for judges that run from a
 /// scratch dir. A relative path-containing override (`./agy-wrapper`) is joined
 /// to the worktree; a bare name is resolved via `path_var` with relative or
 /// empty PATH entries counting as the worktree, so a planted binary in the
 /// scratch/temp dir can never be found. An unresolvable bare name is returned
 /// as-is so the spawn error names it.
-fn resolve_judge_binary(
+pub(crate) fn resolve_judge_binary(
     binary: &str,
     worktree_path: &Path,
     path_var: Option<std::ffi::OsString>,
@@ -536,6 +535,7 @@ fn resolve_judge_binary(
     }
 }
 
+/// Applies the cwd/env settings shared by every command.
 fn apply_common_env(cmd: &mut TokioCommand, worktree_path: &Path, github_host: &str) {
     cmd.current_dir(worktree_path)
         // Keep the gru->worker handshake vars from leaking into `agy` and its

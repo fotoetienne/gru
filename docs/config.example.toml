@@ -116,7 +116,7 @@
 
 # [agent]
 # Which backend to use by default. Options: "claude", "codex", "pi",
-# "antigravity", or the name of an [agent.profiles.<name>] profile below.
+# "antigravity", "barehand", or the name of an [agent.profiles.<name>] profile below.
 # Can be overridden per-run with `gru do 42 --agent codex`.
 # For codex setup details, see docs/AGENTS.md.
 # default = "claude"
@@ -214,15 +214,46 @@
 # xhigh, max. When unset (the default), agy uses its own default.
 # effort = "high"
 
+# [agent.barehand]
+# Override the Barehand CLI binary path. When unset (the default),
+# Gru runs `barehand` resolved via $PATH.
+# binary = "/usr/local/bin/barehand"
+#
+# The keys below are passed as `--provider`, `--model`, `--effort`,
+# `--api-base`, and `--api-key-env`. When unset (the default), Barehand uses
+# its own ~/.barehand/config.json. If you set `provider`, also set `model`, and
+# `api_base` and `api_key_env` if either config sets them for another provider.
+#
+# One of: anthropic, openai-chat, openai-responses.
+# provider = "anthropic"
+# model = "claude-opus-5-5"
+#
+# One of: none, minimal, low, medium, high, xhigh, max.
+# effort = "high"
+#
+# Provider base URL, and the name of the environment variable that holds the
+# API key (not the key itself).
+# api_base = "http://127.0.0.1:11434"
+# api_key_env = "ANTHROPIC_API_KEY"
+#
+# Limits: turns per run, and USD per session (`--max-turns`, `--max-cost`).
+# The cost includes the session's earlier runs, so it also caps review
+# responses and `gru attach`. A headless run that reaches a limit counts as
+# failed. `gru chat`, `gru pm`, and `gru tpm` don't get these limits.
+# max_turns = 200
+# max_cost = 5.0
+
 # Named agent profiles. Each [agent.profiles.<name>] picks a built-in
 # `backend` and overrides some of that backend's [agent.<backend>] fields.
 # Use the profile name anywhere a backend name is accepted:
 # `[agent] default = "agy-high"` or `gru do 42 --agent claude-sonnet`.
 #
-# - `backend` is required: "antigravity", "claude", "codex", or "pi".
+# - `backend` is required: "antigravity", "barehand", "claude", "codex",
+#   or "pi".
 # - Optional fields: binary, model (any backend); effort (antigravity
-#   only); thinking (pi only); ci_fix_max_turns (claude only). Setting a
-#   field the backend doesn't use is a config error.
+#   and barehand); thinking (pi only); ci_fix_max_turns (claude only);
+#   provider, api_base, api_key_env, max_turns, max_cost (barehand only).
+#   Setting a field the backend doesn't use is a config error.
 # - Unset fields inherit from [agent.<backend>]. A profile can override a
 #   base field but cannot unset it.
 # - Names must be non-empty, contain no whitespace, not start with "-",

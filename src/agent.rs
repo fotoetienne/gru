@@ -142,8 +142,8 @@ pub(crate) struct TokenUsage {
     pub(crate) cache_creation_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cache_read_input_tokens: Option<u64>,
-    /// Accumulated dollar cost, when the backend reports it (currently only
-    /// Pi). `None` means the backend does not report cost, not zero cost —
+    /// Accumulated dollar cost, when the backend reports it (currently Pi and
+    /// Barehand). `None` means the backend does not report cost, not zero cost —
     /// callers must not render `$0.00` for backends that omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cost: Option<f64>,

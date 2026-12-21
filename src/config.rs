@@ -118,6 +118,10 @@ pub(crate) struct AgentConfig {
     #[serde(default)]
     pub(crate) antigravity: AntigravityAgentConfig,
 
+    /// Barehand-specific configuration ([agent.barehand] in TOML)
+    #[serde(default)]
+    pub(crate) barehand: BarehandAgentConfig,
+
     /// Named agent profiles (`[agent.profiles.<name>]` in TOML).
     ///
     /// Each profile selects a built-in `backend` and overrides a subset of
@@ -167,7 +171,7 @@ impl AgentConfig {
 /// Unset fields inherit from the base `[agent.<backend>]` table via
 /// `profile.field.or(base.field)`, so a profile can override a base field
 /// but cannot unset one. Backend-specific fields (`effort`, `thinking`,
-/// `ci_fix_max_turns`) are rejected on profiles whose `backend` doesn't use
+/// `ci_fix_max_turns`, and the Barehand-only ones) are rejected on profiles whose `backend` doesn't use
 /// them — see [`LabConfig::validate_agent`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,7 +187,8 @@ pub(crate) struct AgentProfileConfig {
     #[serde(default)]
     pub(crate) model: Option<String>,
 
-    /// Reasoning effort (`antigravity` only; one of `ANTIGRAVITY_EFFORT_LEVELS`).
+    /// Reasoning effort (`antigravity`: one of `ANTIGRAVITY_EFFORT_LEVELS`;
+    /// `barehand`: one of `BAREHAND_EFFORT_LEVELS`).
     #[serde(default)]
     pub(crate) effort: Option<String>,
 
@@ -194,6 +199,26 @@ pub(crate) struct AgentProfileConfig {
     /// Maximum agent turns for CI fix invocations (`claude` only; `>= 1`).
     #[serde(default)]
     pub(crate) ci_fix_max_turns: Option<u32>,
+
+    /// API provider (`barehand` only; one of `BAREHAND_PROVIDERS`).
+    #[serde(default)]
+    pub(crate) provider: Option<String>,
+
+    /// Provider base URL (`barehand` only).
+    #[serde(default)]
+    pub(crate) api_base: Option<String>,
+
+    /// Environment variable holding the API key (`barehand` only).
+    #[serde(default)]
+    pub(crate) api_key_env: Option<String>,
+
+    /// Turn limit per run (`barehand` only; `>= 1`).
+    #[serde(default)]
+    pub(crate) max_turns: Option<u32>,
+
+    /// Session cost limit in USD (`barehand` only; `> 0`).
+    #[serde(default)]
+    pub(crate) max_cost: Option<f64>,
 }
 
 impl Default for AgentConfig {
@@ -204,6 +229,7 @@ impl Default for AgentConfig {
             pi: PiAgentConfig::default(),
             codex: CodexAgentConfig::default(),
             antigravity: AntigravityAgentConfig::default(),
+            barehand: BarehandAgentConfig::default(),
             profiles: BTreeMap::new(),
             quota_fallback: None,
             quota_default_pause_mins: default_quota_pause_mins(),
@@ -305,6 +331,96 @@ pub(crate) struct AntigravityAgentConfig {
     /// own default.
     #[serde(default)]
     pub(crate) effort: Option<String>,
+}
+
+/// Providers accepted by Barehand's `--provider` flag.
+pub(crate) const BAREHAND_PROVIDERS: &[&str] = &["anthropic", "openai-chat", "openai-responses"];
+
+/// Effort levels accepted by Barehand's `--effort` flag.
+pub(crate) const BAREHAND_EFFORT_LEVELS: &[&str] =
+    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Barehand-specific agent configuration. Every field left at `None` uses the
+/// value from Barehand's own `~/.barehand/config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct BarehandAgentConfig {
+    /// Override the binary path for the Barehand CLI. `None` (the default)
+    /// resolves `barehand` via `$PATH`.
+    #[serde(default)]
+    pub(crate) binary: Option<String>,
+
+    /// API provider to pass via `--provider`. One of `BAREHAND_PROVIDERS`.
+    #[serde(default)]
+    pub(crate) provider: Option<String>,
+
+    /// Model to pass via `--model` (e.g. `"claude-opus-5-5"`).
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+
+    /// Reasoning effort to pass via `--effort`. One of
+    /// `BAREHAND_EFFORT_LEVELS`.
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
+
+    /// Provider base URL to pass via `--api-base`.
+    #[serde(default)]
+    pub(crate) api_base: Option<String>,
+
+    /// Name of the environment variable holding the API key, passed via
+    /// `--api-key-env`.
+    #[serde(default)]
+    pub(crate) api_key_env: Option<String>,
+
+    /// Turn limit per run, passed via `--max-turns`. Not applied to fresh
+    /// interactive sessions; saved in the session, so `gru attach` keeps it.
+    #[serde(default)]
+    pub(crate) max_turns: Option<u32>,
+
+    /// Session cost limit in USD, passed via `--max-cost` like `max_turns`.
+    /// Barehand counts the whole session, including runs before a resume.
+    #[serde(default)]
+    pub(crate) max_cost: Option<f64>,
+}
+
+impl BarehandAgentConfig {
+    /// Checks every set field. `section` is the TOML table named in errors.
+    fn validate(&self, section: &str) -> Result<()> {
+        for (field, value) in [
+            ("binary", &self.binary),
+            ("model", &self.model),
+            ("api_base", &self.api_base),
+            ("api_key_env", &self.api_key_env),
+        ] {
+            if value.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                anyhow::bail!(
+                    "{section}.{field} must not be empty. Remove the field to use \
+                     the default."
+                );
+            }
+        }
+        for (field, value, allowed) in [
+            ("provider", &self.provider, BAREHAND_PROVIDERS),
+            ("effort", &self.effort, BAREHAND_EFFORT_LEVELS),
+        ] {
+            if let Some(value) = value {
+                if !allowed.contains(&value.as_str()) {
+                    anyhow::bail!(
+                        "{section}.{field} must be one of: {}. Got '{value}'.",
+                        allowed.join(", ")
+                    );
+                }
+            }
+        }
+        if self.max_turns == Some(0) {
+            anyhow::bail!("{section}.max_turns must be a positive integer (got 0).");
+        }
+        if let Some(cost) = self.max_cost {
+            if !cost.is_finite() || cost <= 0.0 {
+                anyhow::bail!("{section}.max_cost must be a positive number (got {cost}).");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Daemon configuration
@@ -1284,10 +1400,19 @@ impl LabConfig {
 # # Reasoning effort to pass via --effort: low, medium, high, xhigh, max
 # effort = "high"
 
+# [agent.barehand]
+# # Override the Barehand CLI binary path (defaults to "barehand" on $PATH)
+# binary = "/usr/local/bin/barehand"
+#
+# # Unset fields use Barehand's own ~/.barehand/config.json
+# provider = "anthropic"
+# model = "claude-opus-5-5"
+# effort = "high"
+
 # # Named agent profiles: pick a `backend` and override some of its
 # # [agent.<backend>] fields; unset fields inherit. Use the profile name in
-# # [agent] default or `--agent`. effort is antigravity-only, thinking is
-# # pi-only, ci_fix_max_turns is claude-only.
+# # [agent] default or `--agent`. effort is for antigravity and barehand,
+# # thinking is pi-only, ci_fix_max_turns is claude-only.
 # [agent.profiles.agy-high]
 # backend = "antigravity"
 # model = "gemini-4-neon-high"
@@ -1814,7 +1939,8 @@ impl LabConfig {
                 );
             }
         }
-        Ok(())
+
+        self.agent.barehand.validate("agent.barehand")
     }
 
     /// Validate every `[agent.profiles.<name>]` entry.
@@ -1882,19 +2008,21 @@ impl LabConfig {
             }
 
             if let Some(effort) = &profile.effort {
-                if backend != "antigravity" {
-                    anyhow::bail!(
-                        "agent.profiles.{}.effort is only supported for backend \
-                         \"antigravity\" (this profile uses \"{}\").",
+                let levels = match backend {
+                    "antigravity" => ANTIGRAVITY_EFFORT_LEVELS,
+                    "barehand" => BAREHAND_EFFORT_LEVELS,
+                    _ => anyhow::bail!(
+                        "agent.profiles.{}.effort is only supported for backends \
+                         \"antigravity\" and \"barehand\" (this profile uses \"{}\").",
                         name,
                         backend
-                    );
-                }
-                if !ANTIGRAVITY_EFFORT_LEVELS.contains(&effort.as_str()) {
+                    ),
+                };
+                if !levels.contains(&effort.as_str()) {
                     anyhow::bail!(
                         "agent.profiles.{}.effort must be one of: {}. Got '{}'.",
                         name,
-                        ANTIGRAVITY_EFFORT_LEVELS.join(", "),
+                        levels.join(", "),
                         effort
                     );
                 }
@@ -1916,6 +2044,35 @@ impl LabConfig {
                         PI_THINKING_LEVELS.join(", "),
                         thinking
                     );
+                }
+            }
+
+            let barehand = BarehandAgentConfig {
+                binary: None,
+                provider: profile.provider.clone(),
+                model: None,
+                effort: None,
+                api_base: profile.api_base.clone(),
+                api_key_env: profile.api_key_env.clone(),
+                max_turns: profile.max_turns,
+                max_cost: profile.max_cost,
+            };
+            if backend == "barehand" {
+                barehand.validate(&format!("agent.profiles.{name}"))?;
+            } else {
+                for (field, is_set) in [
+                    ("provider", barehand.provider.is_some()),
+                    ("api_base", barehand.api_base.is_some()),
+                    ("api_key_env", barehand.api_key_env.is_some()),
+                    ("max_turns", barehand.max_turns.is_some()),
+                    ("max_cost", barehand.max_cost.is_some()),
+                ] {
+                    if is_set {
+                        anyhow::bail!(
+                            "agent.profiles.{name}.{field} is only supported for backend \
+                             \"barehand\" (this profile uses \"{backend}\")."
+                        );
+                    }
                 }
             }
 
@@ -4322,6 +4479,7 @@ ci_fix_max_turns = 40
             cfg.agent.available_agent_names(),
             vec![
                 "antigravity",
+                "barehand",
                 "claude",
                 "codex",
                 "pi",
@@ -4354,7 +4512,10 @@ ci_fix_max_turns = 40
     fn test_agent_profile_unknown_backend_rejected() {
         let msg = profile_err("[agent.profiles.p]\nbackend = \"gpt\"\n");
         assert!(msg.contains("agent.profiles.p.backend 'gpt'"), "{msg}");
-        assert!(msg.contains("antigravity, claude, codex, pi"), "{msg}");
+        assert!(
+            msg.contains("antigravity, barehand, claude, codex, pi"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -4385,7 +4546,7 @@ ci_fix_max_turns = 40
     }
 
     #[test]
-    fn test_agent_profile_effort_only_for_antigravity() {
+    fn test_agent_profile_effort_only_for_supported_backends() {
         for backend in ["claude", "codex", "pi"] {
             let msg = profile_err(&format!(
                 "[agent.profiles.p]\nbackend = \"{backend}\"\neffort = \"high\"\n"
@@ -4403,8 +4564,96 @@ ci_fix_max_turns = 40
     }
 
     #[test]
+    fn test_agent_barehand_section_parses() {
+        let cfg = load_partial_str(
+            r#"
+[agent]
+default = "barehand"
+review_agent = "barehand"
+
+[agent.barehand]
+binary = "/opt/bh"
+provider = "anthropic"
+model = "claude-opus-5-5"
+effort = "minimal"
+api_base = "http://127.0.0.1:9123"
+api_key_env = "MY_KEY"
+max_turns = 50
+max_cost = 2.5
+
+[repos."owner/repo"]
+agent = "barehand"
+review_agent = "barehand"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.default, "barehand");
+        assert_eq!(
+            cfg.default_agent_for_repo("github.com", "owner", "repo"),
+            "barehand"
+        );
+        assert_eq!(
+            cfg.review_agent_for_repo("github.com", "owner", "repo"),
+            Some("barehand")
+        );
+        let b = &cfg.agent.barehand;
+        assert_eq!(b.binary.as_deref(), Some("/opt/bh"));
+        assert_eq!(b.provider.as_deref(), Some("anthropic"));
+        assert_eq!(b.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(b.effort.as_deref(), Some("minimal"));
+        assert_eq!(b.api_base.as_deref(), Some("http://127.0.0.1:9123"));
+        assert_eq!(b.api_key_env.as_deref(), Some("MY_KEY"));
+        assert_eq!(b.max_turns, Some(50));
+        assert_eq!(b.max_cost, Some(2.5));
+    }
+
+    #[test]
+    fn test_agent_barehand_invalid_fields_rejected() {
+        for (field, value) in [
+            ("binary", "\" \""),
+            ("model", "\"\""),
+            ("api_base", "\"\""),
+            ("api_key_env", "\"\""),
+            ("provider", "\"gemini\""),
+            ("effort", "\"huge\""),
+            ("max_turns", "0"),
+            ("max_cost", "0.0"),
+            ("max_cost", "nan"),
+        ] {
+            let msg = profile_err(&format!("[agent.barehand]\n{field} = {value}\n"));
+            assert!(msg.contains(&format!("agent.barehand.{field}")), "{msg}");
+            let msg = profile_err(&format!(
+                "[agent.profiles.p]\nbackend = \"barehand\"\n{field} = {value}\n"
+            ));
+            assert!(msg.contains(&format!("agent.profiles.p.{field}")), "{msg}");
+        }
+    }
+
+    #[test]
+    fn test_agent_profile_barehand_only_fields() {
+        for (field, value) in [
+            ("provider", "\"anthropic\""),
+            ("api_base", "\"http://x\""),
+            ("api_key_env", "\"K\""),
+            ("max_turns", "5"),
+            ("max_cost", "1.0"),
+        ] {
+            for backend in ["antigravity", "claude", "codex", "pi"] {
+                let msg = profile_err(&format!(
+                    "[agent.profiles.p]\nbackend = \"{backend}\"\n{field} = {value}\n"
+                ));
+                assert!(msg.contains(&format!("{field} is only supported")), "{msg}");
+            }
+            load_partial_str(&format!(
+                "[agent.profiles.p]\nbackend = \"barehand\"\n{field} = {value}\n"
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn test_agent_profile_thinking_only_for_pi() {
-        for backend in ["antigravity", "claude", "codex"] {
+        for backend in ["antigravity", "barehand", "claude", "codex"] {
             let msg = profile_err(&format!(
                 "[agent.profiles.p]\nbackend = \"{backend}\"\nthinking = \"high\"\n"
             ));
@@ -4422,7 +4671,7 @@ ci_fix_max_turns = 40
 
     #[test]
     fn test_agent_profile_ci_fix_max_turns_only_for_claude() {
-        for backend in ["antigravity", "codex", "pi"] {
+        for backend in ["antigravity", "barehand", "codex", "pi"] {
             let msg = profile_err(&format!(
                 "[agent.profiles.p]\nbackend = \"{backend}\"\nci_fix_max_turns = 5\n"
             ));
