@@ -333,10 +333,12 @@ binary = "/usr/local/bin/barehand"   # defaults to "barehand" on $PATH
 provider = "anthropic"               # anthropic | openai-chat | openai-responses
 model = "claude-opus-5-5"
 effort = "high"                      # none | minimal | low | medium | high | xhigh | max
-api_base = "http://127.0.0.1:11434"
 api_key_env = "ANTHROPIC_API_KEY"    # name of the variable, not the key
 max_turns = 200                      # per run
 max_cost = 5.0                       # USD per session
+
+# Only for a proxy or a local server.
+# api_base = "http://127.0.0.1:11434"
 ```
 
 If you set `provider`, also set `model`, plus `api_base` and `api_key_env` if `[agent.barehand]` or
