@@ -30,16 +30,46 @@ pub(super) fn format_observe_comment(
 }
 
 /// True if one of Gru's own comments already reports `head_sha`.
+#[cfg(test)]
+pub(super) fn observe_comment_present(comments: &str, head_sha: &str, bot_login: &str) -> bool {
+    marker_present(comments, &observe_marker(head_sha), bot_login)
+}
+
+/// True if a comment by `bot_login` contains `marker`.
 ///
 /// `comments` is one `[author_login, body]` JSON array per line. Comments by
-/// anyone other than `bot_login` are ignored, so pasting the marker into a
-/// comment can't suppress the report.
-pub(super) fn observe_comment_present(comments: &str, head_sha: &str, bot_login: &str) -> bool {
-    let marker = observe_marker(head_sha);
+/// anyone else are ignored, so pasting a marker into a comment can't suppress
+/// Gru's own.
+fn marker_present(comments: &str, marker: &str, bot_login: &str) -> bool {
     comments.lines().any(|line| {
         serde_json::from_str::<(String, String)>(line)
-            .is_ok_and(|(login, body)| login == bot_login && body.contains(&marker))
+            .is_ok_and(|(login, body)| login == bot_login && body.contains(marker))
     })
+}
+
+/// Whether Gru already posted a comment containing `marker` on the PR.
+pub(super) async fn own_comment_exists(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    marker: &str,
+) -> Result<bool> {
+    let repo_full = github::repo_slug(owner, repo);
+    let endpoint = format!("repos/{repo_full}/issues/{pr_number}/comments?per_page=100");
+    let bot_login = github::get_authenticated_user(host).await?;
+    let comments = github::run_gh_with_retry(
+        host,
+        &[
+            "api",
+            &endpoint,
+            "--paginate",
+            "--jq",
+            ".[] | [.user.login, .body] | @json",
+        ],
+    )
+    .await?;
+    Ok(marker_present(&comments, marker, &bot_login))
 }
 
 /// Observe mode: post the judge's hypothetical verdict, at most once per head
@@ -87,23 +117,7 @@ pub(crate) async fn post_observe_verdict_at(
     // Check the PR itself so restarts (and the lab sweeper, which may pick
     // up the PR later) don't post a second comment for the same head.
     let repo_full = github::repo_slug(owner, repo);
-    let endpoint = format!("repos/{repo_full}/issues/{pr_number}/comments?per_page=100");
-    let existing = async {
-        let bot_login = github::get_authenticated_user(host).await?;
-        let comments = github::run_gh_with_retry(
-            host,
-            &[
-                "api",
-                &endpoint,
-                "--paginate",
-                "--jq",
-                ".[] | [.user.login, .body] | @json",
-            ],
-        )
-        .await?;
-        Ok::<_, anyhow::Error>(observe_comment_present(&comments, &head_sha, &bot_login))
-    };
-    match existing.await {
+    match own_comment_exists(host, owner, repo, pr_number, &observe_marker(&head_sha)).await {
         Ok(true) => {
             state.mark_observed(head_sha);
             return;

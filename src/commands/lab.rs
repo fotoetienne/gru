@@ -4385,6 +4385,17 @@ async fn sweep_orphaned_auto_merge_prs(
             // added, opt-in removed, head moved) on a bounded cadence while
             // it runs, instead of after the whole sweep.
             let mut this_state = judge_states.remove(&judge_key).unwrap_or_default();
+            // An unchanged PR doesn't re-run the judge, and its merge retry
+            // can be 15 minutes off. Withdraw a queued approval now if, say,
+            // a review was requested since.
+            merge_judge::revoke_pending_merge_if_withdrawn(
+                &host,
+                &owner,
+                &repo,
+                &pr_num_str,
+                &mut this_state,
+            )
+            .await;
             let verdict = with_pending_merge_reconcile(
                 sweep_policy_allows_merge(
                     config,
@@ -4502,7 +4513,9 @@ async fn sweep_orphaned_auto_merge_prs(
                 repo_spec,
             );
 
-            match merge_judge::merge_pr(&host, &owner, &repo, &pr_num_str, &pending).await {
+            // Only a direct merge went through the judge.
+            let judged = pending.direct.then_some(&*judge_state);
+            match merge_judge::merge_pr(&host, &owner, &repo, &pr_num_str, &pending, judged).await {
                 Ok(merge_judge::MergeOutcome::Queued) => {
                     // Keep the approval so a later sweep re-queues the PR
                     // (same head and base) if GitHub drops it from the queue.
@@ -4516,6 +4529,17 @@ async fn sweep_orphaned_auto_merge_prs(
                 Ok(merge_judge::MergeOutcome::Deferred) => {
                     // Nothing was attempted: keep the approval (not a failure).
                     judge_state.set_queued_merge(pending);
+                }
+                Ok(merge_judge::MergeOutcome::ApprovalOutdated) => {
+                    merge_judge::withdraw_superseded_approval(
+                        &host,
+                        &owner,
+                        &repo,
+                        &pr_num_str,
+                        &pending,
+                        judge_state,
+                    )
+                    .await;
                 }
                 Ok(outcome) => {
                     judge_state.clear_pending_merge();
@@ -4815,6 +4839,20 @@ async fn sweep_policy_allows_merge(
         }
     };
     if !sweep_needs_judge(policy.as_ref(), &changed_files) {
+        match merge_judge::check_pending_reviews(host, owner, repo, pr_number, minion_id).await {
+            Ok(merge_judge::ReviewCheck::Proceed { .. }) => {}
+            Ok(merge_judge::ReviewCheck::Hold) => return None,
+            Err(e) => {
+                log::warn!(
+                    "⚠️  Auto-merge sweep: could not check pending reviews for PR #{} in {}/{}: {:#}",
+                    pr_number,
+                    owner,
+                    repo,
+                    e
+                );
+                return None;
+            }
+        }
         return Some(merge_judge::PendingMerge {
             head_sha: listed_head_sha.to_string(),
             base_ref: listed_base_ref.to_string(),
@@ -4884,6 +4922,7 @@ async fn sweep_policy_allows_merge(
             policy: Some(policy),
             observe,
         },
+        minion_id,
     )
     .await
     {
@@ -7819,6 +7858,31 @@ esac
             .await
             .is_none());
         assert!(!state.has_pending_cancel());
+    }
+
+    /// A PR that needs no judge still waits for a requested review.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_without_policy_waits_for_pending_review() {
+        if let Some(calls) = with_fake_sweep_gh(
+            "test_sweep_without_policy_waits_for_pending_review",
+            &[
+                ("FAKE_FILES", r#"["src/main.rs",null]"#),
+                (
+                    "FAKE_REVIEW_REQUESTS",
+                    r#"{"requestedReviewer":{"login":"alice"}}"#,
+                ),
+            ],
+        ) {
+            assert_eq!(count_calls(&calls, "PrPendingReviews"), 1);
+            assert_eq!(count_calls(&calls, "disablePullRequestAutoMerge"), 0);
+            return;
+        }
+        let mut state = JudgeState::default();
+        assert!(run_sweep_routing(PolicyMode::Enforce, &mut state)
+            .await
+            .is_none());
+        assert!(!state.has_pending_merge());
     }
 
     #[cfg(unix)]

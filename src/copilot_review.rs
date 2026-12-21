@@ -15,6 +15,13 @@ use regex::Regex;
 /// GraphQL reports the login without the `[bot]` suffix that REST includes.
 const COPILOT_REVIEWER_LOGIN: &str = "copilot-pull-request-reviewer";
 
+/// Whether `login` is the Copilot reviewer. REST spells it
+/// `copilot-pull-request-reviewer[bot]` on reviews but `Copilot` on review
+/// requests and in the timeline.
+pub(crate) fn is_copilot_reviewer(login: &str) -> bool {
+    login.strip_suffix("[bot]").unwrap_or(login) == COPILOT_REVIEWER_LOGIN || login == "Copilot"
+}
+
 const APPROVAL_HEADING: &str = "### 🟢 Approval recommended";
 const NO_OPEN_ISSUES: &str = "**No open issues** 🎉";
 

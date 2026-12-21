@@ -127,7 +127,7 @@ gh pr view 43 --repo owner/repo --web
 
 The Minion keeps working on the PR after it opens. It posts a review of its own, fixes CI failures, answers review comments, and rebases when the base branch moves. Review the PR and leave comments as you would for a teammate; the Minion responds to them.
 
-Gru doesn't merge the PR unless it's labeled `gru:auto-merge`. Without the label, you merge it. To have Gru merge PRs once they pass its readiness checks, see [Auto-merge](LAB.md#auto-merge). While a Minion is monitoring the PR, an LLM merge judge also has to clear it. PRs no Minion is attached to merge on the readiness checks alone.
+Gru doesn't merge the PR unless it's labeled `gru:auto-merge`. Without the label, you merge it. To have Gru merge PRs once they pass its readiness checks, see [Auto-merge](LAB.md#auto-merge). While a Minion is monitoring the PR, an LLM merge judge also has to clear it. PRs no Minion is attached to merge once the readiness checks pass and no requested review is pending.
 
 After PRs merge or close, remove their worktrees:
 

@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 
 mod merge;
 mod observe;
+mod pending_review;
 mod policy;
 #[cfg(test)]
 mod reconcile_tests;
@@ -27,6 +28,7 @@ mod state;
 
 pub(crate) use merge::*;
 pub(crate) use observe::*;
+pub(crate) use pending_review::*;
 pub(crate) use policy::*;
 
 #[cfg(test)]
@@ -991,9 +993,24 @@ async fn fetch_pr_context(
     )
     .await?;
 
+    // Without a Minion signature (e.g. a sweep of a non-Minion branch) the
+    // missed-review note is recognized by its author instead.
+    let bot_login = if results[1].contains(MISSED_REVIEW_MARKER) {
+        match github::get_authenticated_user(host).await {
+            Ok(login) => Some(login),
+            Err(e) => {
+                log::warn!("Could not identify Gru's own comments: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let comments = drop_missed_review_notes(&results[1], bot_login.as_deref());
+
     Ok(PrContext {
         diff: results[0].clone(),
-        comments: filter_bookkeeping_ndjson(results[1].as_bytes()),
+        comments: filter_bookkeeping_ndjson(comments.as_bytes()),
         reviews: filter_bookkeeping_ndjson(results[2].as_bytes()),
         review_comments: filter_bookkeeping_ndjson(results[3].as_bytes()),
     })
@@ -1036,6 +1053,11 @@ pub(crate) fn is_bookkeeping_body(body: &str) -> bool {
     // Prior merge-judge verdicts — matcher shares MERGE_READINESS_MARKER
     // with the writer so they cannot drift apart.
     if body.contains(MERGE_READINESS_MARKER) {
+        return true;
+    }
+    // Notes that Copilot's review never arrived: waiting for it is decided in
+    // code, not by the judge.
+    if body.contains(MISSED_REVIEW_MARKER) {
         return true;
     }
     // Minion progress updates from progress_comments.rs (contain "progress update").
@@ -1499,10 +1521,11 @@ fn extract_json(text: &str) -> Option<&str> {
 ///
 /// This is the main entry point. It:
 /// 1. Fetches a lightweight fingerprint to check if invocation is needed
-/// 2. If needed, fetches full PR context
-/// 3. Builds the judge prompt and invokes the LLM
-/// 4. Enforces max consecutive waits (coerces to escalate)
-/// 5. Returns the response
+/// 2. Returns `Ok(None)`, recording nothing, while a requested review is pending
+/// 3. If needed, fetches full PR context
+/// 4. Builds the judge prompt and invokes the LLM
+/// 5. Enforces max consecutive waits (coerces to escalate)
+/// 6. Returns the response
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate(
     backend: &dyn AgentBackend,
@@ -1514,9 +1537,10 @@ pub(crate) async fn evaluate(
     state: &mut JudgeState,
     confidence_threshold: u8,
     preloaded: PolicyInputs,
+    minion_id: Option<&str>,
 ) -> Result<Option<JudgeResponse>> {
     // Lightweight snapshot check first to avoid fetching full context.
-    let (fingerprint, facts) = match get_pr_snapshot(host, owner, repo, pr_number).await {
+    let (mut fingerprint, facts) = match get_pr_snapshot(host, owner, repo, pr_number).await {
         Ok(snapshot) => snapshot,
         Err(e) => {
             // We can't tell which head we're on, so an earlier head's
@@ -1560,8 +1584,6 @@ pub(crate) async fn evaluate(
     // Unknown until this evaluation determines it, so any failure before
     // then keeps observe mode from labeling.
     state.set_policy_applies(None);
-
-    println!("🧑‍⚖️ Invoking merge-readiness judge for PR #{}...", pr_number);
 
     // The policy file is protected: a PR that changes it always escalates,
     // whatever the policy (old or new) says. Checked before loading the
@@ -1625,6 +1647,25 @@ pub(crate) async fn evaluate(
         // Reconciled: earlier failed cancel work is done.
         state.note_cancel_result(true);
     }
+
+    // Checked after the policy steps above so a policy-file change still
+    // escalates, and an unapproved GitHub merge is still cancelled, while a
+    // review is pending. The fingerprint isn't recorded, so the next poll
+    // checks again without using up a wait verdict or a failure.
+    match check_pending_reviews(host, owner, repo, pr_number, minion_id).await? {
+        ReviewCheck::Hold => return Ok(None),
+        // Gru's own comment isn't a change worth another judge run.
+        ReviewCheck::Proceed { commented: true } => fingerprint.comment_count += 1,
+        ReviewCheck::Proceed { commented: false } => {}
+    }
+    // A review that landed since the snapshot settles its request. Leave it
+    // for the next poll, which hands it to the Minion before judging.
+    if current_comment_count(host, owner, repo, pr_number).await? > fingerprint.comment_count {
+        log::info!("PR #{pr_number} got new feedback before judging; re-evaluating next poll");
+        return Ok(None);
+    }
+
+    println!("🧑‍⚖️ Invoking merge-readiness judge for PR #{}...", pr_number);
     if let Some(p) = &policy {
         println!(
             "📜 Applying repo merge policy from {} (default branch)",
@@ -2149,6 +2190,12 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
             state.clear_pending_merge();
             return;
         }
+        PendingAuthorization::ReviewPending => {
+            if let Some(pending) = state.pending_merge().filter(|p| !p.direct).cloned() {
+                withdraw_superseded_approval(host, owner, repo, pr_number, &pending, state).await;
+                return;
+            }
+        }
         PendingAuthorization::Withdrawn => {}
     }
     let cancelled = tokio::time::timeout(
@@ -2161,7 +2208,7 @@ pub(crate) async fn revoke_pending_merge_if_withdrawn(
         Ok(()) => {
             log::info!(
                 "PR #{pr_number}: merge authorization withdrawn (hold added, opt-in removed, \
-                 approval lost, or new feedback); cancelled the queued merge"
+                 approval lost, review requested, or new feedback); cancelled the queued merge"
             );
             state.clear_pending_merge();
             // The Merge verdict no longer stands. Forget its fingerprint so
@@ -2183,6 +2230,8 @@ enum PendingAuthorization {
     Unknown,
     Closed,
     Authorized,
+    /// Authorized, except that a requested review is pending.
+    ReviewPending,
     Withdrawn,
 }
 
@@ -2221,7 +2270,20 @@ async fn pending_merge_authorization(
                 false
             })
     {
-        return PendingAuthorization::Authorized;
+        // A review requested since the verdict holds a merge already in
+        // GitHub's queue too. Unreadable counts as pending.
+        return match fetch_pending_reviews(host, owner, repo, pr_number).await {
+            Ok(p) if !matches!(p.hold(Utc::now()), ReviewHold::Waiting(_)) => {
+                PendingAuthorization::Authorized
+            }
+            Ok(_) => PendingAuthorization::ReviewPending,
+            Err(e) => {
+                log::warn!(
+                    "Could not check PR #{pr_number} for pending reviews with a merge pending: {e:#}"
+                );
+                PendingAuthorization::ReviewPending
+            }
+        };
     }
     PendingAuthorization::Withdrawn
 }
@@ -2974,9 +3036,18 @@ mod tests {
             );
             return;
         }
-        let err = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
-            .await
-            .unwrap_err();
+        let err = finish_merge(
+            "github.com",
+            "o",
+            "r",
+            "9",
+            &direct_pending(),
+            None,
+            "abc",
+            true,
+        )
+        .await
+        .unwrap_err();
         assert!(format!("{err:#}").contains("BLOCKED"), "{err:#}");
     }
 
@@ -3006,9 +3077,18 @@ mod tests {
             );
             return;
         }
-        let outcome = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
-            .await
-            .unwrap();
+        let outcome = finish_merge(
+            "github.com",
+            "o",
+            "r",
+            "9",
+            &direct_pending(),
+            None,
+            "abc",
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, MergeOutcome::Queued);
     }
 
@@ -3039,9 +3119,18 @@ mod tests {
             );
             return;
         }
-        let outcome = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
-            .await
-            .unwrap();
+        let outcome = finish_merge(
+            "github.com",
+            "o",
+            "r",
+            "9",
+            &direct_pending(),
+            None,
+            "abc",
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, MergeOutcome::Merged);
     }
 
@@ -3072,9 +3161,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(merge_state_failure(&early), None);
-        let err = finish_merge("github.com", "o", "r", "9", &direct_pending(), "abc", true)
-            .await
-            .unwrap_err();
+        let err = finish_merge(
+            "github.com",
+            "o",
+            "r",
+            "9",
+            &direct_pending(),
+            None,
+            "abc",
+            true,
+        )
+        .await
+        .unwrap_err();
         assert!(format!("{err:#}").contains("BLOCKED"), "{err:#}");
     }
 
