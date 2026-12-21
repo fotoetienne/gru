@@ -142,8 +142,8 @@ pub(crate) struct TokenUsage {
     pub(crate) cache_creation_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cache_read_input_tokens: Option<u64>,
-    /// Accumulated dollar cost, when the backend reports it (currently only
-    /// Pi). `None` means the backend does not report cost, not zero cost —
+    /// Accumulated dollar cost, when the backend reports it (currently Pi and
+    /// Barehand). `None` means the backend does not report cost, not zero cost —
     /// callers must not render `$0.00` for backends that omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cost: Option<f64>,
@@ -456,6 +456,16 @@ pub(crate) trait AgentBackend: Send + Sync {
         prompt: &str,
         github_host: &str,
     ) -> TokioCommand;
+
+    /// Checks that `cmd`, built by this backend for a Minion, a one-off agent
+    /// run, or the judge, may be spawned.
+    ///
+    /// Called right before the spawn. Backends whose own user config could
+    /// break Gru's guarantees (e.g. move the agent out of its worktree) return
+    /// an error here, since the command builders can't fail. Defaults to `Ok`.
+    fn preflight(&self, _cmd: &TokioCommand) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Returns the CLI args this backend uses to bypass interactive permission
     /// prompts (e.g. `["--dangerously-skip-permissions"]` for Claude Code).

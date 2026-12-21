@@ -279,6 +279,7 @@ async fn run_agent_with_limits<F>(
 where
     F: FnMut(&AgentEvent),
 {
+    backend.preflight(&cmd)?;
     make_non_interactive(&mut cmd);
     // Ensure stdout is piped so we can read the agent's event stream.
     // This is defensive — backends should already set this in build_command(),

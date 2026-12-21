@@ -18,7 +18,7 @@ You need:
    npm install -g @anthropic-ai/claude-code
    claude --version      # confirm it's installed
    ```
-   To use OpenAI Codex, Pi, or Antigravity instead, see [Agent Backends](AGENTS.md).
+   To use OpenAI Codex, Pi, Antigravity, or Barehand instead, see [Agent Backends](AGENTS.md).
 
 3. **Rust** 1.73 or later, only if you build Gru from source.
 
@@ -154,6 +154,6 @@ gru do https://github.com/owner/repo/issues/42   # from anywhere
 
 - [Lab Mode](LAB.md): configuration, dependencies between issues, auto-merge, and what happens when a Minion gets stuck.
 - [Concepts](CONCEPTS.md): the mental model behind Minions, worktrees, and labels.
-- [Agent Backends](AGENTS.md): use Codex, Pi, or Antigravity instead of Claude Code.
+- [Agent Backends](AGENTS.md): use Codex, Pi, Antigravity, or Barehand instead of Claude Code.
 - [GitHub Enterprise Setup](GHES_SETUP.md): run Gru against GitHub Enterprise Server.
 - [`config.example.toml`](config.example.toml): every config option, annotated.

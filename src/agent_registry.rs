@@ -5,13 +5,14 @@
 
 use crate::agent::AgentBackend;
 use crate::antigravity_backend::AntigravityBackend;
+use crate::barehand_backend::BarehandBackend;
 use crate::claude_backend::ClaudeBackend;
 use crate::codex_backend::CodexBackend;
-use crate::config::AgentProfileConfig;
+use crate::config::{AgentProfileConfig, BarehandAgentConfig};
 use crate::pi_backend::PiBackend;
 
 /// Known agent backend names.
-pub(crate) const AVAILABLE_AGENTS: &[&str] = &["antigravity", "claude", "codex", "pi"];
+pub(crate) const AVAILABLE_AGENTS: &[&str] = &["antigravity", "barehand", "claude", "codex", "pi"];
 
 /// Default agent name when none is specified.
 pub(crate) const DEFAULT_AGENT: &str = "claude";
@@ -33,6 +34,7 @@ struct AgentOverrides {
     antigravity_binary: Option<String>,
     antigravity_model: Option<String>,
     antigravity_effort: Option<String>,
+    barehand: BarehandAgentConfig,
 }
 
 /// Constructs a backend for `agent_name` with the given per-backend config overrides.
@@ -62,6 +64,7 @@ fn construct_backend(agent_name: &str, overrides: AgentOverrides) -> Option<Box<
             overrides.antigravity_model,
             overrides.antigravity_effort,
         ))),
+        "barehand" => Some(Box::new(BarehandBackend::new(overrides.barehand))),
         _ => None,
     }
 }
@@ -253,6 +256,18 @@ pub(crate) fn configured_antigravity_binary() -> String {
         .unwrap_or_else(|| "agy".to_string())
 }
 
+/// Resolves the Barehand CLI binary path/name to invoke.
+///
+/// Mirrors `configured_codex_binary` for `gru stop`'s process matching and
+/// `gru init`'s prerequisite check. Reads `[agent.barehand] binary` from
+/// config, falling back to `"barehand"` (resolved via `$PATH`) when unset or
+/// no config is present.
+pub(crate) fn configured_barehand_binary() -> String {
+    crate::config::try_load_agent_config_lenient()
+        .and_then(|c| c.agent.barehand.binary)
+        .unwrap_or_else(|| "barehand".to_string())
+}
+
 /// Builds the error for an agent that has no interactive entry point.
 ///
 /// Used by the REPL commands (`gru chat`, `gru pm`, `gru tpm`) when the
@@ -262,7 +277,7 @@ pub(crate) fn configured_antigravity_binary() -> String {
 pub(crate) fn interactive_unsupported_error(command: &str, agent_name: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "Agent '{}' does not support interactive sessions, so `gru {}` cannot run with it. \
-         Use `--agent claude` or `--agent pi`, or change [repos.\"<owner>/<repo>\"] agent \
+         Use `--agent claude`, `--agent pi`, or `--agent barehand`, or change [repos.\"<owner>/<repo>\"] agent \
          or [agent] default in config.toml.",
         agent_name,
         command
@@ -311,6 +326,7 @@ fn base_overrides(config: Option<&crate::config::LabConfig>) -> AgentOverrides {
         antigravity_binary: a.antigravity.binary.clone(),
         antigravity_model: a.antigravity.model.clone(),
         antigravity_effort: a.antigravity.effort.clone(),
+        barehand: a.barehand.clone(),
     }
 }
 
@@ -342,6 +358,16 @@ fn apply_profile(mut o: AgentOverrides, profile: &AgentProfileConfig) -> AgentOv
             layer(&mut o.antigravity_binary, &profile.binary);
             layer(&mut o.antigravity_model, &profile.model);
             layer(&mut o.antigravity_effort, &profile.effort);
+        }
+        "barehand" => {
+            layer(&mut o.barehand.binary, &profile.binary);
+            layer(&mut o.barehand.provider, &profile.provider);
+            layer(&mut o.barehand.model, &profile.model);
+            layer(&mut o.barehand.effort, &profile.effort);
+            layer(&mut o.barehand.api_base, &profile.api_base);
+            layer(&mut o.barehand.api_key_env, &profile.api_key_env);
+            o.barehand.max_turns = profile.max_turns.or(o.barehand.max_turns);
+            o.barehand.max_cost = profile.max_cost.or(o.barehand.max_cost);
         }
         _ => {}
     }
@@ -597,6 +623,60 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_barehand() {
+        let backend = resolve_backend("barehand").unwrap();
+        assert_eq!(backend.name(), "barehand");
+    }
+
+    #[test]
+    fn test_barehand_profile_layers_over_base_settings() {
+        let cfg = parse_config(
+            "[agent.barehand]\nbinary = \"/opt/bh\"\nprovider = \"anthropic\"\nmodel = \"m1\"\n\
+             max_turns = 9\nmax_cost = 1.5\n\n\
+             [agent.profiles.bh-gpt]\nbackend = \"barehand\"\nprovider = \"openai-responses\"\n\
+             model = \"gpt-6-sol\"\neffort = \"low\"\napi_base = \"http://x\"\n\
+             api_key_env = \"K\"\nmax_cost = 3.0\n",
+        );
+        let args = |name: &str| {
+            let r = resolve_agent_with_config(name, Some(&cfg)).unwrap();
+            assert_eq!(r.backend_name, "barehand");
+            let cmd = r.backend.build_command(
+                std::path::Path::new("/tmp"),
+                &uuid::Uuid::nil(),
+                "p",
+                "github.com",
+            );
+            assert_eq!(cmd.as_std().get_program(), "/opt/bh");
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(
+            args("barehand"),
+            "--json --provider anthropic --model m1 --max-turns 9 --max-cost 1.5 --prompt=p"
+        );
+        assert_eq!(
+            args("bh-gpt"),
+            "--json --provider openai-responses --model gpt-6-sol --effort low \
+             --api-base http://x --api-key-env K --max-turns 9 --max-cost 3 --prompt=p"
+        );
+    }
+
+    #[test]
+    fn test_configured_barehand_binary() {
+        let empty = write_config("");
+        {
+            let _guard = crate::config::set_test_config_path(empty.path().to_path_buf());
+            assert_eq!(configured_barehand_binary(), "barehand");
+        }
+        let custom = write_config("[agent.barehand]\nbinary = \"/opt/tools/bh\"\n");
+        let _guard = crate::config::set_test_config_path(custom.path().to_path_buf());
+        assert_eq!(configured_barehand_binary(), "/opt/tools/bh");
+    }
+
+    #[test]
     fn test_interactive_unsupported_error_names_command_and_agent() {
         let msg = interactive_unsupported_error("tpm", "codex").to_string();
         assert!(msg.contains("codex"), "{msg}");
@@ -609,7 +689,7 @@ mod tests {
         assert!(result.is_err());
         let msg = format!("{}", result.err().unwrap());
         assert!(msg.contains("Unknown agent 'foo'"));
-        assert!(msg.contains("Available: antigravity, claude, codex, pi"));
+        assert!(msg.contains("Available: antigravity, barehand, claude, codex, pi"));
     }
 
     #[test]
