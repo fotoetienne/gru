@@ -1532,18 +1532,8 @@ async fn handle_ready_to_merge(
             log::debug!("Judge invocation skipped — PR unchanged or review pending");
             // Retry an approved merge GitHub didn't accept yet. The PR is
             // unchanged, so the approval still covers this head.
-            // One it refused until something changes is only checked.
             if let Some(pending) = state.judge_state.due_pending_merge().cloned() {
-                let still_blocked = merge_judge::merge_still_blocked(
-                    &ctx.issue_ctx.host,
-                    &ctx.issue_ctx.owner,
-                    &ctx.issue_ctx.repo,
-                    ctx.pr_number,
-                    &pending,
-                    &mut state.judge_state,
-                )
-                .await;
-                if !still_blocked && try_judged_merge(state, ctx, pending).await {
+                if try_judged_merge(state, ctx, pending).await {
                     return LoopAction::Break;
                 }
             }
@@ -1709,6 +1699,21 @@ async fn try_judged_merge(
         )
         .await;
         state.reset_ready_to_merge_backoff();
+        return false;
+    }
+    // A merge GitHub refused until something changes is only checked, also
+    // when a new verdict approved the same head again.
+    if merge_judge::merge_still_blocked(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        &pending,
+        true,
+        &mut state.judge_state,
+    )
+    .await
+    {
         return false;
     }
     // merge_pr re-checks head, base, the human-review hold, and readiness
@@ -5059,7 +5064,7 @@ mod tests {
     }
 
     /// With auto-merge off, an approved merge is tried once, then left alone
-    /// while the PR stays blocked.
+    /// while the PR stays blocked, also after the judge approves it again.
     #[cfg(unix)]
     #[tokio::test]
     async fn test_blocked_merge_is_not_retried_on_later_polls() {
@@ -5075,7 +5080,8 @@ mod tests {
         ];
         if let Some(calls) = run_in_child(test, &env) {
             assert_eq!(count(&calls, "pr merge 9"), 1, "{calls:#?}");
-            assert_eq!(count(&calls, "PrMergeConditions"), 3, "{calls:#?}");
+            assert_eq!(count(&calls, "PrMergeConditions"), 4, "{calls:#?}");
+            assert_eq!(count(&calls, "pr diff"), 2, "{calls:#?}");
             return;
         }
         // The child's PATH holds only the fake `gh`; add a shell for the judge.
@@ -5098,7 +5104,11 @@ mod tests {
             monitor_timeout: Duration::from_secs(7200),
         };
         let mut state = MonitorLoopState::new(Utc::now(), 8, PolicyMode::Enforce);
-        for _ in 0..3 {
+        for round in 0..4 {
+            if round == 2 {
+                state.judge_state.clear_pending_merge();
+                state.judge_state.invalidate_verdict();
+            }
             let action = handle_ready_to_merge(&mut state, &ctx, Some(false), false).await;
             assert!(matches!(action, LoopAction::Continue));
             assert!(state.judge_state.has_pending_merge());

@@ -27,6 +27,11 @@ const DIFF_HUNK_LINES: usize = 20;
 /// Files fetched per GraphQL query.
 const FILES_PER_QUERY: usize = 20;
 
+/// Threads per comment query, and comments of each per page. Comments can be
+/// 64 KB each, so both are small.
+const THREADS_PER_QUERY: usize = 10;
+const COMMENTS_PER_PAGE: usize = 10;
+
 /// A review thread nobody has resolved.
 #[derive(Debug, Clone, Default)]
 pub(super) struct OpenThread {
@@ -42,8 +47,6 @@ pub(super) struct OpenThread {
     diff_hunk: String,
     /// `(author, created_at, body)`, oldest first.
     comments: Vec<(String, String, String)>,
-    /// GitHub returned only part of the thread.
-    has_more_comments: bool,
 }
 
 /// A PR's unresolved threads, and how many resolved ones were left out.
@@ -65,7 +68,7 @@ pub(super) enum FileAtHead {
 #[derive(Deserialize)]
 pub(super) struct GqlThreadPage {
     #[serde(rename = "reviewThreads")]
-    pub(super) threads: GqlCursorPage<GqlOpenThread>,
+    pub(super) threads: GqlCursorPage<GqlThreadStatus>,
 }
 
 /// One page of a connection that is read to the end.
@@ -101,8 +104,14 @@ impl<T> GqlCursorPage<T> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct GqlOpenThread {
+pub(super) struct GqlThreadStatus {
+    id: String,
     is_resolved: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlOpenThread {
     #[serde(default)]
     is_outdated: bool,
     path: String,
@@ -110,14 +119,20 @@ pub(super) struct GqlOpenThread {
     start_line: Option<usize>,
     original_line: Option<usize>,
     diff_side: Option<String>,
-    comments: GqlThreadComments,
+    root: GqlRoot,
+    comments: GqlCursorPage<GqlThreadComment>,
+}
+
+/// The first comment. Replies repeat its diff hunk, so it's read only here.
+#[derive(Deserialize)]
+struct GqlRoot {
+    nodes: Vec<Option<GqlRootComment>>,
 }
 
 #[derive(Deserialize)]
-struct GqlThreadComments {
-    #[serde(rename = "pageInfo")]
-    page_info: GqlPageInfo,
-    nodes: Vec<Option<GqlThreadComment>>,
+struct GqlRootComment {
+    #[serde(rename = "diffHunk")]
+    diff_hunk: String,
 }
 
 #[derive(Deserialize)]
@@ -126,7 +141,6 @@ struct GqlThreadComment {
     author: Option<GqlLogin>,
     created_at: String,
     body: String,
-    diff_hunk: String,
 }
 
 #[derive(Deserialize)]
@@ -139,65 +153,98 @@ fn graphql_string(s: &str) -> String {
     serde_json::Value::from(s).to_string()
 }
 
-fn open_threads_query(after: &str) -> String {
+fn thread_status_query(after: &str) -> String {
     format!(
         "query PrOpenThreads($owner: String!, $repo: String!, $number: Int!) {{ \
          repository(owner: $owner, name: $repo) {{ pullRequest(number: $number) {{ \
-         reviewThreads(first: 50{after}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ \
-         isResolved isOutdated path line startLine originalLine diffSide \
-         comments(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ \
-         author {{ login }} createdAt body diffHunk }} }} }} }} }} }} }}"
+         reviewThreads(first: 100{after}) {{ pageInfo {{ hasNextPage endCursor }} \
+         nodes {{ id isResolved }} }} }} }} }}"
     )
 }
 
-impl OpenThreads {
-    /// Add one page of threads. A missing node is an error: it could be an
-    /// open thread.
-    fn add_page(&mut self, nodes: Vec<Option<GqlOpenThread>>) -> Result<()> {
-        for node in nodes {
-            let t = node.context("GitHub left out a review thread")?;
-            if t.is_resolved {
-                self.resolved += 1;
-                continue;
-            }
-            let mut thread = OpenThread {
-                path: t.path,
-                line: t.line,
-                start_line: t.start_line,
-                original_line: t.original_line,
-                on_removed_line: t.diff_side.as_deref() == Some("LEFT"),
-                outdated: t.is_outdated,
-                has_more_comments: t.comments.page_info.has_next_page,
-                ..Default::default()
-            };
-            for comment in t.comments.nodes {
-                let c = comment.context("GitHub left out a review thread's comment")?;
-                if thread.comments.is_empty() {
-                    let hunk: Vec<&str> = c.diff_hunk.lines().collect();
-                    thread.diff_hunk =
-                        hunk[hunk.len().saturating_sub(DIFF_HUNK_LINES)..].join("\n");
-                }
-                let author = c.author.map_or("ghost".to_string(), |a| a.login);
-                thread.comments.push((author, c.created_at, c.body));
-            }
-            self.threads.push(thread);
+fn thread_comments_query(ids: &[String], after: &str) -> String {
+    let ids = serde_json::Value::from(ids);
+    format!(
+        "query PrThreadComments {{ nodes(ids: {ids}) {{ ... on PullRequestReviewThread {{ \
+         isOutdated path line startLine originalLine diffSide \
+         root: comments(first: 1) {{ nodes {{ diffHunk }} }} \
+         comments(first: {COMMENTS_PER_PAGE}{after}) {{ pageInfo {{ hasNextPage endCursor }} \
+         nodes {{ author {{ login }} createdAt body }} }} }} }} }}"
+    )
+}
+
+/// Read a [`thread_comments_query`] response with `count` threads.
+fn parse_thread_comments(json: &str, count: usize) -> Result<Vec<GqlOpenThread>> {
+    let mut val: serde_json::Value =
+        serde_json::from_str(json).context("Failed to parse review threads")?;
+    let nodes: Vec<Option<GqlOpenThread>> = serde_json::from_value(val["data"]["nodes"].take())
+        .context("Failed to parse review threads")?;
+    let threads: Option<Vec<_>> = nodes.into_iter().collect();
+    threads
+        .filter(|t| t.len() == count)
+        .context("GitHub left out a review thread")
+}
+
+async fn fetch_thread_comments(
+    host: &str,
+    ids: &[String],
+    after: &str,
+) -> Result<Vec<GqlOpenThread>> {
+    let query = format!("query={}", thread_comments_query(ids, after));
+    let out = crate::graphql::run_graphql_query(host, &["-f", &query])
+        .await
+        .context("Failed to fetch the comments of unresolved review threads")?
+        .context("GraphQL is unavailable; can't read unresolved review threads")?;
+    parse_thread_comments(&out, ids.len())
+}
+
+impl OpenThread {
+    /// A thread without its comments.
+    fn new(t: &GqlOpenThread) -> Result<Self> {
+        let root = t.root.nodes.first().and_then(Option::as_ref);
+        let root = root.context("GitHub left out a review thread's first comment")?;
+        let hunk: Vec<&str> = root.diff_hunk.lines().collect();
+        Ok(OpenThread {
+            path: t.path.clone(),
+            line: t.line,
+            start_line: t.start_line,
+            original_line: t.original_line,
+            on_removed_line: t.diff_side.as_deref() == Some("LEFT"),
+            outdated: t.is_outdated,
+            diff_hunk: hunk[hunk.len().saturating_sub(DIFF_HUNK_LINES)..].join("\n"),
+            comments: Vec::new(),
+        })
+    }
+
+    /// Add a page of comments; returns the bytes of text added.
+    fn add_comments(&mut self, nodes: Vec<Option<GqlThreadComment>>) -> Result<usize> {
+        let mut bytes = 0;
+        for comment in nodes {
+            let c = comment.context("GitHub left out a review thread's comment")?;
+            bytes += c.body.len();
+            let author = c.author.map_or("ghost".to_string(), |a| a.login);
+            self.comments.push((author, c.created_at, c.body));
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 
-/// Every unresolved review thread of the PR, uncached. There is no REST
-/// fallback: REST doesn't say which threads are resolved.
-pub(super) async fn fetch_open_threads(
+/// Every unresolved review thread of the PR, uncached, or (as the inner
+/// `Err`) that their text alone is over `max_bytes`; the rest isn't fetched
+/// then. There is no REST fallback: REST doesn't say which threads are
+/// resolved.
+async fn fetch_open_threads(
     host: &str,
     owner: &str,
     repo: &str,
     pr_number: &str,
-) -> Result<OpenThreads> {
+    max_bytes: usize,
+) -> Result<Result<OpenThreads, String>> {
     let mut open = OpenThreads::default();
+    let mut ids = Vec::new();
     let mut after = String::new();
     loop {
-        let query = open_threads_query(&after);
+        let query = thread_status_query(&after);
         let page: GqlThreadPage = run_pr_graphql(host, owner, repo, pr_number, &query, false)
             .await
             .with_context(|| format!("Failed to fetch review threads of PR #{pr_number}"))?
@@ -205,12 +252,48 @@ pub(super) async fn fetch_open_threads(
                 format!("Can't tell which review threads of PR #{pr_number} are unresolved")
             })?;
         let next = page.threads.next()?;
-        open.add_page(page.threads.nodes)?;
+        for node in page.threads.nodes {
+            // A missing node could be an open thread.
+            let status = node.context("GitHub left out a review thread")?;
+            if status.is_resolved {
+                open.resolved += 1;
+            } else {
+                ids.push(status.id);
+            }
+        }
         match next {
             Some(n) => after = n,
-            None => return Ok(open),
+            None => break,
         }
     }
+
+    let too_long = || {
+        format!(
+            "the {} unresolved review thread(s) are over the limit of {max_bytes} bytes",
+            ids.len()
+        )
+    };
+    let mut bytes = 0;
+    for chunk in ids.chunks(THREADS_PER_QUERY) {
+        let page = fetch_thread_comments(host, chunk, "").await?;
+        for (id, mut node) in chunk.iter().zip(page) {
+            let mut thread = OpenThread::new(&node)?;
+            bytes += thread.diff_hunk.len();
+            loop {
+                let next = node.comments.next()?;
+                bytes += thread.add_comments(node.comments.nodes)?;
+                if bytes > max_bytes {
+                    return Ok(Err(too_long()));
+                }
+                let Some(after) = next else { break };
+                node = fetch_thread_comments(host, std::slice::from_ref(id), &after)
+                    .await?
+                    .remove(0);
+            }
+            open.threads.push(thread);
+        }
+    }
+    Ok(Ok(open))
 }
 
 fn files_query(head_sha: &str, paths: &[&str]) -> String {
@@ -292,26 +375,28 @@ impl OpenThread {
         if let (Some(line), false) = (self.line, self.on_removed_line) {
             return (self.start_line.unwrap_or(line).min(line), line);
         }
-        let Some(original) = self.original_line.or(self.line) else {
+        if self.original_line.or(self.line).is_none() {
             return (1, FILE_COMMENT_LINES);
-        };
-        // The code moved: find the commented line again, nearest to where it
-        // was. A line like `}` says nothing about the place.
-        let commented = self
-            .diff_hunk
-            .lines()
-            .last()
-            .and_then(|l| l.get(1..))
-            .map(str::trim)
-            .filter(|l| l.len() >= 4 && l.chars().any(char::is_alphanumeric));
-        let line = commented
-            .and_then(|text| {
-                (1..=file.len())
-                    .filter(|n| file[n - 1].trim() == text)
-                    .min_by_key(|n| n.abs_diff(original))
-            })
-            .unwrap_or(original.min(file.len()));
-        (line, line)
+        }
+        // The code moved or was edited, so its old number means nothing now.
+        // Find the commented line, or the nearest line above it in the
+        // original diff that is still in the file. Only text found exactly
+        // once says where the code is.
+        for (distance, line) in self.diff_hunk.lines().rev().enumerate() {
+            if line.starts_with("@@") || (distance > 0 && line.starts_with('-')) {
+                continue;
+            }
+            let text = line.get(1..).unwrap_or("").trim();
+            if text.len() < 4 || !text.chars().any(char::is_alphanumeric) {
+                continue;
+            }
+            let mut found = (1..=file.len()).filter(|n| file[n - 1].trim() == text);
+            if let (Some(n), None) = (found.next(), found.next()) {
+                return (n, n + distance);
+            }
+        }
+        // Can't tell where it went: show the whole file, not a guess.
+        (1, file.len())
     }
 
     fn to_json(&self, number: usize) -> serde_json::Value {
@@ -394,12 +479,6 @@ fn render(
             "There are no unresolved review threads.{left_out}\n"
         ));
     }
-    if let Some(t) = open.threads.iter().find(|t| t.has_more_comments) {
-        return Err(format!(
-            "an unresolved review thread on `{}` has more than 100 comments",
-            t.path
-        ));
-    }
     let threads: Vec<_> = (1..)
         .zip(&open.threads)
         .map(|(n, t)| t.to_json(n))
@@ -454,9 +533,13 @@ pub(super) async fn open_threads_section(
     pr_number: &str,
     head_sha: &str,
 ) -> Result<Result<String, String>> {
-    let open = fetch_open_threads(host, owner, repo, pr_number).await?;
+    let max_bytes = MAX_OPEN_THREADS_BYTES;
+    let open = match fetch_open_threads(host, owner, repo, pr_number, max_bytes).await? {
+        Ok(open) => open,
+        Err(why) => return Ok(Err(why)),
+    };
     let files = fetch_files(host, owner, repo, head_sha, &open.threads).await?;
-    Ok(render(&open, &files, MAX_OPEN_THREADS_BYTES))
+    Ok(render(&open, &files, max_bytes))
 }
 
 /// The verdict when the judge can't be shown every unresolved thread.
@@ -480,13 +563,14 @@ mod tests {
 
     fn thread(extra: serde_json::Value) -> serde_json::Value {
         let mut t = serde_json::json!({
-            "isResolved": false, "isOutdated": false, "path": "src/a.rs", "line": 50,
+            "isOutdated": false, "path": "src/a.rs", "line": 50,
             "startLine": null, "originalLine": 50, "diffSide": "RIGHT",
+            "root": {"nodes": [{"diffHunk": "@@ -1 +1 @@\n+let line50 = 1;"}]},
             "comments": {"pageInfo": {"hasNextPage": false}, "nodes": [
                 {"author": {"login": "alice"}, "createdAt": "2026-01-01T00:00:00Z",
-                 "body": "Handle the error", "diffHunk": "@@ -1 +1 @@\n+let line50 = 1;"},
+                 "body": "Handle the error"},
                 {"author": null, "createdAt": "2026-01-02T00:00:00Z",
-                 "body": "**Fixed** in abc123", "diffHunk": ""}]}
+                 "body": "**Fixed** in abc123"}]}
         });
         for (k, v) in extra.as_object().unwrap() {
             t[k] = v.clone();
@@ -495,10 +579,20 @@ mod tests {
     }
 
     fn open(threads: &[serde_json::Value]) -> OpenThreads {
-        let nodes = serde_json::from_value(serde_json::Value::from(threads.to_vec())).unwrap();
-        let mut open = OpenThreads::default();
-        open.add_page(nodes).unwrap();
-        open
+        let json = serde_json::json!({"data": {"nodes": threads}}).to_string();
+        let threads = parse_thread_comments(&json, threads.len())
+            .unwrap()
+            .into_iter()
+            .map(|node| {
+                let mut thread = OpenThread::new(&node).unwrap();
+                thread.add_comments(node.comments.nodes).unwrap();
+                thread
+            })
+            .collect();
+        OpenThreads {
+            threads,
+            resolved: 0,
+        }
     }
 
     fn numbered_file(lines: usize) -> BTreeMap<String, FileAtHead> {
@@ -508,12 +602,13 @@ mod tests {
 
     #[test]
     fn shows_open_threads_with_replies_and_code_but_not_resolved_ones() {
-        let resolved = thread(serde_json::json!({"isResolved": true, "path": "src/done.rs"}));
-        let open = open(&[thread(serde_json::json!({})), resolved]);
+        let open = OpenThreads {
+            resolved: 1,
+            ..open(&[thread(serde_json::json!({}))])
+        };
         let out = render(&open, &numbered_file(200), MAX_OPEN_THREADS_BYTES).unwrap();
         assert!(out.contains("All 1 unresolved review thread(s)"), "{out}");
         assert!(out.contains("1 resolved thread(s) are left out"), "{out}");
-        assert!(!out.contains("src/done.rs"), "{out}");
         assert!(out.contains("Handle the error"), "{out}");
         assert!(out.contains("**Fixed** in abc123"), "{out}");
         assert!(out.contains("   50 | let line50 = 1;"), "{out}");
@@ -541,7 +636,7 @@ mod tests {
         let body = format!("{}THE END", "x".repeat(60_000));
         let t = thread(
             serde_json::json!({"comments": {"pageInfo": {"hasNextPage": false},
-            "nodes": [{"author": null, "createdAt": "", "body": body, "diffHunk": ""}]}}),
+            "nodes": [{"author": null, "createdAt": "", "body": body}]}}),
         );
         let open = open(&[t]);
         let out = render(&open, &numbered_file(9), MAX_OPEN_THREADS_BYTES).unwrap();
@@ -561,16 +656,11 @@ mod tests {
     }
 
     #[test]
-    fn thread_with_unfetched_comments_does_not_fit() {
-        let more =
-            serde_json::json!({"comments": {"pageInfo": {"hasNextPage": true}, "nodes": []}});
-        let why = render(&open(&[thread(more)]), &numbered_file(9), 10_000).unwrap_err();
-        assert!(why.contains("more than 100 comments"), "{why}");
-    }
-
-    #[test]
     fn missing_thread_is_an_error() {
-        assert!(OpenThreads::default().add_page(vec![None]).is_err());
+        assert!(parse_thread_comments(r#"{"data":{"nodes":[null]}}"#, 1).is_err());
+        assert!(parse_thread_comments(r#"{"data":{"nodes":[]}}"#, 1).is_err());
+        assert!(parse_thread_comments(r#"{"data":null}"#, 0).is_err());
+        assert!(OpenThread::default().add_comments(vec![None]).is_err());
     }
 
     #[test]
@@ -581,23 +671,37 @@ mod tests {
 
     #[test]
     fn finds_moved_code_of_an_outdated_thread() {
-        let outdated = |hunk: &str, original: usize| OpenThread {
-            original_line: Some(original),
-            diff_hunk: format!("@@ -1 +1 @@\n{hunk}"),
+        let outdated = |hunk: &str| OpenThread {
+            original_line: Some(1),
+            diff_hunk: format!("@@ -1 +1 @@ fn unique()\n{hunk}"),
             ..Default::default()
         };
-        let file = ["let a = 1;", "}", "let b = 2;", "x", "let a = 1;", "}"];
-        assert_eq!(outdated("+let a = 1;", 4).lines_in(&file), (5, 5));
-        // Not found, or not telling: the original line, within the file.
-        assert_eq!(outdated("+gone_now()", 3).lines_in(&file), (3, 3));
-        assert_eq!(outdated("+}", 90).lines_in(&file), (6, 6));
+        let file = [
+            "fn unique()",
+            "let a = 1;",
+            "}",
+            "let b = 2;",
+            "edited",
+            "let a = 1;",
+            "}",
+        ];
+        // Moved, or edited next to a line that is still there.
+        assert_eq!(outdated("+let b = 2;").lines_in(&file), (4, 4));
+        assert_eq!(
+            outdated(" let b = 2;\n-old()\n+gone()").lines_in(&file),
+            (4, 6)
+        );
+        // Nothing that tells the place: gone, found twice, or a bare brace.
+        for hunk in ["+gone()", "+let a = 1;", "+}", "-let b = 2;\n+gone()"] {
+            assert_eq!(outdated(hunk).lines_in(&file), (1, 7), "{hunk}");
+        }
         // On a removed line, `line` counts lines of the base.
         let removed = OpenThread {
             line: Some(1),
             on_removed_line: true,
-            ..outdated("-let b = 2;", 1)
+            ..outdated("-let b = 2;")
         };
-        assert_eq!(removed.lines_in(&file), (3, 3));
+        assert_eq!(removed.lines_in(&file), (4, 4));
     }
 
     #[test]
@@ -648,22 +752,65 @@ mod tests {
         use crate::agent::test_support::ScriptBackend;
         use crate::github::fake_gh::{count, run_in_child};
 
+        const STATUS_OPEN: &str = r#"{"id":"T1","isResolved":false}"#;
+
+        fn run(test: &str, env: &[(&str, &str)]) -> Option<Vec<String>> {
+            let test = format!("merge_judge::open_threads::tests::end_to_end::{test}");
+            let env = [&[("FAKE_PR", "9")], env].concat();
+            run_in_child(&test, &env)
+        }
+
+        /// A thread whose comments continue on another page.
+        fn long_thread(body: &str) -> String {
+            thread(serde_json::json!({"comments": {
+                "pageInfo": {"hasNextPage": true, "endCursor": "CURSOR"},
+                "nodes": [{"author": null, "createdAt": "", "body": body}]}}))
+            .to_string()
+        }
+
+        /// Resolved threads are only counted; an open one is read to the end.
         #[tokio::test]
-        async fn reads_every_page_of_threads() {
-            let test = "merge_judge::open_threads::tests::end_to_end::reads_every_page_of_threads";
-            let first = thread(serde_json::json!({"isResolved": true})).to_string();
-            let second = thread(serde_json::json!({"path": "src/second.rs"})).to_string();
-            let env = [("FAKE_THREADS", &*first), ("FAKE_THREADS_2", &*second)];
-            if let Some(calls) = run_in_child(test, &env) {
-                assert_eq!(count(&calls, r#"after: "CURSOR""#), 1, "{calls:#?}");
+        async fn reads_every_page_but_no_resolved_thread() {
+            let first = long_thread("first");
+            let rest = thread(serde_json::json!({})).to_string();
+            let env = [
+                ("FAKE_THREADS", r#"{"id":"DONE","isResolved":true}"#),
+                ("FAKE_THREADS_2", STATUS_OPEN),
+                ("FAKE_THREAD_COMMENTS", &*first),
+                ("FAKE_THREAD_COMMENTS_2", &*rest),
+            ];
+            if let Some(calls) = run("reads_every_page_but_no_resolved_thread", &env) {
+                assert_eq!(count(&calls, "PrOpenThreads"), 2, "{calls:#?}");
+                assert_eq!(count(&calls, "PrThreadComments"), 2, "{calls:#?}");
+                assert_eq!(count(&calls, r#"ids: ["T1"]"#), 2, "{calls:#?}");
                 return;
             }
-            let open = fetch_open_threads("github.com", "o", "r", "9")
+            let open = fetch_open_threads("github.com", "o", "r", "9", 10_000)
                 .await
+                .unwrap()
                 .unwrap();
             assert_eq!(open.resolved, 1);
             assert_eq!(open.threads.len(), 1);
-            assert_eq!(open.threads[0].path, "src/second.rs");
+            let bodies: Vec<_> = open.threads[0].comments.iter().map(|c| &*c.2).collect();
+            assert_eq!(bodies, ["first", "Handle the error", "**Fixed** in abc123"]);
+        }
+
+        #[tokio::test]
+        async fn stops_fetching_once_over_the_limit() {
+            let first = long_thread(&"x".repeat(2_000));
+            let env = [
+                ("FAKE_THREADS", STATUS_OPEN),
+                ("FAKE_THREAD_COMMENTS", &*first),
+            ];
+            if let Some(calls) = run("stops_fetching_once_over_the_limit", &env) {
+                assert_eq!(count(&calls, "PrThreadComments"), 1, "{calls:#?}");
+                return;
+            }
+            let why = fetch_open_threads("github.com", "o", "r", "9", 1_000)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(why.contains("limit of 1000 bytes"), "{why}");
         }
 
         /// The judge gets the open thread and its current code. When a thread
@@ -671,26 +818,34 @@ mod tests {
         /// judge, and when threads can't be read there is no verdict.
         #[tokio::test]
         async fn judge_sees_every_open_thread_or_does_not_approve() {
-            let test = "merge_judge::open_threads::tests::end_to_end::\
-                        judge_sees_every_open_thread_or_does_not_approve";
+            let test = "judge_sees_every_open_thread_or_does_not_approve";
             let shown = thread(serde_json::json!({"line": 1})).to_string();
-            let partial = thread(serde_json::json!({
-                "comments": {"pageInfo": {"hasNextPage": true}, "nodes": []}
-            }))
-            .to_string();
-            let run = |threads: &str, expect: &str| {
+            // Four threads of 60 KB each.
+            let four = [STATUS_OPEN; 4].join(",");
+            let long = thread(
+                serde_json::json!({"comments": {"pageInfo": {"hasNextPage": false},
+                "nodes": [{"author": null, "createdAt": "", "body": "x".repeat(60_000)}]}}),
+            );
+            let long = [
+                long.to_string(),
+                long.to_string(),
+                long.to_string(),
+                long.to_string(),
+            ];
+            let long = long.join(",");
+            let child = |status: &str, comments: &str, expect: &str| {
                 let env = [
-                    ("FAKE_PR", "9"),
-                    ("FAKE_THREADS", threads),
+                    ("FAKE_THREADS", status),
+                    ("FAKE_THREAD_COMMENTS", comments),
                     ("FAKE_EXPECT", expect),
                 ];
-                run_in_child(test, &env)
+                run(test, &env)
             };
-            if let Some(calls) = run(&shown, "merge") {
+            if let Some(calls) = child(STATUS_OPEN, &shown, "merge") {
                 assert_eq!(count(&calls, "PrThreadFiles"), 1, "{calls:#?}");
-                let calls = run(&partial, "escalate").unwrap();
+                let calls = child(&four, &long, "escalate").unwrap();
                 assert_eq!(count(&calls, "pr diff"), 0, "{calls:#?}");
-                run("fail", "error").unwrap();
+                child("fail", "", "error").unwrap();
                 return;
             }
             let dir = std::env::var("PATH").unwrap();
@@ -724,7 +879,7 @@ mod tests {
                 "escalate" => {
                     let verdict = verdict.unwrap().unwrap();
                     assert_eq!(verdict.action, JudgeAction::Escalate);
-                    assert!(verdict.reasoning.contains("more than 100 comments"));
+                    assert!(verdict.reasoning.contains("over the limit of 200000 bytes"));
                 }
                 _ => {
                     assert!(verdict.is_err());

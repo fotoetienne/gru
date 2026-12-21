@@ -173,7 +173,8 @@ pub(crate) struct JudgeState {
     merge: Option<MergeRetry>,
     /// The merge GitHub last refused until something changes, and why. Kept
     /// apart from `merge` because the Lab also merges PRs no judge approved,
-    /// and those must not look like an approval.
+    /// and those must not look like an approval. It is about the head and
+    /// base, not the verdict, so it outlives a withdrawn approval.
     blocked: Option<(PendingMerge, String)>,
     observed: Observed,
 }
@@ -388,7 +389,6 @@ impl JudgeState {
 
     pub(crate) fn clear_pending_merge(&mut self) {
         self.merge = None;
-        self.blocked = None;
     }
 
     // ---- blocked merge ----

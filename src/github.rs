@@ -4357,8 +4357,9 @@ pub(crate) mod fake_gh {
     /// `FAKE_COMMENTS` the PR's comments. `FAKE_COMMENT_COUNT` is the live
     /// comment count (the snapshot always reports 0). `FAKE_READY=yes` answers the
     /// merge-readiness query with an approved PR that has no checks. `FAKE_THREADS`
-    /// is the GraphQL nodes of the PR's review threads (or `fail`; `FAKE_THREADS_2` adds a second page), which `main`
-    /// requires to be resolved; `FAKE_RULES=fail` makes reading that rule fail, and
+    /// is the GraphQL nodes of the PR's review threads (or `fail`; `FAKE_THREADS_2` adds a second page), and `FAKE_THREAD_COMMENTS`
+    /// (and `_2`) those of the query for their comments. Threads are ones `main`
+    /// requires to be resolved; `FAKE_RULES=fail` (or `hang`) makes reading that rule fail, and
     /// `FAKE_AUTO_MERGE=off` turns the repo's auto-merge off. No repo has a merge policy.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
@@ -4396,11 +4397,18 @@ case "$*" in
             exit 1
         fi
         printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":'"$threads"'}}}}' ;;
+    *PrThreadComments*)
+        nodes="$FAKE_THREAD_COMMENTS"
+        case "$*" in
+            *'after: "CURSOR"'*) nodes="$FAKE_THREAD_COMMENTS_2" ;;
+        esac
+        printf '%s\n' '{"data":{"nodes":['"$nodes"']}}' ;;
     *PrThreadFiles*)
         printf '%s\n' '{"data":{"repository":{"f0":{"text":"let current = 1;","isBinary":false,"isTruncated":false}}}}' ;;
     *PrMergeConditions*)
         case "$*" in
             *branchProtectionRule*)
+                [ "$FAKE_RULES" = hang ] && exec /bin/sleep 5
                 if [ "$FAKE_RULES" = fail ]; then
                     echo "Field 'rules' doesn't exist on type 'Ref'" >&2
                     exit 1

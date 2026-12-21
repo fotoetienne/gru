@@ -4430,6 +4430,7 @@ async fn sweep_orphaned_auto_merge_prs(
                 &repo,
                 &pr_num_str,
                 &pending,
+                pending.direct,
                 judge_state,
             )
             .await

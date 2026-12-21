@@ -7,8 +7,9 @@ use super::*;
 /// Minutes between checks of whether a blocked merge can go ahead.
 pub(super) const BLOCKED_RECHECK_MINUTES: i64 = 2;
 
-/// Limit on explaining an auto-merge GitHub holds, which is only informational.
-const EXPLAIN_HOLD_TIMEOUT: Duration = Duration::from_secs(20);
+/// Limit on reading what blocks a merge. API retries and rate-limit waits can
+/// take much longer, and the Lab's sweep must get on to other PRs' merges.
+const READ_CONDITIONS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Error of a merge that can't succeed until something changes.
 #[derive(Debug)]
@@ -197,23 +198,34 @@ async fn read_conditions(
     }
 }
 
-/// Uncached merge conditions. Reads less when the branch rules can't be read
-/// (an old GitHub Enterprise Server, or a token without access).
+/// Uncached merge conditions, read within [`READ_CONDITIONS_TIMEOUT`]. Leaves
+/// out the branch rules when they can't be read (an old GitHub Enterprise
+/// Server, or a token without access).
 async fn fetch_merge_conditions(
     host: &str,
     owner: &str,
     repo: &str,
     pr_number: &str,
 ) -> Result<MergeConditions> {
-    match read_conditions(host, owner, repo, pr_number, true).await {
-        Ok(c) => Ok(c),
-        Err(e) => {
-            log::debug!("Reading PR #{pr_number}'s branch rules failed: {e:#}");
-            read_conditions(host, owner, repo, pr_number, false)
-                .await
-                .with_context(|| format!("Failed to read what blocks PR #{pr_number}"))
-        }
-    }
+    let read = async {
+        let e = match read_conditions(host, owner, repo, pr_number, true).await {
+            Ok(c) => return Ok(c),
+            Err(e) => e,
+        };
+        log::debug!("Reading PR #{pr_number}'s branch rules failed: {e:#}");
+        let conditions = read_conditions(host, owner, repo, pr_number, false).await?;
+        // A queue makes `BLOCKED` normal, so it must not be taken as absent
+        // just because the rules couldn't be read.
+        let state = fetch_merge_state(host, owner, repo, pr_number, 1).await?;
+        Ok(MergeConditions {
+            merge_queue: state.merge_queue,
+            ..conditions
+        })
+    };
+    tokio::time::timeout(READ_CONDITIONS_TIMEOUT, read)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
+        .with_context(|| format!("Failed to read what blocks PR #{pr_number}"))
 }
 
 /// The error for a merge of `pending` that GitHub refused with `failure`: a
@@ -245,26 +257,26 @@ pub(super) async fn explain_merge_failure(
 /// Say what an auto-merge that was just enabled is waiting for, if GitHub
 /// reports the PR as `BLOCKED`. Best effort.
 pub(super) async fn report_held_auto_merge(host: &str, owner: &str, repo: &str, pr_number: &str) {
-    let read = fetch_merge_conditions(host, owner, repo, pr_number);
-    match tokio::time::timeout(EXPLAIN_HOLD_TIMEOUT, read).await {
-        Ok(Ok(c)) if c.status == "BLOCKED" => println!(
+    match fetch_merge_conditions(host, owner, repo, pr_number).await {
+        Ok(c) if c.status == "BLOCKED" => println!(
             "⏳ GitHub is holding the auto-merge of PR #{pr_number}. {}",
             c.status_reason()
         ),
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => log::debug!("Could not check PR #{pr_number}'s auto-merge: {e:#}"),
-        Err(_) => log::debug!("Timed out checking PR #{pr_number}'s auto-merge"),
+        Ok(_) => {}
+        Err(e) => log::debug!("Could not check PR #{pr_number}'s auto-merge: {e:#}"),
     }
 }
 
 /// Whether an earlier attempt at `pending` was blocked and still would be. If
-/// so, callers don't try the merge. Reports the reason only when it changed.
+/// so, callers don't try the merge, and an `approved` one is kept pending.
+/// Reports the reason only when it changed or the approval is new.
 pub(crate) async fn merge_still_blocked(
     host: &str,
     owner: &str,
     repo: &str,
     pr_number: &str,
     pending: &PendingMerge,
+    approved: bool,
     state: &mut JudgeState,
 ) -> bool {
     let Some(known) = state.blocked_reason(pending).map(str::to_string) else {
@@ -286,8 +298,12 @@ pub(crate) async fn merge_still_blocked(
             known.clone()
         }
     };
-    if reason != known {
+    let newly_approved = approved && !state.has_pending_merge();
+    if reason != known || newly_approved {
         println!("⛔ PR #{pr_number} still can't merge: {reason}");
+    }
+    if newly_approved {
+        state.set_queued_merge(pending.clone());
     }
     state.recheck_blocked_merge(reason);
     true
@@ -414,6 +430,10 @@ mod tests {
             finish_merge("github.com", "o", "r", "9", pending, None, "abc", true).await
         }
 
+        async fn still_blocked(p: &PendingMerge, approved: bool, state: &mut JudgeState) -> bool {
+            merge_still_blocked("github.com", "o", "r", "9", p, approved, state).await
+        }
+
         const OPEN: &str = r#"{"isResolved":false},{"isResolved":true},{"isResolved":false}"#;
 
         /// Auto-merge off, or a direct merge on a `BLOCKED` PR: one attempt,
@@ -446,10 +466,7 @@ mod tests {
                 assert_eq!(state.has_pending_merge(), judged);
                 assert!(state.due_pending_merge().is_none());
                 for _ in 0..3 {
-                    assert!(
-                        merge_still_blocked("github.com", "o", "r", "9", &pending, &mut state)
-                            .await
-                    );
+                    assert!(still_blocked(&pending, judged, &mut state).await);
                 }
                 // Never counted as failing attempts.
                 assert_eq!(state.pending_merge_counters_for_test().1, 0);
@@ -458,9 +475,7 @@ mod tests {
                     head_sha: "def".to_string(),
                     ..pending.clone()
                 };
-                assert!(
-                    !merge_still_blocked("github.com", "o", "r", "9", &other, &mut state).await
-                );
+                assert!(!still_blocked(&other, judged, &mut state).await);
             }
         }
 
@@ -488,7 +503,7 @@ mod tests {
                 reason: "r".to_string(),
             };
             assert!(state.note_merge_failure(pending.clone(), &err.into(), true));
-            let held = merge_still_blocked("github.com", "o", "r", "9", &pending, &mut state).await;
+            let held = still_blocked(&pending, true, &mut state).await;
             assert_eq!(held, std::env::var_os("FAKE_EXPECT").is_some());
             assert!(state.has_pending_merge());
         }
@@ -506,6 +521,48 @@ mod tests {
                 merge(&pending()).await.unwrap(),
                 MergeOutcome::AutoMergeQueued
             );
+        }
+
+        /// A check that hangs ends in time and leaves the merge blocked. Time
+        /// is paused, so the limit passes at once.
+        #[tokio::test(start_paused = true)]
+        async fn hanging_check_keeps_the_merge_blocked() {
+            let test = "hanging_check_keeps_the_merge_blocked";
+            let env = [("FAKE_RULES", "hang"), ("FAKE_MERGE_STATE", "CLEAN")];
+            if run(test, &env).is_some() {
+                return;
+            }
+            let pending = pending();
+            let mut state = JudgeState::new();
+            let err = MergeBlocked {
+                reason: "r".to_string(),
+            };
+            state.note_merge_failure(pending.clone(), &err.into(), true);
+            let started = tokio::time::Instant::now();
+            assert!(still_blocked(&pending, true, &mut state).await);
+            assert_eq!(
+                started.elapsed().as_secs(),
+                READ_CONDITIONS_TIMEOUT.as_secs()
+            );
+        }
+
+        /// A merge queue is seen even when the branch rules can't be read.
+        #[tokio::test]
+        async fn unreadable_rules_do_not_hide_a_merge_queue() {
+            let test = "unreadable_rules_do_not_hide_a_merge_queue";
+            let env = [
+                ("FAKE_RULES", "fail"),
+                ("FAKE_MERGE_STATE", "BLOCKED"),
+                ("FAKE_MERGE_QUEUE", "yes"),
+            ];
+            if run(test, &env).is_some() {
+                return;
+            }
+            let c = fetch_merge_conditions("github.com", "o", "r", "9")
+                .await
+                .unwrap();
+            assert!(c.merge_queue);
+            assert_eq!(c.block_reason(true), None);
         }
 
         #[tokio::test]
