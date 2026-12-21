@@ -531,6 +531,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         archived_at: None,
         pending_review_sha: None,
         session_established: initial_session_established(&*agent.backend),
+        failed_phase: None,
         run_dir: None,
         managed_checkout: None,
     };
@@ -1013,6 +1014,7 @@ mod tests {
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            failed_phase: None,
             run_dir: None,
             managed_checkout: None,
         }

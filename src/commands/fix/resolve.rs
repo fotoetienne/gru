@@ -363,6 +363,7 @@ mod tests {
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            failed_phase: None,
             run_dir: None,
             managed_checkout: None,
         }

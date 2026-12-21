@@ -865,7 +865,7 @@ async fn handle_failed_exit(
             &meta.repo,
             meta.issue_number,
             &[labels::BLOCKED],
-            &[labels::IN_PROGRESS, &meta.ready_label],
+            &[labels::IN_PROGRESS, labels::DONE, &meta.ready_label],
         )
         .await
         {
@@ -1045,7 +1045,7 @@ async fn fail_quota_paused_minions(repo_full: &str, issue: u64) {
         let ids = quota_paused_minion_ids(&registry.find_by_issue(&repo, issue));
         for id in &ids {
             registry.update(id, |info| {
-                info.orchestration_phase = OrchestrationPhase::Failed;
+                info.set_phase(OrchestrationPhase::Failed);
             })?;
         }
         Ok(ids)
@@ -1723,7 +1723,7 @@ async fn find_minions_needing_wake(
         let mid = minion_id.clone();
         if let Err(e) = with_registry(move |reg| {
             reg.update(&mid, |i| {
-                i.orchestration_phase = OrchestrationPhase::MonitoringPr;
+                i.set_phase(OrchestrationPhase::MonitoringPr);
                 i.wake_reason = Some(wake_reason.clone());
             })
         })
@@ -1826,7 +1826,7 @@ async fn mark_minion_completed(minion_id: &str) {
     let mid = minion_id.to_string();
     if let Err(e) = with_registry(move |reg| {
         reg.update(&mid, |info| {
-            info.orchestration_phase = OrchestrationPhase::Completed;
+            info.set_phase(OrchestrationPhase::Completed);
         })
     })
     .await
@@ -1882,7 +1882,7 @@ async fn mark_exhausted_minion(minion_id: &str, info: &MinionInfo, host: &str, r
     // Update registry to Failed
     if let Err(e) = with_registry(move |reg| {
         reg.update(&mid, |i| {
-            i.orchestration_phase = OrchestrationPhase::Failed;
+            i.set_phase(OrchestrationPhase::Failed);
         })
     })
     .await
@@ -3910,7 +3910,7 @@ async fn recover_stuck_in_progress_issues(
                     &repo,
                     issue.number,
                     &[labels::BLOCKED],
-                    &[labels::IN_PROGRESS],
+                    &[labels::IN_PROGRESS, labels::DONE],
                 )
                 .await
                 {
@@ -6522,6 +6522,7 @@ esac
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            failed_phase: None,
             run_dir: None,
             managed_checkout: None,
         }
@@ -6961,6 +6962,7 @@ esac
                 archived_at: None,
                 pending_review_sha: None,
                 session_established: None,
+                failed_phase: None,
                 run_dir: None,
                 managed_checkout: None,
             },

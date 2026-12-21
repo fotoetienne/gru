@@ -130,6 +130,7 @@ pub(super) async fn setup_worktree(
         archived_at: None,
         pending_review_sha: None,
         session_established,
+        failed_phase: None,
         run_dir: None,
         managed_checkout: None,
     };

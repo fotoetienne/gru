@@ -11,13 +11,21 @@ use tokio::process::Command as TokioCommand;
 /// Typed errors produced by the PR creation phase.
 ///
 /// Used so the worker can distinguish "already handled with `gru:blocked`"
-/// from generic failures that need the `gru:failed` cleanup path.
+/// from generic failures that need the `gru:failed` cleanup path. Both mean the
+/// agent has more to do, so a resume goes back to its session.
 #[derive(Debug)]
 pub(crate) enum PrCreationError {
     /// The agent exited cleanly, produced no commits, and did not push a branch.
     /// The issue has already been labeled `gru:blocked` and a comment posted
     /// with the agent's final message.
     NoCommitsCleanExit,
+    /// Tracked files have uncommitted changes, so a PR would miss them.
+    UncommittedChanges {
+        /// `git status --porcelain` lines.
+        changes: Vec<String>,
+        /// False when `gru:blocked` could not be applied to the issue.
+        blocked: bool,
+    },
 }
 
 impl std::fmt::Display for PrCreationError {
@@ -28,6 +36,11 @@ impl std::fmt::Display for PrCreationError {
                 "Agent exited cleanly with no commits and no pushed branch; \
                  issue marked `gru:blocked`"
             ),
+            PrCreationError::UncommittedChanges { changes, .. } => write!(
+                f,
+                "No PR created: tracked files have uncommitted changes:\n{}",
+                format_changes(changes)
+            ),
         }
     }
 }
@@ -35,11 +48,35 @@ impl std::fmt::Display for PrCreationError {
 impl std::error::Error for PrCreationError {}
 
 /// Returns true if the error indicates the PR phase already applied `gru:blocked`.
-pub(crate) fn is_no_commits_clean_exit(err: &anyhow::Error) -> bool {
+pub(crate) fn is_already_blocked(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<PrCreationError>(),
-        Some(PrCreationError::NoCommitsCleanExit)
+        Some(
+            PrCreationError::NoCommitsCleanExit
+                | PrCreationError::UncommittedChanges { blocked: true, .. }
+        )
     )
+}
+
+/// Returns true if PR creation stopped because the agent has more to do, so a
+/// resume should continue its session instead of retrying PR creation.
+pub(crate) fn needs_agent(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<PrCreationError>().is_some()
+}
+
+/// Maximum number of changed files to list in messages.
+const MAX_LISTED_CHANGES: usize = 20;
+
+/// Joins `git status` lines for display, capped at [`MAX_LISTED_CHANGES`].
+pub(super) fn format_changes(changes: &[String]) -> String {
+    let mut lines: Vec<String> = changes.iter().take(MAX_LISTED_CHANGES).cloned().collect();
+    if changes.len() > MAX_LISTED_CHANGES {
+        lines.push(format!(
+            "... and {} more",
+            changes.len() - MAX_LISTED_CHANGES
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Maximum characters of the agent's final message to include in the issue comment.
@@ -214,6 +251,56 @@ async fn handle_no_commits_clean_exit(
     );
 
     Ok(())
+}
+
+/// Fails with [`PrCreationError::UncommittedChanges`] when tracked files have
+/// uncommitted changes, after commenting on the issue and marking it
+/// `gru:blocked`. A checkout that can't be inspected is an error too.
+async fn ensure_changes_committed(
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+) -> Result<()> {
+    let changes = crate::git::uncommitted_tracked_changes(&wt_ctx.checkout_path)
+        .await
+        .context("Failed to check for uncommitted changes before creating a PR")?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+
+    let mut blocked = true;
+    if let Some(issue_num) = issue_ctx.issue_num {
+        let comment = format!(
+            "⚠️  Minion `{id}` has uncommitted changes to tracked files, so no PR was created:\n\n\
+             ```\n{changes}\n```\n\n\
+             The changes are still in its worktree. Run `gru resume {id}` to hand them back to \
+             the agent.",
+            id = wt_ctx.minion_id,
+            changes = format_changes(&changes),
+        );
+        super::helpers::try_post_issue_comment(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            issue_num,
+            &comment,
+        )
+        .await;
+        match crate::github::mark_issue_blocked_via_cli(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            issue_num,
+        )
+        .await
+        {
+            Ok(()) => println!("🏷️  Updated issue label to '{}'", crate::labels::BLOCKED),
+            Err(e) => {
+                log::warn!("⚠️  Failed to update issue label: {:#}", e);
+                blocked = false;
+            }
+        }
+    }
+    Err(PrCreationError::UncommittedChanges { changes, blocked }.into())
 }
 
 /// Checks if a branch has been pushed to the remote by querying GitHub's API.
@@ -539,6 +626,8 @@ pub(crate) async fn handle_pr_creation(
     issue_ctx: &IssueContext,
     wt_ctx: &WorktreeContext,
 ) -> Result<Option<String>> {
+    ensure_changes_committed(issue_ctx, wt_ctx).await?;
+
     println!("\n🔍 Checking if branch was pushed...");
     let branch_pushed = is_branch_pushed(
         &issue_ctx.owner,
@@ -556,10 +645,10 @@ pub(crate) async fn handle_pr_creation(
         // re-queue the issue endlessly.
         //
         // Invariant: `handle_pr_creation` only runs after the agent phase
-        // succeeded — `run_worker` early-returns on non-success before
-        // reaching `create_pr_phase`, and `create_pr_phase` only skips the
-        // agent phase when a prior run already advanced past `RunningAgent`
-        // (which requires a successful agent exit). So reaching this block
+        // succeeded — callers return early on non-success before reaching
+        // `create_pr_phase`, and `run_agent_phase` only skips the agent when a
+        // prior run already advanced past `RunningAgent` (which requires a
+        // successful agent exit; see `effective_start_phase`). So reaching this block
         // means the agent exited cleanly and simply produced nothing.
         let commits_ahead = commits_ahead_of_base(
             &wt_ctx.checkout_path,
@@ -825,22 +914,22 @@ mod tests {
     /// and verifies that `MinionRegistry::load` fails with a parse error,
     /// proving that the `if let Err` guard in `finalize_pr` would catch it.
     #[test]
-    fn test_is_no_commits_clean_exit_detects_typed_error() {
+    fn test_is_already_blocked_detects_typed_error() {
         let err: anyhow::Error = PrCreationError::NoCommitsCleanExit.into();
-        assert!(is_no_commits_clean_exit(&err));
+        assert!(is_already_blocked(&err));
     }
 
     #[test]
-    fn test_is_no_commits_clean_exit_wrapped_in_context() {
+    fn test_is_already_blocked_wrapped_in_context() {
         let err: anyhow::Error = PrCreationError::NoCommitsCleanExit.into();
         let wrapped = err.context("PR creation failed");
-        assert!(is_no_commits_clean_exit(&wrapped));
+        assert!(is_already_blocked(&wrapped));
     }
 
     #[test]
-    fn test_is_no_commits_clean_exit_rejects_other_errors() {
+    fn test_is_already_blocked_rejects_other_errors() {
         let err = anyhow::anyhow!("Branch 'feature' was not pushed — push it and retry");
-        assert!(!is_no_commits_clean_exit(&err));
+        assert!(!is_already_blocked(&err));
     }
 
     #[tokio::test]

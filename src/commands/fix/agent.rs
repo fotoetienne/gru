@@ -225,6 +225,7 @@ pub(super) async fn resume_agent_session(
         .unwrap_or_else(|| {
             format!(
                 "Continue working on issue #{}. Pick up where you left off. \
+                 Review any uncommitted changes in the worktree and commit the ones that belong. \
                  If you've already completed the implementation, proceed to push and write PR_DESCRIPTION.md.",
                 issue_ctx.issue_num.map_or("?".to_string(), |n| n.to_string())
             )

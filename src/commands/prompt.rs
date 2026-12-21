@@ -748,6 +748,7 @@ fn build_minion_registry_info(
         mode: MinionMode::Autonomous,
         last_activity: now,
         orchestration_phase: OrchestrationPhase::RunningAgent,
+        failed_phase: None,
         token_usage: None,
         agent_name: agent.backend_name.clone(),
         agent_profile: agent.profile_name.clone(),
@@ -897,11 +898,11 @@ async fn register_and_run_agent(
         registry.update(&cleanup_id, |info| {
             info.clear_pid();
             info.mode = MinionMode::Stopped;
-            info.orchestration_phase = if exit_ok {
+            info.set_phase(if exit_ok {
                 OrchestrationPhase::Completed
             } else {
                 OrchestrationPhase::Failed
-            };
+            });
             if let Some(usage) = token_usage {
                 info.token_usage = Some(usage);
             }

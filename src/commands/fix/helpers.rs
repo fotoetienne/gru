@@ -9,7 +9,7 @@ pub(crate) async fn update_orchestration_phase(minion_id: &str, phase: Orchestra
     let phase_name = format!("{:?}", phase);
     if let Err(e) = with_registry(move |registry| {
         registry.update(&minion_id_owned, |info| {
-            info.orchestration_phase = phase;
+            info.set_phase(phase);
         })
     })
     .await

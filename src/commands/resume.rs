@@ -33,6 +33,7 @@ struct ResumeContext {
     issue_ctx: IssueContext,
     backend: Box<dyn AgentBackend>,
     resume_prompt: Option<String>,
+    /// Phase to continue from, already mapped by `effective_start_phase`.
     start_phase: OrchestrationPhase,
     effective_timeout: Option<String>,
     no_watch: bool,
@@ -41,9 +42,6 @@ struct ResumeContext {
     /// The registry's stored prompt; fallback for rebuilding a `prompt`
     /// minion's original prompt on a fresh-start retry.
     stored_prompt: String,
-    /// Whether the registry already records a PR for this minion; blocks
-    /// rewinding a `Failed` phase (see `effective_start_phase`).
-    has_pr: bool,
     /// Advisory lock held for the lifetime of the resume pipeline. Prevents
     /// concurrent `gru resume` / `gru attach` from spawning a second agent
     /// against the same minion (issue #865). Released on drop.
@@ -187,7 +185,8 @@ async fn check_resumption_preconditions(
     let session_established = info.session_established;
     let timeout_deadline: Option<DateTime<Utc>> = info.timeout_deadline;
     let no_watch = info.no_watch;
-    let start_phase = info.orchestration_phase.clone();
+    let recorded_phase = info.orchestration_phase;
+    let failed_phase = info.failed_phase;
     let wake_reason = info.wake_reason.clone();
 
     // Check if timeout_deadline has passed — fail instead of resuming
@@ -199,6 +198,29 @@ async fn check_resumption_preconditions(
                 minion.minion_id,
                 deadline
             );
+        }
+    }
+
+    // Resolve the agent backend from the registry's recorded backend/profile
+    // (never `--agent` or the current config default). An error is reported
+    // below, after the attempt is counted, so Lab's retries stay bounded.
+    let backend = agent_registry::resolve_recorded_agent(&agent_name, agent_profile.as_deref())
+        .map(|r| {
+            let start_phase = effective_start_phase(
+                &*r.backend,
+                &recorded_phase,
+                failed_phase.as_ref(),
+                session_established,
+                has_pr,
+            );
+            (r.backend, start_phase)
+        });
+
+    // Refuse a prompt the agent would never see, before changing anything.
+    if let (Some(_), Ok((_, start_phase))) = (&additional_prompt, &backend) {
+        if let Err(e) = check_prompt_reaches_agent(&command, start_phase, &minion.minion_id) {
+            revert_to_stopped(&minion.minion_id).await;
+            return Err(e);
         }
     }
 
@@ -268,17 +290,14 @@ async fn check_resumption_preconditions(
         wake_reason
     };
 
-    // Resolve the agent backend from the registry's recorded backend/profile
-    // (never `--agent` or the current config default).
-    let backend =
-        match agent_registry::resolve_recorded_agent(&agent_name, agent_profile.as_deref()) {
-            Ok(r) => r.backend,
-            Err(e) => {
-                // Revert registry to Stopped since we claimed Autonomous but can't proceed
-                revert_to_stopped(&minion.minion_id).await;
-                return Err(e.context("Failed to resolve agent backend for resume"));
-            }
-        };
+    let (backend, start_phase) = match backend {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            // Revert registry to Stopped since we claimed Autonomous but can't proceed
+            revert_to_stopped(&minion.minion_id).await;
+            return Err(e.context("Failed to resolve agent backend for resume"));
+        }
+    };
 
     // Review minions only keep a truncated prompt preview, so a review whose
     // session never got established can't be retried from scratch here.
@@ -346,9 +365,32 @@ async fn check_resumption_preconditions(
         no_watch,
         command,
         stored_prompt,
-        has_pr,
         _minion_lock: minion_lock,
     })
+}
+
+/// Rejects `--prompt` when resuming from `start_phase` won't run the agent, so
+/// the instructions aren't silently dropped.
+fn check_prompt_reaches_agent(
+    command: &str,
+    start_phase: &OrchestrationPhase,
+    minion_id: &str,
+) -> Result<()> {
+    if command == crate::commands::fix::ADOPT_COMMAND {
+        bail!(
+            "Minion {minion_id} is monitoring an adopted PR, so --prompt can't be passed to its \
+             agent.\nRun `gru resume {minion_id}` without --prompt to continue monitoring, or \
+             `gru attach {minion_id}` to give the agent instructions."
+        );
+    }
+    if *start_phase > OrchestrationPhase::RunningAgent {
+        bail!(
+            "Minion {minion_id} already finished its agent phase, so --prompt can't be passed to \
+             its agent.\nRun `gru resume {minion_id}` without --prompt to continue from there, or \
+             `gru attach {minion_id}` to give the agent instructions."
+        );
+    }
+    Ok(())
 }
 
 /// Rejects resuming a `review` minion whose agent session was never
@@ -386,14 +428,8 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
         no_watch,
         command,
         stored_prompt,
-        has_pr,
         _minion_lock,
     } = ctx;
-
-    // Rewind to Setup if a prior run crashed before the backend reported its
-    // session ID; every phase check below uses the normalized phase.
-    let start_phase =
-        effective_start_phase(&*backend, &start_phase, wt_ctx.session_established, has_pr);
 
     // Adopted PRs have their own pipeline: no implementation, no PR creation,
     // and no failure-path branch rescue (which force-pushes).
@@ -403,9 +439,6 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
             "🔄 Resuming adopted Minion {} in autonomous mode...",
             wt_ctx.minion_id
         );
-        if resume_prompt.is_some() {
-            println!("   (extra instructions are ignored for adopted PRs)");
-        }
         return crate::commands::fix::run_adopted_pipeline(
             &*backend,
             &issue_ctx,
@@ -498,7 +531,13 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
     }
 
     // Phase: Create PR
-    let mut pr_number = create_pr_phase(&issue_ctx, &wt_ctx, &start_phase, false).await?;
+    let mut pr_number = match create_pr_phase(&issue_ctx, &wt_ctx, &start_phase, false).await {
+        Ok(pr) => pr,
+        Err(e) => {
+            cleanup_registry(&wt_ctx.minion_id).await;
+            return Err(e);
+        }
+    };
 
     // Last resort: discover PR by head branch (handles manual PR creation or missing registry state)
     if pr_number.is_none() {
@@ -756,5 +795,235 @@ mod tests {
         assert!(check_review_resumable("do", &assigning, None, "M001").is_ok());
         // Legacy Claude review entries stay resumable.
         assert!(check_review_resumable("review", &preassigned, None, "M001").is_ok());
+    }
+
+    #[test]
+    fn test_check_prompt_reaches_agent() {
+        for phase in [OrchestrationPhase::Setup, OrchestrationPhase::RunningAgent] {
+            assert!(check_prompt_reaches_agent("do", &phase, "M001").is_ok());
+        }
+        for phase in [
+            OrchestrationPhase::CreatingPr,
+            OrchestrationPhase::MonitoringPr,
+            OrchestrationPhase::Completed,
+            OrchestrationPhase::Failed,
+        ] {
+            let err = check_prompt_reaches_agent("do", &phase, "M001").unwrap_err();
+            assert!(err.to_string().contains("without --prompt"), "{err}");
+        }
+        // The adopted pipeline never forwards extra instructions.
+        assert!(
+            check_prompt_reaches_agent("adopt", &OrchestrationPhase::RunningAgent, "M001").is_err()
+        );
+    }
+
+    /// End-to-end `handle_resume` runs against a temporary HOME, a real git
+    /// checkout with an uncommitted change, and fake `gh` and `claude` binaries.
+    #[cfg(unix)]
+    mod end_to_end {
+        use super::*;
+        use crate::minion_registry::MinionInfo;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+
+        const COMMIT: &str = "git commit -qam work";
+
+        /// Runs only in the child process started by `run_in_child`, so
+        /// changing its environment can't affect other tests.
+        struct Fixture {
+            home: PathBuf,
+        }
+
+        impl Fixture {
+            /// Registers M001 as `Failed` in `failed_phase`, with an
+            /// uncommitted change. `claude` logs its arguments, then runs
+            /// `agent_script`.
+            async fn new(failed_phase: OrchestrationPhase, agent_script: &str) -> Self {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+                std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+                for role in ["AUTHOR", "COMMITTER"] {
+                    std::env::set_var(format!("GIT_{role}_NAME"), "t");
+                    std::env::set_var(format!("GIT_{role}_EMAIL"), "t@example.com");
+                }
+                Self::script(
+                    &home.join("gh"),
+                    r#"printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in "pr create"*) echo https://github.com/o/r/pull/7 ;; esac"#,
+                );
+                Self::script(
+                    &home.join("claude"),
+                    &format!("printf '%s\\n' \"$*\" >> \"$HOME/claude.calls\"\n{agent_script}"),
+                );
+
+                let worktree = home.join(".gru/work/o/r/minion/issue-42-M001");
+                let checkout = worktree.join("checkout");
+                std::fs::create_dir_all(&checkout).unwrap();
+                std::fs::write(checkout.join("file.txt"), "one").unwrap();
+                for args in [
+                    &["init", "-q"][..],
+                    &["remote", "add", "origin", "https://github.com/o/r.git"],
+                    &["add", "file.txt"],
+                    &["commit", "-qm", "init"],
+                ] {
+                    let out = crate::git::git_output(&checkout, args).await.unwrap();
+                    assert!(out.status.success(), "{args:?}: {out:?}");
+                }
+                std::fs::write(checkout.join("file.txt"), "two").unwrap();
+
+                let info = MinionInfo {
+                    repo: "o/r".to_string(),
+                    worktree,
+                    orchestration_phase: OrchestrationPhase::Failed,
+                    failed_phase: Some(failed_phase),
+                    no_watch: true,
+                    ..crate::minion_registry::test_support::minion_info()
+                };
+                with_registry(move |reg| reg.register("M001".to_string(), info))
+                    .await
+                    .unwrap();
+                Self { home }
+            }
+
+            fn script(path: &Path, body: &str) {
+                std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+
+            async fn commit(&self) {
+                let checkout = self
+                    .home
+                    .join(".gru/work/o/r/minion/issue-42-M001/checkout");
+                let out = crate::git::git_output(&checkout, &["commit", "-qam", "work"])
+                    .await
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
+
+            async fn resume(&self, prompt: Option<&str>) -> Result<i32> {
+                handle_resume("M001".to_string(), prompt.map(str::to_string), None, true).await
+            }
+
+            fn claude_calls(&self) -> String {
+                std::fs::read_to_string(self.home.join("claude.calls")).unwrap_or_default()
+            }
+
+            fn claude_runs(&self) -> usize {
+                self.claude_calls().matches("--resume").count()
+            }
+
+            fn gh_calls(&self) -> String {
+                std::fs::read_to_string(self.home.join("gh.calls")).unwrap_or_default()
+            }
+
+            async fn info(&self) -> MinionInfo {
+                with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
+                    .await
+                    .unwrap()
+            }
+        }
+
+        /// True in the parent process, which has nothing left to do.
+        fn ran_in_child(test: &str) -> bool {
+            let test = format!("commands::resume::tests::end_to_end::{test}");
+            crate::github::fake_gh::run_in_child(&test, &[]).is_some()
+        }
+
+        async fn assert_agent_failure_continues(prompt: Option<&str>, expected: &str) {
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, COMMIT).await;
+            assert_eq!(fx.resume(prompt).await.unwrap(), 0);
+
+            assert_eq!(fx.claude_runs(), 1);
+            assert!(
+                fx.claude_calls().contains(expected),
+                "{}",
+                fx.claude_calls()
+            );
+            let gh = fx.gh_calls();
+            assert!(gh.contains("pr create"), "{gh}");
+            // The timeout left the issue blocked; finishing clears that.
+            assert!(
+                gh.contains(
+                    "--add-label gru:done --remove-label gru:in-progress \
+                     --remove-label gru:blocked --remove-label gru:failed"
+                ),
+                "{gh}"
+            );
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+            assert_eq!(info.failed_phase, None);
+            assert_eq!(info.pr.as_deref(), Some("7"));
+        }
+
+        #[tokio::test]
+        async fn test_agent_failure_continues_session() {
+            if ran_in_child("test_agent_failure_continues_session") {
+                return;
+            }
+            assert_agent_failure_continues(None, "Continue working on issue #42").await;
+        }
+
+        #[tokio::test]
+        async fn test_agent_failure_continues_session_with_prompt() {
+            if ran_in_child("test_agent_failure_continues_session_with_prompt") {
+                return;
+            }
+            assert_agent_failure_continues(Some("rerun the tests"), "rerun the tests").await;
+        }
+
+        #[tokio::test]
+        async fn test_uncommitted_changes_block_pr_creation() {
+            if ran_in_child("test_uncommitted_changes_block_pr_creation") {
+                return;
+            }
+            // The agent exits cleanly but never commits.
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, "").await;
+            let err = fx.resume(None).await.unwrap_err();
+            assert!(err.to_string().contains("file.txt"), "{err}");
+
+            assert_eq!(fx.claude_runs(), 2, "changes are handed back once");
+            let gh = fx.gh_calls();
+            assert!(!gh.contains("pr create"), "{gh}");
+            assert!(!gh.contains("--add-label gru:done"), "{gh}");
+            assert!(gh.contains("--add-label gru:blocked"), "{gh}");
+            // The next resume goes back to the agent.
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Failed);
+            assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+            assert_eq!(info.mode, MinionMode::Stopped);
+        }
+
+        #[tokio::test]
+        async fn test_agent_commits_when_changes_are_handed_back() {
+            if ran_in_child("test_agent_commits_when_changes_are_handed_back") {
+                return;
+            }
+            let script = format!("if [ -f \"$HOME/ran\" ]; then {COMMIT}; fi; : > \"$HOME/ran\"");
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &script).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 2);
+            assert!(fx.gh_calls().contains("pr create"));
+        }
+
+        #[tokio::test]
+        async fn test_failure_after_agent_phase_skips_agent() {
+            if ran_in_child("test_failure_after_agent_phase_skips_agent") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::CreatingPr, COMMIT).await;
+            fx.commit().await;
+
+            // A prompt can't reach the agent, so nothing runs or changes.
+            let err = fx.resume(Some("rerun the tests")).await.unwrap_err();
+            assert!(err.to_string().contains("--prompt"), "{err}");
+            assert_eq!(fx.gh_calls(), "");
+            let info = fx.info().await;
+            assert_eq!(info.failed_phase, Some(OrchestrationPhase::CreatingPr));
+            assert_eq!(info.mode, MinionMode::Stopped);
+            assert_eq!(info.attempt_count, 0);
+
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 0);
+            assert!(fx.gh_calls().contains("pr create"));
+        }
     }
 }

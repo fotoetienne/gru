@@ -71,7 +71,7 @@ pub(crate) async fn try_mark_minion_failed(minion_id: &str) -> Result<()> {
         reg.update(&mid, |info| {
             info.mode = MinionMode::Stopped;
             info.clear_pid();
-            info.orchestration_phase = OrchestrationPhase::Failed;
+            info.set_phase(OrchestrationPhase::Failed);
             info.last_activity = Utc::now();
         })
     })
@@ -90,7 +90,7 @@ pub(crate) async fn retire_unusable_minion(minion_id: &str) -> Result<()> {
             Some(false) => reg.update(&mid, |info| {
                 info.mode = MinionMode::Stopped;
                 info.clear_pid();
-                info.orchestration_phase = OrchestrationPhase::Failed;
+                info.set_phase(OrchestrationPhase::Failed);
                 info.last_activity = Utc::now();
             }),
         },
@@ -614,9 +614,11 @@ impl std::fmt::Display for MinionMode {
 /// Note: `running_claude` is accepted as a legacy alias for `running_agent`.
 /// `Failed` sorts last since it is a terminal state.
 ///
-/// **Important:** The derived `Ord` is load-bearing — `resume.rs` uses
-/// `start_phase > RunningAgent` to detect phases past the agent session.
-/// Reordering variants will silently break that logic.
+/// **Important:** resuming relies on the derived `Ord`: `start_phase >
+/// RunningAgent` detects phases past the agent session, so reordering variants
+/// will silently break that logic. `Failed` says nothing about how far a Minion
+/// got; map it through `effective_start_phase` (which uses
+/// [`MinionInfo::failed_phase`]) before comparing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OrchestrationPhase {
@@ -714,6 +716,11 @@ pub(crate) struct MinionInfo {
     /// Which orchestration phase this minion has reached (for resume after interruption)
     #[serde(default)]
     pub(crate) orchestration_phase: OrchestrationPhase,
+    /// The phase the minion was in when it was marked `Failed`, so a resume can
+    /// continue from there. `None` unless `Failed`, and for entries that failed
+    /// before this was recorded. Maintained by [`MinionInfo::set_phase`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_phase: Option<OrchestrationPhase>,
     /// Accumulated token usage for this minion's session
     #[serde(default)]
     pub(crate) token_usage: Option<TokenUsage>,
@@ -890,6 +897,18 @@ where
 }
 
 impl MinionInfo {
+    /// Moves the minion to `phase`. When it becomes `Failed`, the phase it was
+    /// in is kept in `failed_phase`; any other phase clears that record. Marking
+    /// an already-`Failed` minion again keeps the original record.
+    pub(crate) fn set_phase(&mut self, phase: OrchestrationPhase) {
+        if phase != OrchestrationPhase::Failed {
+            self.failed_phase = None;
+        } else if self.orchestration_phase != OrchestrationPhase::Failed {
+            self.failed_phase = Some(self.orchestration_phase.clone());
+        }
+        self.orchestration_phase = phase;
+    }
+
     /// The agent name to show users: the profile name when one was used,
     /// otherwise the canonical backend name.
     pub(crate) fn agent_display_name(&self) -> &str {
@@ -1409,7 +1428,7 @@ impl MinionRegistry {
         match self.get(minion_id).map(|i| i.orchestration_phase.clone()) {
             Some(OrchestrationPhase::MonitoringPr) => {
                 self.update(minion_id, |i| {
-                    i.orchestration_phase = OrchestrationPhase::Completed;
+                    i.set_phase(OrchestrationPhase::Completed);
                     i.wake_reason = None;
                 })?;
                 Ok(true)
@@ -1673,6 +1692,7 @@ pub(crate) mod test_support {
             mode: MinionMode::Stopped,
             last_activity: now,
             orchestration_phase: OrchestrationPhase::Setup,
+            failed_phase: None,
             token_usage: None,
             agent_name: "claude".to_string(),
             agent_profile: None,
@@ -1703,6 +1723,30 @@ mod tests {
             mode: MinionMode::Autonomous,
             ..test_support::minion_info()
         }
+    }
+
+    #[test]
+    fn test_set_phase_records_where_the_minion_failed() {
+        let mut info = test_minion_info();
+        info.set_phase(OrchestrationPhase::RunningAgent);
+        assert_eq!(info.failed_phase, None);
+        info.set_phase(OrchestrationPhase::Failed);
+        assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+
+        // Failing again (e.g. an expired deadline on resume) keeps the record,
+        // and it survives a round trip through the registry file.
+        info.set_phase(OrchestrationPhase::Failed);
+        let json = serde_json::to_string(&info).unwrap();
+        let mut info: MinionInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+
+        info.set_phase(OrchestrationPhase::CreatingPr);
+        assert_eq!(info.failed_phase, None);
+
+        // An entry that failed before the phase was recorded stays unknown.
+        info.orchestration_phase = OrchestrationPhase::Failed;
+        info.set_phase(OrchestrationPhase::Failed);
+        assert_eq!(info.failed_phase, None);
     }
 
     #[test]

@@ -344,12 +344,12 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
     let host_registry = crate::config::load_host_registry();
     let issue_ctx = resolve_issue(issue, &host_registry).await?;
 
-    // Determine resume phase from registry, rewinding to Setup if a prior run
-    // crashed before the backend reported its session ID (see
-    // `effective_start_phase` for why an existing PR blocks the rewind).
+    // Determine resume phase from registry: the phase a failed run stopped in,
+    // rewound to Setup if the backend never reported its session ID.
     let start_phase = worker::effective_start_phase(
         &*backend,
         &info.orchestration_phase,
+        info.failed_phase.as_ref(),
         wt_ctx.session_established,
         info.pr.is_some(),
     );
@@ -416,10 +416,11 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
     let pr_number =
         match worker::create_pr_phase(&issue_ctx, &wt_ctx, &start_phase, auto_merge).await {
             Ok(pr) => pr,
-            Err(e) if pr::is_no_commits_clean_exit(&e) => {
-                // `handle_pr_creation` already posted the agent's final message
-                // and applied `gru:blocked`. Skip the `gru:failed` cleanup so
-                // the blocked label is not overwritten, but still clear the
+            Err(e) if pr::is_already_blocked(&e) => {
+                log::error!("🚨 {:#}", e);
+                // `handle_pr_creation` already commented on the issue and
+                // applied `gru:blocked`. Skip the `gru:failed` cleanup so the
+                // blocked label is not overwritten, but still clear the
                 // PID/mode in the registry.
                 let mid = wt_ctx.minion_id.clone();
                 let _ = with_registry(move |reg| {

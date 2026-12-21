@@ -4,14 +4,16 @@ use super::helpers::{
     try_preserve_branch_work, update_orchestration_phase,
 };
 use super::monitor::{monitor_ci_after_fix, monitor_pr_lifecycle};
-use super::pr::handle_pr_creation;
+use super::pr::{format_changes, handle_pr_creation, needs_agent};
 use super::types::{AgentResult, IssueContext, WorktreeContext};
 use crate::agent::AgentBackend;
 use crate::agent_runner::EXIT_CODE_SIGNAL_TERMINATED;
-use crate::minion_registry::{is_session_established, OrchestrationPhase};
+use crate::minion_registry::{
+    is_pr_monitoring_command, is_session_established, OrchestrationPhase,
+};
 use crate::pr_monitor;
 use anyhow::Result;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 
 /// Inputs `run_agent_phase` uses to pick the prompt for the agent run.
 pub(crate) struct AgentPhasePrompts<'a> {
@@ -26,40 +28,38 @@ pub(crate) struct AgentPhasePrompts<'a> {
     pub(crate) stored_prompt: Option<&'a str>,
 }
 
-/// Normalizes the phase a minion resumes from when its agent session was
-/// never established.
+/// Works out the phase a minion resumes from.
 ///
-/// A crash or failure before the backend reported its session ID leaves the
-/// minion at `RunningAgent` (hard kill) or `Failed` (handled failure) with
-/// only Gru's placeholder ID on disk. Both phases would otherwise skip or
-/// resume the agent with that placeholder, so they are rewound to `Setup` to
-/// force a fresh start. Callers must use the result for every phase check
-/// (agent, PR creation, and failed short-circuits) so a recovered run
-/// continues into PR creation.
+/// `Failed` is only an outcome, so it is replaced by the phase the minion was
+/// in when it failed (`failed_phase`). Entries that failed before that was
+/// recorded rerun the agent if they have no PR (`has_pr`): nothing shows that
+/// the agent finished. With a PR they stay `Failed`, which skips ahead to
+/// monitoring rather than redoing the task on a branch with an open PR.
 ///
-/// `Failed` is also written by post-agent phases (PR creation errors, CI
-/// escalation), and the registry doesn't record which phase failed. A
-/// session can be unestablished yet past the agent phase (the CLI exited 0
-/// without reporting an ID, or the entry predates session tracking), so a
-/// `Failed` minion that already has a PR (`has_pr`) is left alone rather
-/// than rerunning the whole task on a branch with an open PR. A `Failed`
-/// minion that failed during PR creation before any PR existed is still
-/// rewound; that rerun is accepted, since the fresh agent starts from the
-/// existing branch and its commits.
+/// A minion that stopped in the agent phase before the backend reported its
+/// session ID has only Gru's placeholder ID on disk, so it is rewound to
+/// `Setup` to force a fresh start.
+///
+/// Callers must use the result for every phase check (agent, PR creation, and
+/// failed short-circuits) so a recovered run continues into PR creation.
 pub(crate) fn effective_start_phase(
     backend: &dyn AgentBackend,
     start_phase: &OrchestrationPhase,
+    failed_phase: Option<&OrchestrationPhase>,
     session_established: Option<bool>,
     has_pr: bool,
 ) -> OrchestrationPhase {
-    if is_session_established(backend, session_established) {
-        return start_phase.clone();
-    }
-    match start_phase {
-        OrchestrationPhase::RunningAgent => OrchestrationPhase::Setup,
-        OrchestrationPhase::Failed if !has_pr => OrchestrationPhase::Setup,
+    let phase = match (start_phase, failed_phase) {
+        (OrchestrationPhase::Failed, Some(failed_in)) => failed_in.clone(),
+        (OrchestrationPhase::Failed, None) if !has_pr => OrchestrationPhase::RunningAgent,
         _ => start_phase.clone(),
+    };
+    if phase == OrchestrationPhase::RunningAgent
+        && !is_session_established(backend, session_established)
+    {
+        return OrchestrationPhase::Setup;
     }
+    phase
 }
 
 /// Whether the agent phase should resume the stored session rather than
@@ -104,10 +104,12 @@ pub(crate) async fn run_agent_phase(
     update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::RunningAgent).await;
     set_quota_paused_until(&wt_ctx.minion_id, None).await;
 
+    let started = Instant::now();
+
     // Resume only if the agent has already run and its session is real.
     // Interrupted during Setup, or never established: start fresh.
     let use_resume = should_resume_session(backend, start_phase, wt_ctx.session_established);
-    let result = if use_resume {
+    let mut result = if use_resume {
         resume_agent_session(
             backend,
             issue_ctx,
@@ -134,6 +136,27 @@ pub(crate) async fn run_agent_phase(
     }) = result
     {
         wt_ctx.adopt_captured_session_id(sid);
+    }
+
+    // The PR phase refuses to run with uncommitted changes, so give the agent
+    // one chance to deal with any it left behind.
+    if matches!(&result, Ok(r) if r.status.success())
+        && is_pr_monitoring_command(prompts.command)
+        && is_session_established(backend, wt_ctx.session_established)
+    {
+        if let Some(handback) =
+            hand_back_uncommitted_changes(backend, issue_ctx, wt_ctx, quiet, timeout_opt, started)
+                .await
+        {
+            result = handback;
+            if let Ok(AgentResult {
+                captured_session_id: Some(ref sid),
+                ..
+            }) = result
+            {
+                wt_ctx.adopt_captured_session_id(sid);
+            }
+        }
     }
 
     // Preserve any committed work BEFORE any failure-path bookkeeping — a
@@ -223,6 +246,65 @@ pub(crate) async fn run_agent_phase(
             Err(e)
         }
     }
+}
+
+/// Resumes the agent's session to commit or discard the changes to tracked
+/// files it left uncommitted, within what is left of `timeout_opt` since
+/// `started`. Returns `None` if there was nothing to hand back, or no time.
+async fn hand_back_uncommitted_changes(
+    backend: &dyn AgentBackend,
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    quiet: bool,
+    timeout_opt: Option<&str>,
+    started: Instant,
+) -> Option<Result<AgentResult>> {
+    // On a git error, let the PR phase's own check report it.
+    let changes = crate::git::uncommitted_tracked_changes(&wt_ctx.checkout_path)
+        .await
+        .ok()
+        .filter(|changes| !changes.is_empty())?;
+    let remaining = match timeout_opt {
+        Some(t) => {
+            let left = crate::agent_runner::parse_timeout(t)
+                .ok()?
+                .saturating_sub(started.elapsed())
+                .as_secs();
+            if left == 0 {
+                return None;
+            }
+            Some(format!("{left}s"))
+        }
+        None => None,
+    };
+    println!("📝 Uncommitted changes to tracked files — handing them back to the agent");
+    let prompt = format!(
+        "You ended your turn with uncommitted changes to tracked files:\n\n{}\n\n\
+         Gru won't create a PR while they are there. Commit the ones that belong to this work \
+         and push the branch, and discard the rest. If the work isn't finished, finish it first.",
+        format_changes(&changes)
+    );
+    Some(
+        resume_agent_session(
+            backend,
+            issue_ctx,
+            wt_ctx,
+            quiet,
+            remaining.as_deref(),
+            Some(&prompt),
+        )
+        .await,
+    )
+}
+
+/// Records a PR creation failure. If the agent has more to do, the minion is
+/// recorded as having failed in the agent phase, so a resume continues its
+/// session instead of hitting the same PR creation error.
+async fn record_pr_failure(minion_id: &str, error: &anyhow::Error) {
+    if needs_agent(error) {
+        update_orchestration_phase(minion_id, OrchestrationPhase::RunningAgent).await;
+    }
+    update_orchestration_phase(minion_id, OrchestrationPhase::Failed).await;
 }
 
 /// Records `until` (or clears it with `None`) as the Minion's quota pause.
@@ -322,7 +404,7 @@ pub(crate) async fn create_pr_phase(
                 ));
             }
             Err(e) => {
-                update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::Failed).await;
+                record_pr_failure(&wt_ctx.minion_id, &e).await;
                 return Err(e);
             }
         }
@@ -360,7 +442,7 @@ pub(crate) async fn create_pr_phase(
                     ));
                 }
                 Err(e) => {
-                    update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::Failed).await;
+                    record_pr_failure(&wt_ctx.minion_id, &e).await;
                     return Err(e);
                 }
             }
@@ -590,7 +672,7 @@ mod tests {
         assert_eq!(agent_exit_code(&Some(result)), 42);
     }
 
-    // --- Pre-init crash recovery ---
+    // --- Resume phase ---
 
     use crate::agent::test_support::ScriptBackend;
 
@@ -608,6 +690,7 @@ mod tests {
         let phase = effective_start_phase(
             &assigning(),
             &OrchestrationPhase::RunningAgent,
+            None,
             Some(false),
             false,
         );
@@ -623,6 +706,7 @@ mod tests {
         let phase = effective_start_phase(
             &assigning(),
             &OrchestrationPhase::Failed,
+            None,
             Some(false),
             false,
         );
@@ -644,8 +728,13 @@ mod tests {
         // finished, so don't rerun the task from scratch on a branch with an
         // open PR, even if the session ID was never captured.
         for established in [None, Some(false)] {
-            let phase =
-                effective_start_phase(&assigning(), &OrchestrationPhase::Failed, established, true);
+            let phase = effective_start_phase(
+                &assigning(),
+                &OrchestrationPhase::Failed,
+                None,
+                established,
+                true,
+            );
             assert_eq!(phase, OrchestrationPhase::Failed);
         }
         // A hard kill mid-agent is still rewound regardless of a PR.
@@ -653,6 +742,7 @@ mod tests {
             effective_start_phase(
                 &assigning(),
                 &OrchestrationPhase::RunningAgent,
+                None,
                 Some(false),
                 true
             ),
@@ -662,22 +752,73 @@ mod tests {
 
     #[test]
     fn test_effective_phase_treats_legacy_none_as_unestablished_for_assigning_backend() {
-        let phase =
-            effective_start_phase(&assigning(), &OrchestrationPhase::RunningAgent, None, false);
+        let phase = effective_start_phase(
+            &assigning(),
+            &OrchestrationPhase::RunningAgent,
+            None,
+            None,
+            false,
+        );
         assert_eq!(phase, OrchestrationPhase::Setup);
     }
 
     #[test]
-    fn test_effective_phase_keeps_established_sessions() {
+    fn test_effective_phase_resumes_established_session_after_agent_failure() {
+        // Recorded agent failure (with or without a PR), and a legacy entry
+        // with nothing to show the agent finished.
         for backend in [assigning(), preassigned()] {
-            for phase in [OrchestrationPhase::RunningAgent, OrchestrationPhase::Failed] {
+            for (failed_phase, has_pr) in [
+                (Some(OrchestrationPhase::RunningAgent), false),
+                (Some(OrchestrationPhase::RunningAgent), true),
+                (None, false),
+            ] {
+                let phase = effective_start_phase(
+                    &backend,
+                    &OrchestrationPhase::Failed,
+                    failed_phase.as_ref(),
+                    Some(true),
+                    has_pr,
+                );
+                assert_eq!(phase, OrchestrationPhase::RunningAgent);
+                assert!(should_resume_session(&backend, &phase, Some(true)));
+            }
+        }
+    }
+
+    #[test]
+    fn test_effective_phase_keeps_recorded_post_agent_failures() {
+        for failed_phase in [
+            OrchestrationPhase::CreatingPr,
+            OrchestrationPhase::MonitoringPr,
+        ] {
+            for established in [Some(true), Some(false)] {
                 assert_eq!(
-                    effective_start_phase(&backend, &phase, Some(true), false),
-                    phase,
-                    "established {:?} must not be rewound",
-                    phase
+                    effective_start_phase(
+                        &assigning(),
+                        &OrchestrationPhase::Failed,
+                        Some(&failed_phase),
+                        established,
+                        false,
+                    ),
+                    failed_phase
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_effective_phase_keeps_established_running_agent() {
+        for backend in [assigning(), preassigned()] {
+            assert_eq!(
+                effective_start_phase(
+                    &backend,
+                    &OrchestrationPhase::RunningAgent,
+                    None,
+                    Some(true),
+                    false
+                ),
+                OrchestrationPhase::RunningAgent
+            );
         }
         assert!(should_resume_session(
             &assigning(),
@@ -692,6 +833,7 @@ mod tests {
         let phase = effective_start_phase(
             &preassigned(),
             &OrchestrationPhase::RunningAgent,
+            None,
             None,
             false,
         );
@@ -710,7 +852,7 @@ mod tests {
             OrchestrationPhase::Completed,
         ] {
             assert_eq!(
-                effective_start_phase(&assigning(), &phase, Some(false), false),
+                effective_start_phase(&assigning(), &phase, None, Some(false), false),
                 phase
             );
         }

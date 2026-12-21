@@ -230,6 +230,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         archived_at: None,
         pending_review_sha: None,
         session_established: initial_session_established(&*agent.backend),
+        failed_phase: None,
         run_dir: None,
         managed_checkout: None,
     };
@@ -310,11 +311,11 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         registry.update(&cleanup_id, |info| {
             info.clear_pid();
             info.mode = MinionMode::Stopped;
-            info.orchestration_phase = if exit_ok {
+            info.set_phase(if exit_ok {
                 OrchestrationPhase::Completed
             } else {
                 OrchestrationPhase::Failed
-            };
+            });
             if let Some(usage) = token_usage {
                 info.token_usage = Some(usage);
             }
