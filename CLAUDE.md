@@ -344,7 +344,7 @@ When making changes, keep docs in sync:
 │   │   └── <minion_id>.cleanup  # Extra lock `gru clean` holds while deleting a minion (marks cleanup vs live owner)
 │   └── agent_quota/    # Agent quota pauses (issue #1005)
 │       ├── <backend>-<model>-<hash>.json  # {"backend", "binary", "model", "until", "message"}; ignored once expired.
-│       │                                  # <model> is "all" for a general limit; <hash> covers backend, binary and model
+│       │                                  # <model> is "all" for a general limit, or "setting_..." for agents with that `model` setting; <hash> covers backend, binary and model
 │       └── <backend>-<model>-<hash>.lock  # Serializes updates of that pause
 └── archive/            # Completed work (future)
 ```

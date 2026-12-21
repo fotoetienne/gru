@@ -147,7 +147,8 @@
 # Lab claims new issues with it, and auto-rebase / CI-fix runs for paused
 # Minions use it. A Minion's own session always stays on its own agent, so
 # review responses wait for the reset. When unset, Lab waits for the reset
-# and those runs use "claude"; if no other agent is usable, they wait too.
+# and those runs use "claude" (Claude agents wait: they only move to another
+# Claude model or `binary` set here); if no other agent is usable, they wait too.
 # It may be on the same backend and binary if it sets a different `model`.
 # quota_fallback = "claude"
 #

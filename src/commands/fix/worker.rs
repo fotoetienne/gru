@@ -432,13 +432,11 @@ async fn handle_quota_pause(
 ) {
     let until = quota.pause_until(chrono::Utc::now());
     let target = crate::agent_quota::QuotaTarget::of(backend);
-    record_quota_exit(&wt_ctx.minion_id, until, target).await;
+    record_quota_exit(&wt_ctx.minion_id, until, target.clone()).await;
     let when = crate::agent_quota::format_until(until);
     println!(
-        "⏸️  Agent '{}' quota exhausted; Minion {} paused until {}",
-        backend.config_key(),
-        wt_ctx.minion_id,
-        when
+        "⏸️  Agent {} quota exhausted; Minion {} paused until {}",
+        target, wt_ctx.minion_id, when
     );
     println!(
         "   Resume afterwards with `gru resume {}` (a running `gru lab` does this automatically).",

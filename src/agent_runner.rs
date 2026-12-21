@@ -55,7 +55,7 @@ pub(crate) const EXIT_ALREADY_RUNNING: i32 = 3;
 
 /// Internal CLI contract: exit code returned by `gru do` / `gru resume` when
 /// the agent stopped because its usage quota is exhausted. The Minion stays
-/// resumable and the backend's pause is recorded in `agent_quota`; Lab
+/// resumable and the agent's pause is recorded in `agent_quota`; Lab
 /// requeues the issue for the reset time without counting a retry attempt.
 pub(crate) const EXIT_QUOTA_EXHAUSTED: i32 = 4;
 
@@ -138,7 +138,7 @@ pub(crate) struct AgentRunResult {
     /// that honor Gru's pre-generated session ID.
     pub(crate) captured_session_id: Option<String>,
     /// Set when the process exited non-zero after reporting that its usage
-    /// quota is exhausted. The runner has already recorded the backend's
+    /// quota is exhausted. The runner has already recorded the agent's
     /// pause (see `agent_quota::record_quota_async`).
     pub(crate) quota: Option<QuotaExhausted>,
 }

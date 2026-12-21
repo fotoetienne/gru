@@ -89,8 +89,13 @@ const LIMIT_WINDOWS: &[&str] = &["session", "daily", "weekly", "monthly"];
 /// Opus limit"). An allowlist for the same reason as [`LIMIT_WINDOWS`].
 const MODEL_FAMILIES: &[&str] = &["opus", "sonnet", "haiku", "fable"];
 
-/// Model name recorded for agents with no configured model, whose CLI picks
-/// its own default.
+/// Prefix of a pause's `model` that names an agent's `model` setting rather
+/// than a family. Keeps a pause on agents set to `sonnet` apart from one on
+/// every Sonnet model.
+const SETTING_PREFIX: &str = "setting:";
+
+/// The `model` setting recorded for agents without one, whose CLI picks its
+/// own default.
 const DEFAULT_MODEL: &str = "default";
 
 /// Lowercase phrases that mark a message as something other than an exhausted
@@ -151,11 +156,10 @@ impl QuotaTarget {
         }
     }
 
-    /// The configured model as recorded in a pause.
-    fn model_label(&self) -> String {
-        self.model
-            .as_deref()
-            .map_or_else(|| DEFAULT_MODEL.to_string(), str::to_lowercase)
+    /// The `model` setting as recorded in a pause.
+    fn model_setting(&self) -> String {
+        let model = self.model.as_deref().unwrap_or(DEFAULT_MODEL);
+        format!("{SETTING_PREFIX}{}", model.to_lowercase())
     }
 
     /// The model family the configured model belongs to. `None` when unknown:
@@ -172,13 +176,12 @@ impl QuotaTarget {
     }
 
     /// The models whose pauses apply to this target: `None` (every model),
-    /// its family, and the model as configured.
+    /// its family, and its `model` setting.
     fn pause_models(&self) -> Vec<Option<String>> {
-        let mut models = vec![None, Some(self.model_label())];
+        let mut models = vec![None, Some(self.model_setting())];
         if let Some(family) = self.model_family() {
             models.push(Some(family.to_string()));
         }
-        models.dedup();
         models
     }
 
@@ -186,16 +189,17 @@ impl QuotaTarget {
     /// `limit_model` (`None`: a general limit).
     ///
     /// A per-model limit pauses that family. If this target isn't known to
-    /// use the family (no model configured, `opusplan`), its own model
-    /// setting is paused too: the run just showed that it depends on the
-    /// limited model, and would otherwise be restarted before the reset.
+    /// use the family (no model configured, `opusplan`), agents with the same
+    /// `model` setting are paused too: the run just showed that the setting
+    /// depends on the limited model, and would otherwise be restarted before
+    /// the reset.
     fn models_to_pause(&self, limit_model: Option<&str>) -> Vec<Option<String>> {
         let Some(limited) = limit_model else {
             return vec![None];
         };
         let mut models = vec![Some(limited.to_string())];
         if self.model_family() != Some(limited) {
-            models.push(Some(self.model_label()));
+            models.push(Some(self.model_setting()));
         }
         models
     }
@@ -749,8 +753,8 @@ pub(crate) struct QuotaPause {
     pub(crate) backend: String,
     /// The CLI binary as configured.
     pub(crate) binary: String,
-    /// The paused model: a family ("opus"), a model setting as configured,
-    /// or [`DEFAULT_MODEL`]. `None` pauses every model.
+    /// The paused model: a family ("opus"), or agents with one `model`
+    /// setting ("setting:opusplan"). `None` pauses every model.
     #[serde(default)]
     pub(crate) model: Option<String>,
     /// When the pause ends.
@@ -765,8 +769,11 @@ impl QuotaPause {
     pub(crate) fn scope(&self) -> String {
         let model = match self.model.as_deref() {
             None => "all models".to_string(),
-            Some(DEFAULT_MODEL) => "model: CLI default".to_string(),
-            Some(model) => format!("model: {model}"),
+            Some(model) => match model.strip_prefix(SETTING_PREFIX) {
+                Some(DEFAULT_MODEL) => "agents with no model set".to_string(),
+                Some(setting) => format!("agents set to model {setting}"),
+                None => format!("model: {model}"),
+            },
         };
         format!("{} (binary: {}, {})", self.backend, self.binary, model)
     }
@@ -1018,7 +1025,9 @@ pub(crate) fn format_until(until: DateTime<Utc>) -> String {
 /// resolution, CI fix) when `backend`'s quota is paused.
 ///
 /// Uses `[agent] quota_fallback` if set, else `claude` (the agent these runs
-/// used before per-Minion backends existed). Returns `None` when `backend`
+/// used before per-Minion backends existed) unless `backend` is itself
+/// Claude: moving to another Claude account or model is the user's choice to
+/// make. Returns `None` when `backend`
 /// isn't paused, when the fallback is paused too or may share the same limit
 /// (see [`fallback_usable`]), when it can't be resolved, or when its executable
 /// isn't installed (e.g. `quota_fallback` unset and only Pi or agy present)
@@ -1028,10 +1037,8 @@ pub(crate) fn aux_fallback_backend(
     backend: &dyn crate::agent::AgentBackend,
 ) -> Option<Box<dyn crate::agent::AgentBackend>> {
     let config = crate::config::try_load_agent_config_lenient();
-    let name = config
-        .as_ref()
-        .and_then(|c| c.agent.quota_fallback.clone())
-        .unwrap_or_else(|| crate::agent_registry::DEFAULT_AGENT.to_string());
+    let configured = config.as_ref().and_then(|c| c.agent.quota_fallback.clone());
+    let name = aux_fallback_name(backend.config_key(), configured)?;
     aux_fallback_with(
         backend,
         &name,
@@ -1039,6 +1046,13 @@ pub(crate) fn aux_fallback_backend(
         pause_end,
         backend_executable_available,
     )
+}
+
+/// The fallback agent for auxiliary runs on `backend_key`: the configured
+/// one, else `claude` for other backends.
+fn aux_fallback_name(backend_key: &str, configured: Option<String>) -> Option<String> {
+    let default = crate::agent_registry::DEFAULT_AGENT;
+    configured.or_else(|| (backend_key != default).then(|| default.to_string()))
 }
 
 /// Whether the CLI of agent `name` (a built-in backend or profile) can be
@@ -1602,6 +1616,18 @@ mod tests {
     }
 
     #[test]
+    fn a_run_stopped_by_another_models_limit_pauses_only_its_own_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let until = now + ChronoDuration::hours(2);
+        let own = target("claude", Some("sonnet"));
+        record(tmp.path(), &own, Some("opus"), until, "Opus limit", now);
+        let paused = |t: &QuotaTarget| read_pause_in(tmp.path(), t, now).is_some();
+        assert!(paused(&own));
+        assert!(!paused(&target("claude", Some("claude-sonnet-5-5"))));
+    }
+
+    #[test]
     fn the_longest_applicable_pause_wins() {
         let tmp = tempfile::tempdir().unwrap();
         let now = Utc::now();
@@ -1648,7 +1674,7 @@ mod tests {
             scope(Some("opus")),
             [
                 "claude (binary: claude-work, model: opus)",
-                "claude (binary: claude-work, model: CLI default)",
+                "claude (binary: claude-work, agents with no model set)",
             ]
         );
     }
@@ -1760,6 +1786,14 @@ mod tests {
 
     fn resolve_builtin(name: &str) -> anyhow::Result<crate::agent_registry::ResolvedAgent> {
         crate::agent_registry::resolve_agent_with_config(name, None)
+    }
+
+    #[test]
+    fn aux_fallback_changes_claude_accounts_only_when_configured() {
+        assert_eq!(aux_fallback_name("codex", None).as_deref(), Some("claude"));
+        assert_eq!(aux_fallback_name("claude", None), None);
+        let other = aux_fallback_name("claude", Some("work".to_string()));
+        assert_eq!(other.as_deref(), Some("work"));
     }
 
     #[test]

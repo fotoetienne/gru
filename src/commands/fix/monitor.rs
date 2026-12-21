@@ -144,7 +144,7 @@ fn rebase_backend<'a>(
     backend: &'a dyn AgentBackend,
     quota_fallback: Option<&'a dyn AgentBackend>,
 ) -> Option<&'a dyn AgentBackend> {
-    // While the Minion's backend is paused on quota, use the fallback agent
+    // While the Minion's agent is paused on quota, use the fallback agent
     // (see `agent_quota::aux_fallback_backend`).
     if let Some(fallback) = quota_fallback {
         return Some(fallback);
@@ -487,16 +487,14 @@ async fn auto_rebase_pr(
                 quota_fallback.is_some(),
             ) {
                 println!(
-                    "⏸️  Agent '{}' quota exhausted and no usable fallback; deferring conflict \
+                    "⏸️  Agent {} quota exhausted and no usable fallback; deferring conflict \
                      resolution",
-                    backend.config_key()
+                    QuotaTarget::of(backend)
                 );
                 return Ok(AutoRebaseResult::DeferredForQuota);
             }
             let chosen = rebase_backend(backend, quota_fallback.as_deref());
             // `None` makes run_agent_rebase use the default agent.
-            let chosen_key =
-                chosen.map_or(crate::agent_registry::DEFAULT_AGENT, |b| b.config_key());
             let chosen_target = chosen.map_or_else(
                 || {
                     crate::agent_registry::quota_target(
@@ -508,8 +506,8 @@ async fn auto_rebase_pr(
             );
             if crate::agent_quota::paused_until(&chosen_target).is_some() {
                 println!(
-                    "⏸️  Agent '{}' quota exhausted; deferring conflict resolution",
-                    chosen_key
+                    "⏸️  Agent {} quota exhausted; deferring conflict resolution",
+                    chosen_target
                 );
                 return Ok(AutoRebaseResult::DeferredForQuota);
             }
@@ -541,8 +539,8 @@ async fn auto_rebase_pr(
                     return Ok(AutoRebaseResult::ConflictUnresolved);
                 }
                 println!(
-                    "⏸️  Agent '{}' quota exhausted during conflict resolution; will retry later",
-                    chosen_key
+                    "⏸️  Agent {} quota exhausted during conflict resolution; will retry later",
+                    chosen_target
                 );
                 return Ok(AutoRebaseResult::DeferredForQuota);
             }
@@ -1917,7 +1915,7 @@ fn announce_quota_deferral(target: &QuotaTarget, until: DateTime<Utc>) {
 }
 
 /// Review and comment responses continue the Minion's own session, so they
-/// can't move to a fallback agent. While its backend is paused on quota,
+/// can't move to a fallback agent. While its agent is paused on quota,
 /// skip them without advancing the baseline; a poll after the reset picks
 /// the same feedback up again. CI fixes use this too when no fallback agent
 /// is usable.
@@ -3231,7 +3229,7 @@ enum QuotaSleepPlan {
     RetryLater,
 }
 
-/// Decide how to sleep given the backend's pause end, the end the merge was
+/// Decide how to sleep given the agent's pause end, the end the merge was
 /// last cancelled for, and the end the loop was last woken for.
 fn quota_sleep_plan(
     pause_until: Option<DateTime<Utc>>,

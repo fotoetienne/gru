@@ -491,7 +491,7 @@ pub(crate) async fn handle_lab(
             }
             _ = sleep(current_interval) => {
                 // Clean up finished child processes and enqueue retries for failures
-                reap_children(&mut children, &mut retry_queue, &mut resumed_this_session).await;
+                reap_children(&config, &mut children, &mut retry_queue, &mut resumed_this_session).await;
 
                 match poll_and_spawn(
                     &config,
@@ -648,6 +648,7 @@ pub(crate) async fn handle_lab(
 /// exits, routes through `handle_failed_exit`, which uses the retry queue as
 /// a circuit breaker before flagging `gru:blocked`.
 async fn reap_children(
+    config: &LabConfig,
     children: &mut Vec<SpawnedChild>,
     retry_queue: &mut RetryQueue,
     resumed_this_session: &mut HashSet<String>,
@@ -660,7 +661,13 @@ async fn reap_children(
 
                 if let Some(resumed) = &children[i].resumed_minion {
                     if status.code() == Some(EXIT_QUOTA_EXHAUSTED) {
-                        handle_resumed_quota_exit(resumed, retry_queue, resumed_this_session).await;
+                        handle_resumed_quota_exit(
+                            config,
+                            resumed,
+                            retry_queue,
+                            resumed_this_session,
+                        )
+                        .await;
                     } else {
                         retry_queue.clear_resume_quota_waits(&resumed.minion_id);
                     }
@@ -973,6 +980,7 @@ use crate::retry_queue::instant_for;
 /// [`MAX_CONSECUTIVE_QUOTA_WAITS`] quota exits in a row the Minion is marked
 /// Failed and the issue escalated, like the `gru do` path's circuit breaker.
 async fn handle_resumed_quota_exit(
+    config: &LabConfig,
     resumed: &ResumedMinion,
     retry_queue: &mut RetryQueue,
     resumed_this_session: &mut HashSet<String>,
@@ -991,7 +999,11 @@ async fn handle_resumed_quota_exit(
         });
     let until = info
         .as_ref()
-        .and_then(|i| i.quota_pause_end())
+        .and_then(|i| {
+            // The shared pause covers a Minion whose own record failed to save.
+            i.quota_pause_end()
+                .max(pause_end(&i.current_quota_target(Some(config))))
+        })
         .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause())
         .max(Utc::now() + chrono::Duration::minutes(MIN_QUOTA_WAIT_MINS));
 
@@ -1068,6 +1080,23 @@ fn quota_paused_minion_ids(minions: &[(String, MinionInfo)]) -> Vec<String> {
         .collect()
 }
 
+/// The agent whose pause a requeued issue waits for, and when that ends.
+/// `recorded` is the pause the worker saved on its Minion (entries from older
+/// versions have no target); `spawned` is the agent Lab started.
+fn quota_exit_wait(
+    recorded: Option<(DateTime<Utc>, Option<QuotaTarget>)>,
+    spawned: &QuotaTarget,
+    pause_end: impl Fn(&QuotaTarget) -> Option<DateTime<Utc>>,
+) -> (QuotaTarget, Option<DateTime<Utc>>) {
+    let (recorded_until, target) = match recorded {
+        Some((until, target)) => (Some(until), target),
+        None => (None, None),
+    };
+    let target = target.unwrap_or_else(|| spawned.clone());
+    let until = recorded_until.max(pause_end(&target));
+    (target, until)
+}
+
 /// Handles a `gru do` child that exited with `EXIT_QUOTA_EXHAUSTED`.
 ///
 /// Requeues the issue for the quota reset without counting a retry attempt
@@ -1106,18 +1135,8 @@ async fn handle_quota_exit(
         log::warn!("⚠️  Failed to read registry for quota exit: {:#}", e);
         None
     });
-    let (target, until) = match recorded {
-        Some((until, target)) => {
-            let target = target.unwrap_or_else(|| meta.quota_target.clone());
-            let until = pause_end(&target).map_or(until, |shared| shared.max(until));
-            (target, until)
-        }
-        None => {
-            let until = pause_end(&meta.quota_target)
-                .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause());
-            (meta.quota_target.clone(), until)
-        }
-    };
+    let (target, until) = quota_exit_wait(recorded, &meta.quota_target, pause_end);
+    let until = until.unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause());
     let until = until.max(Utc::now() + chrono::Duration::minutes(MIN_QUOTA_WAIT_MINS));
 
     tprintln!(
@@ -2195,8 +2214,8 @@ fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
 /// Holds Minions with a pending Lab retry (a quota wait owns the issue and
 /// resumes it through `gru do`), Minions whose last direct resume stopped on
 /// quota less than its minimum wait ago (see [`handle_resumed_quota_exit`]),
-/// and Minions still in the agent phase whose backend is paused. Minions monitoring a PR resume anyway: their review
-/// responses wait for the quota, but CI fixes and auto-rebase can run on
+/// and Minions still in the agent phase whose agent is paused. Minions
+/// monitoring a PR resume anyway: their review responses wait for the quota, but CI fixes and auto-rebase can run on
 /// the fallback agent meanwhile (the PR monitor holds review and comment
 /// feedback during the pause so conflicts and failed CI are still seen).
 fn held_for_quota(
@@ -2718,7 +2737,7 @@ async fn spawn_for_candidate_issues(
 
             // `gru do` auto-resumes an existing Minion on its own agent,
             // whichever agent Lab passes, so don't claim the issue (even with
-            // the fallback) while that Minion's backend is paused.
+            // the fallback) while that Minion's agent is paused.
             if let Some(target) = resumable_minion_agent(config, &ctx.full, candidate.number).await
             {
                 if let Some(until) = pause_end(&target) {
@@ -2996,11 +3015,11 @@ fn resume_target(mut minions: Vec<(String, MinionInfo)>) -> Option<MinionInfo> {
 
 /// When a due retry must keep waiting for an agent quota, if at all.
 ///
-/// An auto-resume (`resume_agent`) runs on its fixed backend, so it waits for
-/// that backend's pause and the quota backend's (`quota_agent`), whichever
+/// An auto-resume (`resume_agent`) runs on its fixed agent, so it waits for
+/// that agent's pause and the one that hit the quota (`quota_agent`), whichever
 /// ends later. A fresh start runs on `choice` (possibly the quota fallback),
-/// so it waits when `choice` found no usable agent, and for a recorded quota
-/// backend's pause.
+/// so it waits when `choice` found no usable agent, and for the pause of the
+/// agent that hit the quota.
 fn retry_hold_until(
     resume_agent: Option<&QuotaTarget>,
     quota_agent: Option<&QuotaTarget>,
@@ -5651,7 +5670,13 @@ mod tests {
     async fn test_reap_children_empty() {
         let mut children: Vec<SpawnedChild> = Vec::new();
         let mut retry_queue = RetryQueue::new(3, 300);
-        reap_children(&mut children, &mut retry_queue, &mut HashSet::new()).await;
+        reap_children(
+            &LabConfig::default(),
+            &mut children,
+            &mut retry_queue,
+            &mut HashSet::new(),
+        )
+        .await;
         assert!(children.is_empty());
     }
 
@@ -5949,6 +5974,32 @@ esac
         assert!(held_for_quota(&config, &candidate, &empty, opus));
         candidate.info.agent_profile = Some("claude-sonnet".to_string());
         assert!(!held_for_quota(&config, &candidate, &empty, opus));
+    }
+
+    #[test]
+    fn test_quota_exit_waits_on_the_minions_recorded_agent() {
+        let recorded = Utc::now() + chrono::Duration::hours(1);
+        let shared = recorded + chrono::Duration::hours(5);
+        let (agy, claude) = (builtin("antigravity"), builtin("claude"));
+        let agy_paused = |t: &QuotaTarget| (*t == agy).then_some(shared);
+        // An auto-resumed Minion keeps its own agent, whichever Lab passed.
+        assert_eq!(
+            quota_exit_wait(Some((recorded, Some(agy.clone()))), &claude, agy_paused),
+            (agy.clone(), Some(shared))
+        );
+        assert_eq!(
+            quota_exit_wait(Some((recorded, Some(claude.clone()))), &agy, agy_paused),
+            (claude.clone(), Some(recorded))
+        );
+        // No recorded agent, or nothing recorded: the spawned one.
+        assert_eq!(
+            quota_exit_wait(Some((recorded, None)), &agy, agy_paused),
+            (agy.clone(), Some(shared))
+        );
+        assert_eq!(
+            quota_exit_wait(None, &claude, agy_paused),
+            (claude.clone(), None)
+        );
     }
 
     #[test]
@@ -6298,7 +6349,13 @@ esac
         assert!(exited, "child process did not exit within 1s timeout");
 
         let mut retry_queue = RetryQueue::new(3, 300);
-        reap_children(&mut children, &mut retry_queue, &mut HashSet::new()).await;
+        reap_children(
+            &LabConfig::default(),
+            &mut children,
+            &mut retry_queue,
+            &mut HashSet::new(),
+        )
+        .await;
         assert!(children.is_empty(), "Exited child should be reaped");
     }
 
@@ -6320,7 +6377,13 @@ esac
         }];
 
         let mut retry_queue = RetryQueue::new(3, 300);
-        reap_children(&mut children, &mut retry_queue, &mut HashSet::new()).await;
+        reap_children(
+            &LabConfig::default(),
+            &mut children,
+            &mut retry_queue,
+            &mut HashSet::new(),
+        )
+        .await;
         assert_eq!(children.len(), 1, "Running child should not be reaped");
 
         // Clean up
