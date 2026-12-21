@@ -97,6 +97,14 @@ impl AgentBackend for CodexBackend {
         &["codex"]
     }
 
+    fn binary(&self) -> &str {
+        &self.binary
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     fn build_command(
         &self,
         worktree_path: &Path,

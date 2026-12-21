@@ -1,3 +1,4 @@
+use crate::agent_quota::QuotaTarget;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -79,10 +80,10 @@ pub struct RetryEntry {
     /// `config.daemon.label` through the spawn path so retries preserve a
     /// customized pickup label instead of falling back to `gru:todo`.
     pub ready_label: String,
-    /// For quota waits: the backend key (`agent_quota`) whose pause must end
+    /// For quota waits: the agent (`agent_quota`) whose pause must end
     /// before dispatch. Dispatch re-checks it and pushes `due_at` out if a
     /// peer extended the pause meanwhile.
-    pub quota_agent: Option<String>,
+    pub quota_agent: Option<QuotaTarget>,
     /// Consecutive quota waits for this issue, so Lab can stop requeueing
     /// an issue that keeps "hitting the quota" (e.g. a misdetected message).
     pub quota_waits: u32,
@@ -224,7 +225,7 @@ impl RetryQueue {
         current_attempt: u32,
         previous_quota_waits: u32,
         until: DateTime<Utc>,
-        quota_agent: &str,
+        quota_agent: &QuotaTarget,
         reason: &str,
         ready_label: &str,
     ) {
@@ -253,7 +254,7 @@ impl RetryQueue {
                 workspace_path: None,
                 host: host.to_string(),
                 ready_label: ready_label.to_string(),
-                quota_agent: Some(quota_agent.to_string()),
+                quota_agent: Some(quota_agent.clone()),
                 quota_waits: previous_quota_waits.saturating_add(1),
                 reset_at: Some(until),
             },
@@ -433,6 +434,10 @@ fn backoff_delay(attempt: u32, max_backoff_secs: u64) -> Duration {
 mod tests {
     use super::*;
 
+    fn agent(name: &str) -> QuotaTarget {
+        crate::agent_registry::quota_target(name, None)
+    }
+
     #[test]
     fn test_backoff_delay() {
         // attempt 1: 10s * 2^0 = 10s
@@ -461,7 +466,7 @@ mod tests {
             1,
             0,
             reset,
-            "antigravity",
+            &agent("antigravity"),
             "quota",
             "gru:todo",
         );
@@ -472,7 +477,7 @@ mod tests {
         assert_eq!(entry.reset_at, Some(reset));
         let due_in = entry.due_at.saturating_duration_since(Instant::now());
         assert!(due_in > Duration::from_secs(4 * 3600 - 60));
-        assert_eq!(entry.quota_agent.as_deref(), Some("antigravity"));
+        assert_eq!(entry.quota_agent, Some(agent("antigravity")));
         assert_eq!(entry.quota_waits, 1);
         assert!(queue.take_due().is_empty(), "not due before the reset");
 
@@ -502,7 +507,7 @@ mod tests {
             0,
             0,
             Utc::now(),
-            "claude",
+            &agent("claude"),
             "quota",
             "gru:todo",
         );
@@ -522,7 +527,7 @@ mod tests {
             0,
             0,
             Utc::now() + chrono::Duration::hours(4),
-            "claude",
+            &agent("claude"),
             "quota",
             "gru:todo",
         );
@@ -550,7 +555,7 @@ mod tests {
             0,
             0,
             Utc::now() + chrono::Duration::hours(4),
-            "claude",
+            &agent("claude"),
             "quota",
             "gru:todo",
         );

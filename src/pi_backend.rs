@@ -146,6 +146,14 @@ impl AgentBackend for PiBackend {
         &["pi"]
     }
 
+    fn binary(&self) -> &str {
+        &self.binary
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     /// Uses `pi -p --mode json --session-id <uuid> [--model ...] [--thinking ...]
     /// <prompt>` for autonomous headless execution with JSONL streaming output.
     /// There is no `--dangerously-skip-permissions` equivalent for Pi; `bash`

@@ -8,6 +8,7 @@
 //! Now consumed by `agent_runner.rs` and the command modules.
 
 use crate::agent::{AgentBackend, AgentEvent, LineScope, TokenUsage as AgentTokenUsage};
+use crate::agent_quota::{LimitReport, QuotaExhausted};
 use crate::claude_runner;
 use crate::display_utils::{shorten_path, truncate_string};
 use crate::stream::{self, ClaudeEvent, ContentBlock, ContentDelta, StreamOutput};
@@ -191,6 +192,14 @@ impl AgentBackend for ClaudeBackend {
         &["claude"]
     }
 
+    fn binary(&self) -> &str {
+        &self.binary
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     /// Claude Code reports usage limits in its final `result` record
     /// (`"is_error": true`, message in `result`) and in a synthetic assistant
     /// message (`"model": "<synthetic>"`), neither of which maps to
@@ -224,6 +233,58 @@ impl AgentBackend for ClaudeBackend {
             }
             _ => None,
         }
+    }
+
+    /// Claude Code writes a `rate_limit_event` before the limit message:
+    ///
+    /// ```json
+    /// {"type":"rate_limit_event","rate_limit_info":{"status":"rejected",
+    ///  "resetsAt":1797998041,"rateLimitType":"seven_day_opus","isUsingOverage":false}}
+    /// ```
+    ///
+    /// For limit types whose scope isn't known, only the reset time is used,
+    /// and the message text says what is limited. A transient 429 is also `rejected` but has no
+    /// `rateLimitType`. With `isUsingOverage` the request goes through on
+    /// paid extra usage, so it counts as served, like `allowed`.
+    fn quota_limit(&self, line: &str) -> Option<LimitReport> {
+        if !line.contains("rate_limit_event") {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        if value.get("type")?.as_str()? != "rate_limit_event" {
+            return None;
+        }
+        let info = value.get("rate_limit_info")?;
+        let limit_type = info.get("rateLimitType")?.as_str()?;
+        let on_extra_usage = info.get("isUsingOverage").and_then(|v| v.as_bool()) == Some(true);
+        match info.get("status")?.as_str()? {
+            "rejected" if !on_extra_usage => {}
+            "rejected" | "allowed" | "allowed_warning" => {
+                return Some(LimitReport::Served(limit_type.to_string()));
+            }
+            _ => return None,
+        }
+        let resets_at = info.get("resetsAt").and_then(|v| v.as_i64());
+        let now = chrono::Utc::now();
+        let model = match limit_type {
+            "five_hour" | "seven_day" => None,
+            "seven_day_opus" => Some("opus"),
+            "seven_day_sonnet" => Some("sonnet"),
+            // E.g. `seven_day_overage_included`, shown as "your Fable limit".
+            _ => {
+                return Some(LimitReport::Unscoped {
+                    limit_type: limit_type.to_string(),
+                    reset_at: crate::agent_quota::plausible_reset(resets_at?, now)?,
+                });
+            }
+        };
+        Some(LimitReport::Exhausted(QuotaExhausted::structured(
+            limit_type,
+            model,
+            resets_at,
+            format!("Claude usage limit reached ({limit_type})"),
+            now,
+        )))
     }
 
     fn build_command(
@@ -1262,6 +1323,52 @@ mod tests {
             let hit = crate::agent_quota::detect_quota_text_at(&text, local(1, 0)).expect("quota");
             assert_eq!(hit.reset_at, Some(local(3, 40).to_utc()));
         }
+    }
+
+    #[test]
+    fn test_quota_limit_from_rate_limit_events() {
+        let b = backend();
+        let resets_at = chrono::Utc::now().timestamp() + 3600;
+        let event = |status: &str, limit: &str, overage: bool| {
+            b.quota_limit(&format!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"{status}","resetsAt":{resets_at},"rateLimitType":"{limit}","isUsingOverage":{overage}}}}}"#
+            ))
+        };
+        for (limit, model) in [
+            ("five_hour", None),
+            ("seven_day", None),
+            ("seven_day_opus", Some("opus")),
+            ("seven_day_sonnet", Some("sonnet")),
+        ] {
+            let Some(LimitReport::Exhausted(hit)) = event("rejected", limit, false) else {
+                panic!("{limit}");
+            };
+            assert_eq!(hit.model.as_deref(), model, "{limit}");
+            assert_eq!(hit.reset_at.map(|t| t.timestamp()), Some(resets_at));
+        }
+        // Not exhausted, or still served on paid extra usage.
+        for (status, overage) in [
+            ("allowed", false),
+            ("allowed_warning", false),
+            ("rejected", true),
+        ] {
+            let served = LimitReport::Served("five_hour".to_string());
+            assert_eq!(event(status, "five_hour", overage), Some(served));
+        }
+        // The type doesn't say what is limited, but its reset time counts.
+        let Some(LimitReport::Unscoped { reset_at, .. }) =
+            event("rejected", "seven_day_overage_included", false)
+        else {
+            panic!("expected an unscoped report");
+        };
+        assert_eq!(reset_at.timestamp(), resets_at);
+        // A transient 429 has no limit type.
+        let transient = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","isUsingOverage":false}}"#;
+        assert!(b.quota_limit(transient).is_none());
+        // The same text inside another record is not an event.
+        let quoted =
+            r#"{"type":"user","message":{"content":"rate_limit_event rejected five_hour"}}"#;
+        assert!(b.quota_limit(quoted).is_none());
     }
 
     #[test]

@@ -2389,18 +2389,6 @@ impl LabConfig {
             .unwrap_or(&self.agent.default)
     }
 
-    /// The built-in backend an agent name runs on: the name itself for a
-    /// built-in, the profile's `backend` for a profile. This is the key
-    /// quota pauses are recorded under (see `agent_quota`). Unknown names
-    /// map to themselves.
-    pub(crate) fn agent_backend_key<'a>(&'a self, agent: &'a str) -> &'a str {
-        self.agent
-            .profiles
-            .get(agent)
-            .filter(|_| !crate::agent_registry::AVAILABLE_AGENTS.contains(&agent))
-            .map_or(agent, |p| p.backend.as_str())
-    }
-
     /// `[repos.*]` entries that share `(owner, repo)` with a `daemon.repos`
     /// entry on a different host, as `(repos_key, daemon_entry)` pairs.
     ///

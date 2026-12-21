@@ -360,6 +360,7 @@ mod tests {
             pr_merged: false,
             wake_reason: None,
             quota_paused_until: None,
+            quota_targets: Vec::new(),
             archived_at: None,
             pending_review_sha: None,
             session_established: None,

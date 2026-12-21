@@ -401,10 +401,14 @@ pub(crate) async fn set_quota_paused_until(
 
 /// Records a quota stop on the Minion: sets the pause and gives back the
 /// resume attempt this run used (see `MinionInfo::record_quota_exit`).
-pub(crate) async fn record_quota_exit(minion_id: &str, until: chrono::DateTime<chrono::Utc>) {
+pub(crate) async fn record_quota_exit(
+    minion_id: &str,
+    until: chrono::DateTime<chrono::Utc>,
+    targets: Vec<crate::agent_quota::QuotaTarget>,
+) {
     let mid = minion_id.to_string();
     if let Err(e) = crate::minion_registry::with_registry(move |registry| {
-        registry.update(&mid, |info| info.record_quota_exit(until))
+        registry.update(&mid, |info| info.record_quota_exit(until, targets))
     })
     .await
     {
@@ -427,13 +431,12 @@ async fn handle_quota_pause(
     quota: &crate::agent_quota::QuotaExhausted,
 ) {
     let until = quota.pause_until(chrono::Utc::now());
-    record_quota_exit(&wt_ctx.minion_id, until).await;
+    let target = crate::agent_quota::QuotaTarget::of(backend);
+    record_quota_exit(&wt_ctx.minion_id, until, vec![target.clone()]).await;
     let when = crate::agent_quota::format_until(until);
     println!(
-        "⏸️  Agent '{}' quota exhausted; Minion {} paused until {}",
-        backend.config_key(),
-        wt_ctx.minion_id,
-        when
+        "⏸️  Agent {} quota exhausted; Minion {} paused until {}",
+        target, wt_ctx.minion_id, when
     );
     println!(
         "   Resume afterwards with `gru resume {}` (a running `gru lab` does this automatically).",

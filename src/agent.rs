@@ -312,6 +312,18 @@ pub(crate) trait AgentBackend: Send + Sync {
         self.process_names().first().copied().unwrap_or(self.name())
     }
 
+    /// The CLI binary this backend runs, as configured. Together with
+    /// [`config_key`](Self::config_key) it identifies the account a usage
+    /// quota belongs to (see `agent_quota::QuotaTarget`).
+    fn binary(&self) -> &str {
+        self.config_key()
+    }
+
+    /// The configured model, or `None` when the CLI picks its default.
+    fn model(&self) -> Option<&str> {
+        None
+    }
+
     /// Build the command to start a new agent session.
     ///
     /// `github_host` is set as `GH_HOST` on the spawned process so that
@@ -598,6 +610,15 @@ pub(crate) trait AgentBackend: Send + Sync {
     /// an agent reading a file that mentions a usage limit would otherwise
     /// pause its own backend. Defaults to `None`.
     fn quota_error_text(&self, _line: &str) -> Option<String> {
+        None
+    }
+
+    /// Reads a usage limit's status from a structured record in the CLI's
+    /// JSON output, for CLIs that report limits that way.
+    ///
+    /// The runner prefers its reset time and model over those parsed from
+    /// message text.
+    fn quota_limit(&self, _line: &str) -> Option<crate::agent_quota::LimitReport> {
         None
     }
 

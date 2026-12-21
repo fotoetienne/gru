@@ -147,7 +147,7 @@ git commit --no-verify
 - `src/silence_watchdog.rs` - Decides when a silent agent is stuck (phase-aware idle limits, hard cap)
 - `src/process_activity.rs` - CPU and disk usage sampling for an agent's process tree
 - `src/shutdown.rs` - Process-wide shutdown signal; lets long sleeps (e.g. rate-limit backoff) return early on Ctrl-C
-- `src/agent_quota.rs` - Agent usage-quota detection (reset-time parsing) and shared per-backend pause state used by `gru lab`, `gru status`, and auxiliary-run fallback
+- `src/agent_quota.rs` - Agent usage-quota detection (reset-time parsing) and shared pause state (per backend, binary and model) used by `gru lab`, `gru status`, and auxiliary-run fallback
 
 ### Key Architectural Decisions
 
@@ -343,8 +343,9 @@ When making changes, keep docs in sync:
 │   │   ├── <minion_id>.lock     # Held for lifetime of owning worker/resume/attach process
 │   │   └── <minion_id>.cleanup  # Extra lock `gru clean` holds while deleting a minion (marks cleanup vs live owner)
 │   └── agent_quota/    # Agent quota pauses (issue #1005)
-│       ├── <backend>.json    # {"until": ..., "message": ...}; ignored once expired
-│       └── <backend>.lock    # Serializes pause updates for that backend
+│       ├── <backend>-<model>-<hash>.json  # {"backend", "binary", "model", "until", "message", "limited_by"}; ignored once expired.
+│       │                                  # <model> is "all" for a general limit, or "setting_..." for agents with that `model` setting; <hash> covers backend, binary and model
+│       └── <backend>-<model>-<hash>.lock  # Serializes updates of that pause
 └── archive/            # Completed work (future)
 ```
 

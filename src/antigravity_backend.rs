@@ -362,6 +362,14 @@ impl AgentBackend for AntigravityBackend {
         &["antigravity", "agy"]
     }
 
+    fn binary(&self) -> &str {
+        &self.binary
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     /// `agy` assigns its own `conversation_id`, so Gru's pre-generated
     /// `session_id` is ignored here.
     fn build_command(

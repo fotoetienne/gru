@@ -483,6 +483,23 @@ pub(crate) fn resolve_recorded_agent(
     resolve_recorded_with_config(agent_name, profile, config.as_ref())
 }
 
+/// The backend, binary and model agent `name` runs on: what quota pauses are
+/// matched against (see `agent_quota`). A name that doesn't resolve maps to a
+/// target of that name, which nothing pauses.
+pub(crate) fn quota_target(
+    name: &str,
+    config: Option<&crate::config::LabConfig>,
+) -> crate::agent_quota::QuotaTarget {
+    match resolve_agent_with_config(name, config) {
+        Ok(resolved) => crate::agent_quota::QuotaTarget::of(&*resolved.backend),
+        Err(_) => crate::agent_quota::QuotaTarget {
+            backend: name.to_string(),
+            binary: name.to_string(),
+            model: None,
+        },
+    }
+}
+
 /// The `--agent` value that makes a child `gru` command (e.g. `gru review`)
 /// run on the agent a Minion was recorded with.
 ///
