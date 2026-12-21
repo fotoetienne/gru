@@ -188,15 +188,15 @@ fn quota_pause_display(
 }
 
 /// Lists agents whose usage quota is exhausted, if any.
-fn print_paused_agents(pauses: &[(String, crate::agent_quota::QuotaPause)]) {
+fn print_paused_agents(pauses: &[crate::agent_quota::QuotaPause]) {
     if pauses.is_empty() {
         return;
     }
     println!("⏸️  Paused agents (usage quota exhausted):");
-    for (agent, pause) in pauses {
+    for pause in pauses {
         println!(
             "   {} until {}",
-            agent,
+            pause.scope(),
             crate::agent_quota::format_until(pause.until)
         );
     }

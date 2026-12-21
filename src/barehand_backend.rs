@@ -295,6 +295,14 @@ impl AgentBackend for BarehandBackend {
         &["barehand"]
     }
 
+    fn binary(&self) -> &str {
+        BarehandBackend::binary(self)
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.config.model.as_deref()
+    }
+
     /// Barehand assigns its own session ID, so Gru's pre-generated
     /// `session_id` is ignored here.
     fn build_command(

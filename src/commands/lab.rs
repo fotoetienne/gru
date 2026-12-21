@@ -1,3 +1,5 @@
+use crate::agent_quota::{pause_end, QuotaTarget};
+use crate::agent_registry::quota_target;
 use crate::agent_runner::{EXIT_ALREADY_RUNNING, EXIT_QUOTA_EXHAUSTED};
 use crate::config::{parse_repo_entry_with_hosts, LabConfig, PolicyMode};
 use crate::github::{self, list_ready_issues_via_cli};
@@ -104,9 +106,9 @@ struct SpawnMeta {
     /// Retry attempt counter — carried through from RetryEntry so the retry
     /// queue can track attempts without depending on the registry.
     retry_attempt: u32,
-    /// Backend key of the agent the child was started with, for quota
-    /// pauses (see `agent_quota`).
-    agent_key: String,
+    /// The agent the child was started with, for quota pauses (see
+    /// `agent_quota`).
+    quota_target: QuotaTarget,
     /// Consecutive quota waits so far — carried through from RetryEntry.
     quota_waits: u32,
 }
@@ -913,19 +915,19 @@ enum LabAgentChoice<'a> {
     Use(&'a str),
     /// The repo's agent is paused on quota and no usable fallback is set.
     Paused {
-        agent_key: String,
+        target: QuotaTarget,
         until: DateTime<Utc>,
     },
 }
 
-/// Picks the agent for new Lab work: `primary` unless its backend is paused
-/// on quota, then `[agent] quota_fallback` if that runs on a different,
-/// unpaused backend whose CLI is installed. `pause_end` returns a backend's
-/// pause end, if paused.
+/// Picks the agent for new Lab work: `primary` unless it is paused on quota,
+/// then `[agent] quota_fallback` if that one isn't affected (see
+/// `agent_quota::fallback_usable`) and its CLI is installed. `pause_end`
+/// returns when an agent's pause ends, if paused.
 fn choose_lab_agent<'a>(
     config: &'a LabConfig,
     primary: &'a str,
-    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+    pause_end: impl Fn(&QuotaTarget) -> Option<DateTime<Utc>>,
 ) -> LabAgentChoice<'a> {
     choose_lab_agent_with(config, primary, pause_end, |name| {
         crate::agent_quota::agent_executable_available(name, Some(config))
@@ -937,16 +939,16 @@ fn choose_lab_agent<'a>(
 fn choose_lab_agent_with<'a>(
     config: &'a LabConfig,
     primary: &'a str,
-    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+    pause_end: impl Fn(&QuotaTarget) -> Option<DateTime<Utc>>,
     is_available: impl Fn(&str) -> bool,
 ) -> LabAgentChoice<'a> {
-    let primary_key = config.agent_backend_key(primary);
-    let Some(until) = pause_end(primary_key) else {
+    let target = quota_target(primary, Some(config));
+    let Some(until) = pause_end(&target) else {
         return LabAgentChoice::Use(primary);
     };
     if let Some(fallback) = config.agent.quota_fallback.as_deref() {
-        let fallback_key = config.agent_backend_key(fallback);
-        if fallback_key != primary_key && pause_end(fallback_key).is_none() {
+        let fallback_target = quota_target(fallback, Some(config));
+        if crate::agent_quota::fallback_usable(&target, &fallback_target, pause_end) {
             // Claiming with an uninstalled fallback would only fail to
             // spawn and use up retry attempts; wait for the reset instead.
             if is_available(fallback) {
@@ -960,15 +962,7 @@ fn choose_lab_agent_with<'a>(
             );
         }
     }
-    LabAgentChoice::Paused {
-        agent_key: primary_key.to_string(),
-        until,
-    }
-}
-
-/// End of the shared quota pause for a backend key, if one is active.
-fn quota_pause_end(agent_key: &str) -> Option<DateTime<Utc>> {
-    crate::agent_quota::paused_until(agent_key).map(|p| p.until)
+    LabAgentChoice::Paused { target, until }
 }
 
 use crate::retry_queue::instant_for;
@@ -995,10 +989,9 @@ async fn handle_resumed_quota_exit(
             log::warn!("⚠️  Failed to read registry for quota exit: {:#}", e);
             None
         });
-    let recorded_until = info.as_ref().and_then(|i| i.quota_paused_until);
-    let shared_until = info.as_ref().and_then(|i| quota_pause_end(&i.agent_name));
-    let until = recorded_until
-        .max(shared_until)
+    let until = info
+        .as_ref()
+        .and_then(|i| i.quota_pause_end())
         .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause())
         .max(Utc::now() + chrono::Duration::minutes(MIN_QUOTA_WAIT_MINS));
 
@@ -1089,7 +1082,7 @@ async fn handle_quota_exit(
     elapsed: Duration,
     retry_queue: &mut RetryQueue,
 ) {
-    // Prefer what the worker recorded on the Minion: its own backend and
+    // Prefer what the worker recorded on the Minion: its own agent and
     // pause end. Fall back to the shared pause for the agent lab spawned.
     let repo_full = github::repo_slug(&meta.owner, &meta.repo);
     let issue = meta.issue_number;
@@ -1103,7 +1096,7 @@ async fn handle_quota_exit(
             .filter(|(_, info)| info.has_resumable_dir())
             .filter_map(|(_, info)| {
                 info.quota_paused_until
-                    .map(|until| (until, info.agent_name))
+                    .map(|until| (until, info.quota_target))
             })
             .filter(|(until, _)| *until > Utc::now())
             .max_by_key(|(until, _)| *until))
@@ -1113,25 +1106,26 @@ async fn handle_quota_exit(
         log::warn!("⚠️  Failed to read registry for quota exit: {:#}", e);
         None
     });
-    let (agent_key, until) = match recorded {
-        Some((until, key)) => {
-            let until = quota_pause_end(&key).map_or(until, |shared| shared.max(until));
-            (key, until)
+    let (target, until) = match recorded {
+        Some((until, target)) => {
+            let target = target.unwrap_or_else(|| meta.quota_target.clone());
+            let until = pause_end(&target).map_or(until, |shared| shared.max(until));
+            (target, until)
         }
         None => {
-            let until = quota_pause_end(&meta.agent_key)
+            let until = pause_end(&meta.quota_target)
                 .unwrap_or_else(|| Utc::now() + crate::agent_quota::default_pause());
-            (meta.agent_key.clone(), until)
+            (meta.quota_target.clone(), until)
         }
     };
     let until = until.max(Utc::now() + chrono::Duration::minutes(MIN_QUOTA_WAIT_MINS));
 
     tprintln!(
-        "⏸️  Issue #{} paused after {:.0}s: agent '{}' quota exhausted; requeued for {} \
+        "⏸️  Issue #{} paused after {:.0}s: agent {} quota exhausted; requeued for {} \
          (retry attempts unchanged)",
         meta.issue_number,
         elapsed.as_secs_f64(),
-        agent_key,
+        target,
         crate::agent_quota::format_until(until)
     );
 
@@ -1143,8 +1137,8 @@ async fn handle_quota_exit(
         meta.retry_attempt,
         quota_waits,
         until,
-        &agent_key,
-        &format!("agent '{}' quota exhausted", agent_key),
+        &target,
+        &format!("agent {} quota exhausted", target),
         &meta.ready_label,
     );
 
@@ -2209,7 +2203,7 @@ fn held_for_quota(
     config: &LabConfig,
     candidate: &ResumableMinion,
     retry_queue: &RetryQueue,
-    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+    pause_end: impl Fn(&QuotaTarget) -> Option<DateTime<Utc>>,
 ) -> bool {
     if let (Some(issue), Some(host), Some((owner, repo))) = (
         candidate.info.issue,
@@ -2236,14 +2230,13 @@ fn held_for_quota(
     if candidate.info.orchestration_phase != OrchestrationPhase::RunningAgent {
         return false;
     }
-    // `agent_name` is always the canonical backend key (see `MinionInfo`),
-    // as in every other pause lookup.
-    match pause_end(&candidate.info.agent_name) {
+    let target = candidate.info.current_quota_target(Some(config));
+    match pause_end(&target) {
         Some(until) => {
             log::info!(
-                "⏸️  Not resuming {}: agent '{}' quota exhausted until {}",
+                "⏸️  Not resuming {}: agent {} quota exhausted until {}",
                 candidate.minion_id,
-                candidate.info.agent_name,
+                target,
                 crate::agent_quota::format_until(until)
             );
             true
@@ -2286,7 +2279,7 @@ async fn resume_interrupted_minions(
             }
             !blocked
         })
-        .filter(|c| !held_for_quota(config, c, retry_queue, quota_pause_end))
+        .filter(|c| !held_for_quota(config, c, retry_queue, pause_end))
         // A retry dispatched this cycle owns the issue until its `gru do`
         // registers itself; don't resume the old Minion alongside it.
         .filter(|c| {
@@ -2464,7 +2457,7 @@ async fn try_spawn_for_issue(
     issue_number: u64,
     label: &str,
     agent_name: &str,
-    agent_key: &str,
+    quota_target: QuotaTarget,
     children: &mut Vec<SpawnedChild>,
 ) -> Result<bool> {
     // Remove any dead registry entries before claiming, so that stale entries
@@ -2552,7 +2545,7 @@ async fn try_spawn_for_issue(
                     ready_label: label.to_string(),
                     spawned_at: Instant::now(),
                     retry_attempt: 0, // first attempt, not a retry
-                    agent_key: agent_key.to_string(),
+                    quota_target,
                     quota_waits: 0,
                 }),
             });
@@ -2646,7 +2639,7 @@ async fn spawn_for_candidate_issues(
         };
 
         let primary = config.default_agent_for_repo(&ctx.host, &ctx.owner, &ctx.repo);
-        let agent_name = match choose_lab_agent(config, primary, quota_pause_end) {
+        let agent_name = match choose_lab_agent(config, primary, pause_end) {
             LabAgentChoice::Use(agent) => {
                 if agent != primary {
                     log::info!(
@@ -2658,11 +2651,11 @@ async fn spawn_for_candidate_issues(
                 }
                 agent
             }
-            LabAgentChoice::Paused { agent_key, until } => {
+            LabAgentChoice::Paused { target, until } => {
                 log::info!(
-                    "⏸️  Not claiming issues in {}: agent '{}' quota exhausted until {}",
+                    "⏸️  Not claiming issues in {}: agent {} quota exhausted until {}",
                     ctx.spec,
-                    agent_key,
+                    target,
                     crate::agent_quota::format_until(until)
                 );
                 continue;
@@ -2726,12 +2719,13 @@ async fn spawn_for_candidate_issues(
             // `gru do` auto-resumes an existing Minion on its own agent,
             // whichever agent Lab passes, so don't claim the issue (even with
             // the fallback) while that Minion's backend is paused.
-            if let Some(key) = resumable_minion_agent(&ctx.full, candidate.number).await {
-                if let Some(until) = quota_pause_end(&key) {
+            if let Some(target) = resumable_minion_agent(config, &ctx.full, candidate.number).await
+            {
+                if let Some(until) = pause_end(&target) {
                     log::debug!(
-                        "Skipping issue #{}: its resumable Minion's agent '{}' is paused until {}",
+                        "Skipping issue #{}: its resumable Minion's agent {} is paused until {}",
                         candidate.number,
-                        key,
+                        target,
                         crate::agent_quota::format_until(until)
                     );
                     continue;
@@ -2788,7 +2782,7 @@ async fn spawn_for_candidate_issues(
                 candidate.number,
                 label,
                 agent_name,
-                config.agent_backend_key(agent_name),
+                quota_target(agent_name, Some(config)),
                 children,
             )
             .await?
@@ -2974,25 +2968,30 @@ async fn poll_and_spawn(
 /// for #618 and are not yet enqueued or dispatched. When #618 lands, this function
 /// should branch on `entry.kind` and call `spawn_resume` for continuations.
 /// Returns the number of retries dispatched.
-/// Backend key of the Minion that `gru do` would auto-resume for this issue
+/// The agent of the Minion that `gru do` would auto-resume for this issue
 /// (the most recently active non-terminal one with a worktree, as in
 /// `check_existing_minions`), or `None` if it would start fresh.
-async fn resumable_minion_agent(repo_full: &str, issue: u64) -> Option<String> {
+async fn resumable_minion_agent(
+    config: &LabConfig,
+    repo_full: &str,
+    issue: u64,
+) -> Option<QuotaTarget> {
     let repo = repo_full.to_string();
-    with_registry(move |registry| Ok(resume_target_agent(registry.find_by_issue(&repo, issue))))
+    with_registry(move |registry| Ok(resume_target(registry.find_by_issue(&repo, issue))))
         .await
         .unwrap_or_else(|e| {
             log::warn!("⚠️  Failed to read registry for retry dispatch: {:#}", e);
             None
         })
+        .map(|info| info.current_quota_target(Some(config)))
 }
 
-fn resume_target_agent(mut minions: Vec<(String, MinionInfo)>) -> Option<String> {
+fn resume_target(mut minions: Vec<(String, MinionInfo)>) -> Option<MinionInfo> {
     minions.sort_by_key(|(_, info)| std::cmp::Reverse(info.last_activity));
     minions
         .into_iter()
         .find(|(_, info)| !info.orchestration_phase.is_terminal() && info.has_resumable_dir())
-        .map(|(_, info)| info.agent_name)
+        .map(|(_, info)| info)
 }
 
 /// When a due retry must keep waiting for an agent quota, if at all.
@@ -3003,10 +3002,10 @@ fn resume_target_agent(mut minions: Vec<(String, MinionInfo)>) -> Option<String>
 /// so it waits when `choice` found no usable agent, and for a recorded quota
 /// backend's pause.
 fn retry_hold_until(
-    resume_agent: Option<&str>,
-    quota_agent: Option<&str>,
+    resume_agent: Option<&QuotaTarget>,
+    quota_agent: Option<&QuotaTarget>,
     choice: &LabAgentChoice<'_>,
-    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+    pause_end: impl Fn(&QuotaTarget) -> Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
     let choice_pause = match choice {
         LabAgentChoice::Paused { until, .. } => Some(*until),
@@ -3050,14 +3049,14 @@ async fn dispatch_due_retries(
         // own agent whatever Lab passes, so wait on its backend (and on the
         // one that hit the quota). A fresh start waits only if neither the
         // repo's agent nor the quota fallback is usable.
-        let resume_agent = resumable_minion_agent(&full_repo, entry.issue_number).await;
+        let resume_agent = resumable_minion_agent(config, &full_repo, entry.issue_number).await;
         let primary = config.default_agent_for_repo(&entry.host, &entry.owner, &entry.repo);
-        let choice = choose_lab_agent(config, primary, quota_pause_end);
+        let choice = choose_lab_agent(config, primary, pause_end);
         let held_until = retry_hold_until(
-            resume_agent.as_deref(),
-            entry.quota_agent.as_deref(),
+            resume_agent.as_ref(),
+            entry.quota_agent.as_ref(),
             &choice,
-            quota_pause_end,
+            pause_end,
         );
         if let Some(until) = held_until {
             log::info!(
@@ -3172,7 +3171,7 @@ async fn dispatch_due_retries(
                         ready_label: entry.ready_label.clone(),
                         spawned_at: Instant::now(),
                         retry_attempt: entry.attempt, // carry through for next failure
-                        agent_key: config.agent_backend_key(agent_name).to_string(),
+                        quota_target: quota_target(agent_name, Some(config)),
                         quota_waits: entry.quota_waits,
                     }),
                 });
@@ -4903,10 +4902,10 @@ async fn sweep_policy_allows_merge(
     // A quota-paused backend can't produce a verdict, and invoking it would
     // count failures toward escalation. Wait for the reset, keeping any
     // unjudged GitHub merge cancelled.
-    if let Some(pause) = crate::agent_quota::paused_until(backend.config_key()) {
+    if let Some(pause) = crate::agent_quota::backend_paused_until(&*backend) {
         log::info!(
-            "⏸️  Auto-merge sweep: agent '{}' quota paused until {}; deferring merge judge for PR #{} in {}/{}",
-            backend.config_key(),
+            "⏸️  Auto-merge sweep: agent {} quota paused until {}; deferring merge judge for PR #{} in {}/{}",
+            pause.scope(),
             crate::agent_quota::format_until(pause.until),
             pr_number,
             owner,
@@ -5717,7 +5716,7 @@ esac
             ready_label: labels::TODO.into(),
             spawned_at: Instant::now(),
             retry_attempt: 1,
-            agent_key: "claude".to_string(),
+            quota_target: builtin("claude"),
             quota_waits: 0,
         };
         let mut retries = RetryQueue::new(3, 300);
@@ -5794,7 +5793,11 @@ esac
         }
 
         let reset = Utc::now() + chrono::Duration::hours(2);
-        crate::agent_quota::record_pause("antigravity", reset, "Individual quota reached");
+        crate::agent_quota::record_pause(
+            &builtin("antigravity"),
+            reset,
+            "Individual quota reached",
+        );
 
         let meta = SpawnMeta {
             host: "github.com".into(),
@@ -5806,7 +5809,7 @@ esac
             // Already at the last allowed attempt: a counted failure here
             // would trip the circuit breaker.
             retry_attempt: 1,
-            agent_key: "antigravity".to_string(),
+            quota_target: builtin("antigravity"),
             quota_waits: 0,
         };
         let mut retries = RetryQueue::new(1, 300);
@@ -5823,13 +5826,18 @@ esac
         let entry = entries[0];
         assert_eq!(entry.kind, RetryKind::QuotaWait);
         assert_eq!(entry.attempt, 1, "quota exits don't use up retry attempts");
-        assert_eq!(entry.quota_agent.as_deref(), Some("antigravity"));
+        assert_eq!(entry.quota_agent, Some(builtin("antigravity")));
         let wait = entry.due_at.saturating_duration_since(Instant::now());
         assert!(
             (Duration::from_secs(7100)..=Duration::from_secs(7200)).contains(&wait),
             "due at the quota reset, got {:?}",
             wait
         );
+    }
+
+    /// The quota target of a built-in agent with default settings.
+    fn builtin(name: &str) -> QuotaTarget {
+        quota_target(name, None)
     }
 
     fn quota_lab_config(fallback: Option<&str>) -> LabConfig {
@@ -5856,11 +5864,11 @@ esac
             choose_lab_agent_with(
                 &config,
                 "agy-high",
-                |k| (k == "antigravity").then_some(until),
+                |t| (t.backend == "antigravity").then_some(until),
                 |_| true
             ),
             LabAgentChoice::Paused {
-                agent_key: "antigravity".to_string(),
+                target: builtin("antigravity"),
                 until
             }
         );
@@ -5874,7 +5882,7 @@ esac
             choose_lab_agent_with(
                 &config,
                 "agy-high",
-                |k| (k == "antigravity").then_some(until),
+                |t| (t.backend == "antigravity").then_some(until),
                 |_| true
             ),
             LabAgentChoice::Use("claude")
@@ -5890,7 +5898,7 @@ esac
             choose_lab_agent_with(
                 &config,
                 "agy-high",
-                |k| (k == "antigravity").then_some(until),
+                |t| (t.backend == "antigravity").then_some(until),
                 |_| true
             ),
             LabAgentChoice::Paused { .. }
@@ -5901,11 +5909,46 @@ esac
             choose_lab_agent_with(
                 &config,
                 "agy-high",
-                |k| (k == "antigravity").then_some(until),
+                |t| (t.backend == "antigravity").then_some(until),
                 |_| false
             ),
             LabAgentChoice::Paused { .. }
         ));
+    }
+
+    #[test]
+    fn test_choose_lab_agent_matches_pauses_by_model() {
+        let mut config = quota_lab_config(None);
+        for (name, model) in [("claude-opus", "opus"), ("claude-sonnet", "sonnet")] {
+            config.agent.profiles.insert(
+                name.to_string(),
+                toml::from_str(&format!("backend = \"claude\"\nmodel = \"{model}\"")).unwrap(),
+            );
+        }
+        let until = Utc::now() + chrono::Duration::hours(1);
+        let opus = |t: &QuotaTarget| (t.model.as_deref() == Some("opus")).then_some(until);
+        assert!(matches!(
+            choose_lab_agent_with(&config, "claude-opus", opus, |_| true),
+            LabAgentChoice::Paused { .. }
+        ));
+        assert_eq!(
+            choose_lab_agent_with(&config, "claude-sonnet", opus, |_| true),
+            LabAgentChoice::Use("claude-sonnet")
+        );
+        // A fallback on the same backend works when it uses another model.
+        config.agent.quota_fallback = Some("claude-sonnet".to_string());
+        assert_eq!(
+            choose_lab_agent_with(&config, "claude-opus", opus, |_| true),
+            LabAgentChoice::Use("claude-sonnet")
+        );
+
+        // Resuming a Minion checks the profile it was started with.
+        let empty = RetryQueue::new(3, 300);
+        let mut candidate = make_resumable("M001", "fotoetienne/gru", Some(42));
+        candidate.info.agent_profile = Some("claude-opus".to_string());
+        assert!(held_for_quota(&config, &candidate, &empty, opus));
+        candidate.info.agent_profile = Some("claude-sonnet".to_string());
+        assert!(!held_for_quota(&config, &candidate, &empty, opus));
     }
 
     #[test]
@@ -5959,7 +6002,7 @@ esac
     fn test_held_for_quota_waits_for_agent_phase_and_pending_retry() {
         let config = test_lab_config(vec!["fotoetienne/gru"]);
         let until = Utc::now() + chrono::Duration::hours(1);
-        let paused_claude = |k: &str| (k == "claude").then_some(until);
+        let paused_claude = |t: &QuotaTarget| (t.backend == "claude").then_some(until);
         let empty = RetryQueue::new(3, 300);
 
         // RunningAgent on a paused backend: hold.
@@ -5983,7 +6026,7 @@ esac
             0,
             0,
             Utc::now(),
-            "claude",
+            &builtin("claude"),
             "quota",
             labels::TODO,
         );
@@ -6307,7 +6350,7 @@ esac
             1,
             2,
             Utc::now() + chrono::Duration::hours(1),
-            "claude",
+            &builtin("claude"),
             "quota",
             labels::TODO,
         );
@@ -6365,7 +6408,7 @@ esac
                 ready_label: labels::TODO.to_string(),
                 spawned_at: Instant::now(),
                 retry_attempt: 0,
-                agent_key: "claude".to_string(),
+                quota_target: builtin("claude"),
                 quota_waits: 0,
             }),
         }];
@@ -6426,7 +6469,7 @@ esac
             ready_label: "gru:todo".to_string(),
             spawned_at: Instant::now(),
             retry_attempt: 0,
-            agent_key: "claude".to_string(),
+            quota_target: builtin("claude"),
             quota_waits: 0,
         };
         assert_eq!(meta.issue_number, 42);
@@ -6537,6 +6580,7 @@ esac
             pr_merged: false,
             wake_reason: None,
             quota_paused_until: None,
+            quota_target: None,
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
@@ -6591,7 +6635,7 @@ esac
         info.record_resume_attempt();
         assert!(find_wake_candidates(&[("M001".to_string(), info.clone())], 3).is_empty());
 
-        info.record_quota_exit(Utc::now() - chrono::Duration::minutes(1));
+        info.record_quota_exit(Utc::now() - chrono::Duration::minutes(1), builtin("claude"));
         let minions = vec![("M001".to_string(), info.clone())];
         assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
         assert!(quota_wait_over(&info, Utc::now()));
@@ -6862,7 +6906,7 @@ esac
     fn test_retry_hold_until_waits_on_auto_resumed_minions_backend() {
         let until = Utc::now() + chrono::Duration::hours(1);
         let later = until + chrono::Duration::hours(1);
-        let pauses = |k: &str| match k {
+        let pauses = |t: &QuotaTarget| match t.backend.as_str() {
             "antigravity" => Some(until),
             "codex" => Some(later),
             _ => None,
@@ -6872,41 +6916,46 @@ esac
         assert_eq!(retry_hold_until(None, None, &fallback, pauses), None);
         // Fresh start with nothing usable: wait for the choice's pause.
         let paused = LabAgentChoice::Paused {
-            agent_key: "antigravity".to_string(),
+            target: builtin("antigravity"),
             until,
         };
         assert_eq!(retry_hold_until(None, None, &paused, pauses), Some(until));
         // The Minion that will be auto-resumed is on a paused backend: wait,
         // even though Lab would pass the fallback.
         assert_eq!(
-            retry_hold_until(Some("antigravity"), None, &fallback, pauses),
+            retry_hold_until(Some(&builtin("antigravity")), None, &fallback, pauses),
             Some(until)
         );
         // Auto-resume on a usable backend: no hold, even if the choice is paused.
         assert_eq!(
-            retry_hold_until(Some("claude"), None, &paused, pauses),
+            retry_hold_until(Some(&builtin("claude")), None, &paused, pauses),
             None
         );
         // Quota wait whose worktree is gone (fresh start): its old backend
         // has recovered, but the repo's agent is paused with no fallback.
         assert_eq!(
-            retry_hold_until(None, Some("claude"), &paused, pauses),
+            retry_hold_until(None, Some(&builtin("claude")), &paused, pauses),
             Some(until)
         );
         // ...and with a usable choice, it still waits for the quota backend.
         assert_eq!(
-            retry_hold_until(None, Some("codex"), &fallback, pauses),
+            retry_hold_until(None, Some(&builtin("codex")), &fallback, pauses),
             Some(later)
         );
         // Both set: the later pause wins.
         assert_eq!(
-            retry_hold_until(Some("antigravity"), Some("codex"), &fallback, pauses),
+            retry_hold_until(
+                Some(&builtin("antigravity")),
+                Some(&builtin("codex")),
+                &fallback,
+                pauses
+            ),
             Some(later)
         );
     }
 
     #[test]
-    fn test_resume_target_agent_picks_most_recent_live_worktree() {
+    fn test_resume_target_picks_most_recent_live_worktree() {
         let tmp = tempfile::tempdir().unwrap();
         let mut old = make_resumable("M001", "o/r", Some(1)).info;
         old.worktree = tmp.path().to_path_buf();
@@ -6931,11 +6980,13 @@ esac
             ("M004".to_string(), gone),
         ];
         assert_eq!(
-            resume_target_agent(minions.clone()).as_deref(),
+            resume_target(minions.clone())
+                .map(|i| i.agent_name)
+                .as_deref(),
             Some("antigravity")
         );
         let terminal_only: Vec<_> = minions.into_iter().skip(2).collect();
-        assert_eq!(resume_target_agent(terminal_only), None);
+        assert!(resume_target(terminal_only).is_none());
     }
 
     // --- sort_and_dedup_resumable tests ---
@@ -6977,6 +7028,7 @@ esac
                 pr_merged: false,
                 wake_reason: None,
                 quota_paused_until: None,
+                quota_target: None,
                 archived_at: None,
                 pending_review_sha: None,
                 session_established: None,

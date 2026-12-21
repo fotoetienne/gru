@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::agent::{AgentBackend, TokenUsage};
+use crate::agent_quota::QuotaTarget;
 use crate::file_lock::lock_with_timeout;
 use crate::github::{
     infer_github_host, is_issue_closed_via_cli, is_pr_merged_via_cli, is_pr_open_via_cli,
@@ -411,7 +412,7 @@ struct TtlArchiveCandidate {
     quota_paused_until: Option<DateTime<Utc>>,
 }
 
-/// Records on each paused Minion any extension of its backend's shared
+/// Records on each paused Minion any extension of its agent's shared
 /// pause, so the extended deadline is kept after the Minion's own recorded
 /// reset passes (when [`MinionInfo::quota_pause_end`] stops merging in the
 /// shared pause). Runs on every archive scan, i.e. each Lab poll.
@@ -726,8 +727,7 @@ pub(crate) struct MinionInfo {
     pub(crate) token_usage: Option<TokenUsage>,
     /// Canonical name of the agent backend used by this minion (one of
     /// `AVAILABLE_AGENTS`, e.g. "claude", "codex") — never a profile name
-    /// (that goes in `agent_profile`). Quota pause lookups use it directly
-    /// as the backend key.
+    /// (that goes in `agent_profile`).
     #[serde(default = "default_agent_name")]
     pub(crate) agent_name: String,
     /// Named `[agent.profiles.<name>]` preset this minion was started with,
@@ -771,6 +771,11 @@ pub(crate) struct MinionInfo {
     /// next starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) quota_paused_until: Option<DateTime<Utc>>,
+    /// The backend, binary and model whose shared pause this Minion waits
+    /// for (see [`MinionInfo::quota_pause_end`]). Only meaningful with
+    /// `quota_paused_until`; absent in entries paused by older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quota_target: Option<QuotaTarget>,
     /// Timestamp when this minion was auto-archived (PR merged, issue closed, or TTL expired).
     /// Archived minions are hidden from `gru status` by default; use `--all` to show them.
     #[serde(default)]
@@ -999,6 +1004,41 @@ impl MinionInfo {
         self.attempt_count = self.attempt_count.saturating_add(1);
     }
 
+    /// When this Minion's quota pause ends: its recorded pause, or the shared
+    /// pause on its agent if a peer has extended it since (the retry waits
+    /// for that). Once the recorded pause has passed it is returned as is: a
+    /// later, unrelated pause on the same agent isn't this Minion's.
+    /// `None` if the Minion was never paused on quota.
+    pub(crate) fn quota_pause_end(&self) -> Option<DateTime<Utc>> {
+        self.quota_pause_end_with(crate::agent_quota::pause_end)
+    }
+
+    fn quota_pause_end_with(
+        &self,
+        shared: impl Fn(&QuotaTarget) -> Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        let recorded = self.quota_paused_until?;
+        if recorded <= Utc::now() {
+            return Some(recorded);
+        }
+        let shared_end = self.quota_target.as_ref().and_then(shared);
+        Some(shared_end.map_or(recorded, |until| until.max(recorded)))
+    }
+
+    /// The backend, binary and model this Minion's agent would run on if
+    /// resumed now with `config`.
+    pub(crate) fn current_quota_target(
+        &self,
+        config: Option<&crate::config::LabConfig>,
+    ) -> QuotaTarget {
+        let agent = crate::agent_registry::recorded_agent_cli_name(
+            &self.agent_name,
+            self.agent_profile.as_deref(),
+            config,
+        );
+        crate::agent_registry::quota_target(&agent, config)
+    }
+
     /// Records that the agent run stopped on an exhausted usage quota: pauses
     /// the Minion until `until` and undoes the attempt this run's resume
     /// counted. Hitting a quota says nothing about whether the task can
@@ -1008,28 +1048,10 @@ impl MinionInfo {
     /// Every agent run of an existing Minion goes through a resume that
     /// counted itself; a brand-new Minion's first run is at zero, so the
     /// refund saturates there.
-    /// When this Minion's quota pause ends: its recorded pause, or the shared
-    /// backend pause if a peer has extended it since (the retry waits for
-    /// that). Once the recorded pause has passed it is returned as is: a
-    /// later, unrelated pause on the same backend isn't this Minion's.
-    /// `None` if the Minion was never paused on quota.
-    pub(crate) fn quota_pause_end(&self) -> Option<DateTime<Utc>> {
-        self.quota_pause_end_with(|key| crate::agent_quota::paused_until(key).map(|p| p.until))
-    }
-
-    fn quota_pause_end_with(
-        &self,
-        shared: impl Fn(&str) -> Option<DateTime<Utc>>,
-    ) -> Option<DateTime<Utc>> {
-        let recorded = self.quota_paused_until?;
-        if recorded <= Utc::now() {
-            return Some(recorded);
-        }
-        Some(shared(&self.agent_name).map_or(recorded, |until| until.max(recorded)))
-    }
-
-    pub(crate) fn record_quota_exit(&mut self, until: DateTime<Utc>) {
+    /// `target` is what the run was using.
+    pub(crate) fn record_quota_exit(&mut self, until: DateTime<Utc>, target: QuotaTarget) {
         self.quota_paused_until = Some(until);
+        self.quota_target = Some(target);
         self.attempt_count = self.attempt_count.saturating_sub(1);
     }
 
@@ -1703,6 +1725,7 @@ pub(crate) mod test_support {
             pr_merged: false,
             wake_reason: None,
             quota_paused_until: None,
+            quota_target: None,
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
@@ -1830,7 +1853,7 @@ mod tests {
         let until = Utc::now() + chrono::Duration::hours(1);
         let mut info = test_minion_info();
         // A fresh Minion's first run hits the quota: nothing to refund.
-        info.record_quota_exit(until);
+        info.record_quota_exit(until, test_quota_target());
         assert_eq!(info.attempt_count, 0);
         assert_eq!(info.quota_paused_until, Some(until));
 
@@ -1838,7 +1861,7 @@ mod tests {
         info.record_resume_attempt();
         for _ in 0..5 {
             info.record_resume_attempt();
-            info.record_quota_exit(until);
+            info.record_quota_exit(until, test_quota_target());
         }
         assert_eq!(info.attempt_count, 1);
 
@@ -1846,7 +1869,7 @@ mod tests {
         // Lab still resumes it after the reset.
         info.attempt_count = 3;
         info.record_resume_attempt();
-        info.record_quota_exit(until);
+        info.record_quota_exit(until, test_quota_target());
         assert_eq!(info.attempt_count, 3);
 
         // A resume after the reset that runs normally counts.
@@ -2873,6 +2896,35 @@ mod tests {
         assert_eq!(info.pending_review_sha, None);
     }
 
+    fn test_quota_target() -> QuotaTarget {
+        crate::agent_registry::quota_target("claude", None)
+    }
+
+    #[test]
+    fn test_current_quota_target_follows_the_recorded_profile() {
+        let config: crate::config::LabConfig = toml::from_str(
+            "[agent.profiles.work]\nbackend = \"claude\"\nbinary = \"claude-work\"\n\
+             model = \"opus\"\n",
+        )
+        .unwrap();
+        let mut info = test_minion_info();
+        info.agent_name = "claude".to_string();
+        assert_eq!(
+            info.current_quota_target(Some(&config)),
+            test_quota_target()
+        );
+        info.agent_profile = Some("work".to_string());
+        let target = info.current_quota_target(Some(&config));
+        assert_eq!(target.binary, "claude-work");
+        assert_eq!(target.model.as_deref(), Some("opus"));
+        // A deleted profile falls back to the backend, as a resume does.
+        info.agent_profile = Some("gone".to_string());
+        assert_eq!(
+            info.current_quota_target(Some(&config)),
+            test_quota_target()
+        );
+    }
+
     #[test]
     fn test_quota_pause_end_follows_shared_extension() {
         let now = Utc::now();
@@ -2882,6 +2934,12 @@ mod tests {
         assert_eq!(info.quota_pause_end_with(|_| Some(extended)), None);
 
         info.quota_paused_until = Some(now + chrono::Duration::hours(1));
+        // An entry from an older version doesn't say what it waits for.
+        assert_eq!(
+            info.quota_pause_end_with(|_| Some(extended)),
+            info.quota_paused_until
+        );
+        info.quota_target = Some(test_quota_target());
         // A peer extended the backend's pause to four days.
         assert_eq!(
             info.quota_pause_end_with(|_| Some(extended)),
@@ -2941,7 +2999,8 @@ mod tests {
         let now = Utc::now();
         let mut paused = test_minion_info();
         paused.quota_paused_until = Some(now + chrono::Duration::hours(1));
-        let agent = paused.agent_name.clone();
+        let target = test_quota_target();
+        paused.quota_target = Some(target.clone());
         registry.register("M001".to_string(), paused).unwrap();
         registry
             .register("M002".to_string(), test_minion_info())
@@ -2949,7 +3008,7 @@ mod tests {
 
         // A peer extends the backend's pause to four days.
         let extended = now + chrono::Duration::days(4);
-        crate::agent_quota::record_pause(&agent, extended, "weekly limit");
+        crate::agent_quota::record_pause(&target, extended, "weekly limit");
         persist_quota_extensions(&mut registry).unwrap();
 
         let recorded = registry.get("M001").unwrap().quota_paused_until.unwrap();

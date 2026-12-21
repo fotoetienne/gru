@@ -6,7 +6,7 @@
 //! and passes normalized `AgentEvent` values to the caller's callback.
 
 use crate::agent::{AgentBackend, AgentEvent, TimestampedEventRef, TokenUsage};
-use crate::agent_quota::{QuotaExhausted, QuotaTracker};
+use crate::agent_quota::{QuotaExhausted, QuotaTarget, QuotaTracker};
 use crate::silence_watchdog::{SilenceContext, SilenceLimits, SilenceWatchdog};
 use anyhow::{Context, Result};
 use std::future::Future;
@@ -139,7 +139,7 @@ pub(crate) struct AgentRunResult {
     pub(crate) captured_session_id: Option<String>,
     /// Set when the process exited non-zero after reporting that its usage
     /// quota is exhausted. The runner has already recorded the backend's
-    /// pause (see `agent_quota::record_pause`).
+    /// pause (see `agent_quota::record_quota_async`).
     pub(crate) quota: Option<QuotaExhausted>,
 }
 
@@ -465,6 +465,8 @@ where
             // through the backend's error hook so tool output can't match.
             if serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
                 stdout_quota.observe(trimmed);
+            } else if let Some(hit) = backend.quota_limit(trimmed) {
+                stdout_quota.merge(hit);
             } else if let Some(text) = backend.quota_error_text(trimmed) {
                 stdout_quota.observe(&text);
             }
@@ -705,28 +707,23 @@ fn failed_exit_status() -> std::process::ExitStatus {
     }
 }
 
-/// Logs a detected quota error and records the backend's shared pause.
-/// The pause file update runs on the blocking pool (see
-/// `agent_quota::record_pause_async`).
+/// Logs a detected quota error and records the shared pause for what the
+/// limit covers. The pause file update runs on the blocking pool (see
+/// `agent_quota::record_quota_async`).
 async fn record_quota_pause(backend: &dyn AgentBackend, hit: &QuotaExhausted) {
-    let until = hit.pause_until(chrono::Utc::now());
     let source = if hit.reset_at.is_some() {
-        "reported by the agent"
+        "reset time reported by the agent"
     } else {
         "default pause; the agent gave no reset time"
     };
     log::warn!(
-        "⏸️  Agent '{}' quota exhausted: {}",
+        "⏸️  Agent '{}' quota exhausted: {} ({})",
         backend.config_key(),
-        hit.message
-    );
-    log::warn!(
-        "⏸️  Pausing '{}' until {} ({})",
-        backend.config_key(),
-        crate::agent_quota::format_until(until),
+        hit.message,
         source
     );
-    crate::agent_quota::record_pause_async(backend.config_key(), until, &hit.message).await;
+    let until = hit.pause_until(chrono::Utc::now());
+    crate::agent_quota::record_quota_async(&QuotaTarget::of(backend), hit, until).await;
 }
 
 /// Accumulates token usage from an `AgentEvent` into a running total.
@@ -1469,6 +1466,111 @@ mod tests {
         .unwrap()
     }
 
+    /// The pause on a built-in agent with default settings.
+    fn pause_on(agent: &str) -> Option<crate::agent_quota::QuotaPause> {
+        crate::agent_quota::paused_until(&crate::agent_registry::quota_target(agent, None))
+    }
+
+    fn script_pause() -> Option<crate::agent_quota::QuotaPause> {
+        crate::agent_quota::backend_paused_until(&ScriptBackend::new("", false))
+    }
+
+    /// Runs `backend` on a script that prints `lines` and exits 1.
+    async fn run_failing_claude(
+        backend: &crate::claude_backend::ClaudeBackend,
+        lines: &[String],
+        dir: &std::path::Path,
+    ) -> AgentRunResult {
+        let script = format!("cat <<'EOF'\n{}\nEOF\nexit 1", lines.join("\n"));
+        run_agent_with_stream_monitoring(
+            sh(&script),
+            backend,
+            dir,
+            None,
+            None::<fn(&AgentEvent)>,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The records Claude Code 2.1.352 writes when a request is refused by
+    /// `limit_type` (unrelated fields trimmed).
+    fn claude_limit_records(limit_type: &str, resets_at: i64, text: &str) -> Vec<String> {
+        vec![
+            format!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{resets_at},"rateLimitType":"{limit_type}","isUsingOverage":false}}}}"#
+            ),
+            format!(
+                r#"{{"type":"assistant","message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"{text}"}}]}},"error":"rate_limit"}}"#
+            ),
+            format!(r#"{{"type":"result","subtype":"success","is_error":true,"result":"{text}"}}"#),
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_claude_opus_limit_pauses_only_opus_on_that_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let claude = |binary: &str, model: Option<&str>| {
+            crate::claude_backend::ClaudeBackend::new(
+                None,
+                Some(binary.to_string()),
+                model.map(str::to_string),
+            )
+        };
+        let pause = |binary: &str, model: Option<&str>| {
+            crate::agent_quota::backend_paused_until(&claude(binary, model)).map(|p| p.until)
+        };
+
+        let resets_at = chrono::Utc::now().timestamp() + 2 * 86_400;
+        // The text's own reset time is far off, so the result shows that the
+        // structured record's is used.
+        let text = "You've hit your Opus limit · resets in 5m";
+        let lines = claude_limit_records("seven_day_opus", resets_at, text);
+        let result = run_failing_claude(&claude("claude", Some("opus")), &lines, tmp.path()).await;
+        let hit = result.quota.expect("quota detected");
+        assert_eq!(hit.model.as_deref(), Some("opus"));
+        assert_eq!(hit.message, text);
+
+        let reset = chrono::DateTime::from_timestamp(resets_at, 0);
+        assert_eq!(pause("claude", Some("opus")), reset);
+        assert_eq!(pause("claude", Some("claude-opus-5-5")), reset);
+        assert_eq!(pause("claude", Some("sonnet")), None);
+        assert_eq!(pause("claude-work", Some("opus")), None);
+
+        // A general limit covers the other models, but not the other binary.
+        let lines = claude_limit_records(
+            "five_hour",
+            resets_at,
+            "You've hit your 5-hour limit · resets in 5m",
+        );
+        run_failing_claude(&claude("claude", Some("opus")), &lines, tmp.path()).await;
+        assert_eq!(pause("claude", Some("sonnet")), reset);
+        assert_eq!(pause("claude", None), reset);
+        assert_eq!(pause("claude-work", Some("sonnet")), None);
+    }
+
+    #[tokio::test]
+    async fn test_claude_transient_and_fast_limits_do_not_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        // A transient 429 is `rejected` too, without a limit type.
+        let event = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","isUsingOverage":false}}"#;
+        for text in [
+            "API Error: Server is temporarily limiting requests (not your usage limit) · This request would exceed your account's rate limit.",
+            "You've hit your fast limit",
+        ] {
+            let mut lines = claude_limit_records("", 0, text);
+            lines[0] = event.to_string();
+            let backend = crate::claude_backend::ClaudeBackend::default();
+            let result = run_failing_claude(&backend, &lines, tmp.path()).await;
+            assert!(result.quota.is_none(), "{text}");
+        }
+        assert!(crate::agent_quota::list_pauses().is_empty());
+    }
+
     #[tokio::test]
     async fn test_pi_zero_exit_quota_failure_is_a_quota_pause() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1482,7 +1584,7 @@ mod tests {
         let result = run_pi_script(&script).await;
         assert!(!result.status.success(), "terminal error must fail the run");
         assert!(result.quota.is_some(), "quota detected despite exit 0");
-        assert!(crate::agent_quota::paused_until("pi").is_some());
+        assert!(pause_on("pi").is_some());
     }
 
     #[tokio::test]
@@ -1511,7 +1613,7 @@ exit 1"#;
         // `gru do` exits with EXIT_QUOTA_EXHAUSTED when this is set, which
         // Lab requeues without counting a failure.
         let hit = result.quota.expect("quota detected");
-        let pause = crate::agent_quota::paused_until("claude").expect("pause recorded");
+        let pause = pause_on("claude").expect("pause recorded");
         assert_eq!(pause.message, hit.message);
         // The runner reads the real clock, so `reset_at` is `None` (default
         // pause) if 3:40am next falls in a daylight-saving gap. Parsing is
@@ -1530,7 +1632,7 @@ exit 1"#;
         let result = run_pi_script(&script).await;
         assert!(!result.status.success());
         assert!(result.quota.is_none());
-        assert!(crate::agent_quota::paused_until("pi").is_none());
+        assert!(pause_on("pi").is_none());
     }
 
     #[tokio::test]
@@ -1618,7 +1720,7 @@ exit 1"#;
             .signed_duration_since(chrono::Utc::now())
             .num_seconds();
         assert!((2 * 3600 + 29 * 60..=2 * 3600 + 30 * 60).contains(&secs));
-        let pause = crate::agent_quota::paused_until("script").expect("pause recorded");
+        let pause = script_pause().expect("pause recorded");
         assert_eq!(pause.until, hit.reset_at.unwrap());
     }
 
@@ -1640,7 +1742,7 @@ exit 1"#;
         let result = run_script("echo 'usage limit reached, resets in 1h' >&2; exit 0").await;
         assert!(result.status.success());
         assert!(result.quota.is_none());
-        assert!(crate::agent_quota::paused_until("script").is_none());
+        assert!(script_pause().is_none());
     }
 
     #[tokio::test]
@@ -1667,7 +1769,7 @@ exit 1"#;
             run_script("echo 'usage limit reached, resets in 1h'; echo 'tool:Bash'; exit 1").await;
         assert!(!result.status.success());
         assert!(result.quota.is_none());
-        assert!(crate::agent_quota::paused_until("script").is_none());
+        assert!(script_pause().is_none());
     }
 
     #[tokio::test]
@@ -1683,7 +1785,7 @@ exit 1"#;
         .await;
         assert!(!result.status.success());
         assert!(result.quota.is_none());
-        assert!(crate::agent_quota::paused_until("script").is_none());
+        assert!(script_pause().is_none());
     }
 
     #[test]
@@ -1733,7 +1835,7 @@ exit 1"#;
         let result = run_script("echo 'usage limit reached' >&2; kill -TERM $$").await;
         assert!(result.status.code().is_none());
         assert!(result.quota.is_none());
-        assert!(crate::agent_quota::paused_until("script").is_none());
+        assert!(script_pause().is_none());
     }
 
     #[test]

@@ -3349,7 +3349,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(is_ci_quota_paused(&err), "{err:#}");
-        assert!(crate::agent_quota::paused_until("script").is_some());
+        assert!(crate::agent_quota::backend_paused_until(&backend).is_some());
     }
 
     #[tokio::test]

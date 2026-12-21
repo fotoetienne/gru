@@ -2,6 +2,7 @@ use super::super::rebase::{fetch_base_branch, is_up_to_date};
 use super::agent::{invoke_agent_for_reviews, ResponseQuotaPaused};
 use super::types::{IssueContext, WorktreeContext, MAX_REBASE_ATTEMPTS, MAX_REVIEW_ROUNDS};
 use crate::agent::AgentBackend;
+use crate::agent_quota::QuotaTarget;
 use crate::ci;
 use crate::config::PolicyMode;
 use crate::github;
@@ -482,7 +483,7 @@ async fn auto_rebase_pr(
             // backend that resumes its latest session; Claude may not be
             // installed, and the Minion's own agent is about to come back.
             if own_backend_paused_without_fallback(
-                crate::agent_quota::paused_until(backend.config_key()).is_some(),
+                crate::agent_quota::backend_paused_until(backend).is_some(),
                 quota_fallback.is_some(),
             ) {
                 println!(
@@ -496,7 +497,16 @@ async fn auto_rebase_pr(
             // `None` makes run_agent_rebase use the default agent.
             let chosen_key =
                 chosen.map_or(crate::agent_registry::DEFAULT_AGENT, |b| b.config_key());
-            if crate::agent_quota::paused_until(chosen_key).is_some() {
+            let chosen_target = chosen.map_or_else(
+                || {
+                    crate::agent_registry::quota_target(
+                        crate::agent_registry::DEFAULT_AGENT,
+                        crate::config::try_load_agent_config_lenient().as_ref(),
+                    )
+                },
+                QuotaTarget::of,
+            );
+            if crate::agent_quota::paused_until(&chosen_target).is_some() {
                 println!(
                     "⏸️  Agent '{}' quota exhausted; deferring conflict resolution",
                     chosen_key
@@ -1140,7 +1150,7 @@ fn ready_to_merge_sleep(cycles: u32, caps: &ReadySleepCaps) -> Duration {
 /// sleep.
 fn current_ready_to_merge_sleep(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> Duration {
     let judge_backend = ctx.judge_backend.as_deref().unwrap_or(ctx.backend);
-    let quota_remaining = crate::agent_quota::paused_until(judge_backend.config_key())
+    let quota_remaining = crate::agent_quota::backend_paused_until(judge_backend)
         .map(|p| (p.until - Utc::now()).to_std().unwrap_or(Duration::ZERO));
     let caps = ReadySleepCaps {
         pending: state.judge_state.has_pending_merge()
@@ -1404,8 +1414,8 @@ async fn handle_ready_to_merge(
     // errors don't count toward the judge's failure cap and escalate a ready PR.
     // The caller waits a poll interval before re-checking.
     let judge_backend = ctx.judge_backend.as_deref().unwrap_or(ctx.backend);
-    if let Some(pause) = crate::agent_quota::paused_until(judge_backend.config_key()) {
-        announce_quota_deferral(judge_backend.config_key(), pause.until);
+    if let Some(pause) = crate::agent_quota::backend_paused_until(judge_backend) {
+        announce_quota_deferral(&QuotaTarget::of(judge_backend), pause.until);
         // No verdict can come while paused. `quiet_reconcile` keeps policy-file
         // protection and cancellation of unapproved merges running (repeated
         // ReadyToMerge events skip the quiet timeout), and is observe-aware:
@@ -1888,19 +1898,19 @@ fn quota_defer_wait(until: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
 }
 
 /// Prints that agent runs are deferred, once per pause.
-fn announce_quota_deferral(key: &str, until: DateTime<Utc>) {
-    // Keyed by agent too, so two backends paused until the same moment
+fn announce_quota_deferral(target: &QuotaTarget, until: DateTime<Utc>) {
+    // Keyed by agent too, so two agents paused until the same moment
     // each announce. A std mutex is fine here: the lock is never held across
     // an `.await`, and the critical section is a compare and a print.
-    static ANNOUNCED: std::sync::Mutex<Option<(String, DateTime<Utc>)>> =
+    static ANNOUNCED: std::sync::Mutex<Option<(QuotaTarget, DateTime<Utc>)>> =
         std::sync::Mutex::new(None);
     let mut announced = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
-    let current = (key.to_string(), until);
+    let current = (target.clone(), until);
     if announced.as_ref() != Some(&current) {
         *announced = Some(current);
         println!(
-            "⏸️  Agent '{}' quota exhausted; deferring review and comment responses until {}",
-            key,
+            "⏸️  Agent {} quota exhausted; deferring review and comment responses until {}",
+            target,
             crate::agent_quota::format_until(until)
         );
     }
@@ -1917,20 +1927,17 @@ fn announce_quota_deferral(key: &str, until: DateTime<Utc>) {
 /// returning straight away would re-fetch the same feedback in a tight
 /// GitHub API loop for the whole pause.
 async fn defer_for_quota(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> Option<LoopAction> {
-    defer_for_quota_with(state, ctx, |key| {
-        crate::agent_quota::paused_until(key).map(|p| p.until)
-    })
-    .await
+    defer_for_quota_with(state, ctx, crate::agent_quota::pause_end).await
 }
 
 async fn defer_for_quota_with(
     state: &MonitorLoopState,
     ctx: &MonitorContext<'_>,
-    pause_end: impl Fn(&str) -> Option<DateTime<Utc>>,
+    pause_end: impl Fn(&QuotaTarget) -> Option<DateTime<Utc>>,
 ) -> Option<LoopAction> {
-    let key = ctx.backend.config_key();
-    let until = pause_end(key)?;
-    announce_quota_deferral(key, until);
+    let target = QuotaTarget::of(ctx.backend);
+    let until = pause_end(&target)?;
+    announce_quota_deferral(&target, until);
     let wait = quota_defer_wait(until, Utc::now());
     Some(
         sleep_with_timeout(wait, state, ctx)
@@ -2400,7 +2407,7 @@ async fn continue_quota_checkpoint(
     if !quota_checkpoint_pending(state, ctx) {
         return None;
     }
-    if crate::agent_quota::paused_until(ctx.backend.config_key()).is_some() {
+    if crate::agent_quota::backend_paused_until(ctx.backend).is_some() {
         return None;
     }
     let checkout = &ctx.wt_ctx.checkout_path;
@@ -3249,8 +3256,8 @@ async fn sleep_until_quota_pause(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
 ) -> Option<LoopAction> {
-    let key = ctx.backend.config_key();
-    let pause = crate::agent_quota::paused_until(key).map(|p| p.until);
+    let target = QuotaTarget::of(ctx.backend);
+    let pause = crate::agent_quota::pause_end(&target);
     match quota_sleep_plan(
         pause,
         state.quota_hold_merge_cancelled,
@@ -3270,7 +3277,7 @@ async fn sleep_until_quota_pause(
     tokio::select! {
         action = sleep_with_timeout(backoff, state, ctx) => action,
         _ = async {
-            while crate::agent_quota::paused_until(key).map(|p| p.until) == handled {
+            while crate::agent_quota::pause_end(&target) == handled {
                 tokio::time::sleep(QUOTA_PAUSE_RECHECK_INTERVAL).await;
             }
         } => None,
@@ -4044,13 +4051,13 @@ pub(crate) async fn monitor_pr_lifecycle(
         // comment responses can't run. Hold that feedback (without moving
         // the baseline) so conflicts and failed CI, which can use a
         // fallback agent, are still noticed.
-        let agent_key = ctx.backend.config_key();
-        let pause_end = crate::agent_quota::paused_until(agent_key).map(|p| p.until);
+        let target = QuotaTarget::of(ctx.backend);
+        let pause_end = crate::agent_quota::pause_end(&target);
         if let Some(until) = pause_end {
-            announce_quota_deferral(agent_key, until);
+            announce_quota_deferral(&target, until);
             cancel_native_merge_for_quota_hold(&mut state, &ctx, until).await;
         }
-        let hold_feedback = move || crate::agent_quota::paused_until(agent_key).is_some();
+        let hold_feedback = || crate::agent_quota::paused_until(&target).is_some();
         let monitor = pr_monitor::monitor_pr(
             &ctx.issue_ctx.host,
             &ctx.issue_ctx.owner,
@@ -4136,19 +4143,17 @@ pub(crate) async fn monitor_pr_lifecycle(
     if state.terminal_result.is_none() {
         // Either the Minion's backend or the judge's review backend may be
         // paused; record the later reset so Lab wakes the Minion after both.
-        let judge_key = ctx
-            .judge_backend
-            .as_deref()
-            .map(|b| b.config_key())
-            .filter(|k| *k != ctx.backend.config_key());
-        let latest = [Some(ctx.backend.config_key()), judge_key]
+        let latest = [Some(ctx.backend), ctx.judge_backend.as_deref()]
             .into_iter()
             .flatten()
-            .filter_map(crate::agent_quota::paused_until)
-            .map(|p| p.until)
-            .max();
-        if let Some(until) = latest {
-            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, until).await;
+            .map(QuotaTarget::of)
+            .filter_map(|target| {
+                let until = crate::agent_quota::pause_end(&target)?;
+                Some((until, target))
+            })
+            .max_by_key(|(until, _)| *until);
+        if let Some((until, target)) = latest {
+            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, until, target).await;
         }
     }
 
@@ -5602,8 +5607,8 @@ mod tests {
 
         let backend = DummyBackend;
         let until = Utc::now() + chrono::Duration::hours(4);
-        crate::agent_quota::record_pause(backend.config_key(), until, "limit");
-        assert!(crate::agent_quota::paused_until(backend.config_key()).is_some());
+        crate::agent_quota::record_pause(&QuotaTarget::of(&backend), until, "limit");
+        assert!(crate::agent_quota::backend_paused_until(&backend).is_some());
 
         let (issue_ctx, wt_ctx) = make_test_fixtures();
         let ctx = MonitorContext {
