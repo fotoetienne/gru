@@ -155,6 +155,22 @@ impl TokenUsage {
         self.input_tokens + self.output_tokens
     }
 
+    /// Adds another run's usage. Optional fields stay `None` only when neither
+    /// side reports them.
+    pub(crate) fn add(&mut self, other: &TokenUsage) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        if let Some(n) = other.cache_creation_input_tokens {
+            *self.cache_creation_input_tokens.get_or_insert(0) += n;
+        }
+        if let Some(n) = other.cache_read_input_tokens {
+            *self.cache_read_input_tokens.get_or_insert(0) += n;
+        }
+        if let Some(cost) = other.cost {
+            *self.cost.get_or_insert(0.0) += cost;
+        }
+    }
+
     /// Format as a compact display string (e.g., "12.3k in / 4.5k out").
     /// Appends accumulated cost (e.g., "$0.0088") when the backend reports it.
     pub(crate) fn display_compact(&self) -> String {

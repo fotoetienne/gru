@@ -1762,6 +1762,25 @@ pub(crate) async fn git_output(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "git timed out"))?
 }
 
+/// Uncommitted changes to tracked files (staged or not) in the checkout at
+/// `path`, as `git status --porcelain` lines. Untracked files don't count.
+pub(crate) async fn uncommitted_tracked_changes(path: &Path) -> Result<Vec<String>> {
+    let out = git_output(path, &["status", "--porcelain", "--untracked-files=no"])
+        .await
+        .context("Failed to run git status")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git status failed in {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect())
+}
+
 /// Whether `git status --porcelain` output lists changes that matter: tracked
 /// edits or untracked files. With `legacy_layout` (the Minion directory is the
 /// checkout), Gru's own untracked metadata files at the root don't count.

@@ -1948,7 +1948,9 @@ pub(crate) async fn claim_issue_via_cli(
     .await
 }
 
-/// Mark an issue as done: remove gru:in-progress, add gru:done.
+/// Mark an issue as done: add gru:done, remove in-progress/blocked/failed.
+///
+/// A resumed Minion can finish an issue that an earlier run blocked or failed.
 ///
 /// # Arguments
 /// * `host` - GitHub hostname
@@ -1967,12 +1969,12 @@ pub(crate) async fn mark_issue_done_via_cli(
         repo,
         number,
         &[labels::DONE],
-        &[labels::IN_PROGRESS],
+        &[labels::IN_PROGRESS, labels::BLOCKED, labels::FAILED],
     )
     .await
 }
 
-/// Mark an issue as failed: remove gru:in-progress, add gru:failed.
+/// Mark an issue as failed: add gru:failed, remove in-progress/blocked.
 ///
 /// # Arguments
 /// * `host` - GitHub hostname
@@ -1991,7 +1993,7 @@ pub(crate) async fn mark_issue_failed_via_cli(
         repo,
         number,
         &[labels::FAILED],
-        &[labels::IN_PROGRESS],
+        &[labels::IN_PROGRESS, labels::BLOCKED],
     )
     .await
 }

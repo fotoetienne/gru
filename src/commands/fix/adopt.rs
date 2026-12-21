@@ -531,6 +531,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         archived_at: None,
         pending_review_sha: None,
         session_established: initial_session_established(&*agent.backend),
+        failed_phase: None,
         run_dir: None,
         managed_checkout: None,
     };
@@ -703,15 +704,7 @@ pub(crate) async fn run_adopted_pipeline(
             .await
         } else {
             let prompt = orientation_resume_prompt(&pr);
-            resume_agent_session(
-                backend,
-                &session_ctx,
-                wt_ctx,
-                quiet,
-                timeout_opt,
-                Some(&prompt),
-            )
-            .await
+            resume_agent_session(backend, &session_ctx, wt_ctx, quiet, timeout_opt, &prompt).await
         };
         // Monitoring's review/comment rounds resume this session, so they
         // must use any ID the backend assigned during orientation (fresh, or
@@ -1013,6 +1006,7 @@ mod tests {
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
+            failed_phase: None,
             run_dir: None,
             managed_checkout: None,
         }

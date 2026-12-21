@@ -171,23 +171,26 @@ The issue gets `gru:blocked` and a comment when:
 - CI still fails after 2 auto-fix attempts.
 - The agent gets stuck, or hits the `--timeout` passed to `gru do`. Stuck means no output for 5 minutes (10 while waiting on the model, including through a subagent) with the agent's processes idle too, or no output but blank lines for 20 minutes even if its processes are busy. A long, silent build or test run keeps the agent alive up to that 20-minute cap. Work done by a background daemon the agent didn't start itself (a Docker build, a warm Gradle daemon) isn't visible to Gru, so it doesn't count as activity. This applies to resumed runs too.
 - The agent finishes without making any commits.
+- The agent leaves uncommitted changes to tracked files. Gru hands them back to the agent once; if any are still there, it doesn't create a PR. Commit, stash or discard any edits that aren't the Minion's, then run `gru resume <id>` to continue the agent's session.
 - Gru can't push the Minion's commits to the PR. The PR also gets `gru:needs-human-review`, so the auto-merge sweep won't merge it without the fix.
 - A `gru do` process started by the Lab fails more than `daemon.max_retry_attempts` times (default 3). This includes setup errors and workers that record a failed phase. The Lab retries with backoff before giving up, unless the issue already has `gru:done`, `gru:failed`, or `gru:blocked`.
 - The issue sits in `gru:in-progress` with no live Minion. Once the issue hasn't been updated for `daemon.recovery_threshold_mins` (default 30), the Lab resets it to `daemon.label` (`gru:todo` by default). The clock runs from the issue's last update on GitHub, so any activity on it, including a comment, starts the wait over. The Lab checks every 5 minutes and skips the first check after it starts, so a reset can come several minutes after the threshold. After `daemon.auto_recovery.max_resets` resets (default 2) within `window_hours` (default 2), the next one marks it `gru:blocked` instead. The Lab keeps this reset count in memory, so restarting the Lab starts the count over.
 
-To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out.
+To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out. After a stuck or timed-out agent, `gru resume <id>` continues its session. If the `--timeout` deadline from `gru do` has passed, add `--timeout <duration>` to give it more time. That also moves the stored deadline, so the Lab can resume the Minion until then.
 
-The Minion removes `gru:blocked` on its own in two cases: its own CI auto-fix succeeds, or the PR has `gru:auto-merge` and passes every merge-readiness check. If you fix CI yourself on a PR without `gru:auto-merge`, the label stays, so remove it by hand. The Minion only remembers that it applied the label for the rest of that run. If it is resumed or woken up later, it won't remove the label in either case.
+`gru resume` picks up from the phase the Minion failed in, and `--prompt "..."` adds instructions for the agent. If the agent phase is already finished, `--prompt` is an error, because the agent wouldn't see it.
+
+The Minion removes `gru:blocked` from the issue when it creates a PR and marks the issue `gru:done`. While monitoring the PR, it removes the label in two cases: its own CI auto-fix succeeds, or the PR has `gru:auto-merge` and passes every merge-readiness check. If you fix CI yourself on a PR without `gru:auto-merge`, the label stays, so remove it by hand. The Minion only remembers that it applied the label for the rest of that run. If it is resumed or woken up later, it won't remove the label in either case.
 
 ### `gru:failed`
 
 The issue gets `gru:failed` when:
 
-- In a Minion the Lab resumed, the agent exits with a non-zero status. Resumed Minions don't go through the retry queue, so this happens on the first failed resume. Other errors in a resumed run, such as a failure while creating the PR, end the run without changing labels. The issue stays `gru:in-progress` until the recovery scan resets it.
+- In a Minion the Lab resumed, the agent exits with a non-zero status. Resumed Minions don't go through the retry queue, so this happens on the first failed resume. Other errors in a resumed run, such as a failure while creating the PR, end the run without changing labels (except the `gru:blocked` cases above). The issue stays `gru:in-progress` until the recovery scan resets it.
 - The Lab finds a Minion to resume after it has been resumed more than `daemon.max_resume_attempts` times (default 3) without making progress. The Lab posts a comment and labels the issue.
 - The Lab finds a Minion to resume whose `gru do --timeout` deadline has passed. The Lab posts a comment and labels the issue.
 
-Outside the Lab, when a `gru do` Minion's agent exits with a non-zero status, the issue gets `gru:failed` right away. A stuck or timed-out agent gets `gru:blocked` instead, as above. If you run `gru resume` yourself after a Minion's `--timeout` deadline has passed, Gru marks the Minion failed in its registry but doesn't change the issue's labels.
+Outside the Lab, when a `gru do` Minion's agent exits with a non-zero status, the issue gets `gru:failed` right away. A stuck or timed-out agent gets `gru:blocked` instead, as above. If you run `gru resume` yourself, without `--timeout`, after a Minion's `--timeout` deadline has passed, Gru marks the Minion failed in its registry but doesn't change the issue's labels.
 
 ### The Minion stops monitoring without a label change
 

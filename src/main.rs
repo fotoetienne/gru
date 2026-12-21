@@ -377,7 +377,10 @@ be authored by you unless --any-author is given."
         #[arg(help = "Minion ID, issue number, or PR number (e.g., M0tk, 42)")]
         id: String,
 
-        #[arg(long, help = "Additional instructions to pass to Claude when resuming")]
+        #[arg(
+            long,
+            help = "Additional instructions for the agent when resuming (an error if the agent phase is already finished)"
+        )]
         prompt: Option<String>,
 
         #[arg(

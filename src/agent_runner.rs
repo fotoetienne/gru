@@ -753,17 +753,7 @@ pub(crate) fn accumulate_token_usage(total: &mut TokenUsage, event: &AgentEvent)
         } => {
             // Some backends report aggregate usage only at session end.
             // Accumulate all fields so we don't silently drop final totals.
-            total.input_tokens += usage.input_tokens;
-            total.output_tokens += usage.output_tokens;
-            if let Some(cache_creation) = usage.cache_creation_input_tokens {
-                *total.cache_creation_input_tokens.get_or_insert(0) += cache_creation;
-            }
-            if let Some(cache_read) = usage.cache_read_input_tokens {
-                *total.cache_read_input_tokens.get_or_insert(0) += cache_read;
-            }
-            if let Some(cost) = usage.cost {
-                *total.cost.get_or_insert(0.0) += cost;
-            }
+            total.add(usage);
         }
         _ => {}
     }
