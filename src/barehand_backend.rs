@@ -40,8 +40,9 @@
 use crate::agent::{AgentBackend, AgentEvent, TokenUsage};
 use crate::config::BarehandAgentConfig;
 use crate::display_utils::truncate_string;
+use anyhow::Context;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use tokio::process::Command as TokioCommand;
@@ -400,6 +401,19 @@ impl AgentBackend for BarehandBackend {
         self.build_stream_command(None, worktree_path, prompt, github_host)
     }
 
+    fn preflight(&self, cmd: &TokioCommand) -> anyhow::Result<()> {
+        let cmd = cmd.as_std();
+        let cwd = cmd
+            .get_current_dir()
+            .context("Barehand command has no working directory")?;
+        let mut args = cmd.get_args();
+        let session = args
+            .find(|a| *a == "--resume")
+            .and_then(|_| args.next())
+            .and_then(|id| id.to_str());
+        check_workdir(&barehand_home(), session, cwd)
+    }
+
     fn install_url(&self) -> Option<&'static str> {
         Some("https://github.com/fotoetienne/barehand")
     }
@@ -455,6 +469,74 @@ fn apply_common_env(cmd: &mut TokioCommand, cwd: &Path, github_host: Option<&str
         .env_remove(crate::labels::GRU_CONFIG_PATH_ENV);
     if let Some(host) = github_host {
         cmd.env("GH_HOST", crate::github::gh_endpoint(host));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Working directory check
+// ---------------------------------------------------------------------------
+
+/// Barehand's home directory, found the way Barehand finds it.
+fn barehand_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("BAREHAND_HOME") {
+        return PathBuf::from(home);
+    }
+    std::env::var_os("HOME").map_or_else(
+        || PathBuf::from(".barehand"),
+        |home| Path::new(&home).join(".barehand"),
+    )
+}
+
+/// Fails if Barehand would work in a directory other than `cwd`.
+///
+/// A `workdir` in Barehand's config replaces the directory it was started in,
+/// and no flag overrides it. Minions would then share one checkout, and the
+/// judge would leave its empty directory. A resumed session uses the `workdir`
+/// saved in the session, which wins over the user's config.
+///
+/// A config that can't be read or parsed is an error too: Barehand rejects it
+/// as well, and guessing here could let a `workdir` through.
+fn check_workdir(home: &Path, session: Option<&str>, cwd: &Path) -> anyhow::Result<()> {
+    // Barehand resolves relative paths against the directory it starts in.
+    let home = cwd.join(home);
+    let session_config = session.map(|id| home.join("sessions").join(id).join("config.json"));
+    for path in session_config.into_iter().chain([home.join("config.json")]) {
+        let Some(workdir) = configured_workdir(&path)? else {
+            continue;
+        };
+        let same = match (cwd.join(&workdir).canonicalize(), cwd.canonicalize()) {
+            (Ok(workdir), Ok(cwd)) => workdir == cwd,
+            _ => false,
+        };
+        anyhow::ensure!(
+            same,
+            "Barehand would work in '{}' instead of '{}', because `workdir` is set in {}. \
+             Gru needs each run to stay in its own directory. Remove `workdir` from that file.",
+            workdir.display(),
+            cwd.display(),
+            path.display()
+        );
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// The `workdir` set in a Barehand `config.json`. `None` if it isn't set or
+/// the file doesn't exist.
+fn configured_workdir(path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to read {}", path.display()));
+        }
+    };
+    let config: Value = serde_json::from_slice(&raw)
+        .with_context(|| format!("Failed to parse {}", path.display()))?;
+    match config.get("workdir") {
+        None => Ok(None),
+        Some(Value::String(workdir)) => Ok(Some(PathBuf::from(workdir))),
+        Some(_) => anyhow::bail!("`workdir` in {} is not a string", path.display()),
     }
 }
 
@@ -878,6 +960,132 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             "--no-tools --prompt=-\njudge this"
         );
+    }
+
+    // ── Working directory check ───────────────────────────────────────
+
+    /// A Barehand home, a worktree, and another directory.
+    fn workdir_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let [home, cwd, other] = ["home", "worktree", "other"].map(|d| root.path().join(d));
+        for dir in [&home.join("sessions").join(SESSION_ID), &cwd, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        (root, home, cwd, other)
+    }
+
+    fn write_workdir(path: &Path, workdir: &Path) {
+        let config = serde_json::json!({"model": "m", "workdir": workdir});
+        std::fs::write(path, config.to_string()).unwrap();
+    }
+
+    #[test]
+    fn test_check_workdir_user_config() {
+        let (_root, home, cwd, other) = workdir_fixture();
+        let config = home.join("config.json");
+        // No config, and a config without `workdir`.
+        check_workdir(&home, None, &cwd).unwrap();
+        std::fs::write(&config, r#"{"model": "m"}"#).unwrap();
+        check_workdir(&home, None, &cwd).unwrap();
+        // The same directory is fine, also as a relative path.
+        for same in [cwd.as_path(), Path::new(".")] {
+            write_workdir(&config, same);
+            check_workdir(&home, None, &cwd).unwrap();
+        }
+        for bad in [other.as_path(), Path::new("/no/such/dir")] {
+            write_workdir(&config, bad);
+            let msg = check_workdir(&home, None, &cwd).unwrap_err().to_string();
+            assert!(msg.contains(&config.display().to_string()), "{msg}");
+            assert!(msg.contains(&bad.display().to_string()), "{msg}");
+        }
+    }
+
+    #[test]
+    fn test_check_workdir_saved_session_wins() {
+        let (_root, home, cwd, other) = workdir_fixture();
+        let user = home.join("config.json");
+        let session = home.join("sessions").join(SESSION_ID).join("config.json");
+        // `workdir` added to the user config after the session started.
+        write_workdir(&user, &other);
+        write_workdir(&session, &cwd);
+        check_workdir(&home, Some(SESSION_ID), &cwd).unwrap();
+        // Session started elsewhere, user config fixed since.
+        write_workdir(&user, &cwd);
+        write_workdir(&session, &other);
+        let msg = check_workdir(&home, Some(SESSION_ID), &cwd)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains(&session.display().to_string()), "{msg}");
+        // Nothing saved: the user config applies.
+        std::fs::remove_file(&session).unwrap();
+        write_workdir(&user, &other);
+        assert!(check_workdir(&home, Some(SESSION_ID), &cwd).is_err());
+    }
+
+    #[test]
+    fn test_check_workdir_rejects_unusable_config() {
+        let (_root, home, cwd, _) = workdir_fixture();
+        for raw in ["{", r#"{"workdir": 1}"#] {
+            std::fs::write(home.join("config.json"), raw).unwrap();
+            assert!(check_workdir(&home, None, &cwd).is_err(), "{raw}");
+        }
+    }
+
+    /// Every command Gru spawns for a Minion or the judge is checked.
+    #[test]
+    fn test_preflight_covers_managed_commands() {
+        let (_root, home, cwd, other) = workdir_fixture();
+        let b = backend();
+        let id = session_uuid();
+        let commands = || {
+            [
+                b.build_command(&cwd, &id, "--resume", "github.com"),
+                b.build_ci_fix_command(&cwd, "p", "github.com"),
+                b.build_judge_command(&cwd, "-", "github.com"),
+                b.build_resume_command(&cwd, &id, "p", "github.com")
+                    .unwrap(),
+                b.build_interactive_resume_command(&cwd, &id, "github.com")
+                    .unwrap(),
+            ]
+        };
+        temp_env::with_var("BAREHAND_HOME", Some(&home), || {
+            for cmd in commands() {
+                b.preflight(&cmd).unwrap();
+            }
+            write_workdir(&home.join("config.json"), &other);
+            for cmd in commands() {
+                assert!(b.preflight(&cmd).is_err(), "{cmd:?}");
+            }
+            // The resumes run in the session's own directory again.
+            let session = home.join("sessions").join(SESSION_ID).join("config.json");
+            write_workdir(&session, &cwd);
+            let ok: Vec<bool> = commands().iter().map(|c| b.preflight(c).is_ok()).collect();
+            assert_eq!(ok, [false, false, false, true, true]);
+        });
+    }
+
+    #[test]
+    fn test_runner_does_not_spawn_after_failed_preflight() {
+        let (root, home, cwd, other) = workdir_fixture();
+        write_workdir(&home.join("config.json"), &other);
+        let ran = root.path().join("ran");
+        let mut cmd = TokioCommand::new("touch");
+        cmd.arg(&ran).current_dir(&cwd);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = temp_env::with_var("BAREHAND_HOME", Some(&home), || {
+            runtime.block_on(crate::agent_runner::run_agent_with_stream_monitoring(
+                cmd,
+                &backend(),
+                root.path(),
+                None,
+                None::<fn(&AgentEvent)>,
+                None,
+                None,
+            ))
+        });
+        let msg = result.expect_err("run should be refused").to_string();
+        assert!(msg.contains("workdir"), "{msg}");
+        assert!(!ran.exists());
     }
 
     // ── Session IDs ───────────────────────────────────────────────────

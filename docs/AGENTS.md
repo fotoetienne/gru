@@ -392,7 +392,10 @@ nothing to continue, and Gru handles the Minion as described for
   `projects` in `~/.barehand/config.json` covers it. Use an absolute path there, such as
   `"/home/me/.gru/work": true`; `~` isn't expanded.
 - Don't set `workdir` in `~/.barehand/config.json`. It overrides the directory Gru starts Barehand
-  in, so every Minion would work in that directory instead of its own worktree.
+  in, so Minions would leave their worktrees and the merge judge its empty directory. Gru checks
+  for it before every run and `gru attach`, and refuses to start Barehand if it points elsewhere.
+  `gru chat`, `gru pm`, and `gru tpm` aren't checked. If a binary override is a script that sets
+  its own `BAREHAND_HOME`, Gru can't see that config.
 - Barehand edits files through `bash`, so Gru can't tell an edit from any other command, and the
   Minion's phase in progress comments doesn't advance to implementing or testing.
 - Barehand reports a command's output only when it finishes, so the silence limits described under

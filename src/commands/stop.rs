@@ -233,9 +233,10 @@ fn build_process_match_names(configured_binaries: &[&str]) -> Vec<String> {
 /// worktree path is separately regex-escaped for the same reason (metacharacters
 /// like `.`, `[`, `]` in the path shouldn't be interpreted as regex syntax).
 ///
-/// Antigravity CLI processes are also matched by working directory (cwd inside
-/// `worktree_path`), since `agy` gets the worktree only as its cwd, not in argv.
-/// Every candidate then goes through the same IDE exclusion before signaling.
+/// Antigravity and Barehand CLI processes are also matched by working directory
+/// (cwd inside `worktree_path`), since they get the worktree only as their cwd,
+/// not in argv. Every candidate except a recognized Barehand run then goes
+/// through the same IDE exclusion before signaling.
 ///
 /// Note: `pgrep -f` interprets the pattern as a POSIX extended regex. Paths containing
 /// unusual characters beyond what `escape_regex` handles may still produce unexpected
@@ -262,20 +263,23 @@ pub(crate) async fn terminate_agent_in_worktree(
 
     let mut pids = pgrep_pids(&pattern).await;
 
-    // Headless `agy` gets the worktree only as its working directory, never in
-    // argv, so the command-line pattern above can miss it. Also pick up any
-    // Antigravity-named process whose cwd is inside this worktree.
+    // Headless `agy` and `barehand` get the worktree only as their working
+    // directory, never in argv, so the command-line pattern above can miss
+    // them. Also pick up any process with one of their names whose cwd is
+    // inside this worktree.
     let agy_names = antigravity_match_names();
-    let agy_exec = format!(
+    let barehand_names = barehand_match_names();
+    let cwd_exec = format!(
         "(^|/)({})([[:space:]]|$)",
         agy_names
             .iter()
+            .chain(&barehand_names)
             .map(|n| escape_regex(n))
             .collect::<Vec<_>>()
             .join("|")
     );
     let mut cwd_only_pids = Vec::new();
-    for pid in pgrep_pids(&agy_exec).await {
+    for pid in pgrep_pids(&cwd_exec).await {
         if pids.contains(&pid) {
             continue;
         }
@@ -312,7 +316,10 @@ pub(crate) async fn terminate_agent_in_worktree(
                 );
                 continue;
             };
-            if is_non_headless_antigravity(&cmdline) {
+            // A Barehand run is recognized first: its prompt may mention an
+            // `antigravity` path, which would look like the IDE.
+            let is_barehand = is_barehand_run(&cmdline, &barehand_names);
+            if !is_barehand && is_non_headless_antigravity(&cmdline) {
                 eprintln!(
                     "⚠️  Skipped PID {} (looks like the Antigravity IDE or an interactive session, \
                      not a headless agy run). Stop it manually if it belongs to this Minion.",
@@ -320,9 +327,12 @@ pub(crate) async fn terminate_agent_in_worktree(
                 );
                 continue;
             }
-            if cwd_only_pids.contains(&pid) && !is_cwd_matched_agy(&cmdline, &agy_names) {
+            if cwd_only_pids.contains(&pid)
+                && !is_barehand
+                && !is_cwd_matched_agy(&cmdline, &agy_names)
+            {
                 eprintln!(
-                    "⚠️  Skipped PID {} (runs in the worktree but isn't a headless agy run). \
+                    "⚠️  Skipped PID {} (runs in the worktree but isn't an agent run). \
                      Stop it manually if it belongs to this Minion.",
                     pid
                 );
@@ -377,19 +387,36 @@ async fn pgrep_pids(pattern: &str) -> Vec<u32> {
 /// `process_names()` plus the basename of any `[agent.antigravity] binary`
 /// and of any `binary` on an `antigravity`-backed `[agent.profiles.*]` entry.
 fn antigravity_match_names() -> Vec<String> {
-    let process_names = crate::agent_registry::builtin_process_names("antigravity");
-    let mut configured = vec![crate::agent_registry::configured_antigravity_binary()];
+    backend_match_names(
+        "antigravity",
+        crate::agent_registry::configured_antigravity_binary(),
+    )
+}
+
+/// Like `antigravity_match_names`, for Barehand.
+fn barehand_match_names() -> Vec<String> {
+    backend_match_names(
+        "barehand",
+        crate::agent_registry::configured_barehand_binary(),
+    )
+}
+
+/// Names of `backend`'s processes: the built-in ones plus the basenames of
+/// `binary` and of the backend's profile binaries.
+fn backend_match_names(backend: &str, binary: String) -> Vec<String> {
+    let process_names = crate::agent_registry::builtin_process_names(backend);
+    let mut configured = vec![binary];
     configured.extend(
-        crate::agent_registry::configured_profile_binaries(Some("antigravity"))
+        crate::agent_registry::configured_profile_binaries(Some(backend))
             .into_iter()
             .map(|(_, _, binary)| binary),
     );
-    build_antigravity_match_names(process_names, &configured)
+    build_backend_match_names(process_names, &configured)
 }
 
-/// Pure helper behind `antigravity_match_names`: appends the trimmed,
+/// Pure helper behind `backend_match_names`: appends the trimmed,
 /// non-empty basename of each configured binary, skipping duplicates.
-fn build_antigravity_match_names(mut names: Vec<String>, configured: &[String]) -> Vec<String> {
+fn build_backend_match_names(mut names: Vec<String>, configured: &[String]) -> Vec<String> {
     for binary in configured {
         if let Some(base) = Path::new(binary).file_name().and_then(|n| n.to_str()) {
             let base = base.trim();
@@ -463,16 +490,20 @@ fn normalize_ps_args(raw: &str) -> String {
     raw.replace("\\012", " ").trim().to_string()
 }
 
-/// Returns true when `cmdline` carries one of the flags Gru always passes to
-/// `agy`: `--output-format` on every headless invocation, `--conversation` on
+/// Flags of which Gru always passes at least one to `agy`: `--output-format` on every headless invocation, `--conversation` on
 /// interactive attach. The Antigravity IDE uses neither.
+const HEADLESS_AGY_FLAGS: &[&str] = &["--output-format", "--conversation"];
+
+/// Returns true when `cmdline` carries one of `HEADLESS_AGY_FLAGS`.
 fn has_headless_agy_flag(cmdline: &str) -> bool {
-    cmdline.split_whitespace().any(|t| {
-        t == "--output-format"
-            || t.starts_with("--output-format=")
-            || t == "--conversation"
-            || t.starts_with("--conversation=")
-    })
+    cmdline
+        .split_whitespace()
+        .any(|t| is_flag(t, HEADLESS_AGY_FLAGS))
+}
+
+/// Whether `token` is one of `flags`, as `--flag` or `--flag=value`.
+fn is_flag(token: &str, flags: &[&str]) -> bool {
+    flags.contains(&token.split_once('=').map_or(token, |(flag, _)| flag))
 }
 
 /// Returns true when `name` appears in `cmdline` as a whole path component
@@ -517,18 +548,13 @@ fn worktree_scan_pattern(exec: &str, escaped_path: &str) -> String {
     format!("{exec}.*{path}|{path}.*{exec}")
 }
 
-/// Returns the part of `cmdline` before the first headless `agy` flag
-/// (`--output-format`/`--conversation`), i.e. the launcher plus the binary,
-/// possibly behind an interpreter and its options (`python -u /x/agy`).
-fn prefix_before_headless_flag(cmdline: &str) -> &str {
+/// Returns the part of `cmdline` before the first of `flags`, i.e. the
+/// launcher plus the binary, possibly behind an interpreter and its options
+/// (`python -u /x/agy`).
+fn prefix_before_flag<'a>(cmdline: &'a str, flags: &[&str]) -> &'a str {
     let mut offset = 0;
     for token in cmdline.split_inclusive(char::is_whitespace) {
-        let t = token.trim_end();
-        if t == "--output-format"
-            || t.starts_with("--output-format=")
-            || t == "--conversation"
-            || t.starts_with("--conversation=")
-        {
+        if is_flag(token.trim_end(), flags) {
             return cmdline[..offset].trim_end();
         }
         offset += token.len();
@@ -546,7 +572,19 @@ fn is_cwd_matched_agy(cmdline: &str, names: &[String]) -> bool {
     if !has_headless_agy_flag(cmdline) {
         return false;
     }
-    let launcher = prefix_before_headless_flag(cmdline);
+    let launcher = prefix_before_flag(cmdline, HEADLESS_AGY_FLAGS);
+    names.iter().any(|n| contains_name_token(launcher, n))
+}
+
+/// Confirms that `cmdline` is a Gru-launched Barehand run, the way
+/// `is_cwd_matched_agy` does for `agy`. Headless runs carry `--json` and
+/// `--prompt=<prompt>`; resumes and `gru attach` carry `--resume`.
+fn is_barehand_run(cmdline: &str, names: &[String]) -> bool {
+    let has = |flag: &str| cmdline.split_whitespace().any(|t| is_flag(t, &[flag]));
+    if !(has("--resume") || (has("--json") && has("--prompt"))) {
+        return false;
+    }
+    let launcher = prefix_before_flag(cmdline, &["--json", "--resume"]);
     names.iter().any(|n| contains_name_token(launcher, n))
 }
 
@@ -706,6 +744,100 @@ mod tests {
         assert_eq!(terminated, 1);
     }
 
+    /// Same as the Antigravity scan test, for Barehand: the worktree is only
+    /// the cwd, and the prompt mentions an Antigravity path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fallback_scan_against_real_barehand_processes() {
+        use std::process::{Child, Command as StdCommand, Stdio};
+
+        if StdCommand::new("pgrep").arg("-V").output().is_err()
+            || StdCommand::new("ps").arg("-p").arg("1").output().is_err()
+        {
+            eprintln!("skipping: needs pgrep and ps");
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("minion/issue-1-M001/checkout");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let barehand = root.path().join("barehand");
+        make_long_running_fixture(&barehand);
+
+        let spawn = |args: &[&str], cwd: &Path| -> Child {
+            StdCommand::new(&barehand)
+                .args(args)
+                .current_dir(cwd)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let headless: &[&str] = &["--json", "--prompt=look at /opt/antigravity please"];
+        // (process, should be stopped)
+        let mut children = [
+            (spawn(headless, &worktree), true),
+            (
+                spawn(&["--resume", "20261219-053045-6a118d"], &worktree),
+                true,
+            ),
+            (spawn(headless, &elsewhere), false),
+            (spawn(&["--model", "m"], &worktree), false),
+        ];
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for (child, _) in &mut children {
+            assert!(child.try_wait().unwrap().is_none(), "fixture exited early");
+        }
+
+        let terminated = terminate_agent_in_worktree(&worktree, false).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let stopped = children
+            .iter_mut()
+            .map(|(child, _)| child.try_wait().unwrap().is_some())
+            .collect::<Vec<_>>();
+        for (child, _) in &mut children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let expected = children.iter().map(|(_, stop)| *stop).collect::<Vec<_>>();
+        assert_eq!(stopped, expected);
+        assert_eq!(terminated, 2);
+    }
+
+    #[test]
+    fn test_is_barehand_run() {
+        let names = vec!["barehand".to_string(), "bh-low".to_string()];
+        for cmdline in [
+            "barehand --json --prompt=fix it",
+            "/opt/My Tools/bh-low --json --model m --prompt=x",
+            "/bin/sh /opt/barehand --resume 20261219-053045-6a118d --json --prompt=x",
+            "/opt/barehand --resume 20261219-053045-6a118d --model m",
+        ] {
+            assert!(is_barehand_run(cmdline, &names), "{cmdline}");
+        }
+        for cmdline in [
+            "barehand",
+            "barehand --append-system-prompt x",
+            "rg barehand --json",
+            "less /notes/barehand",
+            "claude --resume x /notes/barehand",
+            "/opt/other --json --prompt=ask /opt/barehand",
+            "/usr/share/antigravity/antigravity .",
+        ] {
+            assert!(!is_barehand_run(cmdline, &names), "{cmdline}");
+        }
+    }
+
+    #[test]
+    fn test_barehand_match_names_includes_profile_binaries() {
+        let f = profile_binary_config();
+        let _guard = crate::config::set_test_config_path(f.path().to_path_buf());
+        assert_eq!(barehand_match_names(), ["barehand", "bh-low"]);
+    }
+
     #[test]
     fn test_normalize_ps_args_handles_macos_escaped_separators() {
         let raw = "/opt/x/antigravity --output-format\\012stream-json --print=fix AGENT_X=1\n";
@@ -813,6 +945,7 @@ mod tests {
         let mut f = tempfile::NamedTempFile::new().unwrap();
         f.write_all(
             b"[agent.profiles.agy-high]\nbackend = \"antigravity\"\nbinary = \"/opt/tools/agy-hi\"\n\n\
+              [agent.profiles.bh-low]\nbackend = \"barehand\"\nbinary = \"/opt/tools/bh-low\"\n\n\
               [agent.profiles.cc]\nbackend = \"claude\"\nbinary = \"/opt/tools/cc-sonnet\"\n",
         )
         .unwrap();
@@ -841,8 +974,8 @@ mod tests {
     }
 
     #[test]
-    fn test_build_antigravity_match_names_skips_blank_and_duplicates() {
-        let names = build_antigravity_match_names(
+    fn test_build_backend_match_names_skips_blank_and_duplicates() {
+        let names = build_backend_match_names(
             vec!["agy".to_string()],
             &["agy".to_string(), "  ".to_string(), "/x/agy2".to_string()],
         );

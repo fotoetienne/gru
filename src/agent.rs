@@ -441,6 +441,16 @@ pub(crate) trait AgentBackend: Send + Sync {
         github_host: &str,
     ) -> TokioCommand;
 
+    /// Checks that `cmd`, built by this backend for a Minion, a one-off agent
+    /// run, or the judge, may be spawned.
+    ///
+    /// Called right before the spawn. Backends whose own user config could
+    /// break Gru's guarantees (e.g. move the agent out of its worktree) return
+    /// an error here, since the command builders can't fail. Defaults to `Ok`.
+    fn preflight(&self, _cmd: &TokioCommand) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Returns the CLI args this backend uses to bypass interactive permission
     /// prompts (e.g. `["--dangerously-skip-permissions"]` for Claude Code).
     ///
