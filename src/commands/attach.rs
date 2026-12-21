@@ -309,6 +309,10 @@ pub(crate) async fn handle_attach(
             c
         }
     };
+    if let Err(e) = backend.preflight(&cmd) {
+        revert_if_claimed().await;
+        return Err(e);
+    }
     if yolo {
         cmd.args(backend.yolo_args());
     }

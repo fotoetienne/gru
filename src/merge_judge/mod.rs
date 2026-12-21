@@ -1376,6 +1376,7 @@ async fn invoke_judge_cli_raw(
     github_host: &str,
 ) -> Result<String> {
     let mut cmd = backend.build_judge_command(worktree_path, "-", github_host);
+    backend.preflight(&cmd)?;
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
