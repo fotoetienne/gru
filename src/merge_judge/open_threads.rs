@@ -820,30 +820,22 @@ mod tests {
         async fn judge_sees_every_open_thread_or_does_not_approve() {
             let test = "judge_sees_every_open_thread_or_does_not_approve";
             let shown = thread(serde_json::json!({"line": 1})).to_string();
-            // Four threads of 60 KB each.
-            let four = [STATUS_OPEN; 4].join(",");
-            let long = thread(
-                serde_json::json!({"comments": {"pageInfo": {"hasNextPage": false},
-                "nodes": [{"author": null, "createdAt": "", "body": "x".repeat(60_000)}]}}),
-            );
-            let long = [
-                long.to_string(),
-                long.to_string(),
-                long.to_string(),
-                long.to_string(),
-            ];
-            let long = long.join(",");
+            // Every page is 60 KB and has another after it. One 200 KB page
+            // would not fit: Linux allows 128 KB per environment variable.
+            let long = long_thread(&"x".repeat(60_000));
             let child = |status: &str, comments: &str, expect: &str| {
                 let env = [
                     ("FAKE_THREADS", status),
                     ("FAKE_THREAD_COMMENTS", comments),
+                    ("FAKE_THREAD_COMMENTS_2", comments),
                     ("FAKE_EXPECT", expect),
                 ];
                 run(test, &env)
             };
             if let Some(calls) = child(STATUS_OPEN, &shown, "merge") {
                 assert_eq!(count(&calls, "PrThreadFiles"), 1, "{calls:#?}");
-                let calls = child(&four, &long, "escalate").unwrap();
+                let calls = child(STATUS_OPEN, &long, "escalate").unwrap();
+                assert_eq!(count(&calls, "PrThreadComments"), 4, "{calls:#?}");
                 assert_eq!(count(&calls, "pr diff"), 0, "{calls:#?}");
                 child("fail", "", "error").unwrap();
                 return;
