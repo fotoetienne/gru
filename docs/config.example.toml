@@ -149,7 +149,9 @@
 # review responses wait for the reset. When unset, Lab waits for the reset
 # and those runs use "claude" (Claude agents wait: they only move to another
 # Claude model or `binary` set here); if no other agent is usable, they wait too.
-# It may be on the same backend and binary if it sets a different `model`.
+# It may be on the same backend and binary if it sets a different `model`,
+# except that runs for paused Codex Minions never move to another Codex agent:
+# Codex resumes the latest session, which could then be the wrong one.
 # quota_fallback = "claude"
 #
 # Pause length in minutes when the quota message gives no reset time

@@ -404,11 +404,11 @@ pub(crate) async fn set_quota_paused_until(
 pub(crate) async fn record_quota_exit(
     minion_id: &str,
     until: chrono::DateTime<chrono::Utc>,
-    target: crate::agent_quota::QuotaTarget,
+    targets: Vec<crate::agent_quota::QuotaTarget>,
 ) {
     let mid = minion_id.to_string();
     if let Err(e) = crate::minion_registry::with_registry(move |registry| {
-        registry.update(&mid, |info| info.record_quota_exit(until, target))
+        registry.update(&mid, |info| info.record_quota_exit(until, targets))
     })
     .await
     {
@@ -432,7 +432,7 @@ async fn handle_quota_pause(
 ) {
     let until = quota.pause_until(chrono::Utc::now());
     let target = crate::agent_quota::QuotaTarget::of(backend);
-    record_quota_exit(&wt_ctx.minion_id, until, target.clone()).await;
+    record_quota_exit(&wt_ctx.minion_id, until, vec![target.clone()]).await;
     let when = crate::agent_quota::format_until(until);
     println!(
         "⏸️  Agent {} quota exhausted; Minion {} paused until {}",

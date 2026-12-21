@@ -771,11 +771,12 @@ pub(crate) struct MinionInfo {
     /// next starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) quota_paused_until: Option<DateTime<Utc>>,
-    /// The backend, binary and model whose shared pause this Minion waits
-    /// for (see [`MinionInfo::quota_pause_end`]). Only meaningful with
-    /// `quota_paused_until`; absent in entries paused by older versions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) quota_target: Option<QuotaTarget>,
+    /// The agents whose shared pauses this Minion waits for (see
+    /// [`MinionInfo::quota_pause_end`]): its own, the merge judge's, or both.
+    /// Only meaningful with `quota_paused_until`; empty in entries paused by
+    /// older versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) quota_targets: Vec<QuotaTarget>,
     /// Timestamp when this minion was auto-archived (PR merged, issue closed, or TTL expired).
     /// Archived minions are hidden from `gru status` by default; use `--all` to show them.
     #[serde(default)]
@@ -1004,9 +1005,9 @@ impl MinionInfo {
         self.attempt_count = self.attempt_count.saturating_add(1);
     }
 
-    /// When this Minion's quota pause ends: its recorded pause, or the shared
-    /// pause on its agent if a peer has extended it since (the retry waits
-    /// for that). Once the recorded pause has passed it is returned as is: a
+    /// When this Minion's quota pause ends: its recorded pause, or the latest
+    /// shared pause on an agent it waits for, if a peer has extended one
+    /// since (the retry waits for that). Once the recorded pause has passed it is returned as is: a
     /// later, unrelated pause on the same agent isn't this Minion's.
     /// `None` if the Minion was never paused on quota.
     pub(crate) fn quota_pause_end(&self) -> Option<DateTime<Utc>> {
@@ -1021,8 +1022,8 @@ impl MinionInfo {
         if recorded <= Utc::now() {
             return Some(recorded);
         }
-        let shared_end = self.quota_target.as_ref().and_then(shared);
-        Some(shared_end.map_or(recorded, |until| until.max(recorded)))
+        let shared_ends = self.quota_targets.iter().filter_map(shared);
+        Some(shared_ends.fold(recorded, DateTime::max))
     }
 
     /// The backend, binary and model this Minion's agent would run on if
@@ -1048,10 +1049,10 @@ impl MinionInfo {
     /// Every agent run of an existing Minion goes through a resume that
     /// counted itself; a brand-new Minion's first run is at zero, so the
     /// refund saturates there.
-    /// `target` is what the run was using.
-    pub(crate) fn record_quota_exit(&mut self, until: DateTime<Utc>, target: QuotaTarget) {
+    /// `targets` are the paused agents it waits for.
+    pub(crate) fn record_quota_exit(&mut self, until: DateTime<Utc>, targets: Vec<QuotaTarget>) {
         self.quota_paused_until = Some(until);
-        self.quota_target = Some(target);
+        self.quota_targets = targets;
         self.attempt_count = self.attempt_count.saturating_sub(1);
     }
 
@@ -1725,7 +1726,7 @@ pub(crate) mod test_support {
             pr_merged: false,
             wake_reason: None,
             quota_paused_until: None,
-            quota_target: None,
+            quota_targets: Vec::new(),
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
@@ -1853,7 +1854,7 @@ mod tests {
         let until = Utc::now() + chrono::Duration::hours(1);
         let mut info = test_minion_info();
         // A fresh Minion's first run hits the quota: nothing to refund.
-        info.record_quota_exit(until, test_quota_target());
+        info.record_quota_exit(until, vec![test_quota_target()]);
         assert_eq!(info.attempt_count, 0);
         assert_eq!(info.quota_paused_until, Some(until));
 
@@ -1861,7 +1862,7 @@ mod tests {
         info.record_resume_attempt();
         for _ in 0..5 {
             info.record_resume_attempt();
-            info.record_quota_exit(until, test_quota_target());
+            info.record_quota_exit(until, vec![test_quota_target()]);
         }
         assert_eq!(info.attempt_count, 1);
 
@@ -1869,7 +1870,7 @@ mod tests {
         // Lab still resumes it after the reset.
         info.attempt_count = 3;
         info.record_resume_attempt();
-        info.record_quota_exit(until, test_quota_target());
+        info.record_quota_exit(until, vec![test_quota_target()]);
         assert_eq!(info.attempt_count, 3);
 
         // A resume after the reset that runs normally counts.
@@ -2939,7 +2940,7 @@ mod tests {
             info.quota_pause_end_with(|_| Some(extended)),
             info.quota_paused_until
         );
-        info.quota_target = Some(test_quota_target());
+        info.quota_targets = vec![test_quota_target()];
         // A peer extended the backend's pause to four days.
         assert_eq!(
             info.quota_pause_end_with(|_| Some(extended)),
@@ -2960,6 +2961,23 @@ mod tests {
             now + chrono::Duration::days(2),
             chrono::Duration::hours(24)
         ));
+    }
+
+    #[test]
+    fn test_quota_pause_end_follows_every_target() {
+        let now = Utc::now();
+        let hours = |n| now + chrono::Duration::hours(n);
+        let agent = test_quota_target();
+        let judge = crate::agent_registry::quota_target("codex", None);
+        let mut info = test_minion_info();
+        info.record_quota_exit(hours(2), vec![agent.clone(), judge.clone()]);
+        // The judge's pause ended last when recorded; then the agent's was
+        // extended past it.
+        let shared = |t: &QuotaTarget| Some(if *t == agent { hours(4) } else { hours(2) });
+        assert_eq!(info.quota_pause_end_with(shared), Some(hours(4)));
+        let json = serde_json::to_string(&info).unwrap();
+        let reloaded: MinionInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.quota_targets, vec![agent, judge]);
     }
 
     #[test]
@@ -3000,7 +3018,7 @@ mod tests {
         let mut paused = test_minion_info();
         paused.quota_paused_until = Some(now + chrono::Duration::hours(1));
         let target = test_quota_target();
-        paused.quota_target = Some(target.clone());
+        paused.quota_targets = vec![target.clone()];
         registry.register("M001".to_string(), paused).unwrap();
         registry
             .register("M002".to_string(), test_minion_info())

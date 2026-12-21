@@ -1082,17 +1082,21 @@ fn quota_paused_minion_ids(minions: &[(String, MinionInfo)]) -> Vec<String> {
 
 /// The agent whose pause a requeued issue waits for, and when that ends.
 /// `recorded` is the pause the worker saved on its Minion (entries from older
-/// versions have no target); `spawned` is the agent Lab started.
+/// versions name no agent); `spawned` is the agent Lab started. If the Minion
+/// waits for several agents, the one paused longest is returned.
 fn quota_exit_wait(
-    recorded: Option<(DateTime<Utc>, Option<QuotaTarget>)>,
+    recorded: Option<(DateTime<Utc>, Vec<QuotaTarget>)>,
     spawned: &QuotaTarget,
     pause_end: impl Fn(&QuotaTarget) -> Option<DateTime<Utc>>,
 ) -> (QuotaTarget, Option<DateTime<Utc>>) {
-    let (recorded_until, target) = match recorded {
-        Some((until, target)) => (Some(until), target),
-        None => (None, None),
+    let (recorded_until, targets) = match recorded {
+        Some((until, targets)) => (Some(until), targets),
+        None => (None, Vec::new()),
     };
-    let target = target.unwrap_or_else(|| spawned.clone());
+    let target = targets
+        .into_iter()
+        .max_by_key(&pause_end)
+        .unwrap_or_else(|| spawned.clone());
     let until = recorded_until.max(pause_end(&target));
     (target, until)
 }
@@ -1125,7 +1129,7 @@ async fn handle_quota_exit(
             .filter(|(_, info)| info.has_resumable_dir())
             .filter_map(|(_, info)| {
                 info.quota_paused_until
-                    .map(|until| (until, info.quota_target))
+                    .map(|until| (until, info.quota_targets))
             })
             .filter(|(until, _)| *until > Utc::now())
             .max_by_key(|(until, _)| *until))
@@ -5985,16 +5989,20 @@ esac
         let agy_paused = |t: &QuotaTarget| (*t == agy).then_some(shared);
         // An auto-resumed Minion keeps its own agent, whichever Lab passed.
         assert_eq!(
-            quota_exit_wait(Some((recorded, Some(agy.clone()))), &claude, agy_paused),
+            quota_exit_wait(
+                Some((recorded, vec![agy.clone(), claude.clone()])),
+                &claude,
+                agy_paused
+            ),
             (agy.clone(), Some(shared))
         );
         assert_eq!(
-            quota_exit_wait(Some((recorded, Some(claude.clone()))), &agy, agy_paused),
+            quota_exit_wait(Some((recorded, vec![claude.clone()])), &agy, agy_paused),
             (claude.clone(), Some(recorded))
         );
         // No recorded agent, or nothing recorded: the spawned one.
         assert_eq!(
-            quota_exit_wait(Some((recorded, None)), &agy, agy_paused),
+            quota_exit_wait(Some((recorded, Vec::new())), &agy, agy_paused),
             (agy.clone(), Some(shared))
         );
         assert_eq!(
@@ -6644,7 +6652,7 @@ esac
             pr_merged: false,
             wake_reason: None,
             quota_paused_until: None,
-            quota_target: None,
+            quota_targets: Vec::new(),
             archived_at: None,
             pending_review_sha: None,
             session_established: None,
@@ -6699,7 +6707,10 @@ esac
         info.record_resume_attempt();
         assert!(find_wake_candidates(&[("M001".to_string(), info.clone())], 3).is_empty());
 
-        info.record_quota_exit(Utc::now() - chrono::Duration::minutes(1), builtin("claude"));
+        info.record_quota_exit(
+            Utc::now() - chrono::Duration::minutes(1),
+            vec![builtin("claude")],
+        );
         let minions = vec![("M001".to_string(), info.clone())];
         assert_eq!(find_wake_candidates(&minions, 3), vec!["M001".to_string()]);
         assert!(quota_wait_over(&info, Utc::now()));
@@ -7092,7 +7103,7 @@ esac
                 pr_merged: false,
                 wake_reason: None,
                 quota_paused_until: None,
-                quota_target: None,
+                quota_targets: Vec::new(),
                 archived_at: None,
                 pending_review_sha: None,
                 session_established: None,

@@ -4140,8 +4140,9 @@ pub(crate) async fn monitor_pr_lifecycle(
     // woken after the reset.
     if state.terminal_result.is_none() {
         // Either the Minion's backend or the judge's review backend may be
-        // paused; record the later reset so Lab wakes the Minion after both.
-        let latest = [Some(ctx.backend), ctx.judge_backend.as_deref()]
+        // paused; record the later reset and both agents, so Lab wakes the
+        // Minion after both, even if either pause is extended meanwhile.
+        let (ends, targets): (Vec<_>, Vec<_>) = [Some(ctx.backend), ctx.judge_backend.as_deref()]
             .into_iter()
             .flatten()
             .map(QuotaTarget::of)
@@ -4149,9 +4150,9 @@ pub(crate) async fn monitor_pr_lifecycle(
                 let until = crate::agent_quota::pause_end(&target)?;
                 Some((until, target))
             })
-            .max_by_key(|(until, _)| *until);
-        if let Some((until, target)) = latest {
-            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, until, target).await;
+            .unzip();
+        if let Some(until) = ends.into_iter().max() {
+            super::worker::record_quota_exit(&ctx.wt_ctx.minion_id, until, targets).await;
         }
     }
 

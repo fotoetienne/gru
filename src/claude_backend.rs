@@ -242,8 +242,8 @@ impl AgentBackend for ClaudeBackend {
     ///  "resetsAt":1797998041,"rateLimitType":"seven_day_opus","isUsingOverage":false}}
     /// ```
     ///
-    /// Only limit types whose scope is known count; the message text covers
-    /// the rest. A transient 429 is also `rejected` but has no
+    /// For limit types whose scope isn't known, only the reset time is used,
+    /// and the message text says what is limited. A transient 429 is also `rejected` but has no
     /// `rateLimitType`. With `isUsingOverage` the request goes through on
     /// paid extra usage, so it counts as served, like `allowed`.
     fn quota_limit(&self, line: &str) -> Option<LimitReport> {
@@ -264,18 +264,26 @@ impl AgentBackend for ClaudeBackend {
             }
             _ => return None,
         }
+        let resets_at = info.get("resetsAt").and_then(|v| v.as_i64());
+        let now = chrono::Utc::now();
         let model = match limit_type {
             "five_hour" | "seven_day" => None,
             "seven_day_opus" => Some("opus"),
             "seven_day_sonnet" => Some("sonnet"),
-            _ => return None,
+            // E.g. `seven_day_overage_included`, shown as "your Fable limit".
+            _ => {
+                return Some(LimitReport::Unscoped {
+                    limit_type: limit_type.to_string(),
+                    reset_at: crate::agent_quota::plausible_reset(resets_at?, now)?,
+                });
+            }
         };
         Some(LimitReport::Exhausted(QuotaExhausted::structured(
             limit_type,
             model,
-            info.get("resetsAt").and_then(|v| v.as_i64()),
+            resets_at,
             format!("Claude usage limit reached ({limit_type})"),
-            chrono::Utc::now(),
+            now,
         )))
     }
 
@@ -1347,8 +1355,13 @@ mod tests {
             let served = LimitReport::Served("five_hour".to_string());
             assert_eq!(event(status, "five_hour", overage), Some(served));
         }
-        // Limits whose scope the type doesn't say are left to the message.
-        assert!(event("rejected", "seven_day_overage_included", false).is_none());
+        // The type doesn't say what is limited, but its reset time counts.
+        let Some(LimitReport::Unscoped { reset_at, .. }) =
+            event("rejected", "seven_day_overage_included", false)
+        else {
+            panic!("expected an unscoped report");
+        };
+        assert_eq!(reset_at.timestamp(), resets_at);
         // A transient 429 has no limit type.
         let transient = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","isUsingOverage":false}}"#;
         assert!(b.quota_limit(transient).is_none());

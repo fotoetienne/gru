@@ -258,6 +258,13 @@ pub(crate) struct QuotaExhausted {
 pub(crate) enum LimitReport {
     /// The limit refused a request.
     Exhausted(QuotaExhausted),
+    /// The limit refused a request, but its type doesn't say which model it
+    /// covers. Not a detection by itself: it supplies the exact reset time
+    /// for a message that names the model.
+    Unscoped {
+        limit_type: String,
+        reset_at: DateTime<Utc>,
+    },
     /// A request was served under this limit type.
     Served(String),
 }
@@ -272,14 +279,8 @@ impl QuotaExhausted {
         message: String,
         now: DateTime<Utc>,
     ) -> Self {
-        let reset_at = reset_epoch_secs
-            .and_then(|epoch| Utc.timestamp_opt(epoch, 0).single())
-            .filter(|at| {
-                let ahead = at.signed_duration_since(now).num_seconds();
-                ahead > 0 && ahead <= MAX_DATED_PAUSE_SECS
-            });
         Self {
-            reset_at,
+            reset_at: reset_epoch_secs.and_then(|epoch| plausible_reset(epoch, now)),
             message,
             model: model.map(str::to_string),
             limit_type: Some(limit_type.to_string()),
@@ -291,6 +292,14 @@ impl QuotaExhausted {
     pub(crate) fn pause_until(&self, now: DateTime<Utc>) -> DateTime<Utc> {
         self.reset_at.unwrap_or_else(|| now + default_pause())
     }
+}
+
+/// A structured record's reset time, unless it's in the past or implausibly
+/// far out.
+pub(crate) fn plausible_reset(epoch_secs: i64, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let reset_at = Utc.timestamp_opt(epoch_secs, 0).single()?;
+    let ahead = reset_at.signed_duration_since(now).num_seconds();
+    (ahead > 0 && ahead <= MAX_DATED_PAUSE_SECS).then_some(reset_at)
 }
 
 /// Returns the configured default pause (for messages without a reset time).
@@ -690,6 +699,9 @@ pub(crate) struct QuotaTracker {
     /// just the first). The runner compares it with the last stdout tool
     /// event, so a later repeat of the message must move it forward.
     hit_at: Option<std::time::Instant>,
+    /// Type and reset time of the last [`LimitReport::Unscoped`], for the
+    /// per-model message that follows it.
+    unscoped: Option<(String, DateTime<Utc>)>,
     prev_line: Option<String>,
 }
 
@@ -732,9 +744,18 @@ impl QuotaTracker {
     /// limit as a structured record and then as text: the record's reset
     /// time and model are kept, with the text as the message. Text that
     /// names a different model is about another limit, so it replaces the
-    /// record.
+    /// record. Text that names a model after an unscoped record takes that
+    /// record's reset time.
     pub(crate) fn merge(&mut self, mut hit: QuotaExhausted) {
         self.hit_at = Some(std::time::Instant::now());
+        if hit.limit_type.is_some() {
+            self.unscoped = None;
+        } else if hit.model.is_some() {
+            if let Some((limit_type, reset_at)) = &self.unscoped {
+                hit.limit_type = Some(limit_type.clone());
+                hit.reset_at = Some(*reset_at);
+            }
+        }
         if let Some(existing) = &mut self.hit {
             if existing.limit_type.is_some() && hit.limit_type.is_none() {
                 if hit.model.is_none() || hit.model == existing.model {
@@ -764,7 +785,12 @@ impl QuotaTracker {
     pub(crate) fn report(&mut self, report: LimitReport) {
         match report {
             LimitReport::Exhausted(hit) => self.merge(hit),
+            LimitReport::Unscoped {
+                limit_type,
+                reset_at,
+            } => self.unscoped = Some((limit_type, reset_at)),
             LimitReport::Served(limit_type) => {
+                self.unscoped = self.unscoped.take().filter(|(t, _)| *t != limit_type);
                 let hit_type = self.hit.as_ref().and_then(|h| h.limit_type.as_ref());
                 if hit_type == Some(&limit_type) {
                     self.clear();
@@ -803,6 +829,11 @@ pub(crate) struct QuotaPause {
     /// The quota message that caused it.
     #[serde(default)]
     pub(crate) message: String,
+    /// For a pause on a `model` setting: the families whose limits caused it.
+    /// While it's active, extending one of theirs extends it too (see
+    /// [`record_limit_in`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) limited_by: Vec<String>,
 }
 
 impl QuotaPause {
@@ -881,6 +912,10 @@ fn pauses_for(
         .map(|model| QuotaPause {
             backend: target.backend.clone(),
             binary: target.binary.clone(),
+            limited_by: match (&model, limit_model) {
+                (Some(m), Some(family)) if m != family => vec![family.to_string()],
+                _ => Vec::new(),
+            },
             model,
             until,
             message: message.to_string(),
@@ -934,17 +969,53 @@ pub(crate) async fn record_quota_async(
 }
 
 fn record_pauses_logged(dir: &Path, pauses: &[QuotaPause]) {
-    for pause in pauses {
-        if let Err(e) = record_pause_in(dir, pause, Utc::now()) {
-            log::warn!(
-                "Failed to record quota pause for {}: {:#}",
-                pause.scope(),
-                e
-            );
-        }
+    if let Err(e) = record_limit_in(dir, pauses, Utc::now()) {
+        let scopes: Vec<String> = pauses.iter().map(QuotaPause::scope).collect();
+        log::warn!(
+            "Failed to record quota pause for {}: {:#}",
+            scopes.join(", "),
+            e
+        );
     }
 }
 
+/// Records the pauses for one limit, then brings every active pause on a
+/// `model` setting that depends on the same family up to the family's end.
+///
+/// The second step reads the files after writing, so of two processes
+/// recording at once (one extending the family, one adding a setting), the
+/// later one sees the other's file and the setting still gets the later end.
+fn record_limit_in(dir: &Path, pauses: &[QuotaPause], now: DateTime<Utc>) -> std::io::Result<()> {
+    for pause in pauses {
+        record_pause_in(dir, pause, now)?;
+    }
+    let active = list_pauses_in(dir, now);
+    for recorded in pauses {
+        let Some(family) = active.iter().find(|p| p.same_scope(recorded)) else {
+            continue;
+        };
+        let Some(family_name) = &family.model else {
+            continue;
+        };
+        for dependent in active.iter().filter(|p| {
+            p.backend == family.backend
+                && p.binary == family.binary
+                && p.limited_by.contains(family_name)
+                && p.until < family.until
+        }) {
+            let extended = QuotaPause {
+                until: family.until,
+                message: family.message.clone(),
+                ..dependent.clone()
+            };
+            record_pause_in(dir, &extended, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes one pause, merged with an active one already on file: the later
+/// end wins, and both sets of `limited_by` are kept.
 fn record_pause_in(dir: &Path, pause: &QuotaPause, now: DateTime<Utc>) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let stem = pause.file_stem();
@@ -956,12 +1027,22 @@ fn record_pause_in(dir: &Path, pause: &QuotaPause, now: DateTime<Utc>) -> std::i
         .open(dir.join(format!("{stem}.lock")))?;
     crate::file_lock::lock_with_timeout(&lock)?;
     let path = dir.join(format!("{stem}.json"));
-    if read_pause_file(&path, now)
-        .is_some_and(|existing| existing.same_scope(pause) && existing.until >= pause.until)
-    {
-        return Ok(());
+    let mut merged = pause.clone();
+    if let Some(existing) = read_pause_file(&path, now).filter(|p| p.same_scope(pause)) {
+        for family in &existing.limited_by {
+            if !merged.limited_by.contains(family) {
+                merged.limited_by.push(family.clone());
+            }
+        }
+        if existing.until >= pause.until {
+            if merged.limited_by.len() == existing.limited_by.len() {
+                return Ok(());
+            }
+            merged.until = existing.until;
+            merged.message = existing.message;
+        }
     }
-    let json = serde_json::to_string(pause)
+    let json = serde_json::to_string(&merged)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     // Unique per process and per call, so concurrent writers in one process
     // (e.g. a CI fix and a review response) don't share a temp file.
@@ -1012,6 +1093,7 @@ fn read_pause_in(dir: &Path, target: &QuotaTarget, now: DateTime<Utc>) -> Option
                 model,
                 until: now,
                 message: String::new(),
+                limited_by: Vec::new(),
             };
             read_pause_file(&dir.join(format!("{}.json", wanted.file_stem())), now)
                 .filter(|pause| pause.same_scope(&wanted))
@@ -1070,7 +1152,8 @@ pub(crate) fn format_until(until: DateTime<Utc>) -> String {
 /// Claude: moving to another Claude account or model is the user's choice to
 /// make. Returns `None` when `backend`
 /// isn't paused, when the fallback is paused too or may share the same limit
-/// (see [`fallback_usable`]), when it can't be resolved, or when its executable
+/// (see [`fallback_usable`]), when it could replace the session a Minion on
+/// the same backend resumes (Codex's `resume --last`), when it can't be resolved, or when its executable
 /// isn't installed (e.g. `quota_fallback` unset and only Pi or agy present)
 /// — callers then use the Minion's own backend, so these runs defer for the
 /// reset instead of failing to spawn.
@@ -1138,6 +1221,12 @@ fn aux_fallback_with(
         }
     };
     if !fallback_usable(&primary, &QuotaTarget::of(&*resolved.backend), pause_end) {
+        return None;
+    }
+    // The run would start a session in the Minion's checkout, and binaries
+    // may share session storage, so the Minion's next "resume latest" could
+    // continue this run's conversation instead of its own.
+    if backend.resumes_latest_session() && resolved.backend.config_key() == backend.config_key() {
         return None;
     }
     if !is_available(&*resolved.backend) {
@@ -1593,6 +1682,42 @@ mod tests {
     }
 
     #[test]
+    fn unscoped_records_supply_the_reset_time_for_a_named_model() {
+        let now = at(10, 0);
+        let reset_at = now.with_timezone(&Utc) + ChronoDuration::seconds(86_401);
+        let tracker = || {
+            let mut tracker = QuotaTracker::default();
+            tracker.report(LimitReport::Unscoped {
+                limit_type: "extra".into(),
+                reset_at,
+            });
+            tracker
+        };
+        // Not a detection by itself.
+        assert!(tracker().into_hit().is_none());
+
+        let fable = "You've hit your Fable limit · resets in 5m";
+        let mut t = tracker();
+        t.observe_at(fable, now);
+        t.observe_at(fable, now);
+        let hit = t.into_hit().unwrap();
+        assert_eq!(hit.model.as_deref(), Some("fable"));
+        assert_eq!(hit.reset_at, Some(reset_at));
+        assert_eq!(hit.message, fable);
+
+        // A message about a general limit keeps its own time.
+        let mut t = tracker();
+        t.observe_at("You've hit your weekly limit · resets in 5m", now);
+        assert_eq!(secs_until(&t.into_hit().unwrap(), now), 300);
+
+        // A request served under the limit drops the record.
+        let mut t = tracker();
+        t.report(LimitReport::Served("extra".into()));
+        t.observe_at(fable, now);
+        assert_eq!(secs_until(&t.into_hit().unwrap(), now), 300);
+    }
+
+    #[test]
     fn structured_limit_drops_implausible_reset_times() {
         let now = Utc::now();
         for epoch in [
@@ -1631,9 +1756,7 @@ mod tests {
         message: &str,
         now: DateTime<Utc>,
     ) {
-        for pause in pauses_for(target, limit_model, until, message) {
-            record_pause_in(dir, &pause, now).unwrap();
-        }
+        record_limit_in(dir, &pauses_for(target, limit_model, until, message), now).unwrap();
     }
 
     #[test]
@@ -1687,6 +1810,37 @@ mod tests {
             assert!(paused(&target("claude", Some("opus"))));
             assert!(!paused(&target("claude", Some("sonnet"))));
         }
+    }
+
+    #[test]
+    fn extending_a_family_extends_settings_that_depend_on_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let hours = |n| now + ChronoDuration::hours(n);
+        let end = |t: &QuotaTarget, at| read_pause_in(tmp.path(), t, at).map(|p| p.until);
+        let (unset, opus) = (target("claude", None), target("claude", Some("opus")));
+        let plan = target("claude", Some("opusplan"));
+
+        record(tmp.path(), &unset, Some("opus"), hours(2), "first", now);
+        record(tmp.path(), &opus, Some("opus"), hours(5), "later", now);
+        assert_eq!(end(&unset, now), Some(hours(5)));
+        // An agent that hits the limit with an older reset time waits too.
+        record(tmp.path(), &plan, Some("opus"), hours(1), "stale", now);
+        assert_eq!(end(&plan, now), Some(hours(5)));
+
+        // A second family is tracked as well as the first.
+        record(tmp.path(), &plan, Some("sonnet"), hours(3), "sonnet", now);
+        record(tmp.path(), &opus, Some("opus"), hours(6), "opus", now);
+        assert_eq!(end(&plan, now), Some(hours(6)));
+        let sonnet = target("claude", Some("sonnet"));
+        assert_eq!(end(&sonnet, now), Some(hours(3)));
+        record(tmp.path(), &sonnet, Some("sonnet"), hours(8), "sonnet", now);
+        assert_eq!(end(&plan, now), Some(hours(8)));
+        assert_eq!(end(&unset, now), Some(hours(6)));
+
+        // Once over, a setting's pause isn't revived by a new limit.
+        record(tmp.path(), &opus, Some("opus"), hours(20), "new", hours(9));
+        assert_eq!(end(&unset, hours(9)), None);
     }
 
     #[test]
@@ -1898,6 +2052,22 @@ mod tests {
         assert!(
             aux_fallback_with(&agy, "claude", resolve_builtin, paused_agy, |_| false).is_none()
         );
+    }
+
+    #[test]
+    fn aux_fallback_never_shares_a_latest_session_backend() {
+        let later = Utc::now() + ChronoDuration::hours(1);
+        let config: crate::config::LabConfig =
+            toml::from_str("[agent.profiles.work]\nbackend = \"codex\"\nbinary = \"codex-work\"\n")
+                .unwrap();
+        let resolve = |n: &str| crate::agent_registry::resolve_agent_with_config(n, Some(&config));
+        let paused = |t: &QuotaTarget| (t.binary != "codex-work").then_some(later);
+        // `codex exec resume --last` could pick up the fallback's session.
+        let codex = resolve("codex").unwrap().backend;
+        assert!(aux_fallback_with(&*codex, "work", resolve, paused, |_| true).is_none());
+        // Another backend's sessions are separate.
+        let agy = resolve("antigravity").unwrap().backend;
+        assert!(aux_fallback_with(&*agy, "work", resolve, paused, |_| true).is_some());
     }
 
     #[test]

@@ -127,7 +127,7 @@ pub(super) async fn setup_worktree(
         pr_merged: false,
         wake_reason: None,
         quota_paused_until: None,
-        quota_target: None,
+        quota_targets: Vec::new(),
         archived_at: None,
         pending_review_sha: None,
         session_established,
