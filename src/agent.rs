@@ -613,12 +613,12 @@ pub(crate) trait AgentBackend: Send + Sync {
         None
     }
 
-    /// Reads an exhausted usage limit from a structured record in the CLI's
+    /// Reads a usage limit's status from a structured record in the CLI's
     /// JSON output, for CLIs that report limits that way.
     ///
     /// The runner prefers its reset time and model over those parsed from
     /// message text.
-    fn quota_limit(&self, _line: &str) -> Option<crate::agent_quota::QuotaExhausted> {
+    fn quota_limit(&self, _line: &str) -> Option<crate::agent_quota::LimitReport> {
         None
     }
 

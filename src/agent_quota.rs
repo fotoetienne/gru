@@ -16,8 +16,9 @@
 //! non-JSON stdout lines, `AgentEvent::Error` messages, and structured error
 //! records a backend exposes through `AgentBackend::quota_error_text`. A
 //! backend can also report a limit directly (`AgentBackend::quota_limit`),
-//! which is preferred over the message text. Tool output is never inspected, so an agent reading a file that mentions a
-//! "usage limit" can't pause its own backend.
+//! which is preferred over the message text. Tool output is never inspected,
+//! so an agent reading a file that mentions a "usage limit" can't pause its
+//! own backend.
 //!
 //! When a run ends on a quota error, the runner records a pause under
 //! `~/.gru/state/agent_quota/` (see [`record_quota_async`]). Every Gru process
@@ -245,15 +246,27 @@ pub(crate) struct QuotaExhausted {
     /// The model family a per-model limit applies to (lowercase, one of
     /// [`MODEL_FAMILIES`]). `None` for a general limit.
     pub(crate) model: Option<String>,
-    /// Whether this came from a structured limit record rather than from
+    /// The CLI's name for the limit (`seven_day_opus`), if this came from a
+    /// structured limit record. `None` if it was read from
     /// message text (see [`QuotaTracker::merge`]).
-    pub(crate) structured: bool,
+    pub(crate) limit_type: Option<String>,
+}
+
+/// What a structured limit record says about one limit (see
+/// `AgentBackend::quota_limit`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LimitReport {
+    /// The limit refused a request.
+    Exhausted(QuotaExhausted),
+    /// A request was served under this limit type.
+    Served(String),
 }
 
 impl QuotaExhausted {
     /// A limit from a structured record. A reset time in the past or
     /// implausibly far out is dropped.
     pub(crate) fn structured(
+        limit_type: &str,
         model: Option<&str>,
         reset_epoch_secs: Option<i64>,
         message: String,
@@ -269,7 +282,7 @@ impl QuotaExhausted {
             reset_at,
             message,
             model: model.map(str::to_string),
-            structured: true,
+            limit_type: Some(limit_type.to_string()),
         }
     }
 
@@ -306,7 +319,9 @@ pub(crate) fn detect_quota_text(text: &str) -> Option<QuotaExhausted> {
 pub(crate) fn detect_quota_text_at(text: &str, now: DateTime<Local>) -> Option<QuotaExhausted> {
     let lower = text.to_lowercase();
     let hit_word = hit_limit_word(&lower);
-    let model = hit_word.and_then(limit_model);
+    let model = hit_word
+        .and_then(limit_model)
+        .or_else(|| weekly_limit_model(&lower));
     let window_hit = hit_word.is_some_and(is_limit_window);
     if !(QUOTA_PHRASES.iter().any(|p| lower.contains(p)) || window_hit || model.is_some())
         || NOT_EXHAUSTED_PHRASES.iter().any(|p| lower.contains(p))
@@ -318,7 +333,7 @@ pub(crate) fn detect_quota_text_at(text: &str, now: DateTime<Local>) -> Option<Q
         reset_at: parse_reset_time(text, now),
         message: text.trim().to_string(),
         model: model.map(str::to_string),
-        structured: false,
+        limit_type: None,
     })
 }
 
@@ -338,6 +353,17 @@ fn hit_limit_word(lower: &str) -> Option<&str> {
             && (is_limit_window(word) || limit_model(word).is_some()))
         .then_some(word)
     })
+}
+
+/// The model family in "<family> weekly limit reached", the model-first
+/// wording of a per-model limit.
+fn weekly_limit_model(lower: &str) -> Option<&'static str> {
+    lower
+        .match_indices(" weekly limit reached")
+        .find_map(|(i, _)| {
+            let word = lower[..i].rsplit(|c: char| !c.is_alphanumeric()).next()?;
+            limit_model(word)
+        })
 }
 
 /// The model family `word` names, if any.
@@ -710,13 +736,13 @@ impl QuotaTracker {
     pub(crate) fn merge(&mut self, mut hit: QuotaExhausted) {
         self.hit_at = Some(std::time::Instant::now());
         if let Some(existing) = &mut self.hit {
-            if existing.structured && !hit.structured {
+            if existing.limit_type.is_some() && hit.limit_type.is_none() {
                 if hit.model.is_none() || hit.model == existing.model {
                     existing.reset_at = existing.reset_at.or(hit.reset_at);
                     existing.message = hit.message;
                     return;
                 }
-            } else if hit.structured {
+            } else if hit.limit_type.is_some() {
                 if hit.model == existing.model {
                     hit.reset_at = hit.reset_at.or(existing.reset_at);
                 }
@@ -730,6 +756,21 @@ impl QuotaTracker {
     /// When a quota message was last seen, if there is a detection.
     pub(crate) fn hit_at(&self) -> Option<std::time::Instant> {
         self.hit.as_ref().and(self.hit_at)
+    }
+
+    /// Applies a structured limit record. A request served under a limit
+    /// drops an earlier detection from that limit's record: the run got past
+    /// it, so it doesn't explain a later failure.
+    pub(crate) fn report(&mut self, report: LimitReport) {
+        match report {
+            LimitReport::Exhausted(hit) => self.merge(hit),
+            LimitReport::Served(limit_type) => {
+                let hit_type = self.hit.as_ref().and_then(|h| h.limit_type.as_ref());
+                if hit_type == Some(&limit_type) {
+                    self.clear();
+                }
+            }
+        }
     }
 
     /// Forgets any detection so far (the agent kept working after it).
@@ -1231,8 +1272,20 @@ mod tests {
             let local = hit.reset_at.unwrap().with_timezone(&Local);
             assert_eq!(local.format("%m-%d %H:%M").to_string(), "06-18 07:28");
         }
-        let general = detect_quota_text_at("You've hit your weekly limit", now).unwrap();
-        assert_eq!(general.model, None);
+        // Model-first wording.
+        let msg = "Opus weekly limit reached ∙ resets 3pm";
+        let hit = detect_quota_text_at(msg, now).unwrap();
+        assert_eq!(hit.model.as_deref(), Some("opus"));
+        assert_eq!(secs_until(&hit, now), 5 * 3600);
+
+        for msg in [
+            "You've hit your weekly limit",
+            "Weekly limit reached ∙ resets 3pm",
+            "Claude weekly limit reached",
+        ] {
+            let general = detect_quota_text_at(msg, now).unwrap();
+            assert_eq!(general.model, None, "{msg}");
+        }
     }
 
     #[test]
@@ -1497,6 +1550,7 @@ mod tests {
         let track = |model, text: &str| {
             let mut tracker = QuotaTracker::default();
             tracker.merge(QuotaExhausted::structured(
+                "limit",
                 model,
                 Some(epoch),
                 "event".into(),
@@ -1519,6 +1573,26 @@ mod tests {
     }
 
     #[test]
+    fn a_request_served_under_a_limit_clears_its_rejection() {
+        let rejected = || {
+            let mut tracker = QuotaTracker::default();
+            let hit =
+                QuotaExhausted::structured("seven_day", None, None, "event".into(), Utc::now());
+            tracker.report(LimitReport::Exhausted(hit));
+            tracker.observe("You've hit your weekly limit");
+            tracker
+        };
+        let mut tracker = rejected();
+        tracker.report(LimitReport::Served("seven_day".into()));
+        assert!(tracker.hit_at().is_none());
+        assert!(tracker.into_hit().is_none());
+        // Another limit's status says nothing about this one.
+        let mut tracker = rejected();
+        tracker.report(LimitReport::Served("five_hour".into()));
+        assert!(tracker.into_hit().is_some());
+    }
+
+    #[test]
     fn structured_limit_drops_implausible_reset_times() {
         let now = Utc::now();
         for epoch in [
@@ -1527,7 +1601,7 @@ mod tests {
             now.timestamp() + 40 * 86_400,
             i64::MAX,
         ] {
-            let hit = QuotaExhausted::structured(None, Some(epoch), "x".into(), now);
+            let hit = QuotaExhausted::structured("limit", None, Some(epoch), "x".into(), now);
             assert_eq!(hit.reset_at, None, "{epoch}");
         }
     }

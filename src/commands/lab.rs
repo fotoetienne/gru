@@ -2215,9 +2215,10 @@ fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
 /// resumes it through `gru do`), Minions whose last direct resume stopped on
 /// quota less than its minimum wait ago (see [`handle_resumed_quota_exit`]),
 /// and Minions still in the agent phase whose agent is paused. Minions
-/// monitoring a PR resume anyway: their review responses wait for the quota, but CI fixes and auto-rebase can run on
-/// the fallback agent meanwhile (the PR monitor holds review and comment
-/// feedback during the pause so conflicts and failed CI are still seen).
+/// monitoring a PR resume anyway: their review responses wait for the quota,
+/// but CI fixes and auto-rebase can run on the fallback agent meanwhile (the
+/// PR monitor holds review and comment feedback during the pause so conflicts
+/// and failed CI are still seen).
 fn held_for_quota(
     config: &LabConfig,
     candidate: &ResumableMinion,

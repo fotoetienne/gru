@@ -465,8 +465,8 @@ where
             // through the backend's error hook so tool output can't match.
             if serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
                 stdout_quota.observe(trimmed);
-            } else if let Some(hit) = backend.quota_limit(trimmed) {
-                stdout_quota.merge(hit);
+            } else if let Some(report) = backend.quota_limit(trimmed) {
+                stdout_quota.report(report);
             } else if let Some(text) = backend.quota_error_text(trimmed) {
                 stdout_quota.observe(&text);
             }
@@ -1550,6 +1550,21 @@ mod tests {
         assert_eq!(pause("claude", Some("sonnet")), reset);
         assert_eq!(pause("claude", None), reset);
         assert_eq!(pause("claude-work", Some("sonnet")), None);
+    }
+
+    #[tokio::test]
+    async fn test_claude_limit_passed_before_another_failure_does_not_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let resets_at = chrono::Utc::now().timestamp() + 86_400;
+        let mut lines = claude_limit_records("seven_day", resets_at, "API Error: 500");
+        // A later request got through before the run failed.
+        let served = lines[0].replace("rejected", "allowed");
+        lines.insert(1, served);
+        let backend = crate::claude_backend::ClaudeBackend::default();
+        let result = run_failing_claude(&backend, &lines, tmp.path()).await;
+        assert!(result.quota.is_none());
+        assert!(crate::agent_quota::list_pauses().is_empty());
     }
 
     #[tokio::test]

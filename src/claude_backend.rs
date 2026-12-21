@@ -8,7 +8,7 @@
 //! Now consumed by `agent_runner.rs` and the command modules.
 
 use crate::agent::{AgentBackend, AgentEvent, LineScope, TokenUsage as AgentTokenUsage};
-use crate::agent_quota::QuotaExhausted;
+use crate::agent_quota::{LimitReport, QuotaExhausted};
 use crate::claude_runner;
 use crate::display_utils::{shorten_path, truncate_string};
 use crate::stream::{self, ClaudeEvent, ContentBlock, ContentDelta, StreamOutput};
@@ -245,8 +245,8 @@ impl AgentBackend for ClaudeBackend {
     /// Only limit types whose scope is known count; the message text covers
     /// the rest. A transient 429 is also `rejected` but has no
     /// `rateLimitType`. With `isUsingOverage` the request goes through on
-    /// paid extra usage.
-    fn quota_limit(&self, line: &str) -> Option<QuotaExhausted> {
+    /// paid extra usage, so it counts as served, like `allowed`.
+    fn quota_limit(&self, line: &str) -> Option<LimitReport> {
         if !line.contains("rate_limit_event") {
             return None;
         }
@@ -255,24 +255,28 @@ impl AgentBackend for ClaudeBackend {
             return None;
         }
         let info = value.get("rate_limit_info")?;
-        if info.get("status")?.as_str()? != "rejected"
-            || info.get("isUsingOverage").and_then(|v| v.as_bool()) == Some(true)
-        {
-            return None;
-        }
         let limit_type = info.get("rateLimitType")?.as_str()?;
+        let on_extra_usage = info.get("isUsingOverage").and_then(|v| v.as_bool()) == Some(true);
+        match info.get("status")?.as_str()? {
+            "rejected" if !on_extra_usage => {}
+            "rejected" | "allowed" | "allowed_warning" => {
+                return Some(LimitReport::Served(limit_type.to_string()));
+            }
+            _ => return None,
+        }
         let model = match limit_type {
             "five_hour" | "seven_day" => None,
             "seven_day_opus" => Some("opus"),
             "seven_day_sonnet" => Some("sonnet"),
             _ => return None,
         };
-        Some(QuotaExhausted::structured(
+        Some(LimitReport::Exhausted(QuotaExhausted::structured(
+            limit_type,
             model,
             info.get("resetsAt").and_then(|v| v.as_i64()),
             format!("Claude usage limit reached ({limit_type})"),
             chrono::Utc::now(),
-        ))
+        )))
     }
 
     fn build_command(
@@ -1328,14 +1332,21 @@ mod tests {
             ("seven_day_opus", Some("opus")),
             ("seven_day_sonnet", Some("sonnet")),
         ] {
-            let hit = event("rejected", limit, false).expect(limit);
+            let Some(LimitReport::Exhausted(hit)) = event("rejected", limit, false) else {
+                panic!("{limit}");
+            };
             assert_eq!(hit.model.as_deref(), model, "{limit}");
             assert_eq!(hit.reset_at.map(|t| t.timestamp()), Some(resets_at));
         }
         // Not exhausted, or still served on paid extra usage.
-        assert!(event("allowed", "seven_day_opus", false).is_none());
-        assert!(event("allowed_warning", "five_hour", false).is_none());
-        assert!(event("rejected", "five_hour", true).is_none());
+        for (status, overage) in [
+            ("allowed", false),
+            ("allowed_warning", false),
+            ("rejected", true),
+        ] {
+            let served = LimitReport::Served("five_hour".to_string());
+            assert_eq!(event(status, "five_hour", overage), Some(served));
+        }
         // Limits whose scope the type doesn't say are left to the message.
         assert!(event("rejected", "seven_day_overage_included", false).is_none());
         // A transient 429 has no limit type.
