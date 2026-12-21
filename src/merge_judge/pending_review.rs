@@ -559,7 +559,7 @@ mod tests {
                 std::os::unix::fs::symlink("/bin/sh", &sh).unwrap();
             }
             let backend = ScriptBackend::new(
-                r#"echo '{"confidence":9,"action":"merge","reasoning":"ok"}'"#,
+                r#"/bin/cat >/dev/null; echo '{"confidence":9,"action":"merge","reasoning":"ok"}'"#,
                 false,
             );
             evaluate(

@@ -5088,7 +5088,7 @@ mod tests {
         let path = std::env::var("PATH").unwrap();
         std::os::unix::fs::symlink("/bin/sh", std::path::Path::new(&path).join("sh")).unwrap();
         let backend = crate::agent::test_support::ScriptBackend::new(
-            r#"echo '{"confidence":9,"action":"merge","reasoning":"ok"}'"#,
+            r#"/bin/cat >/dev/null; echo '{"confidence":9,"action":"merge","reasoning":"ok"}'"#,
             false,
         );
         let (mut issue_ctx, wt_ctx) = make_test_fixtures();
