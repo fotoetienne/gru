@@ -319,7 +319,16 @@ impl OpenThread {
             .comments
             .iter()
             .map(|(author, created_at, body)| {
-                serde_json::json!({"author": author, "created_at": created_at, "body": body})
+                // Agents post from their owner's account, so the author alone
+                // doesn't tell a person's answer from an agent's reply.
+                let from_agent =
+                    crate::progress_comments::extract_minion_id_from_signature(body).is_some();
+                serde_json::json!({
+                    "author": author,
+                    "from_agent": from_agent,
+                    "created_at": created_at,
+                    "body": body,
+                })
             })
             .collect();
         serde_json::json!({
@@ -510,6 +519,21 @@ mod tests {
         assert!(out.contains("   50 | let line50 = 1;"), "{out}");
         assert!(out.contains("   90 | "), "{out}");
         assert!(!out.contains("   91 | "), "{out}");
+    }
+
+    #[test]
+    fn marks_agent_comments_even_from_the_same_account() {
+        let comment = |body: &str| ("alice".to_string(), String::new(), body.to_string());
+        let thread = OpenThread {
+            comments: vec![
+                comment("**Needs a person**: keep it?\n\n<sub>🤖 M2qn</sub>"),
+                comment("Keep it"),
+            ],
+            ..Default::default()
+        };
+        let json = thread.to_json(1);
+        assert_eq!(json["comments"][0]["from_agent"], true);
+        assert_eq!(json["comments"][1]["from_agent"], false);
     }
 
     #[test]
