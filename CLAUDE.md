@@ -140,7 +140,7 @@ git commit --no-verify
 - `src/labels.rs` - GitHub label constants and helpers (`gru:todo`, `gru:in-progress`, etc.)
 - `src/file_lock.rs` - Atomic file locking utilities
 - `src/log_viewer.rs` - Log viewing and streaming
-- `src/merge_judge/` - LLM merge judge: `mod.rs` (evaluation, prompt, reconciliation), `state.rs` (typed `JudgeState` sub-states), `policy.rs`, `observe.rs`, `merge.rs`, `pending_review.rs` (holds judging and merging while a requested review is pending)
+- `src/merge_judge/` - LLM merge judge: `mod.rs` (evaluation, prompt, reconciliation), `state.rs` (typed `JudgeState` sub-states), `policy.rs`, `observe.rs`, `merge.rs`, `pending_review.rs` (holds judging and merging while a requested review is pending), `open_threads.rs` (unresolved review threads and their code for the prompt), `blocked.rs` (explains merges GitHub refuses until something changes, and checks for the change)
 - `src/merge_readiness.rs` - PR merge readiness assessment
 - `src/session_claim.rs` - Session/workspace claiming logic
 - `src/version_check.rs` - Latest-release lookup and startup "new version available" notice

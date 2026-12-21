@@ -4424,6 +4424,20 @@ async fn sweep_orphaned_auto_merge_prs(
                 return;
             }
 
+            if merge_judge::merge_still_blocked(
+                &host,
+                &owner,
+                &repo,
+                &pr_num_str,
+                &pending,
+                pending.direct,
+                judge_state,
+            )
+            .await
+            {
+                continue;
+            }
+
             // The registry was checked before a judge run that can take
             // minutes. A Minion that adopted or resumed the PR meanwhile owns
             // it now and may have fixes that aren't pushed yet (which the
@@ -4564,11 +4578,15 @@ async fn sweep_orphaned_auto_merge_prs(
                         repo_spec,
                         e,
                     );
-                    if pending.direct {
-                        // Judge-approved: retry the merge on later sweeps
-                        // while the PR is unchanged, without re-judging.
-                        judge_state.set_pending_merge(pending);
-                    } else if !judge_state.has_pending_cancel()
+                    // Judge-approved (direct): retry the merge on later sweeps
+                    // while the PR is unchanged, without re-judging. A blocked
+                    // merge is remembered either way, so it isn't tried again
+                    // until something changes.
+                    let approved = pending.direct;
+                    let blocked = judge_state.note_merge_failure(pending, &e, approved);
+                    if !blocked
+                        && !approved
+                        && !judge_state.has_pending_cancel()
                         && !judge_state.has_pending_escalation()
                     {
                         judge_states.remove(&judge_key);
@@ -7708,6 +7726,34 @@ esac
         let mut env = env.to_vec();
         env.push(("FAKE_PR", "7"));
         crate::github::fake_gh::run_in_child(&format!("commands::lab::tests::{test}"), &env)
+    }
+
+    /// With auto-merge off, the sweep tries a merge once, then leaves the PR
+    /// alone while it stays blocked, even though no judge approved it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sweep_does_not_retry_a_blocked_merge() {
+        let env = [
+            ("FAKE_READY", "yes"),
+            ("FAKE_FILES", r#"["a.rs",null]"#),
+            ("FAKE_AUTO_MERGE", "off"),
+            ("FAKE_MERGE_STATE", "BLOCKED"),
+        ];
+        let test = "test_sweep_does_not_retry_a_blocked_merge";
+        if let Some(calls) = with_fake_sweep_gh(test, &env) {
+            let count = |needle| crate::github::fake_gh::count(&calls, needle);
+            assert_eq!(count("pr list"), 3, "{calls:#?}");
+            assert_eq!(count("pr merge 7"), 1, "{calls:#?}");
+            // Once to explain the failure, then once per later sweep.
+            assert_eq!(count("PrMergeConditions"), 3, "{calls:#?}");
+            return;
+        }
+        let mut config = sweep_test_config(PolicyMode::Enforce);
+        config.daemon.repos = vec!["o/r".to_string()];
+        let mut states = HashMap::new();
+        for _ in 0..3 {
+            sweep_orphaned_auto_merge_prs(&config, &mut states).await;
+        }
     }
 
     #[cfg(unix)]

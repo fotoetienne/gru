@@ -23,7 +23,7 @@ Respond to all comments and reviews on a GitHub pull request.
 - For each comment or review, draft a thoughtful response
 - Address concerns directly
 - Provide clarifications where needed
-- Acknowledge suggestions and indicate if/how they'll be addressed
+- State the outcome of each comment: **Fixed** (name the commit and test), **Declined** (give the reason), or **Needs a person** (say what has to be decided)
 
 ## 4. Post Responses
 - Use `gh pr comment $ARGUMENTS -b "response content"` for each response

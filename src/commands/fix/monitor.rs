@@ -1701,6 +1701,21 @@ async fn try_judged_merge(
         state.reset_ready_to_merge_backoff();
         return false;
     }
+    // A merge GitHub refused until something changes is only checked, also
+    // when a new verdict approved the same head again.
+    if merge_judge::merge_still_blocked(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        &pending,
+        true,
+        &mut state.judge_state,
+    )
+    .await
+    {
+        return false;
+    }
     // merge_pr re-checks head, base, the human-review hold, and readiness
     // for the approved head right before merging. On any mismatch it fails
     // and the approval stays pending (a real change triggers a new
@@ -1760,9 +1775,15 @@ async fn try_judged_merge(
             true
         }
         Err(e) => {
-            log::warn!("⚠️  Merge failed for PR #{}: {:#}", ctx.pr_number, e);
-            println!("🔄 Will retry on next poll cycle...");
-            state.judge_state.set_pending_merge(pending);
+            if state.judge_state.note_merge_failure(pending, &e, true) {
+                println!(
+                    "⛔ PR #{} is approved but can't merge yet; {e:#}",
+                    ctx.pr_number
+                );
+            } else {
+                log::warn!("⚠️  Merge failed for PR #{}: {:#}", ctx.pr_number, e);
+                println!("🔄 Will retry the merge...");
+            }
             false
         }
     }
@@ -5040,6 +5061,59 @@ mod tests {
     async fn test_local_work_pending_fails_safe_outside_a_repo() {
         let dir = tempfile::tempdir().unwrap();
         assert!(local_work_pending(dir.path(), Some("main")).await);
+    }
+
+    /// With auto-merge off, an approved merge is tried once, then left alone
+    /// while the PR stays blocked, also after the judge approves it again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_blocked_merge_is_not_retried_on_later_polls() {
+        use crate::github::fake_gh::{count, run_in_child};
+        let test =
+            "commands::fix::monitor::tests::test_blocked_merge_is_not_retried_on_later_polls";
+        let env = [
+            ("FAKE_PR", "9"),
+            ("FAKE_READY", "yes"),
+            ("FAKE_FILES", r#"["a.rs",null]"#),
+            ("FAKE_AUTO_MERGE", "off"),
+            ("FAKE_MERGE_STATE", "BLOCKED"),
+        ];
+        if let Some(calls) = run_in_child(test, &env) {
+            assert_eq!(count(&calls, "pr merge 9"), 1, "{calls:#?}");
+            assert_eq!(count(&calls, "PrMergeConditions"), 4, "{calls:#?}");
+            assert_eq!(count(&calls, "pr diff"), 2, "{calls:#?}");
+            return;
+        }
+        // The child's PATH holds only the fake `gh`; add a shell for the judge.
+        let path = std::env::var("PATH").unwrap();
+        std::os::unix::fs::symlink("/bin/sh", std::path::Path::new(&path).join("sh")).unwrap();
+        let backend = crate::agent::test_support::ScriptBackend::new(
+            r#"/bin/cat >/dev/null; echo '{"confidence":9,"action":"merge","reasoning":"ok"}'"#,
+            false,
+        );
+        let (mut issue_ctx, wt_ctx) = make_test_fixtures();
+        issue_ctx.owner = "o".to_string();
+        issue_ctx.repo = "r".to_string();
+        let ctx = MonitorContext {
+            backend: &backend,
+            judge_backend: None,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "9",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let mut state = MonitorLoopState::new(Utc::now(), 8, PolicyMode::Enforce);
+        for round in 0..4 {
+            if round == 2 {
+                state.judge_state.clear_pending_merge();
+                state.judge_state.invalidate_verdict();
+            }
+            let action = handle_ready_to_merge(&mut state, &ctx, Some(false), false).await;
+            assert!(matches!(action, LoopAction::Continue));
+            assert!(state.judge_state.has_pending_merge());
+            state.judge_state.expire_pending_merge_backoff_for_test();
+        }
     }
 
     /// In a repo without a merge policy too, a merge is dropped (leaving

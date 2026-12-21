@@ -1736,6 +1736,9 @@ pub(crate) fn format_issue_comments_prompt(
         ```\n\n\
         Open by addressing the commenter using their display name shown above \
         (e.g., write `Alice Johnson,` or `M1ab,` — never `@login`). \
+        For each change requested, say `**Fixed**` (with the commit SHA and the test \
+        that covers it), `**Declined**` (with the reason), or `**Needs a person**` (with what \
+        has to be decided). \
         End with the signature: `\\n\\n<sub>🤖 {minion_id}</sub>`"
     ));
 
@@ -2171,6 +2174,15 @@ else's work. Never force-push, and never rewrite, squash or drop commits you did
     )
 }
 
+/// What every reply to review feedback must state.
+const REPLY_OUTCOME_RULES: &str = "\
+State the outcome of each point raised, starting with one of these words in bold:
+  - `**Fixed**`: name the commit SHA and the test that covers it (or say why there is no test), and say what changed
+  - `**Declined**`: give the reason, based on what the code does. Reviewers are sometimes wrong
+  - `**Needs a person**`: say what has to be decided and why you can't decide it
+- Claim only what is true of the committed code: the merge judge checks each claim against it
+";
+
 /// Format review feedback (bodies + inline comments) into a prompt for Claude
 pub(crate) fn format_review_prompt(
     issue_num: Option<u64>,
@@ -2222,7 +2234,8 @@ pub(crate) fn format_review_prompt(
     }
 
     prompt.push_str(
-        "Please make the requested changes, run tests, and commit.\n\n\
+        "Decide for each comment whether to fix it, decline it, or leave it to a person. \
+Make the changes, run tests, and commit.\n\n\
 When addressing a reviewer in any reply, use the name shown in backticks in the \
 **Reviewer:** line (e.g., write `Alice Johnson,` or `M0ab,` — never `@login`).\n\n",
     );
@@ -2231,7 +2244,7 @@ When addressing a reviewer in any reply, use the name shown in backticks in the 
     if !feedback.bodies.is_empty() {
         prompt.push_str(&format!(
             "After committing your changes, post a reply to the PR thread for each review body \
-above to explain what you changed. Post EXACTLY ONE reply per review — do not post duplicate \
+above to state the outcome. Post EXACTLY ONE reply per review — do not post duplicate \
 replies. Post each reply in a separate sequential step — do not batch reply API calls with each \
 other or with git operations such as push.\n\n\
 For each review body, post a PR comment using the GitHub API:\n\n\
@@ -2241,7 +2254,7 @@ gh api --method POST repos/{owner}/{repo}/issues/{pr_number}/comments \\\n  \
 ```\n\n\
 Each reply must:\n\
 - Open by addressing the reviewer by the name shown in backticks in the **Reviewer:** line (e.g., `alice-dev,` — never `@alice-dev`)\n\
-- Summarize what was changed to address the feedback\n\
+- {REPLY_OUTCOME_RULES}\
 - End with the signature: `\\n\\n<sub>🤖 {minion_id}</sub>`\n"
         ));
     }
@@ -2249,7 +2262,7 @@ Each reply must:\n\
     // Instruct the agent to reply to each inline review comment thread
     if !feedback.comments.is_empty() {
         prompt.push_str(&format!(
-            "After committing your changes, reply to EACH inline review comment thread to explain what you changed. \
+            "After committing your changes, reply to EACH inline review comment thread to state the outcome. \
 Post EXACTLY ONE reply per comment ID — do not post duplicate replies. \
 Reply to each comment in a separate sequential step — do not batch reply API calls with each other \
 or with git operations such as push. Reply to the comments in the order they appear above.\n\n\
@@ -2262,7 +2275,7 @@ gh api --method POST repos/{owner}/{repo}/pulls/{pr_number}/comments \\\n  \
 Where `<comment_id>` is the Comment ID listed above for each inline review comment. \
 Each reply must:\n\
 - Open by addressing the reviewer by the name shown in backticks in the **Reviewer:** line (e.g., `Alice Johnson,` or `alice-dev,`)\n\
-- Summarize what was changed to address the feedback\n\
+- {REPLY_OUTCOME_RULES}\
 - End with the signature: `\\n\\n<sub>🤖 {minion_id}</sub>`\n"
         ));
     }
@@ -2763,7 +2776,7 @@ mod tests {
         assert!(prompt.contains("**Reviewer:** `alice` (@alice)"));
         assert!(prompt.contains("**Comment ID:** 1001"));
         assert!(prompt.contains("This function needs error handling for null inputs."));
-        assert!(prompt.contains("Please make the requested changes, run tests, and commit."));
+        assert!(prompt.contains("Make the changes, run tests, and commit."));
         assert!(prompt.contains("in_reply_to"));
         assert!(prompt.contains("repos/octocat/hello-world/pulls/456/comments"));
         assert!(prompt.contains("<sub>🤖 M042</sub>"));
@@ -2772,6 +2785,46 @@ mod tests {
         assert!(prompt.contains("EXACTLY ONE reply per comment ID"));
         assert!(prompt.contains("in a separate sequential step"));
         assert!(prompt.contains("do not batch reply API calls"));
+    }
+
+    #[test]
+    fn test_reply_prompts_ask_for_an_outcome_per_comment() {
+        let bodies = ReviewFeedback {
+            bodies: vec![ReviewBody {
+                body: "Please fix".to_string(),
+                reviewer: "alice".to_string(),
+                reviewer_display_name: "Alice".to_string(),
+                state: "COMMENTED".to_string(),
+            }],
+            comments: vec![],
+            had_fetch_failures: false,
+        };
+        let inline = ReviewFeedback {
+            bodies: vec![],
+            comments: vec![ReviewComment {
+                file: "a.rs".to_string(),
+                line: Some(1),
+                body: "Bug".to_string(),
+                reviewer: "alice".to_string(),
+                reviewer_display_name: "Alice".to_string(),
+                comment_id: 1,
+            }],
+            had_fetch_failures: false,
+        };
+        for prompt in [
+            format_review_prompt(None, "42", &bodies, "o", "r", "M001"),
+            format_review_prompt(None, "42", &inline, "o", "r", "M001"),
+            format_issue_comments_prompt(None, "42", &[], "o", "r", "M001"),
+        ] {
+            for outcome in [
+                "**Fixed**",
+                "**Declined**",
+                "**Needs a person**",
+                "commit SHA",
+            ] {
+                assert!(prompt.contains(outcome), "{outcome}: {prompt}");
+            }
+        }
     }
 
     #[test]
@@ -2908,7 +2961,7 @@ mod tests {
         assert!(prompt.contains("## Review 1 (COMMENTED)"));
         assert!(prompt.contains("**Reviewer:** `dave` (@dave)"));
         assert!(prompt.contains("Consider refactoring the error handling"));
-        assert!(prompt.contains("Please make the requested changes"));
+        assert!(prompt.contains("Make the changes, run tests, and commit."));
         // Review body present: should include signature instruction and PR comment API
         assert!(prompt.contains("<sub>🤖 M001</sub>"));
         assert!(prompt.contains("repos/octocat/hello-world/issues/99/comments"));
