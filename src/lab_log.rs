@@ -87,7 +87,7 @@ pub(crate) fn open_worker_log(dir: &Path, name: &str) -> io::Result<File> {
 /// Set a file's access and modification times. (`File::set_modified` is
 /// newer than the crate's MSRV.)
 #[cfg(unix)]
-fn set_mtime(file: &File, time: SystemTime) -> io::Result<()> {
+pub(crate) fn set_mtime(file: &File, time: SystemTime) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let since_epoch = time
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -108,7 +108,7 @@ fn set_mtime(file: &File, time: SystemTime) -> io::Result<()> {
 
 // No-op: see the platform note on `open_worker_log`.
 #[cfg(not(unix))]
-fn set_mtime(_file: &File, _time: SystemTime) -> io::Result<()> {
+pub(crate) fn set_mtime(_file: &File, _time: SystemTime) -> io::Result<()> {
     Ok(())
 }
 

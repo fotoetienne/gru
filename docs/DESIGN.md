@@ -1637,7 +1637,7 @@ POST /api/minions/:id/abandon # Abandon Minion
 │   ├── next_id.txt                  # Monotonic counter for Minion IDs (base36)
 │   ├── minions.json                 # Persistent Minion registry
 │   └── minions.json.lock            # Registry file lock
-└── archive/                         # Completed work (future)
+└── archive/                         # Event logs of removed worktrees (<minion_id>/events.jsonl)
 ```
 
 ---

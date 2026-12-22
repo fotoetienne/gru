@@ -549,6 +549,16 @@ pub(crate) struct DaemonConfig {
     #[serde(default = "default_clean_build_output")]
     pub(crate) clean_build_output: bool,
 
+    /// Whether the Lab removes a Minion's worktree, local branch and registry
+    /// entry once its PR has merged (default: true).
+    #[serde(default = "default_clean_worktrees")]
+    pub(crate) clean_worktrees: bool,
+
+    /// Minutes after the merge before that happens (default: 60). Not waited for
+    /// while the disk has less free space than `min_free_disk_gb`.
+    #[serde(default = "default_clean_worktrees_grace_mins")]
+    pub(crate) clean_worktrees_grace_mins: u64,
+
     /// The Lab starts and resumes no Minions while the disk that holds `~/.gru`
     /// has less free space than this, in GB (default: 10, 0 = no minimum).
     #[serde(default = "default_min_free_disk_gb")]
@@ -595,6 +605,11 @@ pub(crate) struct LabLogsConfig {
     /// Default: 30.
     #[serde(default = "default_minion_log_retention_days")]
     pub(crate) minion_log_retention_days: u64,
+
+    /// Delete the event log of a Minion whose worktree the Lab removed this many
+    /// days after it was moved to `~/.gru/archive/`. 0 keeps them. Default: 30.
+    #[serde(default = "default_archived_log_retention_days")]
+    pub(crate) archived_log_retention_days: u64,
 }
 
 impl Default for LabLogsConfig {
@@ -603,6 +618,7 @@ impl Default for LabLogsConfig {
             lab_log_max_size_mb: default_lab_log_max_size_mb(),
             lab_log_max_files: default_lab_log_max_files(),
             minion_log_retention_days: default_minion_log_retention_days(),
+            archived_log_retention_days: default_archived_log_retention_days(),
         }
     }
 }
@@ -616,6 +632,10 @@ fn default_lab_log_max_files() -> usize {
 }
 
 fn default_minion_log_retention_days() -> u64 {
+    30
+}
+
+fn default_archived_log_retention_days() -> u64 {
     30
 }
 
@@ -650,6 +670,8 @@ impl Default for DaemonConfig {
             poll_interval_max_secs: default_poll_interval_max(),
             archive_ttl_hours: default_archive_ttl_hours(),
             clean_build_output: default_clean_build_output(),
+            clean_worktrees: default_clean_worktrees(),
+            clean_worktrees_grace_mins: default_clean_worktrees_grace_mins(),
             min_free_disk_gb: DEFAULT_MIN_FREE_DISK_GB,
             recovery_threshold_mins: default_recovery_threshold_mins(),
             auto_recovery: AutoRecoveryConfig::default(),
@@ -998,6 +1020,14 @@ pub(crate) const DEFAULT_ARCHIVE_TTL_HOURS: u64 = 24;
 
 fn default_clean_build_output() -> bool {
     true
+}
+
+fn default_clean_worktrees() -> bool {
+    true
+}
+
+fn default_clean_worktrees_grace_mins() -> u64 {
+    60
 }
 
 /// Default free disk space, in GB, below which the Lab starts no Minions.
@@ -1481,6 +1511,11 @@ impl LabConfig {
 # # its PR has merged (default: true)
 # clean_build_output = true
 #
+# # Remove a Minion's worktree, local branch and registry entry once its PR has
+# # merged (default: true), this many minutes after the merge (default: 60)
+# clean_worktrees = true
+# clean_worktrees_grace_mins = 60
+#
 # # Start no Minions while the disk has less free space than this, in GB
 # # (default: 10, 0 = no minimum)
 # min_free_disk_gb = 10
@@ -1503,6 +1538,10 @@ impl LabConfig {
 # # Delete Minion worker logs older than this many days on lab startup;
 # # running Minions' logs are kept. 0 = never delete (default: 30)
 # minion_log_retention_days = 30
+#
+# # Delete the archived logs of removed worktrees after this many days.
+# # 0 = never delete (default: 30)
+# archived_log_retention_days = 30
 
 # [agent]
 # # Which agent backend or profile to use (default: "claude")
@@ -2757,6 +2796,8 @@ repos = ["owner/repo"]
         assert_eq!(config.daemon.max_resume_attempts, 3);
         assert_eq!(config.daemon.archive_ttl_hours, 24);
         assert!(config.daemon.clean_build_output);
+        assert!(config.daemon.clean_worktrees);
+        assert_eq!(config.daemon.clean_worktrees_grace_mins, 60);
         assert_eq!(config.daemon.min_free_disk_gb, 10);
     }
 
@@ -2766,11 +2807,14 @@ repos = ["owner/repo"]
         temp_file
             .write_all(
                 b"[daemon]\nrepos = [\"owner/repo\"]\nclean_build_output = false\n\
+                  clean_worktrees = false\nclean_worktrees_grace_mins = 5\n\
                   min_free_disk_gb = 0\n",
             )
             .unwrap();
         let config = LabConfig::load(temp_file.path()).unwrap();
         assert!(!config.daemon.clean_build_output);
+        assert!(!config.daemon.clean_worktrees);
+        assert_eq!(config.daemon.clean_worktrees_grace_mins, 5);
         assert_eq!(config.daemon.min_free_disk_gb, 0);
     }
 
@@ -2861,15 +2905,18 @@ archive_ttl_hours = 48
         assert_eq!(config.daemon.logs.lab_log_max_size_mb, 10);
         assert_eq!(config.daemon.logs.lab_log_max_files, 5);
         assert_eq!(config.daemon.logs.minion_log_retention_days, 30);
+        assert_eq!(config.daemon.logs.archived_log_retention_days, 30);
 
         let config: LabConfig = toml::from_str(
             "[daemon]\nrepos = [\"o/r\"]\n[daemon.logs]\nlab_log_max_size_mb = 2\n\
-             lab_log_max_files = 3\nminion_log_retention_days = 0\n",
+             lab_log_max_files = 3\nminion_log_retention_days = 0\n\
+             archived_log_retention_days = 7\n",
         )
         .unwrap();
         assert_eq!(config.daemon.logs.lab_log_max_size_mb, 2);
         assert_eq!(config.daemon.logs.lab_log_max_files, 3);
         assert_eq!(config.daemon.logs.minion_log_retention_days, 0);
+        assert_eq!(config.daemon.logs.archived_log_retention_days, 7);
         assert!(config.validate().is_ok());
     }
 

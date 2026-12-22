@@ -51,6 +51,7 @@ mod tmux;
 mod url_utils;
 mod version_check;
 mod workspace;
+mod worktree_cleanup;
 mod worktree_scanner;
 
 use clap::{CommandFactory, Parser, Subcommand};

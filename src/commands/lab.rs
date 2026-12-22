@@ -460,8 +460,8 @@ pub(crate) async fn handle_lab(
         });
     }
 
-    let mut build_output_cleaner = crate::build_output::Cleaner::new(&config);
-    build_output_cleaner.tick();
+    let mut cleaner = crate::build_output::Cleaner::new(&config);
+    cleaner.tick();
 
     let mut disk_paused = false;
     note_disk_space(&config, &mut disk_paused);
@@ -516,7 +516,7 @@ pub(crate) async fn handle_lab(
                 // Clean up finished child processes and enqueue retries for failures
                 reap_children(&config, &mut children, &mut retry_queue, &mut resumed_this_session).await;
 
-                build_output_cleaner.tick();
+                cleaner.tick();
                 note_disk_space(&config, &mut disk_paused);
 
                 match poll_and_spawn(
@@ -669,6 +669,7 @@ pub(crate) async fn handle_lab(
     if let Some(task) = sweep_task.take() {
         task.abort();
     }
+    cleaner.stop().await;
 
     Ok(0)
 }

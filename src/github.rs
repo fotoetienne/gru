@@ -1543,6 +1543,46 @@ pub async fn is_pr_merged_via_cli(
     Ok(state == "MERGED")
 }
 
+/// A PR's merge.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Merge {
+    pub(crate) at: chrono::DateTime<chrono::Utc>,
+    /// The PR's branch.
+    pub(crate) branch: String,
+}
+
+/// When and from which branch a PR was merged, or `None` if it hasn't been.
+pub(crate) async fn pr_merge(
+    owner: &str,
+    repo: &str,
+    host: &str,
+    number: u64,
+) -> Result<Option<Merge>> {
+    let repo_full = repo_slug(owner, repo);
+    let number = number.to_string();
+    let args = [
+        "pr",
+        "view",
+        &number,
+        "--repo",
+        &repo_full,
+        "--json",
+        "mergedAt,headRefName",
+    ];
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reply {
+        merged_at: Option<chrono::DateTime<chrono::Utc>>,
+        head_ref_name: String,
+    }
+    let reply: Reply = serde_json::from_str(&run_gh(host, &args).await?)
+        .with_context(|| format!("Unexpected reply about PR #{number} in {repo_full}"))?;
+    Ok(reply.merged_at.map(|at| Merge {
+        at,
+        branch: reply.head_ref_name,
+    }))
+}
+
 /// An open PR returned by the auto-merge sweep.
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct AutoMergePr {

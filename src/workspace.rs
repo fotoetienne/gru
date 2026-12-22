@@ -30,7 +30,6 @@ pub(crate) struct Workspace {
     root: PathBuf,
     repos: PathBuf,
     work: PathBuf,
-    #[allow(dead_code)] // Accessed via archive()/archive_dir() in tests
     archive: PathBuf,
     state: PathBuf,
 }
@@ -160,7 +159,6 @@ impl Workspace {
     }
 
     /// Returns a reference to the archive directory path (`~/.gru/archive`).
-    #[cfg(test)]
     pub(crate) fn archive(&self) -> &Path {
         &self.archive
     }
@@ -252,7 +250,6 @@ impl Workspace {
     /// # Note
     ///
     /// This method validates inputs and computes the path, but does not create the directory.
-    #[cfg(test)]
     pub(crate) fn archive_dir(&self, minion_id: &str) -> io::Result<PathBuf> {
         if minion_id.contains('/') || minion_id.contains('\\') || minion_id.contains("..") {
             return Err(io::Error::new(
