@@ -769,6 +769,7 @@ fn build_minion_registry_info(
         last_question_number: 0,
         answer_pending: false,
         branch_held_back: false,
+        failed_answer: None,
         no_questions: false,
     }
 }

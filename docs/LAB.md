@@ -49,7 +49,7 @@ Flags override the config file for one run:
 | `--repos owner/a,owner/b` | Repos to watch, instead of `daemon.repos` |
 | `--slots N` | Maximum concurrent Minions, instead of `max_slots` |
 | `--poll-interval SECS` | Base polling interval, instead of `poll_interval_secs` |
-| `--no-resume` | Don't resume interrupted Minions or wake up exited ones |
+| `--no-resume` | Don't resume interrupted Minions or ones whose question was answered, and don't wake up exited ones |
 | `--stop-minions` | On shutdown, signal the processes this Lab started (see [Restarts](#restarts) for what that stops) |
 | `--config PATH` | Read a config file other than `~/.gru/config.toml` (Minions still read `merge.confidence_threshold` from `~/.gru/config.toml`; see [Auto-merge](#auto-merge)) |
 
@@ -201,9 +201,13 @@ Outside the Lab, when a `gru do` Minion's agent exits with a non-zero status, th
 
 ### `gru:waiting`
 
-When an issue leaves a decision open and a wrong guess would be costly, the Minion can stop and ask. Gru posts the question as an issue comment and moves the issue from `gru:in-progress` to `gru:waiting`. The agent process exits, so a waiting Minion uses no tokens and no slot. Its worktree (including uncommitted changes) and its session are kept, and the Lab leaves the issue alone. `gru status` shows the Minion as `waiting (question)`, and `gru clean` keeps its worktree until the issue is closed.
+When an issue leaves a decision open and a wrong guess would be costly, the Minion can stop and ask. Gru posts the question as an issue comment and moves the issue from `gru:in-progress` to `gru:waiting`. The agent process exits, so a waiting Minion uses no tokens and no slot. Its worktree (including uncommitted changes) and its session are kept, and the Lab starts nothing else on the issue. `gru status` shows the Minion as `waiting (question)`, and `gru clean` keeps its worktree until the issue is closed.
 
-To continue, answer in a comment and run `gru resume <id>`, or pass the answer with `gru resume <id> --prompt "..."`. Without an answer, a resumed Minion goes with the default it named in the question. Resuming puts the issue back to `gru:in-progress`; if that fails, the Minion keeps waiting. Changing the labels by hand doesn't continue it: the Lab sets `gru:waiting` again. To start over instead, run `gru do <issue> --force-new`. Resuming after a question doesn't count toward `max_resume_attempts`. If the Minion was started with `--timeout`, its deadline keeps running while it waits; once it has passed, add `--timeout <duration>` to `gru resume` or `gru do`.
+To continue, answer in a comment. On its next poll with a free slot, the Lab resumes the Minion's session with the question and every reply so far in its prompt. Only an answer from an owner, member or collaborator of the repo resumes it; comments by other people are passed on as background, and those by bots or Gru itself are ignored. The replies are also logged in `events.jsonl`.
+
+If that resume fails, the issue stays `gru:waiting` and Gru comments with the reason. The Lab tries again once a maintainer posts another comment.
+
+Without a running Lab (or with `--no-resume`), answer and run `gru resume <id>`, which passes on the replies in the same way, or pass the answer with `gru resume <id> --prompt "..."`. Without an answer, a resumed Minion goes with the default it named in the question. Resuming puts the issue back to `gru:in-progress`; if that fails, the Minion keeps waiting. Changing the labels by hand doesn't continue it: the Lab sets `gru:waiting` again. To start over instead, run `gru do <issue> --force-new`. Resuming after a question doesn't count toward `max_resume_attempts`. If the Minion was started with `--timeout`, its deadline keeps running while it waits; once it has passed, add `--timeout <duration>` to `gru resume` or `gru do`.
 
 A Minion can ask at most 3 questions. After that it goes with its best guess. To turn questions off, use `gru do --no-questions`, or set `questions = false` under `[agent]` or `[repos."<spec>"]` in `~/.gru/config.toml`. The Minion learns how to ask from the built-in `do` prompt; a custom `.gru/prompts/do.md` needs `{{ question_instructions }}` where those instructions should go.
 
@@ -239,6 +243,7 @@ The PR then waits for you. If the Lab is running, a later review or merge confli
 - **Interrupted Minions resume.** On startup and on each poll, the Lab resumes Minions whose process died partway through. Each resume adds one to the Minion's resume count, and the count goes back to zero whenever the Minion finishes handling a round of reviews or PR comments. Once the count passes `max_resume_attempts`, the Lab labels the issue `gru:failed` instead of resuming it.
 - **Exited Minions wake up.** If a Minion has already exited and its PR gets a new review or a merge conflict, the Lab starts it again to respond or rebase. Each Minion is checked at most every 5 minutes, and only while its resume count is below `max_resume_attempts`. Since handling a round of feedback resets the count, a Minion that keeps making progress keeps getting woken up.
 - **Orphaned issues reset.** An issue left in `gru:in-progress` with no live Minion goes back to `gru:todo` once it has gone `recovery_threshold_mins` without an update (see [`gru:blocked`](#grublocked)).
+- **Answered questions continue.** See [`gru:waiting`](#gruwaiting).
 
 `--no-resume` turns off resuming and wake-ups.
 

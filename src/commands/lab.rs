@@ -92,6 +92,18 @@ struct ResumedMinion {
     /// When the resume was spawned, to tell real progress from a quick
     /// quota exit (see [`QUOTA_WAIT_PROGRESS_THRESHOLD`]).
     spawned_at: Instant,
+    /// Set if the resume is for an answered question.
+    answer: Option<AnswerResume>,
+}
+
+/// What it takes to report a resume for an answered question that fails before
+/// its agent runs.
+#[derive(Clone)]
+struct AnswerResume {
+    /// Comment ID of the answer.
+    reply: u64,
+    /// Length of the resume's log file before the resume started.
+    log_start: u64,
 }
 
 /// Metadata needed to restore labels when a spawned process exits early
@@ -671,6 +683,9 @@ async fn reap_children(
                     } else {
                         retry_queue.clear_resume_quota_waits(&resumed.minion_id);
                     }
+                    if let Some(answer) = &resumed.answer {
+                        handle_answer_resume_exit(resumed, answer, status).await;
+                    }
                 }
 
                 if let Some(meta) = &children[i].spawn_meta {
@@ -1039,6 +1054,97 @@ async fn handle_resumed_quota_exit(
         crate::agent_quota::format_until(until)
     );
     resumed_this_session.remove(minion_id);
+}
+
+/// Reports on the issue if a resume for an answered question failed before its
+/// agent ran. Later failures are reported by the resume itself.
+async fn handle_answer_resume_exit(
+    resumed: &ResumedMinion,
+    answer: &AnswerResume,
+    status: std::process::ExitStatus,
+) {
+    // Without an exit code, a signal ended it: that isn't the resume's fault,
+    // and the next poll starts it again.
+    if matches!(
+        status.code(),
+        None | Some(0 | EXIT_ALREADY_RUNNING | EXIT_QUOTA_EXHAUSTED)
+    ) || shutting_down()
+    {
+        return;
+    }
+    report_unstarted_answer_resume(
+        &resumed.minion_id,
+        &resumed.host,
+        answer,
+        &status.to_string(),
+    )
+    .await;
+}
+
+/// Comments on the issue of a Minion that is still waiting although a resume
+/// for `answer` was started, unless the resume already did. The reason is the
+/// error in the resume's log, or else `fallback`.
+async fn report_unstarted_answer_resume(
+    minion_id: &str,
+    host: &str,
+    answer: &AnswerResume,
+    fallback: &str,
+) {
+    let mid = minion_id.to_string();
+    let info = match with_registry(move |registry| Ok(registry.get(&mid).cloned())).await {
+        Ok(Some(info)) => info,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("⚠️  Failed to read registry for Minion {minion_id}: {e:#}");
+            return;
+        }
+    };
+    if info.orchestration_phase != OrchestrationPhase::Waiting
+        || info.failed_answer >= Some(answer.reply)
+    {
+        return;
+    }
+    let (Some(issue), Some((owner, repo))) = (info.issue, info.repo.split_once('/')) else {
+        return;
+    };
+    let reason = match resume_log_path(minion_id) {
+        Ok(path) => tokio::fs::read(path).await.ok().and_then(|log| {
+            let start = usize::try_from(answer.log_start).ok()?;
+            last_logged_error(&String::from_utf8_lossy(log.get(start..)?))
+        }),
+        Err(_) => None,
+    };
+    let reason = reason.unwrap_or_else(|| format!("`gru resume` failed: {fallback}"));
+    log::warn!("⚠️  Minion {minion_id} couldn't continue after its question: {reason}");
+    if let Err(e) = crate::commands::fix::report_unstarted_resume(
+        (host, owner, repo),
+        issue,
+        minion_id,
+        answer.reply,
+        &reason,
+    )
+    .await
+    {
+        log::warn!("⚠️  Failed to report that on issue #{issue}: {e:#}");
+    }
+}
+
+/// The last error in a worker's log, without env_logger's prefix. An error the
+/// process exits with is the last thing it logs, so it reaches to the end.
+fn last_logged_error(log: &str) -> Option<String> {
+    let start = log.rfind("[ERROR")?;
+    let (_, message) = log[start..].split_once("] ")?;
+    let message = message.trim();
+    (!message.is_empty()).then(|| message.to_string())
+}
+
+fn resume_log_name(minion_id: &str) -> String {
+    format!("resume-{minion_id}.log")
+}
+
+fn resume_log_path(minion_id: &str) -> Result<PathBuf> {
+    let dir = crate::lab_log::logs_dir().context("Failed to determine log directory")?;
+    Ok(dir.join(resume_log_name(minion_id)))
 }
 
 /// Marks every Minion on `issue` still parked on a quota pause as Failed, so
@@ -1992,7 +2098,10 @@ async fn should_resume_candidate(
     // A newer Minion for this issue (`--force-new`) replaced this one and waits
     // for an answer.
     if let Some(issue) = candidate.info.issue {
-        if let Some(waiting) = waiting_owner(&candidate.info.repo, issue).await {
+        if let Some(waiting) = waiting_owner(&candidate.info.repo, issue)
+            .await
+            .filter(|id| *id != candidate.minion_id)
+        {
             log::info!(
                 "Skipping {} (issue #{}, {}): Minion {} is waiting for an answer",
                 candidate.minion_id,
@@ -2070,6 +2179,12 @@ async fn should_resume_candidate(
             );
             return false;
         }
+    }
+
+    // An answered question: `gru resume` checks the deadline itself, and leaves
+    // the Minion waiting instead of failing it.
+    if candidate.info.orchestration_phase == OrchestrationPhase::Waiting {
+        return true;
     }
 
     // Skip minions whose timeout_deadline has passed
@@ -2162,6 +2277,7 @@ async fn try_resume_candidate(
                     minion_id: candidate.minion_id.clone(),
                     host: host.to_string(),
                     spawned_at: Instant::now(),
+                    answer: None,
                 }),
                 spawn_meta: None, // Resumed minions don't need label restoration
             });
@@ -2232,7 +2348,7 @@ async fn waiting_owner(repo_full: &str, issue: u64) -> Option<String> {
 async fn restore_waiting_label(host: &str, owner: &str, repo: &str, issue: u64, minion_id: &str) {
     log::info!(
         "⏸️  Leaving issue #{issue} in {owner}/{repo} alone: Minion {minion_id} asked a question \
-         on it. Labeling it {}; continue with `gru resume {minion_id}`",
+         on it. Labeling it {}; the Minion continues once a maintainer replies",
         labels::WAITING
     );
     if let Err(e) = github::mark_issue_waiting_via_cli(host, owner, repo, issue).await {
@@ -2270,7 +2386,8 @@ fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
 /// Holds Minions with a pending Lab retry (a quota wait owns the issue and
 /// resumes it through `gru do`), Minions whose last direct resume stopped on
 /// quota less than its minimum wait ago (see [`handle_resumed_quota_exit`]),
-/// and Minions still in the agent phase whose agent is paused. Minions
+/// and Minions in the agent phase, or about to go back to it with the answer to
+/// a question, whose agent is paused. Minions
 /// monitoring a PR resume anyway: their review responses wait for the quota,
 /// but CI fixes and auto-rebase can run on the fallback agent meanwhile (the
 /// PR monitor holds review and comment feedback during the pause so conflicts
@@ -2303,7 +2420,10 @@ fn held_for_quota(
         );
         return true;
     }
-    if candidate.info.orchestration_phase != OrchestrationPhase::RunningAgent {
+    if !matches!(
+        candidate.info.orchestration_phase,
+        OrchestrationPhase::RunningAgent | OrchestrationPhase::Waiting
+    ) {
         return false;
     }
     let target = candidate.info.current_quota_target(Some(config));
@@ -2482,6 +2602,105 @@ async fn resume_interrupted_minions(
         tprintln!("✅ Resumed {} Minion(s)", resumed);
     }
 
+    Ok(resumed)
+}
+
+/// Finds the stopped Minions that wait for an answer to a question.
+async fn find_waiting_minions(config: &LabConfig) -> Result<Vec<ResumableMinion>> {
+    let repos = configured_repos(config);
+    with_registry(move |registry| {
+        Ok(registry
+            .list()
+            .into_iter()
+            .filter(|(id, info)| {
+                info.orchestration_phase == OrchestrationPhase::Waiting
+                    && (info.mode == MinionMode::Stopped || !info.is_running())
+                    && repos.contains(&info.repo)
+                    && info.issue.is_some_and(|issue| {
+                        find_waiting_owner(&registry.find_by_issue(&info.repo, issue)).as_ref()
+                            == Some(id)
+                    })
+            })
+            .map(|(minion_id, info)| ResumableMinion { minion_id, info })
+            .collect())
+    })
+    .await
+}
+
+/// Resumes waiting Minions whose question a maintainer has answered. `gru
+/// resume` reads the replies again and passes them to the agent.
+///
+/// Returns the number of Minions resumed.
+async fn resume_answered_minions(
+    config: &LabConfig,
+    children: &mut Vec<SpawnedChild>,
+    available: &mut usize,
+    max_attempts: u32,
+    resumed_this_session: &mut HashSet<String>,
+    retry_queue: &RetryQueue,
+) -> Result<usize> {
+    let mut resumed = 0;
+    if *available == 0 {
+        return Ok(resumed);
+    }
+    for candidate in find_waiting_minions(config).await? {
+        if *available == 0 || shutting_down() {
+            break;
+        }
+        let (minion_id, info) = (&candidate.minion_id, &candidate.info);
+        let (Some(issue), Some((owner, repo)), Some(host)) = (
+            info.issue,
+            info.repo.split_once('/'),
+            host_for_repo(config, &info.repo),
+        ) else {
+            continue;
+        };
+        if held_for_quota(config, &candidate, retry_queue, pause_end) {
+            continue;
+        }
+        let replies = crate::commands::fix::Replies::fetch(
+            &host,
+            owner,
+            repo,
+            issue,
+            minion_id,
+            info.last_question_number,
+        )
+        .await;
+        let reply = match replies {
+            Ok(replies) => replies.latest_answer(info.failed_answer),
+            Err(e) => {
+                log::warn!("⚠️  Failed to look for an answer for Minion {minion_id}: {e:#}");
+                continue;
+            }
+        };
+        let Some(reply) = reply else { continue };
+        if !should_resume_candidate(&candidate, &host, max_attempts).await || shutting_down() {
+            continue;
+        }
+
+        tprintln!(
+            "💬 Resuming {minion_id} (issue #{issue}, {}): its question was answered",
+            info.repo
+        );
+        let log_start = resume_log_path(minion_id)
+            .and_then(|path| Ok(std::fs::metadata(path)?.len()))
+            .unwrap_or(0);
+        let answer = AnswerResume { reply, log_start };
+        if try_resume_candidate(&candidate, &host, children).await {
+            if let Some(child) = children.last_mut().and_then(|c| c.resumed_minion.as_mut()) {
+                child.answer = Some(answer);
+            }
+            // The answer starts a new run, which may be resumed if interrupted.
+            resumed_this_session.remove(minion_id);
+            resumed += 1;
+            *available -= 1;
+        } else if !matches!(is_issue_claimed(&info.repo, Some(issue)).await, Ok(true)) {
+            // Not because someone else just started it.
+            let fallback = "it couldn't be started";
+            report_unstarted_answer_resume(minion_id, &host, &answer, fallback).await;
+        }
+    }
     Ok(resumed)
 }
 
@@ -2905,7 +3124,8 @@ struct PollResult {
 
 /// Poll GitHub for ready issues and spawn Minions if slots are available.
 ///
-/// Dispatch order: due retries (continuation first) → resumed minions → new issues.
+/// Dispatch order: due retries (continuation first) → resumed minions → minions whose
+/// question was answered → new issues.
 ///
 /// Checks between major phases for cooperative cancellation.
 /// When the flag is set (signal received), returns early at the next safe checkpoint
@@ -3007,6 +3227,23 @@ async fn poll_and_spawn(
         .await?
     };
     spawned += resumed;
+
+    if !no_resume && !shutdown_flag.load(Ordering::Acquire) {
+        // Not worth giving up on new issues for.
+        match resume_answered_minions(
+            config,
+            children,
+            &mut available,
+            max_attempts,
+            resumed_this_session,
+            retry_queue,
+        )
+        .await
+        {
+            Ok(resumed) => spawned += resumed,
+            Err(e) => log::warn!("⚠️  Failed to check for answered questions: {e:#}"),
+        }
+    }
 
     if shutdown_flag.load(Ordering::Acquire) {
         return Ok(PollResult {
@@ -3736,6 +3973,15 @@ fn build_resume_command(
     cmd
 }
 
+/// The `gru` to spawn for a resume. Tests can replace it.
+fn gru_exe() -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(exe) = std::env::var_os("GRU_TEST_EXE") {
+        return Ok(exe.into());
+    }
+    std::env::current_exe()
+}
+
 /// Spawn a resume for an existing Minion using `gru resume <minion_id>`.
 /// Returns the child process handle for lifecycle tracking.
 ///
@@ -3743,8 +3989,8 @@ fn build_resume_command(
 /// looks up the Minion's originally-recorded agent from the registry, not
 /// from config, so there's nothing here for `agent.default` to override.
 async fn spawn_resume(minion_id: &str) -> Result<Child> {
-    let exe = std::env::current_exe().context("Failed to get current executable path")?;
-    let log_name = format!("resume-{}.log", minion_id);
+    let exe = gru_exe().context("Failed to get current executable path")?;
+    let log_name = resume_log_name(minion_id);
     let (stdout_file, stderr_file, log_path) = setup_log_file(&log_name).await?;
 
     let cmd = build_resume_command(&exe, minion_id, lab_config_path().map(|p| p.as_path()));
@@ -6064,6 +6310,8 @@ esac
         let mut candidate = make_resumable("M001", "fotoetienne/gru", Some(42));
         candidate.info.agent_profile = Some("claude-opus".to_string());
         assert!(held_for_quota(&config, &candidate, &empty, opus));
+        candidate.info.set_phase(OrchestrationPhase::Waiting);
+        assert!(held_for_quota(&config, &candidate, &empty, opus));
         candidate.info.agent_profile = Some("claude-sonnet".to_string());
         assert!(!held_for_quota(&config, &candidate, &empty, opus));
     }
@@ -6246,6 +6494,160 @@ esac
         assert!(children.is_empty());
         assert!(calls().contains("--add-label gru:waiting"), "{}", calls());
         assert!(!calls().contains("gru:in-progress"), "{}", calls());
+    }
+
+    #[test]
+    fn test_last_logged_error() {
+        let log = "[ERROR gru] old\n🔄 Resuming\n[ERROR gru] Minion M001 is late.\nRun it again\n";
+        assert_eq!(
+            last_logged_error(log).as_deref(),
+            Some("Minion M001 is late.\nRun it again")
+        );
+        assert_eq!(last_logged_error("[WARN  gru] hm\n"), None);
+        assert_eq!(last_logged_error(""), None);
+    }
+
+    /// M001 asked question 1 on issue #42 of `o/r`. `gh` lists the lines of
+    /// `$HOME/comments` as the issue's comments, and fails to comment if
+    /// `$HOME/offline` exists. `gru` logs an error with its arguments and fails.
+    #[cfg(unix)]
+    async fn waiting_minion_fixture() -> (PathBuf, LabConfig) {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    *issues/42/comments*) cat "$HOME/comments" ;;
+    *issues/42" --cache"*) cat "$HOME/state" ;;
+    "issue comment"*) [ ! -f "$HOME/offline" ] ;;
+    "issue view"*) echo '{"title":"t","body":"","state":"OPEN","labels":[]}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::write(home.join("state"), "open").unwrap();
+        let gru = home.join("gru");
+        std::fs::write(
+            &gru,
+            "#!/bin/sh\nsleep 0.5\necho \"[ERROR gru] can't $*\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gru, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        std::env::set_var("GRU_TEST_EXE", &gru);
+        let mut info = make_resumable("M001", "o/r", Some(42)).info;
+        info.worktree = home.join("work");
+        std::fs::create_dir_all(info.worktree.join("checkout/.git")).unwrap();
+        info.mode = MinionMode::Stopped;
+        info.pid = None;
+        info.set_phase(OrchestrationPhase::Waiting);
+        info.answer_pending = true;
+        info.last_question_number = 1;
+        // Neither keeps an answered Minion from being resumed.
+        info.attempt_count = 99;
+        info.timeout_deadline = Some(Utc::now() - chrono::Duration::hours(1));
+        with_registry(move |reg| reg.register("M001".to_string(), info))
+            .await
+            .unwrap();
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["o/r".to_string()];
+        (home, config)
+    }
+
+    #[cfg(unix)]
+    fn comment_line(id: u64, author: &str, association: &str, body: &str) -> String {
+        let comment = serde_json::json!({
+            "id": id, "body": body, "author": author,
+            "author_type": "User", "association": association,
+        });
+        format!("{comment}\n")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_lab_resumes_answered_minion() {
+        let test = "commands::lab::tests::test_lab_resumes_answered_minion";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let (home, config) = waiting_minion_fixture().await;
+        let question = comment_line(
+            1,
+            "me",
+            "OWNER",
+            "<!-- gru:question minion_id=M001 n=1 -->\nM001 asks\n\nA or B?",
+        );
+        let set_comments = |later: &str| {
+            std::fs::write(home.join("comments"), format!("{question}{later}")).unwrap();
+        };
+        let calls = || std::fs::read_to_string(home.join("gh.calls")).unwrap_or_default();
+        let reports = || calls().matches("gru:resume-failed").count();
+        let retries = RetryQueue::new(3, 0);
+        // How many resumes were attempted: each opens the resume log.
+        let log = home.join(".gru/state/logs/resume-M001.log");
+        let poll = |slots: usize| {
+            let (config, retries, log) = (&config, &retries, &log);
+            async move {
+                let _ = std::fs::remove_file(log);
+                let mut children = Vec::new();
+                let mut available = slots;
+                let resumed = resume_answered_minions(
+                    config,
+                    &mut children,
+                    &mut available,
+                    3,
+                    &mut HashSet::new(),
+                    retries,
+                )
+                .await
+                .unwrap();
+                assert_eq!(slots - available, resumed, "a resume takes a slot");
+                assert_eq!(children.len(), resumed);
+                for child in &mut children {
+                    let status = child.child.wait().await.unwrap();
+                    let resumed = child.resumed_minion.as_ref().unwrap();
+                    let answer = resumed.answer.as_ref().unwrap();
+                    handle_answer_resume_exit(resumed, answer, status).await;
+                }
+                log.exists()
+            }
+        };
+
+        set_comments("");
+        assert!(!poll(1).await, "no reply yet");
+        set_comments(&comment_line(2, "stranger", "NONE", "I'd say B"));
+        assert!(!poll(1).await, "not a maintainer");
+
+        let answer = comment_line(3, "me", "OWNER", "A");
+        set_comments(&answer);
+        assert!(!poll(0).await, "no free slot");
+
+        // GitHub is unreachable for the report: tried again on the next poll.
+        std::fs::write(home.join("offline"), "").unwrap();
+        assert!(poll(1).await);
+        assert_eq!(reports(), 1);
+        std::fs::remove_file(home.join("offline")).unwrap();
+        assert!(poll(1).await);
+        assert_eq!(reports(), 2);
+        assert!(calls().contains("can't resume M001"), "{}", calls());
+        assert!(calls().contains("--add-label gru:waiting"), "{}", calls());
+        let info = with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+        assert_eq!(info.failed_answer, Some(3));
+
+        // Not again for the same answer, but for a new one.
+        assert!(!poll(1).await);
+        set_comments(&(answer + &comment_line(4, "me", "OWNER", "Try again")));
+        assert!(poll(1).await);
+        assert_eq!(reports(), 3);
+
+        std::fs::write(home.join("state"), "closed").unwrap();
+        set_comments(&comment_line(5, "me", "OWNER", "Never mind"));
+        assert!(!poll(1).await, "the issue is closed");
     }
 
     #[test]
@@ -6903,6 +7305,7 @@ esac
             last_question_number: 0,
             answer_pending: false,
             branch_held_back: false,
+            failed_answer: None,
             no_questions: false,
         }
     }
@@ -7359,6 +7762,7 @@ esac
                 last_question_number: 0,
                 answer_pending: false,
                 branch_held_back: false,
+                failed_answer: None,
                 no_questions: false,
             },
         }

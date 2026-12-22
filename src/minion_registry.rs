@@ -855,6 +855,11 @@ pub(crate) struct MinionInfo {
     #[serde(default)]
     pub(crate) branch_held_back: bool,
 
+    /// Comment ID of the newest reply to a question whose resume failed. The
+    /// Lab waits for a newer reply before it tries again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_answer: Option<u64>,
+
     /// Set by `gru do --no-questions` or `questions = false` in the config:
     /// the agent is told not to ask, and any question it asks is ignored.
     #[serde(default)]
@@ -1799,6 +1804,7 @@ pub(crate) mod test_support {
             last_question_number: 0,
             answer_pending: false,
             branch_held_back: false,
+            failed_answer: None,
             no_questions: false,
         }
     }

@@ -1765,6 +1765,7 @@ pub(crate) async fn post_comment_via_cli(
 ) -> Result<()> {
     let repo_full = repo_slug(owner, repo);
     let number_str = number.to_string();
+    let body = crate::progress_comments::tag_gru_comment(body);
     run_gh(
         host,
         &[
@@ -1774,12 +1775,51 @@ pub(crate) async fn post_comment_via_cli(
             "--repo",
             &repo_full,
             "--body",
-            body,
+            &body,
         ],
     )
     .await?;
 
     Ok(())
+}
+
+/// A comment on an issue, as listed by [`list_issue_comments`].
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct IssueThreadComment {
+    pub(crate) id: u64,
+    pub(crate) body: Option<String>,
+    /// `None` if the account was deleted.
+    pub(crate) author: Option<String>,
+    /// `User`, `Bot`, ...
+    pub(crate) author_type: Option<String>,
+    /// The author's relation to the repo: `OWNER`, `MEMBER`, `NONE`, ...
+    pub(crate) association: Option<String>,
+}
+
+/// Lists all comments on an issue, oldest first.
+pub(crate) async fn list_issue_comments(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<IssueThreadComment>> {
+    let endpoint = format!(
+        "repos/{}/issues/{number}/comments?per_page=100",
+        repo_slug(owner, repo)
+    );
+    let jq = ".[] | {id, body, author: .user.login, author_type: .user.type, \
+              association: .author_association}";
+    let stdout = run_gh_with_retry(host, &["api", "--paginate", &endpoint, "--jq", jq])
+        .await
+        .with_context(|| format!("Failed to list the comments on issue #{number}"))?;
+    let mut comments = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<IssueThreadComment>, _>>()
+        .context("Failed to parse issue comments")?;
+    comments.sort_by_key(|c| c.id);
+    Ok(comments)
 }
 
 /// Check whether any of the given labels are present on an issue.

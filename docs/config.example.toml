@@ -168,7 +168,7 @@
 #
 # Whether a Minion may stop to ask a question on its issue when the issue
 # leaves a costly decision open. The issue then waits with gru:waiting until
-# the Minion is resumed. `gru do --no-questions` turns this off for one
+# a maintainer answers in a comment. `gru do --no-questions` turns this off for one
 # Minion, and a repo's `questions` (see the per-repo section) overrides it.
 # Applies to Minions started afterwards.
 # questions = true

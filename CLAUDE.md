@@ -289,7 +289,9 @@ When making changes, keep docs in sync:
 - At most `MAX_QUESTIONS` (3) posted questions per Minion (failed posts don't count, but their marker number isn't reused). Past that, or with `gru do --no-questions` / `questions = false` in the config, Gru ignores the block and tells the agent once to go on with its best guess
 - `gh` rejects removing a label the repo doesn't have, so issue state transitions in `github.rs` read the issue's labels first and remove only those present, including a leftover `gru:waiting`
 - A resume that can't take `gru:waiting` off the issue stops before the agent starts, and the Minion stays `Waiting`
-- The Lab starts nothing on an issue whose latest Minion is `Waiting`, whatever its labels, and puts `gru:waiting` back
+- Each poll, `resume_answered_minions` in `lab.rs` reads the comments on the issues of waiting Minions and spawns `gru resume` once a maintainer (`OWNER`, `MEMBER`, `COLLABORATOR`) replied to the latest question. `Replies` in `question.rs` leaves out bots and Gru's own comments, which are recognized by their content (`is_gru_comment`), since Gru posts from its user's account
+- `run_agent_phase` puts the question and the replies into the prompt and logs them as `Answer` events, whoever started the resume. If that agent run fails, the Minion goes back to `Waiting` with a comment instead of `Failed`. The Lab reports resumes that fail before the agent runs. `failed_answer` in the registry keeps it from retrying until there is a newer reply
+- The Lab starts nothing else on an issue whose latest Minion is `Waiting`, whatever its labels, and puts `gru:waiting` back
 
 ### Worktree Management
 - Worktree paths use branch names as directory paths (e.g., `minion/issue-42-M001/`)

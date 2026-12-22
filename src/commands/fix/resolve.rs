@@ -382,6 +382,7 @@ mod tests {
             last_question_number: 0,
             answer_pending: false,
             branch_held_back: false,
+            failed_answer: None,
             no_questions: false,
         }
     }

@@ -96,6 +96,16 @@ pub(crate) enum AgentEvent {
         /// The full question.
         text: String,
     },
+    /// A reply to the Minion's question. Written by Gru when it passes the
+    /// reply on to the agent, not by a backend.
+    Answer {
+        /// The number of the question.
+        n: u32,
+        /// GitHub login of who wrote the reply.
+        author: String,
+        /// The full reply.
+        text: String,
+    },
     /// Keepalive / heartbeat signal
     Ping,
 }

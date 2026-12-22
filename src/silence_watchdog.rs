@@ -257,6 +257,7 @@ impl SilenceWatchdog {
             AgentEvent::Error { .. }
             | AgentEvent::ModelInfo { .. }
             | AgentEvent::Question { .. }
+            | AgentEvent::Answer { .. }
             | AgentEvent::Ping => {}
         }
     }
