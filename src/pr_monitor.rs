@@ -1,3 +1,4 @@
+use crate::check_source::{self, CheckSource};
 use crate::ci::{self, CheckRun};
 use crate::copilot_review;
 use crate::github;
@@ -2317,7 +2318,8 @@ Each reply must:\n\
     prompt
 }
 
-/// Fetch check runs for a given commit SHA with retry logic for transient failures.
+/// Fetch check runs for a given commit SHA with retry logic for transient failures,
+/// without superseded ones.
 ///
 /// Uses `--jq ".check_runs[]"` to extract individual check run objects line-by-line,
 /// which is resilient to wrapper structure changes and handles pagination.
@@ -2350,10 +2352,12 @@ async fn get_check_runs(host: &str, owner: &str, repo: &str, sha: &str) -> Resul
         }
         let raw: RawCheckRun =
             serde_json::from_str(line).context("Failed to parse check run JSON line")?;
-        check_runs.push(CheckRun::from(raw));
+        let source: CheckSource =
+            serde_json::from_str(line).context("Failed to parse check run JSON line")?;
+        check_runs.push((source, CheckRun::from(raw)));
     }
 
-    Ok(check_runs)
+    check_source::latest_rest(host, &repo_full, sha, check_runs).await
 }
 
 /// Returns the count of external reviews submitted after `since` that are not
@@ -5111,6 +5115,38 @@ mod tests {
         let c = issue_comment_from_poll(&d.comments[0]);
         assert_eq!(c.body.as_str(), "yo");
         assert_eq!(count_completed_failures(&check_runs_from_poll(&d)), Some(1));
+    }
+
+    #[test]
+    fn poll_judges_only_the_newest_run_of_a_check() {
+        for (case, nodes, passed) in crate::check_source::test_cases() {
+            // GitHub's rollup state counts superseded runs too.
+            let all_passed = nodes
+                .iter()
+                .all(|n| n["conclusion"] == "SUCCESS" || n["conclusion"] == "SKIPPED");
+            let state = if all_passed { "SUCCESS" } else { "FAILURE" };
+            let d = snapshot(|p| {
+                p["commits"]["nodes"] = serde_json::json!([{"commit":{"statusCheckRollup":{
+                    "state":state,"contexts":{"nodes":nodes,"pageInfo":{"hasNextPage":false}}}}}]);
+            });
+            let failures = count_completed_failures(&check_runs_from_poll(&d));
+            assert_eq!(failures.is_none(), passed, "{case}");
+            let readiness = merge_readiness::evaluate_graphql_data(&d.to_merge_data());
+            assert_eq!(readiness.ci_passing, passed, "{case}");
+        }
+    }
+
+    #[test]
+    fn failed_legacy_status_blocks_next_to_a_superseded_run() {
+        let d = snapshot(|p| {
+            p["commits"]["nodes"] = serde_json::json!([{"commit":{"statusCheckRollup":{
+                "state":"FAILURE","contexts":{"nodes":[
+                  crate::check_source::test_node(1, 7, "CANCELLED"),
+                  crate::check_source::test_node(2, 7, "SUCCESS"),
+                  {"__typename":"StatusContext","context":"legacy","state":"FAILURE"}
+                ],"pageInfo":{"hasNextPage":false}}}}}]);
+        });
+        assert!(!merge_readiness::evaluate_graphql_data(&d.to_merge_data()).ci_passing);
     }
 
     #[test]

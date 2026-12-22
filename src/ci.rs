@@ -1,5 +1,6 @@
 use crate::agent::{AgentBackend, AgentEvent};
 use crate::agent_runner;
+use crate::check_source::{self, check_source_fields, CheckResult, CheckSource};
 use crate::commands::fix::{format_changes, question};
 use crate::github;
 use crate::labels;
@@ -156,6 +157,16 @@ pub(crate) struct CheckRun {
     /// become `None`.
     #[serde(default, deserialize_with = "deserialize_output_field")]
     pub(crate) output: Option<String>,
+}
+
+impl CheckResult for CheckRun {
+    fn is_skipped(&self) -> bool {
+        self.conclusion == Some(CheckConclusion::Skipped)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.conclusion == Some(CheckConclusion::Cancelled)
+    }
 }
 
 /// Deserializes the `output` field accepting either a JSON string or an object
@@ -607,7 +618,8 @@ fn failed_checks_sections(failed_checks: &[CheckRun]) -> String {
     prompt
 }
 
-const CHECK_RUNS_GRAPHQL_QUERY: &str = r#"query($owner: String!, $repo: String!, $sha: String!) {
+const CHECK_RUNS_GRAPHQL_QUERY: &str = concat!(
+    r#"query($owner: String!, $repo: String!, $sha: String!) {
   repository(owner: $owner, name: $repo) {
     object(expression: $sha) {
       __typename
@@ -626,6 +638,9 @@ const CHECK_RUNS_GRAPHQL_QUERY: &str = r#"query($owner: String!, $repo: String!,
                 title
                 summary
                 text
+                "#,
+    check_source_fields!(),
+    r#"
               }
             }
           }
@@ -633,7 +648,8 @@ const CHECK_RUNS_GRAPHQL_QUERY: &str = r#"query($owner: String!, $repo: String!,
       }
     }
   }
-}"#;
+}"#
+);
 
 /// Raw fields of a check run, in a shape shared by the GraphQL and REST paths.
 struct RawCheckRun<'a> {
@@ -699,7 +715,7 @@ fn build_check_run(raw: RawCheckRun<'_>) -> Option<CheckRun> {
 /// Result of interpreting a GraphQL check-runs response.
 #[derive(Debug)]
 enum GraphqlCheckRuns {
-    /// Parsed check runs (possibly empty).
+    /// Parsed check runs (possibly empty), without superseded ones.
     Runs(Vec<CheckRun>),
     /// Commit resolved but has no `statusCheckRollup` yet (checks not registered).
     NoRollup,
@@ -756,10 +772,12 @@ fn parse_graphql_check_runs(stdout: &str) -> Result<GraphqlCheckRuns> {
             summary: node["summary"].as_str(),
             text: node["text"].as_str(),
         }) {
-            checks.push(run);
+            let source =
+                CheckSource::deserialize(node).context("Failed to parse GraphQL check run")?;
+            checks.push((source, run));
         }
     }
-    Ok(GraphqlCheckRuns::Runs(checks))
+    Ok(GraphqlCheckRuns::Runs(check_source::latest(checks)))
 }
 
 /// Interprets the raw result of the GraphQL call.
@@ -774,7 +792,9 @@ fn interpret_graphql_output(success: bool, stdout: &str, stderr: &str) -> Result
     if github::is_rate_limit_error(stderr) {
         anyhow::bail!("GraphQL check-runs query rate limited: {}", stderr.trim());
     }
-    if crate::graphql::is_graphql_unavailable(stderr) {
+    if crate::graphql::is_graphql_unavailable(stderr)
+        || crate::graphql::is_workflow_run_unavailable(stderr)
+    {
         return Ok(GraphqlCheckRuns::NeedsRest);
     }
     // Field errors: gh exits nonzero but stdout may hold a partial response.
@@ -786,7 +806,7 @@ fn interpret_graphql_output(success: bool, stdout: &str, stderr: &str) -> Result
     anyhow::bail!("GraphQL check-runs query failed: {}", stderr.trim())
 }
 
-/// Fetches check runs for a commit.
+/// Fetches check runs for a commit, without superseded ones.
 ///
 /// Uses a single GraphQL query (1 point) when available, falling back to
 /// paginated REST on GHES without GraphQL, when the result has more than one
@@ -847,7 +867,7 @@ async fn fetch_check_runs_rest(
         "repos/{}/commits/{}/check-runs?per_page=100",
         repo_full, git_ref
     );
-    let jq_filter = ".check_runs[] | {name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, output_title: .output.title, output_summary: .output.summary, output_text: .output.text}";
+    let jq_filter = ".check_runs[] | {app: {id: .app.id, slug: .app.slug}, check_suite: {id: .check_suite.id}, name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, output_title: .output.title, output_summary: .output.summary, output_text: .output.text}";
     let stdout = github::run_gh_with_retry(
         host,
         &[
@@ -861,10 +881,10 @@ async fn fetch_check_runs_rest(
         ],
     )
     .await?;
-    parse_rest_check_runs(&stdout)
+    check_source::latest_rest(host, &repo_full, git_ref, parse_rest_check_runs(&stdout)?).await
 }
 
-fn parse_rest_check_runs(stdout: &str) -> Result<Vec<CheckRun>> {
+fn parse_rest_check_runs(stdout: &str) -> Result<Vec<(CheckSource, CheckRun)>> {
     let mut checks = Vec::new();
     for line in stdout.lines() {
         if line.trim().is_empty() {
@@ -882,7 +902,9 @@ fn parse_rest_check_runs(stdout: &str) -> Result<Vec<CheckRun>> {
             summary: json["output_summary"].as_str(),
             text: json["output_text"].as_str(),
         }) {
-            checks.push(run);
+            let source = CheckSource::deserialize(&json)
+                .with_context(|| format!("Failed to parse check run JSON: {}", line))?;
+            checks.push((source, run));
         }
     }
     Ok(checks)
@@ -3166,6 +3188,33 @@ mod tests {
     }
 
     #[test]
+    fn test_only_the_newest_run_of_a_check_counts() {
+        for (case, nodes, passed) in check_source::test_cases() {
+            let nodes: Vec<String> = nodes.iter().map(|n| n.to_string()).collect();
+            let GraphqlCheckRuns::Runs(runs) =
+                parse_graphql_check_runs(&gql(&nodes.join(","), false)).unwrap()
+            else {
+                panic!("expected runs");
+            };
+            assert_eq!(filter_failed_checks(runs).is_empty(), passed, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_newer_run_in_progress_replaces_a_cancelled_one() {
+        let mut newer = check_source::test_node(2, 7, "");
+        newer["status"] = "IN_PROGRESS".into();
+        newer["conclusion"] = serde_json::Value::Null;
+        let nodes = format!("{},{newer}", check_source::test_node(1, 7, "CANCELLED"));
+        let GraphqlCheckRuns::Runs(runs) = parse_graphql_check_runs(&gql(&nodes, false)).unwrap()
+        else {
+            panic!("expected runs");
+        };
+        assert_eq!(runs.len(), 1);
+        assert!(!all_checks_completed(&runs));
+    }
+
+    #[test]
     fn test_graphql_null_rollup() {
         let json = r#"{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":null}}}}"#;
         assert!(matches!(
@@ -3209,7 +3258,7 @@ mod tests {
             assert!(!all_checks_completed(&runs));
 
             let line = format!(r#"{{"name":"c","status":"{}"}}"#, s.to_lowercase());
-            let runs = parse_rest_check_runs(&line).unwrap();
+            let runs = check_source::latest(parse_rest_check_runs(&line).unwrap());
             assert_eq!(runs.len(), 1);
             assert_eq!(runs[0].status, CheckStatus::Unknown, "{s}");
             assert!(!all_checks_completed(&runs));

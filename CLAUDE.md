@@ -127,6 +127,7 @@ git commit --no-verify
 - `src/stream.rs` - Claude Code JSON stream parser (events: message_start, content_block_delta, etc.)
 - `src/progress.rs` - Terminal progress display (spinner, tool status)
 - `src/ci.rs` - CI monitoring, failure analysis, and auto-fix via Claude
+- `src/check_source.rs` - Drops check runs superseded by a newer run of the same check; everything that judges check runs goes through it
 - `src/pr_monitor.rs` - PR polling for reviews, CI status, and merge state
 - `src/copilot_review.rs` - Recognizes Copilot reviews that approve and raise nothing, so they don't use a review round
 - `src/pr_state.rs` - PR state persistence (`.gru_pr_state.json`)

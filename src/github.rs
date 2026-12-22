@@ -4559,6 +4559,7 @@ pub(crate) mod fake_gh {
     /// `FAKE_ISSUE` is the JSON `gh issue view` prints. `FAKE_CI=fail` gives every
     /// commit a failed check, `fail_first` only the first one asked about, and with
     /// `pending` checks never finish.
+    /// `FAKE_WORKFLOW_RUNS` is the output of listing a commit's workflow runs (or `fail`).
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
@@ -4593,6 +4594,12 @@ case "$*" in
         if [ "$FAKE_READY" = yes ]; then
             printf '%s\n' '{"data":{"repository":{"pullRequest":{"isDraft":false,"mergeable":"MERGEABLE","headRefOid":"abc","author":{"login":"gru-bot"},"labels":{"nodes":[{"name":"gru:auto-merge"}],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[{"state":"APPROVED","author":{"login":"alice"}}],"pageInfo":{"hasNextPage":false}},"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}}}}'
         fi ;;
+    *actions/runs*)
+        if [ "$FAKE_WORKFLOW_RUNS" = fail ]; then
+            echo 'gh: Resource not accessible by integration (HTTP 403)' >&2
+            exit 1
+        fi
+        printf '%s\n' "$FAKE_WORKFLOW_RUNS" ;;
     *pulls/"$FAKE_PR"/requested_reviewers*)
         printf '%s\n' "$FAKE_REVIEW_REQUESTS" ;;
     *issues/"$FAKE_PR"/timeline*)
