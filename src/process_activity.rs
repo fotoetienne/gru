@@ -24,13 +24,20 @@ const SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One row of the system process table.
 #[derive(Debug, Clone, PartialEq)]
-struct ProcessRow {
-    pid: u32,
-    ppid: u32,
-    pgid: u32,
+pub(crate) struct ProcessRow {
+    pub(crate) pid: u32,
+    pub(crate) ppid: u32,
+    pub(crate) pgid: u32,
     /// Start time in the platform's own format, only compared for equality.
-    started: String,
+    pub(crate) started: String,
+    /// Exited, but its parent hasn't waited for it yet.
+    pub(crate) zombie: bool,
     usage: Usage,
+}
+
+/// Reads the system process table. `None` if that fails or takes too long.
+pub(crate) async fn process_table() -> Option<Vec<ProcessRow>> {
+    with_sample_timeout(platform::process_table()).await
 }
 
 /// Cumulative resource usage of one process.
@@ -231,6 +238,7 @@ fn parse_proc_stat(stat: &str, ticks_per_sec: u64) -> Option<ProcessRow> {
         ppid: fields.get(1)?.parse().ok()?,
         pgid: fields.get(2)?.parse().ok()?,
         started: fields.get(19)?.to_string(),
+        zombie: matches!(*fields.first()?, "Z" | "X"),
         usage: Usage {
             cpu: to_duration(utime + stime),
             reaped_cpu: to_duration(cutime + cstime),
@@ -239,13 +247,14 @@ fn parse_proc_stat(stat: &str, ticks_per_sec: u64) -> Option<ProcessRow> {
     })
 }
 
-/// Parses one line of `ps -o pid=,ppid=,pgid=,time=,lstart=`.
+/// Parses one line of `ps -o pid=,ppid=,pgid=,stat=,time=,lstart=`.
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
 fn parse_ps_line(line: &str) -> Option<ProcessRow> {
     let mut fields = line.split_whitespace();
     let pid = fields.next()?.parse().ok()?;
     let ppid = fields.next()?.parse().ok()?;
     let pgid = fields.next()?.parse().ok()?;
+    let zombie = fields.next()?.starts_with('Z');
     let cpu = parse_ps_time(fields.next()?)?;
     // `lstart` is the rest of the line, like `Fri Dec 18 23:02:01 2026`.
     let started = fields.collect::<Vec<_>>().join(" ");
@@ -254,6 +263,7 @@ fn parse_ps_line(line: &str) -> Option<ProcessRow> {
         ppid,
         pgid,
         started,
+        zombie,
         usage: Usage {
             cpu,
             ..Usage::default()
@@ -343,7 +353,7 @@ mod platform {
 
     pub(super) async fn process_table() -> Option<Vec<ProcessRow>> {
         let output = tokio::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid=,pgid=,time=,lstart="])
+            .args(["-axo", "pid=,ppid=,pgid=,stat=,time=,lstart="])
             // Keeps the decimal separator a '.'.
             .env("LC_ALL", "C")
             // Keeps start times the same across a clock change.
@@ -443,6 +453,7 @@ mod tests {
             ppid,
             pgid,
             started: "t0".to_string(),
+            zombie: false,
             usage: Usage::default(),
         }
     }
@@ -637,6 +648,7 @@ mod tests {
                 ppid: 7,
                 pgid: 40,
                 started: "777".to_string(),
+                zombie: false,
                 usage: Usage {
                     cpu: Duration::from_secs(2),
                     reaped_cpu: Duration::from_millis(180),
@@ -644,17 +656,29 @@ mod tests {
                 },
             })
         );
+        assert!(
+            parse_proc_stat(&stat.replace(") S", ") Z"), 100)
+                .unwrap()
+                .zombie
+        );
         assert_eq!(parse_proc_stat("42 (x) S 7", 100), None);
     }
 
     #[test]
     fn test_parse_ps_line() {
-        let parsed = parse_ps_line("  42     7    40   1:02.50 Fri Dec 18 23:02:01 2026 ").unwrap();
+        let parsed =
+            parse_ps_line("  42     7    40 Ss    1:02.50 Fri Dec 18 23:02:01 2026 ").unwrap();
+        assert!(!parsed.zombie);
+        assert!(
+            parse_ps_line("42 7 40 Z 0:00.00 Fri Dec 18 23:02:01 2026")
+                .unwrap()
+                .zombie
+        );
         assert_eq!((parsed.pid, parsed.ppid, parsed.pgid), (42, 7, 40));
         assert_eq!(parsed.usage.cpu, Duration::from_millis(62_500));
         assert_eq!(parsed.started, "Fri Dec 18 23:02:01 2026");
         assert_eq!(parse_ps_line("42 7"), None);
-        assert_eq!(parse_ps_line("42 7 40 1:02.50"), None);
+        assert_eq!(parse_ps_line("42 7 40 S 1:02.50"), None);
     }
 
     #[test]

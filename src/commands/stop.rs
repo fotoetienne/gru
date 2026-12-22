@@ -1,9 +1,17 @@
 use crate::agent_registry::all_process_names;
-use crate::minion_registry::{is_process_alive_with_start_time, with_registry, MinionMode};
+use crate::minion_lock::MinionLock;
+use crate::minion_registry::{with_registry, MinionMode, StopSurvivor};
 use crate::minion_resolver;
-use anyhow::Result;
+use crate::session_claim::SessionClaimError;
+use anyhow::{Context, Result};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+
+mod processes;
+
+use processes::{MinionProcesses, Process};
 
 /// Sends a signal to a process using libc::kill.
 /// Returns true if the signal was delivered successfully.
@@ -15,33 +23,23 @@ fn send_signal(pid: u32, signal: i32) -> bool {
     unsafe { libc::kill(pid_i32, signal) == 0 }
 }
 
-#[cfg(not(unix))]
-fn send_signal(_pid: u32, _signal: i32) -> bool {
-    false
-}
-
-/// Escapes POSIX extended regex metacharacters in a string for use with `pgrep -f`.
-fn escape_regex(s: &str) -> String {
-    let mut escaped = String::with_capacity(s.len() + 16);
-    for c in s.chars() {
-        if matches!(
-            c,
-            '.' | '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '?' | '^' | '$' | '|' | '\\'
-        ) {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    escaped
-}
+/// How long processes get to end after SIGTERM.
+const TERM_GRACE: Duration = Duration::from_secs(10);
+/// How long processes get to end after SIGKILL.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+/// How long the other processes are left alone while the worker ends. A worker
+/// that outlives its agent would treat the stop as a failed agent run.
+const WORKER_HEAD_START: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Handles the stop command to terminate a running Minion.
-/// Returns 0 on success, 1 on error.
+/// Returns 0 on success, 1 if something of the Minion is still running.
 ///
-/// Termination strategy:
-/// 1. Look up PID from the minion registry (primary path for background workers)
-/// 2. Fall back to pgrep scanning for legacy minions without PID in registry
-/// 3. Update registry to mark minion as stopped
+/// The registry says stopped only once the worker and every process it started
+/// have ended. From the worker's end until then, `gru stop` holds the Minion's
+/// lock, so that
+/// `gru lab` and `gru resume` can't start it again in between and `gru clean`
+/// leaves its checkout alone.
 ///
 /// The ID argument supports smart resolution:
 /// - Exact minion ID (e.g., M0tk)
@@ -55,6 +53,25 @@ pub(crate) async fn handle_stop(id: String, force: bool) -> Result<i32> {
     println!("🛑 Stopping Minion {}...", minion.minion_id);
     let checkout_path = minion.checkout_path();
     println!("📂 Workspace: {}", checkout_path.display());
+
+    let how = if force { How::Kill } else { How::Terminate };
+    let stopped = stop_processes(&minion.minion_id, &minion.worktree_path, how).await?;
+
+    if !stopped.is_complete() {
+        report_incomplete(&minion.minion_id, &stopped, force);
+        record_survivors(&minion.minion_id, &stopped.remaining).await;
+        return Ok(1);
+    }
+
+    if stopped.signalled > 0 {
+        println!(
+            "🔪 Stopped {} process(es){}",
+            stopped.signalled,
+            if force { " (forced)" } else { "" }
+        );
+    } else {
+        println!("ℹ️  No active processes found for minion");
+    }
 
     // Check if worktree exists
     if !minion.worktree_path.exists() {
@@ -75,106 +92,269 @@ pub(crate) async fn handle_stop(id: String, force: bool) -> Result<i32> {
         return Ok(0);
     }
 
-    // Try PID-based termination first (primary path for background workers)
-    let pid_terminated = terminate_via_registry_pid(&minion.minion_id, force).await;
-
-    if pid_terminated {
-        println!(
-            "🔪 Terminated Minion {} worker process{}",
-            minion.minion_id,
-            if force { " (forced)" } else { "" }
-        );
-    } else {
-        // Fall back to pgrep scanning for legacy minions or if PID wasn't in registry
-        let terminated = terminate_agent_in_worktree(&checkout_path, force).await?;
-
-        if terminated > 0 {
-            println!(
-                "🔪 Terminated {} process(es) in worktree{}",
-                terminated,
-                if force { " (forced)" } else { "" }
-            );
-        } else {
-            println!("ℹ️  No active processes found for minion");
-        }
-    }
-
     // Update registry to mark minion as stopped
     let minion_id = minion.minion_id.clone();
-    match with_registry(move |registry| {
+    let interrupted = with_registry(move |registry| {
+        // A Minion that was found by its worktree may have no entry.
+        if registry.get(&minion_id).is_none() {
+            return Ok(None);
+        }
         registry.update(&minion_id, |info| {
             info.status = "stopped".to_string();
             info.clear_pid();
+            info.stop_survivors.clear();
             info.mode = MinionMode::Stopped;
-        })
+        })?;
+        Ok(registry
+            .get(&minion_id)
+            .map(|info| info.orchestration_phase.is_active()))
     })
     .await
-    {
-        Ok(()) => {
-            println!("📝 Updated registry: status = stopped");
-        }
-        Err(e) => {
-            log::warn!("⚠️  Could not update registry: {:#}", e);
-        }
+    .context("The Minion's processes have ended, but it couldn't be recorded as stopped")?;
+    if interrupted.is_some() {
+        println!("📝 Updated registry: status = stopped");
     }
+    drop(stopped);
 
     println!("\n✅ Minion {} stopped", minion.minion_id);
     println!("💡 Worktree preserved at: {}", checkout_path.display());
     println!("   To clean up, run: gru clean");
+    if interrupted == Some(true) {
+        println!(
+            "⚠️  It was stopped mid-work, so a running `gru lab` for this repo resumes it on a \
+             later poll (unless started with --no-resume)."
+        );
+    }
 
     Ok(0)
 }
 
-/// Terminates a minion's worker process using the PID stored in the registry.
-/// Returns true if a process was found and signalled.
-pub(crate) async fn terminate_via_registry_pid(minion_id: &str, force: bool) -> bool {
-    let mid = minion_id.to_string();
-    let (pid, pid_start_time) = match with_registry(move |reg| {
-        Ok(reg.get(&mid).map(|info| (info.pid, info.pid_start_time)))
-    })
-    .await
-    {
-        Ok(Some((Some(pid), start_time))) => (pid, start_time),
-        _ => return false,
-    };
-
-    if !is_process_alive_with_start_time(pid, pid_start_time) {
-        return false;
-    }
-
-    #[cfg(unix)]
-    {
-        let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-
-        if send_signal(pid, signal) {
-            log::info!(
-                "Sent {} to worker process (PID: {})",
-                if force { "SIGKILL" } else { "SIGTERM" },
-                pid
-            );
-            return true;
+/// Says what is still running after `gru stop` gave up waiting.
+fn report_incomplete(minion_id: &str, stopped: &Stopped, force: bool) {
+    if !stopped.unplaced.is_empty() {
+        eprintln!(
+            "❌ Can't tell whether Minion {minion_id} is stopped. These may belong to it, but \
+             their working directory couldn't be read:"
+        );
+        for process in &stopped.unplaced {
+            eprintln!("   {}", process.describe());
         }
-        log::warn!("Failed to send signal to PID {}", pid);
+        eprintln!("   Try again, or stop them by hand if they are the Minion's.");
+        if stopped.remaining.is_empty() {
+            return;
+        }
     }
-
-    #[cfg(not(unix))]
-    {
-        let _ = (pid, force);
-        log::warn!("Process termination not supported on this platform");
+    if stopped.remaining.is_empty() {
+        eprintln!(
+            "❌ Minion {minion_id} is not stopped: another gru process holds its lock. \
+             Try again in a moment."
+        );
+        return;
     }
+    eprintln!("❌ Minion {minion_id} is not stopped. Still running:");
+    for process in &stopped.remaining {
+        eprintln!("   {}", process.describe());
+    }
+    if !force {
+        eprintln!("   To kill them, run: gru stop {minion_id} --force");
+    }
+}
 
+/// Records the processes that are still running. If the recorded one has ended,
+/// another takes its place, so that the Minion still counts as running: `gru
+/// lab` doesn't resume it next to that process, and `gru clean` keeps its
+/// checkout.
+pub(super) async fn record_survivors(minion_id: &str, remaining: &[Process]) {
+    let names = agent_process_match_names();
+    let Some(survivor) = remaining
+        .iter()
+        .find(|p| is_agent_command(&p.args, &names))
+        .or(remaining.first())
+    else {
+        return;
+    };
+    let survivors: Vec<StopSurvivor> = remaining.iter().map(Process::to_survivor).collect();
+    let main = survivor.to_survivor();
+    let id = minion_id.to_string();
+    let recorded = with_registry(move |registry| {
+        if registry.get(&id).is_none() {
+            return Ok(());
+        }
+        registry.update(&id, |info| {
+            // A recorded worker that isn't among the survivors has ended, even
+            // if its PID is still taken because its parent hasn't waited for
+            // it.
+            if !survivors.iter().any(|s| Some(s.pid) == info.pid) {
+                info.pid = Some(main.pid);
+                info.pid_start_time = main.start_time;
+            }
+            // A Minion that was recorded as stopped before.
+            if info.mode == MinionMode::Stopped {
+                info.mode = MinionMode::Autonomous;
+                info.status = "active".to_string();
+            }
+            info.stop_survivors = survivors;
+        })
+    })
+    .await;
+    if let Err(e) = recorded {
+        log::warn!("⚠️  Could not record in the registry what is still running: {e:#}");
+    }
+}
+
+/// How [`stop_processes`] ends processes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum How {
+    /// SIGTERM.
+    Terminate,
+    /// SIGKILL.
+    Kill,
+    /// SIGTERM, then SIGKILL for those that don't end in time.
+    TerminateThenKill,
+}
+
+/// What [`stop_processes`] achieved.
+pub(crate) struct Stopped {
+    pub(crate) signalled: usize,
+    /// Processes that didn't end in time.
+    pub(crate) remaining: Vec<Process>,
+    /// Processes that may be the Minion's, but whose working directory couldn't
+    /// be read until the end. They weren't signalled.
+    pub(crate) unplaced: Vec<Process>,
+    /// Another process held the lock until the end.
+    lock_missing: bool,
+    /// The Minion's lock. Keep it until the registry is up to date.
+    pub(crate) lock: Option<MinionLock>,
+}
+
+impl Stopped {
+    /// Whether nothing of the Minion is running any more.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.remaining.is_empty() && self.unplaced.is_empty() && !self.lock_missing
+    }
+}
+
+/// Signals a Minion's worker and all processes it started, and waits for them
+/// to end.
+///
+/// Takes the Minion's lock as soon as its worker is gone, before the agent is
+/// signalled, so that nothing else can start the Minion meanwhile.
+///
+/// Looks again until nothing is left, so a process that was started while the
+/// worker was ending is stopped too. Fails if the processes can't be listed.
+pub(crate) async fn stop_processes(
+    minion_id: &str,
+    minion_dir: &Path,
+    how: How,
+) -> Result<Stopped> {
+    if !cfg!(unix) {
+        anyhow::bail!("Gru can't stop a Minion's processes on this platform");
+    }
+    let mut kill = how == How::Kill;
+    let mut processes = MinionProcesses::new(minion_id, minion_dir.to_path_buf());
+    let mut stopped = HashSet::new();
+    // When each process got the current signal.
+    let mut signalled: HashMap<u32, Instant> = HashMap::new();
+    let mut held_lock = None;
+    // Starts after the first look, which can be slow.
+    let mut clock = None;
+    loop {
+        // A look can be slow, and shows the processes as they were at its
+        // start. So time counts only up to here.
+        let looked_at = Instant::now();
+        let live = processes.refresh().await?;
+        let started = *clock.get_or_insert_with(Instant::now);
+        let nothing_left = live.is_empty() && processes.unplaced().is_empty();
+
+        if nothing_left && held_lock.is_some() {
+            return Ok(Stopped {
+                signalled: stopped.len(),
+                remaining: live,
+                unplaced: Vec::new(),
+                lock_missing: false,
+                lock: held_lock,
+            });
+        }
+        // While the worker runs, it holds the lock.
+        if held_lock.is_none() && !live.iter().any(|p| p.is_gru()) {
+            match MinionLock::try_acquire(minion_id) {
+                Ok(taken) => {
+                    held_lock = Some(taken);
+                    // Look once more: a new owner may have started and be gone
+                    // again, leaving an agent.
+                    if nothing_left {
+                        continue;
+                    }
+                }
+                Err(e) if e.downcast_ref::<SessionClaimError>().is_none() => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let grace = if kill { KILL_GRACE } else { TERM_GRACE };
+        let is_overdue = |since: Instant| looked_at.saturating_duration_since(since) >= grace;
+        // Each process has the whole time from its own signal on.
+        let out_of_time = if live.is_empty() {
+            is_overdue(started)
+        } else {
+            live.iter()
+                .any(|p| signalled.get(&p.pid).is_some_and(|at| is_overdue(*at)))
+        };
+        if out_of_time {
+            if kill || how != How::TerminateThenKill || live.is_empty() {
+                return Ok(Stopped {
+                    signalled: stopped.len(),
+                    lock_missing: held_lock.is_none(),
+                    unplaced: processes.unplaced().to_vec(),
+                    remaining: live,
+                    lock: held_lock,
+                });
+            }
+            println!("Killing what is left of Minion {minion_id}: it didn't stop in time.");
+            kill = true;
+            signalled.clear();
+            clock = Some(Instant::now());
+        }
+
+        let worker_ending =
+            live.iter()
+                .filter(|p| p.is_gru())
+                .any(|worker| match signalled.get(&worker.pid) {
+                    Some(at) => looked_at.saturating_duration_since(*at) < WORKER_HEAD_START,
+                    None => true,
+                });
+        for process in &live {
+            if (!process.is_gru() && worker_ending) || signalled.contains_key(&process.pid) {
+                continue;
+            }
+            // Also if it fails, so that this process can't hold up the stop.
+            signalled.insert(process.pid, Instant::now());
+            if send_stop_signal(process.pid, kill) {
+                log::info!("Signalled {}", process.describe());
+                stopped.insert(process.pid);
+            }
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(unix)]
+fn send_stop_signal(pid: u32, kill: bool) -> bool {
+    send_signal(pid, if kill { libc::SIGKILL } else { libc::SIGTERM })
+}
+
+#[cfg(not(unix))]
+fn send_stop_signal(_pid: u32, _kill: bool) -> bool {
     false
 }
 
-/// Returns the process-name alternatives `terminate_agent_in_worktree`'s
-/// `pgrep -f` pattern should match: every registered agent backend's process
-/// name(s) (see `AgentBackend::process_names`) plus the basename of any
+/// Returns the names that identify an agent process: every registered agent
+/// backend's process name(s) (see `AgentBackend::process_names`) plus the basename of any
 /// per-backend binary override when configured (e.g. `[agent.claude] binary =
 /// "/opt/tools/cc"` contributes `cc`; likewise `[agent.pi] binary`,
 /// `[agent.codex] binary`, `[agent.antigravity] binary`, and
 /// `[agent.barehand] binary`). Without these,
-/// `gru stop`/`gru attach` would silently fail to find or terminate the agent
-/// process when a non-default binary is configured. `binary` overrides on
+/// `gru stop`/`gru attach` would silently miss an agent process that outlived
+/// its worker when a non-default binary is configured. `binary` overrides on
 /// `[agent.profiles.*]` entries are included for the same reason.
 fn agent_process_match_names() -> Vec<String> {
     let mut binaries = vec![
@@ -199,12 +379,11 @@ fn agent_process_match_names() -> Vec<String> {
 ///
 /// A basename that is empty (or all-whitespace, e.g. from a stray
 /// `binary = "   "` that slipped past config validation) is skipped rather
-/// than added, since an empty alternative in the `pgrep` pattern below would
+/// than added, since an empty name would
 /// match every process — `validate_agent` rejects this at config-load time,
 /// but this is a defense-in-depth check for callers that bypass it.
 fn build_process_match_names(configured_binaries: &[&str]) -> Vec<String> {
     let mut names = all_process_names();
-    names.push("gru".to_string());
     for configured_binary in configured_binaries {
         let basename = Path::new(configured_binary)
             .file_name()
@@ -217,170 +396,6 @@ fn build_process_match_names(configured_binaries: &[&str]) -> Vec<String> {
         }
     }
     names
-}
-
-/// Terminates agent backend processes running in the specified worktree (legacy fallback).
-///
-/// Uses `pgrep -f` with a pattern that matches the `gru` worker process plus every
-/// registered agent backend's process name(s) (see `AgentBackend::process_names`),
-/// plus any configured `[agent.<name>] binary` basename,
-/// whose command line references the worktree path. Each name is regex-escaped
-/// and anchored to a path/token boundary (`(^|/)name([[:space:]]|$)`) so it must
-/// appear as a whole executable-name token — e.g. a configured binary named `sh`
-/// matches only `.../sh` or `sh <args>`, not `bash` or `--shell` — rather than as
-/// an arbitrary substring of the command line, which combined with an unanchored
-/// match could otherwise cause `gru stop` to terminate unrelated processes. The
-/// worktree path is separately regex-escaped for the same reason (metacharacters
-/// like `.`, `[`, `]` in the path shouldn't be interpreted as regex syntax).
-///
-/// Antigravity and Barehand CLI processes are also matched by working directory
-/// (cwd inside `worktree_path`), since they get the worktree only as their cwd,
-/// not in argv. Every candidate except a recognized Barehand run then goes
-/// through the same IDE exclusion before signaling.
-///
-/// Note: `pgrep -f` interprets the pattern as a POSIX extended regex. Paths containing
-/// unusual characters beyond what `escape_regex` handles may still produce unexpected
-/// matches, though this is unlikely with standard gru worktree paths.
-///
-/// Returns the number of processes terminated.
-pub(crate) async fn terminate_agent_in_worktree(
-    worktree_path: &Path,
-    force: bool,
-) -> Result<usize> {
-    let escaped_path = escape_regex(&worktree_path.to_string_lossy());
-    let names = agent_process_match_names();
-    let names_alternation = names
-        .iter()
-        .map(|n| escape_regex(n))
-        .collect::<Vec<_>>()
-        .join("|");
-    // Anchor each name to a path/token boundary so e.g. "sh" doesn't match
-    // inside "bash" or an unrelated argument — see doc comment above.
-    let exec = format!("(^|/)({names_alternation})([[:space:]]|$)");
-    // Match a gru worker or any registered agent backend process referencing
-    // this worktree (either order).
-    let pattern = worktree_scan_pattern(&exec, &escaped_path);
-
-    let mut pids = pgrep_pids(&pattern).await;
-
-    // Headless `agy` and `barehand` get the worktree only as their working
-    // directory, never in argv, so the command-line pattern above can miss
-    // them. Also pick up any process with one of their names whose cwd is
-    // inside this worktree.
-    let agy_names = antigravity_match_names();
-    let barehand_names = barehand_match_names();
-    let cwd_exec = format!(
-        "(^|/)({})([[:space:]]|$)",
-        agy_names
-            .iter()
-            .chain(&barehand_names)
-            .map(|n| escape_regex(n))
-            .collect::<Vec<_>>()
-            .join("|")
-    );
-    let mut cwd_only_pids = Vec::new();
-    for pid in pgrep_pids(&cwd_exec).await {
-        if pids.contains(&pid) {
-            continue;
-        }
-        if process_cwd(pid)
-            .await
-            .is_some_and(|cwd| cwd_is_within(&cwd, worktree_path))
-        {
-            pids.push(pid);
-            cwd_only_pids.push(pid);
-        }
-    }
-
-    if pids.is_empty() {
-        return Ok(0);
-    }
-
-    #[cfg(unix)]
-    {
-        let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-        let signal_name = if force { "SIGKILL" } else { "SIGTERM" };
-        let mut terminated = 0;
-
-        for pid in pids {
-            // `antigravity` is both the headless `agy` CLI's real executable
-            // name and (on Linux) the Antigravity IDE binary. Never signal an
-            // IDE process that happens to have this worktree open.
-            // Fail closed: if the command line can't be read, we can't rule
-            // out the IDE, so leave the process alone. (Usually this means it
-            // already exited between `pgrep` and here.)
-            let Some(cmdline) = process_cmdline(pid).await else {
-                eprintln!(
-                    "Skipping PID {}: could not read its command line to confirm it's an agent process",
-                    pid
-                );
-                continue;
-            };
-            // A Barehand run is recognized first: its prompt may mention an
-            // `antigravity` path, which would look like the IDE.
-            let is_barehand = is_barehand_run(&cmdline, &barehand_names);
-            if !is_barehand && is_non_headless_antigravity(&cmdline) {
-                eprintln!(
-                    "⚠️  Skipped PID {} (looks like the Antigravity IDE or an interactive session, \
-                     not a headless agy run). Stop it manually if it belongs to this Minion.",
-                    pid
-                );
-                continue;
-            }
-            if cwd_only_pids.contains(&pid)
-                && !is_barehand
-                && !is_cwd_matched_agy(&cmdline, &agy_names)
-            {
-                eprintln!(
-                    "⚠️  Skipped PID {} (runs in the worktree but isn't an agent run). \
-                     Stop it manually if it belongs to this Minion.",
-                    pid
-                );
-                continue;
-            }
-
-            if send_signal(pid, signal) {
-                log::info!("Sent {} to process (PID: {})", signal_name, pid);
-                terminated += 1;
-            } else {
-                log::warn!("Failed to send {} to process {}", signal_name, pid);
-            }
-        }
-
-        Ok(terminated)
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = force;
-        log::warn!("Process termination not supported on this platform");
-        Ok(0)
-    }
-}
-
-/// Runs `pgrep -f <pattern>` and returns the matching PIDs. Returns an empty
-/// list when nothing matches or `pgrep` is unavailable/fails (logged).
-async fn pgrep_pids(pattern: &str) -> Vec<u32> {
-    let output = match Command::new("pgrep").args(["-f", pattern]).output().await {
-        Ok(o) => o,
-        Err(e) => {
-            log::warn!("pgrep not available, cannot scan for processes: {}", e);
-            return Vec::new();
-        }
-    };
-    // pgrep exits 1 when no processes match, 2+ on error
-    match output.status.code() {
-        Some(0) => String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|l| l.trim().parse().ok())
-            .collect(),
-        Some(1) => Vec::new(),
-        code => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            log::warn!("pgrep exited with code {:?}: {}", code, stderr.trim());
-            Vec::new()
-        }
-    }
 }
 
 /// Process names that identify an Antigravity CLI run: the backend's
@@ -446,15 +461,24 @@ async fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
         return Some(path);
     }
-    let output = Command::new("lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-        .output()
-        .await
-        .ok()?;
+    let mut lsof = Command::new("lsof");
+    lsof.args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"]);
+    let output = output_in_time(lsof).await?;
     if !output.status.success() {
         return None;
     }
     parse_lsof_cwd(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Runs a helper command such as `lsof`. `None` if it fails to start or hangs.
+async fn output_in_time(mut command: Command) -> Option<std::process::Output> {
+    command
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(5), command.output())
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Extracts the path from `lsof -Fn` output (the line starting with `n`).
@@ -466,26 +490,12 @@ fn parse_lsof_cwd(output: &str) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-/// Returns the full command line of `pid` via `ps -o args=`, or `None` if it
-/// can't be read (e.g. the process already exited).
-#[cfg(unix)]
-async fn process_cmdline(pid: u32) -> Option<String> {
-    let output = Command::new("ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(normalize_ps_args(&String::from_utf8_lossy(&output.stdout))).filter(|c| !c.is_empty())
-}
-
 /// Normalizes `ps -o args=` output. macOS `ps` sometimes renders the NUL
 /// separators between arguments as a literal `\012` (and appends environment
 /// entries), e.g. `.../antigravity --output-format\012stream-json ...`.
 /// Without this, `--output-format` wouldn't be seen as its own token and a
 /// real headless `agy` run would be mistaken for the IDE and skipped.
+#[cfg(any(not(target_os = "linux"), test))]
 fn normalize_ps_args(raw: &str) -> String {
     raw.replace("\\012", " ").trim().to_string()
 }
@@ -533,19 +543,9 @@ fn contains_name_token(cmdline: &str, name: &str) -> bool {
 /// Deliberately matches the token anywhere (not just argv[0]) so a space in
 /// the IDE's install path can't hide it. The cost is that an unrelated
 /// flagless command mentioning `.../antigravity` is also skipped, which is the
-/// safe direction for a fallback kill.
+/// safe direction.
 fn is_non_headless_antigravity(cmdline: &str) -> bool {
     contains_name_token(cmdline, "antigravity") && !has_headless_agy_flag(cmdline)
-}
-
-/// Builds the `pgrep -f` pattern matching `exec` (an anchored process-name
-/// alternation) together with the escaped worktree path, in either order.
-/// The path must end at a component boundary (`/`, whitespace or end of
-/// line), so stopping `.../issue-1-M001` can't match another Minion's
-/// `.../issue-1-M0012/checkout`.
-fn worktree_scan_pattern(exec: &str, escaped_path: &str) -> String {
-    let path = format!("{escaped_path}(/|[[:space:]]|$)");
-    format!("{exec}.*{path}|{path}.*{exec}")
 }
 
 /// Returns the part of `cmdline` before the first of `flags`, i.e. the
@@ -567,13 +567,27 @@ fn prefix_before_flag<'a>(cmdline: &'a str, flags: &[&str]) -> &'a str {
 /// launcher (everything before that flag, so interpreter-launched binaries
 /// count) must contain one of `names` as a path token. Rejects things like
 /// `less ~/notes/agy` or `tail -f /tmp/antigravity` run from inside the
-/// worktree, which the name-anywhere `pgrep` pattern would otherwise match.
+/// worktree, which merely mention the name.
 fn is_cwd_matched_agy(cmdline: &str, names: &[String]) -> bool {
     if !has_headless_agy_flag(cmdline) {
         return false;
     }
     let launcher = prefix_before_flag(cmdline, HEADLESS_AGY_FLAGS);
     names.iter().any(|n| contains_name_token(launcher, n))
+}
+
+/// Whether `cmdline` looks like an agent CLI: one of `names` appears before the
+/// first option, or it has the flags of a headless Claude run, whose process
+/// name can be a bare version number. Only for processes that are known to be
+/// orphans in the worktree. The Antigravity IDE doesn't count.
+fn is_agent_command(cmdline: &str, names: &[String]) -> bool {
+    if is_non_headless_antigravity(cmdline) && !is_barehand_run(cmdline, names) {
+        return false;
+    }
+    let launcher = cmdline.split(" -").next().unwrap_or(cmdline);
+    let has = |flag: &str| cmdline.split_whitespace().any(|t| is_flag(t, &[flag]));
+    names.iter().any(|n| contains_name_token(launcher, n))
+        || (has("--print") && has("--output-format"))
 }
 
 /// Confirms that `cmdline` is a Gru-launched Barehand run, the way
@@ -602,22 +616,6 @@ mod tests {
         assert!(err_msg.contains("gru status"));
     }
 
-    #[tokio::test]
-    async fn test_terminate_agent_in_worktree_nonexistent() {
-        let temp_path = std::env::temp_dir().join("gru-stop-test-sigterm-no-match");
-        let result = terminate_agent_in_worktree(&temp_path, false).await;
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_terminate_agent_in_worktree_force() {
-        let temp_path = std::env::temp_dir().join("gru-stop-test-sigkill-no-match");
-        let result = terminate_agent_in_worktree(&temp_path, true).await;
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 0);
-    }
-
     #[test]
     fn test_all_process_names_covers_registered_backends() {
         let names = all_process_names();
@@ -627,19 +625,6 @@ mod tests {
         assert!(names.contains(&"antigravity".to_string()));
     }
 
-    #[test]
-    fn test_escape_regex_metacharacters() {
-        assert_eq!(escape_regex("/tmp/foo.bar"), "/tmp/foo\\.bar");
-        assert_eq!(escape_regex("path[0]"), "path\\[0\\]");
-        assert_eq!(escape_regex("a(b)c"), "a\\(b\\)c");
-        assert_eq!(escape_regex("no+meta*chars?"), "no\\+meta\\*chars\\?");
-        // Normal worktree path should only escape dots
-        assert_eq!(
-            escape_regex("/Users/me/.gru/work/owner/repo/minion/issue-42-M001/checkout"),
-            "/Users/me/\\.gru/work/owner/repo/minion/issue-42-M001/checkout"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn test_send_signal_nonexistent_pid() {
@@ -647,20 +632,30 @@ mod tests {
         assert!(!send_signal(4_194_304, libc::SIGTERM));
     }
 
+    /// Stops the agents in `worktree` that no worker leads to. Returns how
+    /// many there were.
+    #[cfg(unix)]
+    async fn signal_agents_in(worktree: &Path) -> usize {
+        let mut processes = MinionProcesses::new("TEST-no-such-minion", worktree.into());
+        let strays = processes.strays_without_gru().await;
+        for pid in &strays {
+            assert!(send_signal(*pid, libc::SIGTERM));
+        }
+        strays.len()
+    }
+
     /// Spawns real processes named `antigravity` (a symlink to `yes`, which runs
-    /// forever and accepts any arguments) and checks which ones the fallback
-    /// scan terminates. Covers the headless agy shape (flags, worktree only as
+    /// forever and accepts any arguments) and checks which ones the search
+    /// for stray agents finds. Covers the headless agy shape (flags, worktree only as
     /// cwd), an IDE-like launch (no flags, worktree as an argument, install
     /// path containing a space), and a bare interactive session.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_fallback_scan_against_real_antigravity_processes() {
+    async fn test_stray_agents_against_real_antigravity_processes() {
         use std::process::{Child, Command as StdCommand, Stdio};
 
-        if StdCommand::new("pgrep").arg("-V").output().is_err()
-            || StdCommand::new("ps").arg("-p").arg("1").output().is_err()
-        {
-            eprintln!("skipping: needs pgrep and ps");
+        if StdCommand::new("ps").arg("-p").arg("1").output().is_err() {
+            eprintln!("skipping: needs ps");
             return;
         }
 
@@ -708,7 +703,7 @@ mod tests {
             );
         }
 
-        let terminated = terminate_agent_in_worktree(&worktree, false).await.unwrap();
+        let terminated = signal_agents_in(&worktree).await;
 
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let headless_exited = headless.try_wait().unwrap().is_some();
@@ -748,13 +743,11 @@ mod tests {
     /// the cwd, and the prompt mentions an Antigravity path.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_fallback_scan_against_real_barehand_processes() {
+    async fn test_stray_agents_against_real_barehand_processes() {
         use std::process::{Child, Command as StdCommand, Stdio};
 
-        if StdCommand::new("pgrep").arg("-V").output().is_err()
-            || StdCommand::new("ps").arg("-p").arg("1").output().is_err()
-        {
-            eprintln!("skipping: needs pgrep and ps");
+        if StdCommand::new("ps").arg("-p").arg("1").output().is_err() {
+            eprintln!("skipping: needs ps");
             return;
         }
 
@@ -791,7 +784,7 @@ mod tests {
             assert!(child.try_wait().unwrap().is_none(), "fixture exited early");
         }
 
-        let terminated = terminate_agent_in_worktree(&worktree, false).await.unwrap();
+        let terminated = signal_agents_in(&worktree).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
         let stopped = children
@@ -1001,23 +994,6 @@ mod tests {
     }
 
     #[test]
-    fn test_worktree_scan_pattern_requires_path_boundary() {
-        let path = escape_regex("/home/me/.gru/work/o/r/minion/issue-1-M001");
-        let re = regex::Regex::new(&worktree_scan_pattern(
-            "(^|/)(gru|agy)([[:space:]]|$)",
-            &path,
-        ))
-        .unwrap();
-        assert!(re.is_match(
-            "/usr/local/bin/gru do 1 /home/me/.gru/work/o/r/minion/issue-1-M001/checkout"
-        ));
-        assert!(re.is_match("gru resume /home/me/.gru/work/o/r/minion/issue-1-M001"));
-        assert!(!re.is_match(
-            "/usr/local/bin/gru do 12 /home/me/.gru/work/o/r/minion/issue-1-M0012/checkout"
-        ));
-    }
-
-    #[test]
     fn test_is_cwd_matched_agy_interpreter_launched() {
         let names = vec!["agy".to_string(), "antigravity".to_string()];
         assert!(is_cwd_matched_agy(
@@ -1103,15 +1079,7 @@ mod tests {
         let names = build_process_match_names(&["claude", "pi"]);
         assert_eq!(
             names,
-            vec![
-                "agy",
-                "antigravity",
-                "barehand",
-                "claude",
-                "codex",
-                "pi",
-                "gru"
-            ]
+            vec!["agy", "antigravity", "barehand", "claude", "codex", "pi"]
         );
     }
 
@@ -1119,14 +1087,14 @@ mod tests {
     fn test_build_process_match_names_adds_custom_binary_basename() {
         let names = build_process_match_names(&["/opt/tools/cc", "pi"]);
         assert!(names.contains(&"cc".to_string()));
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 7);
     }
 
     #[test]
     fn test_build_process_match_names_adds_custom_pi_binary_basename() {
         let names = build_process_match_names(&["claude", "/opt/tools/pi-launcher"]);
         assert!(names.contains(&"pi-launcher".to_string()));
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 7);
     }
 
     #[test]
@@ -1134,28 +1102,20 @@ mod tests {
         let names =
             build_process_match_names(&["claude", "pi", "codex", "/opt/tools/agy-launcher"]);
         assert!(names.contains(&"agy-launcher".to_string()));
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 7);
     }
 
     #[test]
     fn test_build_process_match_names_skips_empty_binary() {
         // An empty `[agent.claude] binary`/`[agent.pi] binary` should never
-        // contribute an empty alternative to the pgrep pattern — that would
+        // contribute an empty name — that would
         // match every process. validate_agent() already rejects this at
         // config-load time; this is the defense-in-depth check for callers
         // that bypass it.
         let names = build_process_match_names(&["", ""]);
         assert_eq!(
             names,
-            vec![
-                "agy",
-                "antigravity",
-                "barehand",
-                "claude",
-                "codex",
-                "pi",
-                "gru"
-            ]
+            vec!["agy", "antigravity", "barehand", "claude", "codex", "pi"]
         );
     }
 
@@ -1164,15 +1124,7 @@ mod tests {
         let names = build_process_match_names(&["   ", "   "]);
         assert_eq!(
             names,
-            vec![
-                "agy",
-                "antigravity",
-                "barehand",
-                "claude",
-                "codex",
-                "pi",
-                "gru"
-            ]
+            vec!["agy", "antigravity", "barehand", "claude", "codex", "pi"]
         );
     }
 
@@ -1180,66 +1132,10 @@ mod tests {
     fn test_build_process_match_names_no_duplicate_for_default_name() {
         // Configured binary resolving to a name already in the default list
         // shouldn't produce a duplicate alternative.
-        let names = build_process_match_names(&["/usr/local/bin/gru", "pi"]);
+        let names = build_process_match_names(&["/usr/local/bin/claude", "pi"]);
         assert_eq!(
             names,
-            vec![
-                "agy",
-                "antigravity",
-                "barehand",
-                "claude",
-                "codex",
-                "pi",
-                "gru"
-            ]
-        );
-    }
-
-    /// The anchored `(^|/)(names)([[:space:]]|$)` pattern this module builds
-    /// must match a configured binary only as a whole executable-name token —
-    /// not as a substring of an unrelated command or argument. Exercises the
-    /// regex directly (via the `regex` crate, standing in for `pgrep`'s POSIX
-    /// ERE engine) rather than spawning a real process.
-    #[test]
-    fn test_exec_boundary_pattern_matches_token_not_substring() {
-        let names = build_process_match_names(&["sh", "pi"]).join("|");
-        let pattern = format!(r"(^|/)({names})([[:space:]]|$)");
-        let re = regex::Regex::new(&pattern).unwrap();
-
-        assert!(re.is_match("/bin/sh -c foo"), "should match a full path");
-        assert!(re.is_match("sh -c foo"), "should match a bare token");
-        assert!(!re.is_match("bash -c foo"), "should not match inside bash");
-        assert!(
-            !re.is_match("/usr/bin/ssh user@host"),
-            "should not match inside ssh"
-        );
-        assert!(
-            !re.is_match("echo --shell"),
-            "should not match inside --shell"
-        );
-    }
-
-    /// Regression test for a relative `binary = "./codex-wrapper"`-style
-    /// override: `file_name()` only strips through the *last* `/` in a path,
-    /// so whatever remains before the basename either ends in `/` (any path
-    /// with a directory component, including `./x`, `../x`, `bin/x`) or is
-    /// empty (a bare name, covered by the `^` anchor) — there's no relative
-    /// form where the character immediately preceding the basename is
-    /// neither `/` nor start-of-string. Confirmed against a real `pgrep -f`
-    /// invocation against a script literally named `./codex-wrapper`.
-    #[test]
-    fn test_exec_boundary_pattern_matches_relative_dot_slash_override() {
-        let names = build_process_match_names(&["claude", "/tmp/wt/./codex-wrapper"]).join("|");
-        let pattern = format!(r"(^|/)({names})([[:space:]]|$)");
-        let re = regex::Regex::new(&pattern).unwrap();
-
-        assert!(
-            re.is_match("./codex-wrapper exec --json --dangerously-bypass-approvals-and-sandbox fix the bug"),
-            "should match the literal ./-prefixed relative binary as invoked"
-        );
-        assert!(
-            re.is_match("../codex-wrapper exec --json --dangerously-bypass-approvals-and-sandbox fix the bug"),
-            "should match a ../-prefixed relative binary the same way"
+            vec!["agy", "antigravity", "barehand", "claude", "codex", "pi"]
         );
     }
 }

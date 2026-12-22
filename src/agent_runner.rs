@@ -335,6 +335,10 @@ where
     // see the same output as before.
     cmd.stderr(std::process::Stdio::piped());
 
+    // Marks the agent as this Minion's, whoever becomes its parent.
+    let minion_dir = std::fs::canonicalize(events_dir).unwrap_or_else(|_| events_dir.into());
+    cmd.env(crate::agent::MINION_DIR_ENV, minion_dir);
+
     // Clear any usage accumulated by a prior invocation before spawning
     // this one. A backend instance is reused across independent
     // invocations (e.g. `ci.rs`'s CI-fix retry loop), and this must happen

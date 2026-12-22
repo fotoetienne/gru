@@ -101,7 +101,7 @@ git commit --no-verify
   - `path.rs` - Resolves Minion worktree paths
   - `attach.rs` - Attach terminal to a running Minion
   - `resume.rs` - Resume a stopped Minion
-  - `stop.rs` - Stop a running Minion
+  - `stop.rs` - Stop a running Minion: signals its worker and everything it started, waits, and records it as stopped only once they have ended (`stop/processes.rs` finds the processes; also used by `attach.rs`)
   - `rebase.rs` - Rebase a Minion branch onto base
   - `lab.rs` - Daemon mode (polls for issues, spawns Minions)
   - `init.rs` - Initialize workspace for a repo

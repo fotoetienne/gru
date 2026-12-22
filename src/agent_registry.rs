@@ -75,8 +75,8 @@ fn construct_backend(agent_name: &str, overrides: AgentOverrides) -> Option<Box<
 /// Because this routes through `construct_backend` against `AVAILABLE_AGENTS`,
 /// adding a backend there automatically covers it here too.
 ///
-/// Used to build a process-scan pattern (e.g., for `gru stop`'s fallback path)
-/// that covers all backends instead of hardcoding specific process names.
+/// Used by `gru stop` to recognize agents whose worker is already gone; it
+/// covers all backends instead of hardcoding specific process names.
 pub(crate) fn all_process_names() -> Vec<String> {
     let mut names: Vec<String> = AVAILABLE_AGENTS
         .iter()
@@ -195,8 +195,8 @@ pub(crate) fn validate_explicit_agent(explicit: Option<&str>) -> anyhow::Result<
 ///
 /// Used by the entry points that still reference `claude` directly rather than
 /// going through `resolve_backend`'s `ClaudeBackend`: the legacy no-session-id
-/// `gru attach` fallback, `gru init`'s doctor check, and `gru stop`'s `pgrep -f`
-/// pattern. Reads `[agent.claude] binary` from config, falling back to
+/// `gru attach` fallback, `gru init`'s doctor check, and `gru stop`'s
+/// search for agents whose worker is gone. Reads `[agent.claude] binary` from config, falling back to
 /// `"claude"` (resolved via `$PATH`) when unset or no config is present.
 pub(crate) fn configured_claude_binary() -> String {
     crate::config::try_load_agent_config_lenient()
@@ -217,8 +217,8 @@ pub(crate) fn configured_claude_model() -> Option<String> {
 
 /// Resolves the Pi CLI binary path/name to invoke.
 ///
-/// Used by `gru stop`'s legacy fallback matching (`src/commands/stop.rs`) so a
-/// custom `[agent.pi] binary` basename is included in the `pgrep -f` pattern —
+/// Used by `gru stop`'s search for agents whose worker is gone
+/// (`src/commands/stop.rs`), so that it knows a custom `[agent.pi] binary` —
 /// mirrors `configured_claude_binary` for the same reason: without it, a
 /// non-default binary's process wouldn't be found or terminated. Reads
 /// `[agent.pi] binary` from config, falling back to `"pi"` (resolved via
@@ -232,8 +232,8 @@ pub(crate) fn configured_pi_binary() -> String {
 /// Resolves the Codex CLI binary path/name to invoke.
 ///
 /// Mirrors `configured_claude_binary`/`configured_pi_binary` so a custom
-/// `[agent.codex] binary` basename is included in `gru stop`'s `pgrep -f`
-/// fallback pattern (`src/commands/stop.rs`) — without it, a non-default
+/// `[agent.codex] binary` basename is known to `gru stop`'s search for agents
+/// whose worker is gone (`src/commands/stop.rs`) — without it, a non-default
 /// binary's process wouldn't be found or terminated. Reads `[agent.codex]
 /// binary` from config, falling back to `"codex"` (resolved via `$PATH`)
 /// when unset or no config is present.
@@ -246,7 +246,7 @@ pub(crate) fn configured_codex_binary() -> String {
 /// Resolves the Antigravity CLI binary path/name to invoke.
 ///
 /// Mirrors `configured_codex_binary` so a custom `[agent.antigravity] binary`
-/// basename is included in `gru stop`'s `pgrep -f` fallback pattern and
+/// basename is known to `gru stop`'s search for agents whose worker is gone and
 /// checked by `gru init`'s prerequisite check. Reads `[agent.antigravity]
 /// binary` from config, falling back to `"agy"` (resolved via `$PATH`) when
 /// unset or no config is present.

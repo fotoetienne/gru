@@ -545,6 +545,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         pr_question: None,
         waiting_label_left: false,
         ci_refusal: None,
+        stop_survivors: Vec::new(),
         answered_comments: Vec::new(),
         no_questions: !crate::config::questions_enabled((&host, &owner, &repo)),
     };
@@ -1034,6 +1035,7 @@ mod tests {
             pr_question: None,
             waiting_label_left: false,
             ci_refusal: None,
+            stop_survivors: Vec::new(),
             answered_comments: Vec::new(),
             no_questions: false,
         }
