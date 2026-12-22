@@ -34,6 +34,7 @@ GitHub labels are Gru's state machine. Gru looks for labels to decide what to do
 | `gru:done` | PR opened; the Minion keeps monitoring it |
 | `gru:failed` | The Minion failed: a resumed agent exited with an error, resume attempts ran out, or the Lab found an expired `--timeout` deadline when resuming |
 | `gru:blocked` | Needs a human; the Minion left a comment saying why |
+| `gru:waiting` | The Minion asked a question on the issue and is paused; see [Questions](LAB.md#gruwaiting) |
 
 **PR labels:**
 

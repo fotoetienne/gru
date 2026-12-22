@@ -556,6 +556,11 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
             cleanup_registry(&wt_ctx.minion_id).await;
             return Ok(EXIT_QUOTA_EXHAUSTED);
         }
+        if result.question.is_some() {
+            // run_agent_phase posted the question and set the phase.
+            cleanup_registry(&wt_ctx.minion_id).await;
+            return Ok(0);
+        }
         if !result.status.success() {
             println!("❌ Agent session exited with non-zero status");
             if agent_only {
@@ -1224,6 +1229,168 @@ case "$*" in "pr create"*) echo https://github.com/o/r/pull/7 ;; esac"#,
             assert_eq!(fx.resume(None).await.unwrap(), 0);
             assert_eq!(fx.claude_runs(), 0);
             assert!(fx.gh_calls().contains("pr create"));
+        }
+
+        const QUESTION: &str = "**Question:** A or B?";
+
+        /// Claude output whose final message ends with [`QUESTION`].
+        fn question_script() -> String {
+            let line = |event: serde_json::Value| {
+                let line = serde_json::json!({"type": "stream_event", "event": event});
+                format!("printf '%s\\n' '{line}'\n")
+            };
+            let text = format!("Hm.\n\n<gru-question>\n{QUESTION}\n</gru-question>");
+            line(serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": text}
+            })) + &line(serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 1}
+            }))
+        }
+
+        /// Asks in the first run, then commits.
+        fn ask_then_commit() -> String {
+            format!(
+                "if [ -f \"$HOME/ran\" ]; then {COMMIT}; exit; fi\n: > \"$HOME/ran\"\n{}",
+                question_script()
+            )
+        }
+
+        const WAITING_EDIT: &str = "issue edit 42 --repo o/r --add-label gru:waiting \
+             --remove-label gru:in-progress --remove-label gru:blocked --remove-label gru:failed";
+
+        #[tokio::test]
+        async fn test_question_pauses_issue_until_resumed() {
+            if ran_in_child("test_question_pauses_issue_until_resumed") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &ask_then_commit()).await;
+            let session = fx.info().await.session_id;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+
+            assert_eq!(fx.claude_runs(), 1, "uncommitted work isn't handed back");
+            let gh = fx.gh_calls();
+            assert!(
+                gh.contains("<!-- gru:question minion_id=M001 n=1 -->"),
+                "{gh}"
+            );
+            assert!(gh.contains(QUESTION), "{gh}");
+            assert!(gh.contains(WAITING_EDIT), "{gh}");
+            assert!(!gh.contains("--add-label gru:blocked"), "{gh}");
+            assert!(!gh.contains("pr create"), "{gh}");
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+            assert_eq!(info.questions_asked, 1);
+            assert_eq!((info.mode, info.pid), (MinionMode::Stopped, None));
+            assert_eq!(info.session_id, session);
+            let minion_dir = fx.home.join(".gru/work/o/r/minion/issue-42-M001");
+            let file = std::fs::read_to_string(minion_dir.join("checkout/file.txt")).unwrap();
+            assert_eq!(file, "two");
+            let events = std::fs::read_to_string(minion_dir.join("events.jsonl")).unwrap();
+            assert!(
+                events.lines().any(|line| {
+                    serde_json::from_str::<crate::agent::TimestampedEvent>(line).is_ok_and(|e| {
+                        e.event
+                            == crate::agent::AgentEvent::Question {
+                                n: 1,
+                                text: QUESTION.to_string(),
+                            }
+                    })
+                }),
+                "{events}"
+            );
+
+            // The next run says nothing; the old question isn't asked again.
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 2);
+            assert!(fx.claude_calls().contains("You stopped to ask a question"));
+            let gh = fx.gh_calls();
+            assert!(
+                gh.contains("--add-label gru:in-progress --remove-label gru:waiting"),
+                "{gh}"
+            );
+            assert_eq!(gh.matches("<!-- gru:question").count(), 1, "{gh}");
+            assert!(gh.contains("pr create"), "{gh}");
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+        }
+
+        #[tokio::test]
+        async fn test_question_creates_missing_label() {
+            if ran_in_child("test_question_creates_missing_label") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &question_script()).await;
+            Fixture::script(
+                &fx.home.join("gh"),
+                r#"printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    "label create gru:waiting"*) : > "$HOME/label" ;;
+    *"--add-label gru:waiting"*)
+        [ -f "$HOME/label" ] || { echo "'gru:waiting' not found" >&2; exit 1; } ;;
+esac"#,
+            );
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            let gh = fx.gh_calls();
+            assert!(gh.contains("label create gru:waiting"), "{gh}");
+            assert_eq!(gh.matches(WAITING_EDIT).count(), 2, "{gh}");
+        }
+
+        #[tokio::test]
+        async fn test_unposted_question_can_be_asked_again() {
+            if ran_in_child("test_unposted_question_can_be_asked_again") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &question_script()).await;
+            Fixture::script(
+                &fx.home.join("gh"),
+                r#"case "$*" in *gru:question*) exit 1 ;; esac"#,
+            );
+            assert!(fx.resume(None).await.is_err());
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::RunningAgent);
+            assert_eq!(info.questions_asked, 0);
+        }
+
+        /// The agent asks although it may not: it is told to go on, and does.
+        async fn assert_question_ignored(change: fn(&mut MinionInfo)) {
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &ask_then_commit()).await;
+            with_registry(move |reg| reg.update("M001", change))
+                .await
+                .unwrap();
+            let asked = fx.info().await.questions_asked;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+
+            let claude = fx.claude_calls();
+            assert_eq!(fx.claude_runs(), 2, "{claude}");
+            assert!(claude.contains("Don't ask any more questions"), "{claude}");
+            assert!(claude.contains("Gru didn't post your question"), "{claude}");
+            let gh = fx.gh_calls();
+            assert!(!gh.contains("gru:question"), "{gh}");
+            assert!(!gh.contains("gru:waiting"), "{gh}");
+            assert!(gh.contains("pr create"), "{gh}");
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+            assert_eq!(info.questions_asked, asked);
+        }
+
+        #[tokio::test]
+        async fn test_fourth_question_is_ignored() {
+            if ran_in_child("test_fourth_question_is_ignored") {
+                return;
+            }
+            assert_question_ignored(|info| info.questions_asked = 3).await;
+        }
+
+        #[tokio::test]
+        async fn test_no_questions_ignores_question() {
+            if ran_in_child("test_no_questions_ignores_question") {
+                return;
+            }
+            assert_question_ignored(|info| info.no_questions = true).await;
         }
     }
 }

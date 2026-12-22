@@ -381,7 +381,8 @@ struct ScanResult {
 /// Registry entries partitioned by liveness, keyed by canonical checkout path.
 #[derive(Debug, Default)]
 struct RegistryPartition {
-    /// Checkouts of minions that look alive (lock held, PID alive, or running mode).
+    /// Checkouts of minions that look alive (lock held, PID alive, or running
+    /// mode) or are waiting for an answer to a question.
     active: HashSet<PathBuf>,
     /// Subset of `active` whose liveness is confirmed by a held lockfile.
     locked: HashSet<PathBuf>,
@@ -461,6 +462,9 @@ fn partition_registry(
         }
         if lock_held || pid_alive {
             part.alive_ids.insert(minion_id);
+            part.active.insert(canonical);
+        } else if info.orchestration_phase == crate::minion_registry::OrchestrationPhase::Waiting {
+            // Its uncommitted work is needed once the question is answered.
             part.active.insert(canonical);
         } else {
             part.stopped.insert(canonical.clone());
@@ -710,11 +714,11 @@ async fn display_scan_results(ws: &workspace::Workspace, scan: &ScanResult) -> b
     // Display skipped worktrees with active minions
     if !scan.skipped_active_minions.is_empty() {
         println!(
-            "Skipped {} worktree(s) with active minions:\n",
+            "Skipped {} worktree(s) with active or waiting minions:\n",
             scan.skipped_active_minions.len()
         );
         for wt in &scan.skipped_active_minions {
-            println!("  {} (active minion)", worktree_label(wt));
+            println!("  {} (active or waiting minion)", worktree_label(wt));
             println!("    Branch: {}", wt.branch);
             println!("    Repo: {}", wt.repo);
             println!();
@@ -742,7 +746,8 @@ async fn display_scan_results(ws: &workspace::Workspace, scan: &ScanResult) -> b
             println!("No worktrees to clean.");
         } else {
             println!(
-                "No cleanable worktrees found (skipped worktrees have active minions or open PRs)."
+                "No cleanable worktrees found (skipped worktrees have active or waiting minions, \
+                 or open PRs)."
             );
         }
         return false;
@@ -3963,8 +3968,18 @@ mod tests {
         let entries = vec![
             ("M001".to_string(), mk("issue-1-M001")),
             ("M002".to_string(), mk("issue-2-M002")),
+            ("M003".to_string(), {
+                let mut waiting = mk("issue-3-M003");
+                waiting.set_phase(crate::minion_registry::OrchestrationPhase::Waiting);
+                waiting
+            }),
         ];
         let part = partition_registry(entries, &|id| id == "M001");
+        // Waiting for an answer: kept, though nothing is running.
+        let m3 = dir.path().join("issue-3-M003/checkout");
+        let m3 = m3.canonicalize().unwrap();
+        assert!(part.active.contains(&m3) && !part.stopped.contains(&m3));
+        assert!(!part.alive_ids.contains("M003"));
 
         let m1 = dir
             .path()

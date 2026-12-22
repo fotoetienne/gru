@@ -256,9 +256,12 @@ pub(super) async fn claim_issue(host: &str, owner: &str, repo: &str, issue_num: 
     let Some(issue_num) = issue_num else {
         return;
     };
+    let mut was_waiting = false;
     // Check current labels to detect race conditions
     match crate::github::get_issue_via_cli(owner, repo, host, issue_num).await {
         Ok(info) => {
+            // A fresh start on an issue whose earlier Minion asked a question.
+            was_waiting = info.labels.iter().any(|l| l.name == crate::labels::WAITING);
             let has_in_progress = info
                 .labels
                 .iter()
@@ -292,6 +295,16 @@ pub(super) async fn claim_issue(host: &str, owner: &str, repo: &str, issue_num: 
         Err(e) => {
             log::warn!("⚠️  Failed to add label to issue: {:#}", e);
             log::warn!("   Continuing anyway...");
+        }
+    }
+    if was_waiting {
+        if let Err(e) =
+            crate::github::mark_issue_resumed_via_cli(host, owner, repo, issue_num).await
+        {
+            log::warn!(
+                "⚠️  Failed to remove '{}' from issue #{issue_num}: {e:#}",
+                crate::labels::WAITING
+            );
         }
     }
 }
@@ -367,6 +380,8 @@ mod tests {
             failed_phase: None,
             run_dir: None,
             managed_checkout: None,
+            questions_asked: 0,
+            no_questions: false,
         }
     }
 

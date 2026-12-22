@@ -54,6 +54,11 @@ pub(crate) struct RepoConfig {
     /// judge. Overrides `[agent] review_agent`.
     #[serde(default)]
     pub(crate) review_agent: Option<String>,
+
+    /// Whether Minions in this repo may ask questions on their issue.
+    /// Overrides `[agent] questions`.
+    #[serde(default)]
+    pub(crate) questions: Option<bool>,
 }
 
 /// Merge judge configuration
@@ -93,6 +98,10 @@ pub(crate) enum PolicyMode {
 
 fn default_confidence_threshold() -> u8 {
     8
+}
+
+fn default_questions() -> bool {
+    true
 }
 
 /// Agent backend configuration
@@ -143,6 +152,11 @@ pub(crate) struct AgentConfig {
     /// How long to pause an agent whose quota message gives no reset time.
     #[serde(default = "default_quota_pause_mins")]
     pub(crate) quota_default_pause_mins: u64,
+
+    /// Whether Minions may pause their issue to ask a question
+    /// (`gru:waiting`). `gru do --no-questions` turns it off for one Minion.
+    #[serde(default = "default_questions")]
+    pub(crate) questions: bool,
 
     /// Agent (built-in backend or profile) for automated self-reviews and the
     /// merge-readiness judge. Unset means they use the usual agent resolution.
@@ -234,6 +248,7 @@ impl Default for AgentConfig {
             quota_fallback: None,
             quota_default_pause_mins: default_quota_pause_mins(),
             review_agent: None,
+            questions: true,
         }
     }
 }
@@ -677,6 +692,20 @@ pub(crate) fn try_load_config_strict() -> Result<Option<LabConfig>> {
         return Ok(None);
     }
     LabConfig::load_partial(&path).map(Some)
+}
+
+/// Whether new Minions in `(host, owner, repo)` may ask questions on their
+/// issue. If the config can't be loaded they may not: the user may have turned
+/// questions off, and a Minion that doesn't ask behaves as before.
+pub(crate) fn questions_enabled((host, owner, repo): (&str, &str, &str)) -> bool {
+    match try_load_config_strict() {
+        Ok(Some(config)) => config.questions_for_repo(host, owner, repo),
+        Ok(None) => true,
+        Err(e) => {
+            log::warn!("⚠️  Failed to load config.toml ({e:#}); Minions won't ask questions.");
+            false
+        }
+    }
 }
 
 /// Loads config for resolving a specific agent name (explicit `--agent` or a
@@ -1364,6 +1393,9 @@ impl LabConfig {
 #
 # # Pause length when a quota message gives no reset time (default: 60)
 # quota_default_pause_mins = 60
+#
+# # Let Minions pause an issue (gru:waiting) to ask a question (default: true)
+# questions = true
 
 # [agent.claude]
 # # Override the Claude Code CLI binary path
@@ -1423,6 +1455,7 @@ impl LabConfig {
 # # Precedence: --agent > [repos."<spec>"] agent > [agent] default.
 # [repos."owner/repo"]
 # agent = "agy-high"
+# questions = false
 
 # [merge]
 # # Confidence threshold (1-10) for the merge-readiness judge (default: 8)
@@ -2357,15 +2390,22 @@ impl LabConfig {
             .or(self.agent.review_agent.as_deref())
     }
 
+    /// Whether new Minions in `(host, owner, repo)` may ask questions:
+    /// `[repos."<spec>"] questions`, then `[agent] questions`.
+    fn questions_for_repo(&self, host: &str, owner: &str, repo: &str) -> bool {
+        self.repo_setting(host, owner, repo, |r| r.questions)
+            .unwrap_or(self.agent.questions)
+    }
+
     /// Looks up a field of the `[repos.*]` entry matching `(host, owner,
     /// repo)` using the same host/key canonicalization as `agent_for_repo`.
-    fn repo_setting<'a>(
+    fn repo_setting<'a, T>(
         &'a self,
         host: &str,
         owner: &str,
         repo: &str,
-        get: impl Fn(&'a RepoConfig) -> Option<&'a str>,
-    ) -> Option<&'a str> {
+        get: impl Fn(&'a RepoConfig) -> Option<T>,
+    ) -> Option<T> {
         if self.repos.is_empty() {
             return None;
         }
@@ -4926,6 +4966,19 @@ agent = "pi"
         let cfg = repos_cfg("[repos.\"a/b\"]\n").unwrap();
         assert_eq!(cfg.agent_for_repo("github.com", "a", "b"), None);
         assert_eq!(cfg.default_agent_for_repo("github.com", "a", "b"), "claude");
+    }
+
+    #[test]
+    fn test_questions_for_repo() {
+        let cfg = repos_cfg("[repos.\"a/b\"]\nquestions = false\n").unwrap();
+        assert!(!cfg.questions_for_repo("github.com", "A", "b"));
+        assert!(cfg.questions_for_repo("github.com", "a", "other"));
+
+        let cfg =
+            load_partial_str("[agent]\nquestions = false\n[repos.\"a/b\"]\nquestions = true\n")
+                .unwrap();
+        assert!(cfg.questions_for_repo("github.com", "a", "b"));
+        assert!(!cfg.questions_for_repo("github.com", "a", "other"));
     }
 
     #[test]

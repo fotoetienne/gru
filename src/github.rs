@@ -1156,7 +1156,7 @@ pub(crate) async fn mark_pr_ready_via_cli(
 ///
 /// Uses GitHub's search qualifiers to exclude:
 /// - Issues in GitHub's native blocked state (`-is:blocked`)
-/// - Issues labeled `gru:blocked`
+/// - Issues labeled `gru:blocked` or `gru:waiting`
 /// - Issues already claimed (`gru:in-progress`)
 ///
 /// # Arguments
@@ -1171,9 +1171,10 @@ pub(crate) async fn mark_pr_ready_via_cli(
 fn build_ready_issues_search_query(label: &str) -> String {
     let escaped_label = label.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
-        "label:\"{}\" -is:blocked -label:\"{}\" -label:\"{}\"",
+        "label:\"{}\" -is:blocked -label:\"{}\" -label:\"{}\" -label:\"{}\"",
         escaped_label,
         labels::BLOCKED,
+        labels::WAITING,
         labels::IN_PROGRESS,
     )
 }
@@ -2078,6 +2079,53 @@ pub(crate) async fn mark_issue_blocked_via_cli(
     .await
 }
 
+/// Mark an issue as waiting for an answer: add gru:waiting, remove
+/// in-progress/blocked/failed.
+///
+/// Repos set up by a Gru version without `gru:waiting` don't have the label
+/// yet, so it is created if GitHub doesn't know it.
+pub(crate) async fn mark_issue_waiting_via_cli(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<()> {
+    let add = [labels::WAITING];
+    let remove = [labels::IN_PROGRESS, labels::BLOCKED, labels::FAILED];
+    let Err(e) = edit_labels_via_cli(host, owner, repo, number, &add, &remove).await else {
+        return Ok(());
+    };
+    if !format!("{e:#}").contains(&format!("'{}' not found", labels::WAITING)) {
+        return Err(e);
+    }
+    let (color, description) =
+        labels::get_label_info(labels::WAITING).context("gru:waiting is not in ALL_LABELS")?;
+    create_label_via_cli(host, owner, repo, labels::WAITING, color, description).await?;
+    edit_labels_via_cli(host, owner, repo, number, &add, &remove).await
+}
+
+/// Mark a waiting issue as being worked on again: add gru:in-progress, remove
+/// gru:waiting.
+///
+/// Only for issues that had `gru:waiting`: `gh` rejects removing a label the
+/// repo doesn't have, which is why the other transitions don't remove it.
+pub(crate) async fn mark_issue_resumed_via_cli(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<()> {
+    edit_labels_via_cli(
+        host,
+        owner,
+        repo,
+        number,
+        &[labels::IN_PROGRESS],
+        &[labels::WAITING],
+    )
+    .await
+}
+
 // ============================================================================
 // PR Review Deduplication
 // ============================================================================
@@ -2524,7 +2572,8 @@ mod tests {
         let query = build_ready_issues_search_query("gru:todo");
         assert_eq!(
             query,
-            "label:\"gru:todo\" -is:blocked -label:\"gru:blocked\" -label:\"gru:in-progress\""
+            "label:\"gru:todo\" -is:blocked -label:\"gru:blocked\" -label:\"gru:waiting\" \
+             -label:\"gru:in-progress\""
         );
     }
 
@@ -3041,6 +3090,14 @@ mod tests {
         let (eligible, reason) = check_issue_eligibility("OPEN", &labels);
         assert!(!eligible);
         assert!(reason.unwrap().contains("gru:blocked"));
+    }
+
+    #[test]
+    fn test_eligibility_waiting_label_overrides_ready_label() {
+        let labels = make_labels(&["gru:todo", "gru:waiting"]);
+        let (eligible, reason) = check_issue_eligibility("OPEN", &labels);
+        assert!(!eligible);
+        assert!(reason.unwrap().contains("gru:waiting"));
     }
 
     #[test]

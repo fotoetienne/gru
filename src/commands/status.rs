@@ -50,6 +50,8 @@ struct BasicMinionData {
     is_stale: bool,
     archived_at: Option<DateTime<Utc>>,
     quota_paused_until: Option<DateTime<Utc>>,
+    /// Asked a question and hasn't been resumed since.
+    waiting: bool,
 }
 
 /// Returns the `(compact, verbose)` `AGENT` column values for a Minion:
@@ -449,6 +451,8 @@ pub(crate) async fn handle_status(
                 // Includes a peer's extension of the shared backend pause,
                 // which this Minion's own record may not have caught up with.
                 let quota_paused_until = info.quota_pause_end();
+                let waiting =
+                    info.orchestration_phase == crate::minion_registry::OrchestrationPhase::Waiting;
                 BasicMinionData {
                     minion_id,
                     repo: info.repo,
@@ -468,6 +472,7 @@ pub(crate) async fn handle_status(
                     is_stale,
                     archived_at: info.archived_at,
                     quota_paused_until,
+                    waiting,
                 }
             })
             .collect();
@@ -518,6 +523,8 @@ pub(crate) async fn handle_status(
                     let is_archived = basic.archived_at.is_some() && !is_running;
                     let mode_display = if is_archived {
                         "archived".to_string()
+                    } else if basic.waiting && !is_running {
+                        "waiting (question)".to_string()
                     } else if let Some(paused) =
                         quota_pause_display(is_running, basic.quota_paused_until, Utc::now())
                     {

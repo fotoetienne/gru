@@ -410,6 +410,9 @@ struct TtlArchiveCandidate {
     issue: Option<u64>,
     last_activity: DateTime<Utc>,
     quota_paused_until: Option<DateTime<Utc>>,
+    /// Waiting for an answer to a question: never archived by TTL, since an
+    /// archived Minion isn't found when its issue is picked up again.
+    waiting: bool,
 }
 
 /// Records on each paused Minion any extension of its agent's shared
@@ -488,6 +491,7 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
                 issue: info.issue,
                 last_activity: info.last_activity,
                 quota_paused_until: info.quota_pause_end(),
+                waiting: info.orchestration_phase == OrchestrationPhase::Waiting,
             })
             .collect();
         Ok(candidates)
@@ -538,12 +542,14 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
         }
 
         // TTL check: archive if stopped longer than the configured TTL
-        if ttl_expired(
-            candidate.last_activity,
-            candidate.quota_paused_until,
-            now,
-            ttl,
-        ) {
+        if !candidate.waiting
+            && ttl_expired(
+                candidate.last_activity,
+                candidate.quota_paused_until,
+                now,
+                ttl,
+            )
+        {
             to_archive.push((candidate.id.clone(), true));
         }
     }
@@ -563,12 +569,13 @@ pub async fn auto_archive_stopped_minions(ttl_hours: u64) -> Result<usize> {
                 registry.get(id).is_some_and(|info| {
                     info.pr.is_none()
                         && (!by_ttl
-                            || ttl_expired(
-                                info.last_activity,
-                                info.quota_pause_end(),
-                                archive_now,
-                                ttl,
-                            ))
+                            || (info.orchestration_phase != OrchestrationPhase::Waiting
+                                && ttl_expired(
+                                    info.last_activity,
+                                    info.quota_pause_end(),
+                                    archive_now,
+                                    ttl,
+                                )))
                 })
             })
             .map(|(id, _)| id)
@@ -613,7 +620,8 @@ impl std::fmt::Display for MinionMode {
 /// Variant order matters: derives `PartialOrd`/`Ord` so earlier phases compare
 /// less than later ones (e.g., `Setup < RunningAgent < CreatingPr`).
 /// Note: `running_claude` is accepted as a legacy alias for `running_agent`.
-/// `Failed` sorts last since it is a terminal state.
+/// `Failed` sorts last since it is a terminal state. `Waiting` sorts before
+/// `RunningAgent` because the agent has more to do once it is resumed.
 ///
 /// **Important:** resuming relies on the derived `Ord`: `start_phase >
 /// RunningAgent` detects phases past the agent session, so reordering variants
@@ -626,6 +634,9 @@ pub(crate) enum OrchestrationPhase {
     /// Initial state - worktree setup in progress or not started
     #[default]
     Setup,
+    /// The agent asked a question and exited; it continues its session when
+    /// the Minion is resumed. Not active, so the Lab doesn't resume it.
+    Waiting,
     /// Worktree created, agent session running
     #[serde(alias = "running_claude")]
     RunningAgent,
@@ -660,6 +671,9 @@ impl OrchestrationPhase {
         )
     }
 }
+
+/// Most questions one Minion may ask on its issue.
+pub(crate) const MAX_QUESTIONS: u32 = 3;
 
 /// Generates a default session ID for backwards compatibility
 fn default_session_id() -> String {
@@ -818,6 +832,15 @@ pub(crate) struct MinionInfo {
     /// entries and for `do`/`adopt`/`review`, which are always managed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) managed_checkout: Option<bool>,
+
+    /// How many questions this Minion has asked on its issue.
+    #[serde(default)]
+    pub(crate) questions_asked: u32,
+
+    /// Set by `gru do --no-questions` or `questions = false` in the config:
+    /// the agent is told not to ask, and any question it asks is ignored.
+    #[serde(default)]
+    pub(crate) no_questions: bool,
 }
 
 /// Initial `session_established` value for a newly registered minion.
@@ -913,6 +936,22 @@ impl MinionInfo {
             self.failed_phase = Some(self.orchestration_phase.clone());
         }
         self.orchestration_phase = phase;
+    }
+
+    /// How many more questions this Minion may ask on its issue.
+    pub(crate) fn questions_left(&self) -> u32 {
+        if self.no_questions {
+            0
+        } else {
+            MAX_QUESTIONS.saturating_sub(self.questions_asked)
+        }
+    }
+
+    /// Whether this Minion asked a question and hasn't been resumed since. A
+    /// Minion can also be marked `Failed` while waiting (an expired deadline).
+    pub(crate) fn was_waiting(&self) -> bool {
+        self.orchestration_phase == OrchestrationPhase::Waiting
+            || self.failed_phase == Some(OrchestrationPhase::Waiting)
     }
 
     /// The agent name to show users: the profile name when one was used,
@@ -1732,6 +1771,8 @@ pub(crate) mod test_support {
             session_established: None,
             run_dir: None,
             managed_checkout: None,
+            questions_asked: 0,
+            no_questions: false,
         }
     }
 }
@@ -2648,6 +2689,7 @@ mod tests {
     #[test]
     fn test_orchestration_phase_is_active() {
         assert!(!OrchestrationPhase::Setup.is_active());
+        assert!(!OrchestrationPhase::Waiting.is_active());
         assert!(OrchestrationPhase::RunningAgent.is_active());
         assert!(OrchestrationPhase::CreatingPr.is_active());
         assert!(OrchestrationPhase::MonitoringPr.is_active());
@@ -2658,6 +2700,7 @@ mod tests {
     #[test]
     fn test_orchestration_phase_is_terminal() {
         assert!(!OrchestrationPhase::Setup.is_terminal());
+        assert!(!OrchestrationPhase::Waiting.is_terminal());
         assert!(!OrchestrationPhase::RunningAgent.is_terminal());
         assert!(!OrchestrationPhase::CreatingPr.is_terminal());
         assert!(!OrchestrationPhase::MonitoringPr.is_terminal());
@@ -2978,6 +3021,50 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         let reloaded: MinionInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(reloaded.quota_targets, vec![agent, judge]);
+    }
+
+    #[test]
+    fn test_questions_left() {
+        let mut info = test_minion_info();
+        assert_eq!(info.questions_left(), 3);
+        info.questions_asked = 2;
+        assert_eq!(info.questions_left(), 1);
+        info.questions_asked = 3;
+        assert_eq!(info.questions_left(), 0);
+        info.questions_asked = 0;
+        info.no_questions = true;
+        assert_eq!(info.questions_left(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_ttl_does_not_archive_waiting_minion() {
+        let test = "minion_registry::tests::test_ttl_does_not_archive_waiting_minion";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        with_registry(|reg| {
+            for (id, phase) in [
+                ("M001", OrchestrationPhase::Waiting),
+                ("M002", OrchestrationPhase::RunningAgent),
+            ] {
+                let info = MinionInfo {
+                    orchestration_phase: phase,
+                    last_activity: Utc::now() - chrono::Duration::hours(48),
+                    ..test_support::minion_info()
+                };
+                reg.register(id.to_string(), info)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(auto_archive_stopped_minions(24).await.unwrap(), 1);
+        let waiting = with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(waiting.archived_at, None);
     }
 
     #[test]

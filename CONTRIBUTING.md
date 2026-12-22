@@ -99,6 +99,7 @@ Gru uses labels to track issue and PR state:
 | `gru:done` | Work is complete |
 | `gru:failed` | Minion was unable to complete the work |
 | `gru:blocked` | Issue is blocked and needs attention |
+| `gru:waiting` | Minion asked a question and waits for an answer |
 | `gru:ready-to-merge` | PR is approved and ready to merge |
 | `gru:auto-merge` | PR should be auto-merged when checks pass |
 | `gru:needs-human-review` | PR requires human review before merging |

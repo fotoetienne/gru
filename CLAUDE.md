@@ -90,7 +90,7 @@ git commit --no-verify
 
 - `src/main.rs` - CLI entry point using Clap, defines commands: init, do, review, rebase, path, attach, resume, clean, status, stop, prompt, prompts, lab, chat, logs, tail, upgrade
 - `src/commands/` - Command handlers
-  - `fix/` - Handles `gru do`: directory module with submodules for worktree setup, agent execution, monitoring, PR creation, and resolution
+  - `fix/` - Handles `gru do`: directory module with submodules for worktree setup, agent execution, monitoring, PR creation, questions on the issue, and resolution
   - `review.rs` - Delegates PR review to Claude CLI
   - `prompt.rs` - Ad-hoc prompt execution (literal or from prompt files)
   - `prompts.rs` - Lists available prompt files
@@ -263,7 +263,7 @@ When making changes, keep docs in sync:
 ### GitHub Integration
 - Never stage files with `git add -A` - always be explicit
 - Authentication priority: `gh` CLI token (`gh auth token`), then `GRU_GITHUB_TOKEN` env var as fallback
-- Labels drive state machine: `gru:todo` → `gru:in-progress` → `gru:done`/`gru:failed`
+- Labels drive state machine: `gru:todo` → `gru:in-progress` → `gru:done`/`gru:failed` (`gru:waiting` while a Minion's question is open)
 - Comments use YAML frontmatter for structured events
 - Issue/PR parsing supports both numbers (when in repo) and full GitHub URLs
 
@@ -279,8 +279,14 @@ When making changes, keep docs in sync:
 - **GHES compatibility:** When the native dependencies API returns 404, Gru falls back to body-text parsing only. No functionality is lost — body-text deps work identically
 - **Error handling:** 403/500/502/503 errors are logged as warnings and cause fallback to body parsing (same as 404). If body has blockers, each is looked up and only open ones (or ones whose lookup failed) block. If body has no blockers, the issue is treated as unblocked
 - **`gru do` behavior:** Warns about open blockers but proceeds (user explicitly chose the issue). Use `--ignore-deps` to suppress
-- **`gru:waiting` label:** Deferred. For github.com, the native API provides `is:blocked` visibility. For GHES without native deps, body-text dependencies have no GitHub UI representation. A `gru:waiting` label may be added if GHES users report needing visible feedback — not rejected, just not needed for MVP
+- **`gru:waiting` label:** Not used for dependencies. It marks an issue whose Minion asked a question (see Clarifying Questions). For github.com, the native API provides `is:blocked` visibility. For GHES without native deps, body-text dependencies have no GitHub UI representation
 - **Implementation:** `src/dependencies.rs` — see `plans/ISSUE_DEPENDENCIES_PRD.md` for full design
+
+### Clarifying Questions
+- The agent ends its turn with a `<gru-question>` block; `src/commands/fix/question.rs` parses it, posts it with a hidden `<!-- gru:question minion_id=M042 n=1 -->` marker, and moves the issue from `gru:in-progress` to `gru:waiting`
+- The Minion's phase becomes `Waiting`: not active (the Lab doesn't resume it) and not terminal (`gru resume` and `gru do` continue its session). `gru clean` and the archive TTL leave it alone while the issue is open
+- At most `MAX_QUESTIONS` (3) per Minion. Past that, or with `gru do --no-questions` / `questions = false` in the config, Gru ignores the block and tells the agent once to go on with its best guess
+- `gh` rejects removing a label the repo doesn't have, so only transitions out of waiting remove `gru:waiting`
 
 ### Worktree Management
 - Worktree paths use branch names as directory paths (e.g., `minion/issue-42-M001/`)

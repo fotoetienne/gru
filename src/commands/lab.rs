@@ -2200,6 +2200,30 @@ async fn quota_paused_owner(repo_full: &str, issue: u64) -> Option<String> {
     })
 }
 
+/// The Minion waiting for an answer to a question on an issue, if any (see
+/// [`find_waiting_owner`]).
+async fn waiting_owner(repo_full: &str, issue: u64) -> Option<String> {
+    let repo = repo_full.to_string();
+    with_registry(move |registry| Ok(find_waiting_owner(&registry.find_by_issue(&repo, issue))))
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!("⚠️  Failed to read registry for issue #{}: {:#}", issue, e);
+            None
+        })
+}
+
+/// Picks the issue's latest Minion if it asked a question and can still be
+/// resumed. An older one doesn't count: `--force-new` replaced it.
+fn find_waiting_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
+    minions
+        .iter()
+        .max_by_key(|(_, info)| info.last_activity)
+        .filter(|(_, info)| {
+            info.orchestration_phase == OrchestrationPhase::Waiting && info.has_resumable_dir()
+        })
+        .map(|(id, _)| id.clone())
+}
+
 /// Picks a non-terminal Minion with a recorded quota pause and an existing
 /// worktree: it will resume the issue itself, so Lab must not claim it.
 fn find_quota_paused_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
@@ -3733,6 +3757,7 @@ async fn fallback_list_issues(
                 })
                 .unwrap_or_default();
             !labels::has_label(&label_names, labels::BLOCKED)
+                && !labels::has_label(&label_names, labels::WAITING)
                 && !labels::has_label(&label_names, labels::IN_PROGRESS)
         })
         .filter_map(|issue| {
@@ -3896,6 +3921,30 @@ async fn recover_stuck_in_progress_issues(
                     repo_spec,
                     owner
                 );
+                continue;
+            }
+
+            // A Minion that asked a question owns the issue too. It should be
+            // labeled gru:waiting, so that label change must have failed.
+            if let Some(minion_id) = waiting_owner(&full_repo, issue.number).await {
+                log::info!(
+                    "Recovery scan: Minion {} is waiting for an answer on issue #{} in {} — \
+                     relabeling it {}",
+                    minion_id,
+                    issue.number,
+                    repo_spec,
+                    labels::WAITING
+                );
+                if let Err(e) =
+                    github::mark_issue_waiting_via_cli(&host, &owner, &repo, issue.number).await
+                {
+                    log::warn!(
+                        "⚠️  Recovery scan: failed to label issue #{} in {}: {:#}",
+                        issue.number,
+                        repo_spec,
+                        e
+                    );
+                }
                 continue;
             }
 
@@ -6035,6 +6084,32 @@ esac
     }
 
     #[test]
+    fn test_find_waiting_owner() {
+        let worktree = tempfile::tempdir().unwrap();
+        let mut waiting = make_resumable("M001", "fotoetienne/gru", Some(42)).info;
+        waiting.worktree = worktree.path().to_path_buf();
+        waiting.set_phase(OrchestrationPhase::Waiting);
+        let owner = |minions: &[&MinionInfo]| {
+            let minions: Vec<_> = minions
+                .iter()
+                .enumerate()
+                .map(|(i, info)| (format!("M{i:03}"), (*info).clone()))
+                .collect();
+            find_waiting_owner(&minions)
+        };
+        assert_eq!(owner(&[&waiting]), Some("M000".to_string()));
+
+        let mut gone = waiting.clone();
+        gone.worktree = worktree.path().join("missing");
+        assert_eq!(owner(&[&gone]), None);
+        // A Minion started later (`--force-new`) replaced it.
+        let mut newer = waiting.clone();
+        newer.set_phase(OrchestrationPhase::RunningAgent);
+        newer.last_activity += chrono::Duration::seconds(1);
+        assert_eq!(owner(&[&waiting, &newer]), None);
+    }
+
+    #[test]
     fn test_quota_paused_minion_ids_skips_terminal_and_unpaused() {
         let mut paused = make_resumable("M001", "fotoetienne/gru", Some(42)).info;
         paused.quota_paused_until = Some(Utc::now());
@@ -6143,7 +6218,7 @@ esac
             "fotoetienne/barehand".to_string(),
             crate::config::RepoConfig {
                 agent: Some("agy-high".to_string()),
-                review_agent: None,
+                ..Default::default()
             },
         );
         config
@@ -6659,6 +6734,8 @@ esac
             failed_phase: None,
             run_dir: None,
             managed_checkout: None,
+            questions_asked: 0,
+            no_questions: false,
         }
     }
 
@@ -7110,6 +7187,8 @@ esac
                 failed_phase: None,
                 run_dir: None,
                 managed_checkout: None,
+                questions_asked: 0,
+                no_questions: false,
             },
         }
     }

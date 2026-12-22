@@ -16,9 +16,11 @@ pub(crate) const DONE: &str = "gru:done";
 pub(crate) const FAILED: &str = "gru:failed";
 /// Needs human intervention.
 pub(crate) const BLOCKED: &str = "gru:blocked";
+/// A Minion asked a question on the issue and is paused until it's resumed.
+pub(crate) const WAITING: &str = "gru:waiting";
 
 /// Issue labels that prevent the Lab from automatically retrying a failed run.
-pub(crate) const NO_RETRY: &[&str] = &[DONE, FAILED, BLOCKED];
+pub(crate) const NO_RETRY: &[&str] = &[DONE, FAILED, BLOCKED, WAITING];
 
 // ============================================================================
 // PR labels
@@ -42,6 +44,11 @@ pub(crate) const ALL_LABELS: &[(&str, &str, &str)] = &[
     (DONE, "0ecab9", "Agent completed successfully"),
     (FAILED, "d73a4a", "Agent encountered failure"),
     (BLOCKED, "b60205", "Agent blocked, needs human"),
+    (
+        WAITING,
+        "c5def5",
+        "Agent asked a question, waiting for an answer",
+    ),
     (READY_TO_MERGE, "0e8a16", "All merge-readiness checks pass"),
     (
         AUTO_MERGE,

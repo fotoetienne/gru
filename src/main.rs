@@ -200,6 +200,12 @@ enum Commands {
 
         #[arg(
             long,
+            help = "Don't let the Minion pause the issue to ask a question; it goes with its best guess"
+        )]
+        no_questions: bool,
+
+        #[arg(
+            long,
             hide = true,
             help = "Internal flag: run as background worker process for a previously-registered minion"
         )]
@@ -602,6 +608,7 @@ async fn async_main() {
             detach,
             discuss,
             ignore_deps,
+            no_questions,
             worker,
         } => {
             fix::handle_fix(
@@ -618,6 +625,7 @@ async fn async_main() {
                     detach,
                     discuss,
                     ignore_deps,
+                    no_questions,
                     worker,
                 },
             )

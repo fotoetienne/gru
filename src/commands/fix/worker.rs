@@ -9,6 +9,7 @@ use super::monitor::{monitor_ci_after_fix, monitor_pr_lifecycle};
 use super::pr::{
     ensure_changes_committed, format_changes, handle_pr_creation, is_already_blocked, needs_agent,
 };
+use super::question;
 use super::types::{AgentResult, IssueContext, WorktreeContext};
 use crate::agent::AgentBackend;
 use crate::agent_runner::EXIT_CODE_SIGNAL_TERMINATED;
@@ -44,6 +45,8 @@ pub(crate) struct AgentPhasePrompts<'a> {
 /// session ID has only Gru's placeholder ID on disk, so it is rewound to
 /// `Setup` to force a fresh start.
 ///
+/// A minion waiting for an answer goes back to the agent phase.
+///
 /// Callers must use the result for every phase check (agent, PR creation, and
 /// failed short-circuits) so a recovered run continues into PR creation.
 pub(crate) fn effective_start_phase(
@@ -57,6 +60,11 @@ pub(crate) fn effective_start_phase(
         (OrchestrationPhase::Failed, Some(failed_in)) => failed_in.clone(),
         (OrchestrationPhase::Failed, None) if !has_pr => OrchestrationPhase::RunningAgent,
         _ => start_phase.clone(),
+    };
+    // A Minion that asked a question continues in the agent phase.
+    let phase = match phase {
+        OrchestrationPhase::Waiting => OrchestrationPhase::RunningAgent,
+        phase => phase,
     };
     if phase == OrchestrationPhase::RunningAgent
         && !is_session_established(backend, session_established)
@@ -92,6 +100,11 @@ pub(crate) fn should_resume_session(
 /// If the backend reports its own session ID during the run, `wt_ctx` is
 /// updated to use it (the registry write happens in the stream runner).
 ///
+/// If the agent ends its turn with a question, Gru posts it on the issue and
+/// the result has `question` set: the Minion is now waiting, and callers must
+/// stop there. If the Minion may not ask (any more), the agent is told once to
+/// go on without an answer.
+///
 /// One-shot commands (`review`, `prompt`) don't own the issue or the branch, so
 /// for them the issue is never commented on or relabeled and the branch is
 /// never pushed.
@@ -109,10 +122,20 @@ pub(crate) async fn run_agent_phase(
         return Ok(None);
     }
 
+    let implements = is_pr_monitoring_command(prompts.command);
+    let info = question::load_info(&wt_ctx.minion_id).await;
+    if let Err(e) = &info {
+        log::warn!("⚠️  Failed to read the Minion's questions: {e:#}");
+    }
+    let was_waiting = implements && info.as_ref().is_ok_and(|i| i.was_waiting());
+    let questions_left = match &info {
+        Ok(info) if implements => info.questions_left(),
+        _ => 0,
+    };
+
     update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::RunningAgent).await;
     set_quota_paused_until(&wt_ctx.minion_id, None).await;
 
-    let implements = is_pr_monitoring_command(prompts.command);
     let detached_ctx;
     let issue_ctx = if implements {
         issue_ctx
@@ -128,16 +151,38 @@ pub(crate) async fn run_agent_phase(
         &detached_ctx
     };
 
+    if let Some(issue_num) = issue_ctx.issue_num.filter(|_| was_waiting) {
+        if let Err(e) = crate::github::mark_issue_resumed_via_cli(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            issue_num,
+        )
+        .await
+        {
+            log::warn!(
+                "⚠️  Failed to replace '{}' on issue #{issue_num}: {e:#}",
+                crate::labels::WAITING
+            );
+        }
+    }
+
     let started = Instant::now();
 
     // Resume only if the agent has already run and its session is real.
     // Interrupted during Setup, or never established: start fresh.
     let use_resume = should_resume_session(backend, start_phase, wt_ctx.session_established);
     let mut result = if use_resume {
-        let prompt = prompts.resume_prompt.map_or_else(
-            || continuation_prompt(prompts.command, issue_ctx.issue_num),
-            str::to_string,
-        );
+        let mut prompt = match (prompts.resume_prompt, issue_ctx.issue_num) {
+            (Some(prompt), _) => prompt.to_string(),
+            (None, Some(n)) if was_waiting => question::waiting_continuation_prompt(n),
+            (None, issue_num) => continuation_prompt(prompts.command, issue_num),
+        };
+        // The session may have been told that it can ask.
+        if implements && questions_left == 0 {
+            prompt.push_str("\n\n");
+            prompt.push_str(question::NO_QUESTIONS_NOTE);
+        }
         resume_agent_session(backend, issue_ctx, wt_ctx, quiet, timeout_opt, &prompt).await
     } else {
         let prompt = build_fresh_start_prompt(
@@ -146,43 +191,70 @@ pub(crate) async fn run_agent_phase(
             wt_ctx,
             prompts.stored_prompt,
             prompts.resume_prompt,
+            questions_left,
         );
         run_agent_session(backend, issue_ctx, wt_ctx, &prompt, quiet, timeout_opt).await
     };
 
-    if let Ok(AgentResult {
-        captured_session_id: Some(ref sid),
-        ..
-    }) = result
-    {
-        wt_ctx.adopt_captured_session_id(sid);
-    }
+    adopt_session_of(wt_ctx, &result);
 
-    // The PR phase refuses to run with uncommitted changes, so give the agent
-    // one chance to deal with any it left behind.
+    // Before the PR phase, a successful run may need follow-up runs: the agent
+    // asked a question it isn't allowed to ask, or left uncommitted changes
+    // (which the PR phase refuses). It gets one chance to deal with each.
     let mut handback_failure = None;
-    if matches!(&result, Ok(r) if r.status.success())
-        && implements
-        && is_session_established(backend, wt_ctx.session_established)
-    {
-        if let Some(handback) =
-            hand_back_uncommitted_changes(backend, issue_ctx, wt_ctx, quiet, timeout_opt, started)
-                .await
-        {
-            handback_failure = match &handback {
-                Ok(r) if r.status.success() || r.quota.is_some() => None,
-                Ok(r) => Some(format!("the agent stopped with {}", r.status)),
-                Err(e) => Some(format!("{e:#}")),
-            };
-            result = handback;
-            if let Ok(AgentResult {
-                captured_session_id: Some(ref sid),
-                ..
-            }) = result
-            {
-                wt_ctx.adopt_captured_session_id(sid);
+    let (mut refused, mut handed_back) = (false, false);
+    while matches!(&result, Ok(r) if r.status.success()) && implements {
+        let asked = result.as_mut().ok().and_then(|r| r.question.take());
+        if let (Some(text), Some(issue_num)) = (&asked, issue_ctx.issue_num) {
+            if questions_left > 0 {
+                question::ask(issue_ctx, issue_num, wt_ctx, text).await?;
+                return result.map(|r| {
+                    Some(AgentResult {
+                        question: asked,
+                        ..r
+                    })
+                });
             }
         }
+        if !is_session_established(backend, wt_ctx.session_established) {
+            break;
+        }
+        if asked.is_some() && !refused {
+            refused = true;
+            println!("❓ Ignoring the agent's question: it may not ask (any more)");
+            if let Some(follow_up) = run_follow_up(
+                backend,
+                issue_ctx,
+                wt_ctx,
+                quiet,
+                timeout_opt,
+                started,
+                question::REFUSAL_PROMPT,
+            )
+            .await
+            {
+                result = follow_up;
+                adopt_session_of(wt_ctx, &result);
+                continue;
+            }
+        }
+        if handed_back {
+            break;
+        }
+        handed_back = true;
+        let Some(handback) =
+            hand_back_uncommitted_changes(backend, issue_ctx, wt_ctx, quiet, timeout_opt, started)
+                .await
+        else {
+            break;
+        };
+        handback_failure = match &handback {
+            Ok(r) if r.status.success() || r.quota.is_some() => None,
+            Ok(r) => Some(format!("the agent stopped with {}", r.status)),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        result = handback;
+        adopt_session_of(wt_ctx, &result);
     }
 
     // Preserve any committed work BEFORE any failure-path bookkeeping — a
@@ -286,10 +358,20 @@ pub(crate) async fn run_agent_phase(
     }
 }
 
+/// Switches `wt_ctx` to the session ID the backend assigned in a run, if any.
+fn adopt_session_of(wt_ctx: &mut WorktreeContext, result: &Result<AgentResult>) {
+    if let Ok(AgentResult {
+        captured_session_id: Some(sid),
+        ..
+    }) = result
+    {
+        wt_ctx.adopt_captured_session_id(sid);
+    }
+}
+
 /// Resumes the agent's session to commit or discard the changes to tracked
-/// files it left uncommitted, within what is left of `timeout_opt` since
-/// `started`. Returns `None` if there was nothing to hand back, or no time.
-/// The usage of both runs is added up in the registry.
+/// files it left uncommitted. Returns `None` if there was nothing to hand
+/// back, or no time (see [`run_follow_up`]).
 async fn hand_back_uncommitted_changes(
     backend: &dyn AgentBackend,
     issue_ctx: &IssueContext,
@@ -303,6 +385,40 @@ async fn hand_back_uncommitted_changes(
         .await
         .ok()
         .filter(|changes| !changes.is_empty())?;
+    println!("📝 Uncommitted changes to tracked files — handing them back to the agent");
+    let prompt = format!(
+        "You ended your turn with uncommitted changes to tracked files:\n\n{}\n\n\
+         Gru won't create a PR while they are there. If the work isn't finished, finish it \
+         first. Commit the changes that belong to this work and push the branch. Revert only \
+         edits you are certain you made yourself and no longer need. Leave everything else as \
+         it is: someone may have edited files while you were stopped, and Gru will ask a human \
+         about whatever is left.",
+        format_changes(&changes)
+    );
+    run_follow_up(
+        backend,
+        issue_ctx,
+        wt_ctx,
+        quiet,
+        timeout_opt,
+        started,
+        &prompt,
+    )
+    .await
+}
+
+/// Resumes the agent's session with `prompt`, within what is left of
+/// `timeout_opt` since `started`. Returns `None` if no time is left. The usage
+/// of this run and the earlier ones is added up in the registry.
+async fn run_follow_up(
+    backend: &dyn AgentBackend,
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    quiet: bool,
+    timeout_opt: Option<&str>,
+    started: Instant,
+    prompt: &str,
+) -> Option<Result<AgentResult>> {
     let remaining = match timeout_opt {
         Some(t) => {
             let left = crate::agent_runner::parse_timeout(t)
@@ -316,16 +432,6 @@ async fn hand_back_uncommitted_changes(
         }
         None => None,
     };
-    println!("📝 Uncommitted changes to tracked files — handing them back to the agent");
-    let prompt = format!(
-        "You ended your turn with uncommitted changes to tracked files:\n\n{}\n\n\
-         Gru won't create a PR while they are there. If the work isn't finished, finish it \
-         first. Commit the changes that belong to this work and push the branch. Revert only \
-         edits you are certain you made yourself and no longer need. Leave everything else as \
-         it is: someone may have edited files while you were stopped, and Gru will ask a human \
-         about whatever is left.",
-        format_changes(&changes)
-    );
     // Each run overwrites the stored usage with its own.
     let mid = wt_ctx.minion_id.clone();
     let main_usage = crate::minion_registry::with_registry(move |registry| {
@@ -339,7 +445,7 @@ async fn hand_back_uncommitted_changes(
         wt_ctx,
         quiet,
         remaining.as_deref(),
-        &prompt,
+        prompt,
     )
     .await;
     // A run that returned an error stored no usage of its own.
@@ -717,6 +823,7 @@ mod tests {
             status: exit_status(0),
             captured_session_id: None,
             quota: None,
+            question: None,
         };
         assert_eq!(agent_exit_code(&Some(result)), 0);
     }
@@ -727,6 +834,7 @@ mod tests {
             status: exit_status(1),
             captured_session_id: None,
             quota: None,
+            question: None,
         };
         assert_eq!(agent_exit_code(&Some(result)), 1);
     }
@@ -737,6 +845,7 @@ mod tests {
             status: exit_status(42),
             captured_session_id: None,
             quota: None,
+            question: None,
         };
         assert_eq!(agent_exit_code(&Some(result)), 42);
     }

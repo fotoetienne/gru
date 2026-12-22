@@ -271,6 +271,10 @@ impl ProgressDisplay {
             AgentEvent::ModelInfo { .. } => {
                 // Informational only; recorded in events.jsonl, nothing to display.
             }
+            AgentEvent::Question { n, .. } => {
+                // The text was already shown as the agent's last message.
+                self.print_event(&format!("[{timestamp}] ❓ Asked question {n} on the issue"));
+            }
             AgentEvent::Ping => {
                 // Keepalive ping - no action needed, spinner ticks below
             }

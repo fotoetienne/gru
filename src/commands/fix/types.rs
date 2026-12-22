@@ -22,6 +22,9 @@ pub struct FixOptions {
     pub discuss: bool,
     /// Skip dependency checking entirely.
     pub ignore_deps: bool,
+    /// Tell the Minion not to ask questions, and ignore any it asks. Also set
+    /// by `handle_fix` when the config turns questions off for the repo.
+    pub no_questions: bool,
     /// Internal: run as background worker for a previously-registered minion.
     /// Value is the minion ID to look up in the registry.
     pub worker: Option<String>,
@@ -102,6 +105,10 @@ pub(crate) struct AgentResult {
     pub(crate) captured_session_id: Option<String>,
     /// Set when the run failed because the agent's usage quota is exhausted.
     pub(crate) quota: Option<crate::agent_quota::QuotaExhausted>,
+    /// The question the agent ended a successful run with. In a result of
+    /// `run_agent_phase` it means Gru posted the question and the Minion is
+    /// waiting for an answer; questions Gru ignored are removed.
+    pub(crate) question: Option<String>,
 }
 
 /// Result of checking for existing minions on an issue.

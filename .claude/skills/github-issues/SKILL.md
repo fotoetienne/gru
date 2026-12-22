@@ -144,6 +144,7 @@ Gru uses these labels (defined in `src/labels.rs`):
 | `gru:done` | Minion completed successfully |
 | `gru:failed` | Minion encountered failure |
 | `gru:blocked` | Needs human intervention |
+| `gru:waiting` | Minion asked a question, waiting for an answer |
 
 ### PR labels
 | Label | Purpose |
