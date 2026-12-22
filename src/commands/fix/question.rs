@@ -82,10 +82,12 @@ respond to reviews. Questions you can still ask: {questions_left}."
 
 /// The issue comment for question `n`. The hidden marker on its first line
 /// lets later steps find the question and the answers after it.
-fn question_comment(minion_id: &str, n: u32, question: &str) -> String {
+/// `n` goes into the marker; `count` is how many questions were posted,
+/// including this one.
+fn question_comment(minion_id: &str, n: u32, count: u32, question: &str) -> String {
     format!(
         "<!-- gru:question minion_id={minion_id} n={n} -->\n\
-         ❓ **Minion `{minion_id}` has a question** ({n} of at most {MAX_QUESTIONS})\n\n\
+         ❓ **Minion `{minion_id}` has a question** ({count} of at most {MAX_QUESTIONS})\n\n\
          {question}\n\n\
          ---\n\n\
          Work on this issue is paused. Answer in a comment, then run `gru resume {minion_id}` \
@@ -101,9 +103,9 @@ pub(super) fn waiting_continuation_prompt(issue_num: u64) -> String {
         "You stopped to ask a question on issue #{issue_num}. Unless you already have the \
          answer, read the comments posted after your question. If a maintainer answered it \
          (someone whose `author_association` in the GitHub API is OWNER, MEMBER or \
-         COLLABORATOR), follow the answer; otherwise go with the default you named. Then continue working on \
-         the issue where you left off: commit your work, push, and write PR_DESCRIPTION.md when \
-         it is complete."
+         COLLABORATOR), follow the answer; otherwise go with the default you named. Then \
+         continue working on the issue where you left off: commit your work, push, and write \
+         PR_DESCRIPTION.md when it is complete."
     )
 }
 
@@ -115,13 +117,23 @@ pub(super) async fn load_info(minion_id: &str) -> Result<MinionInfo> {
         .with_context(|| format!("Minion {minion_id} not found in registry"))
 }
 
+/// Records that the agent was told to look for the answer to its question.
+pub(super) async fn clear_answer_pending(minion_id: &str) {
+    let mid = minion_id.to_string();
+    let result =
+        with_registry(move |reg| reg.update(&mid, |info| info.answer_pending = false)).await;
+    if let Err(e) = result {
+        log::warn!("⚠️  Failed to record that Minion {minion_id} got its answer: {e:#}");
+    }
+}
+
 /// Posts `question` on the issue and leaves the Minion waiting for an answer.
 ///
 /// An error means the Minion isn't waiting: a resume continues its session and
-/// it can ask again. The number of the unposted question isn't used again, so
-/// two comments never carry the same marker for different questions. Failing to
-/// change the label is only a warning, because the Lab's recovery scan sets it
-/// again.
+/// it can ask again. An unposted question doesn't count towards the limit, but
+/// its number isn't used again, so two comments never carry the same marker for
+/// different questions. Failing to change the label is only a warning, because
+/// the Lab's recovery scan sets it again.
 pub(super) async fn ask(
     issue_ctx: &IssueContext,
     issue_num: u64,
@@ -130,9 +142,11 @@ pub(super) async fn ask(
 ) -> Result<()> {
     let minion_id = &wt_ctx.minion_id;
     let mid = minion_id.clone();
-    let n = with_registry(move |reg| {
-        reg.update(&mid, |info| info.questions_asked += 1)?;
-        Ok(reg.get(&mid).map_or(1, |info| info.questions_asked))
+    let (n, count) = with_registry(move |reg| {
+        reg.update(&mid, |info| info.last_question_number += 1)?;
+        Ok(reg.get(&mid).map_or((1, 1), |info| {
+            (info.last_question_number, info.questions_asked + 1)
+        }))
     })
     .await
     .context("Failed to record the question in the registry")?;
@@ -140,7 +154,7 @@ pub(super) async fn ask(
     post(
         issue_ctx,
         issue_num,
-        &question_comment(minion_id, n, question),
+        &question_comment(minion_id, n, count, question),
     )
     .await?;
 
@@ -155,6 +169,8 @@ pub(super) async fn ask(
     let mid = minion_id.clone();
     with_registry(move |reg| {
         reg.update(&mid, |info| {
+            info.questions_asked = count;
+            info.answer_pending = true;
             // Asking is progress, so resuming with the answer must not use up
             // the Lab's `max_resume_attempts`.
             info.attempt_count = 0;
@@ -268,13 +284,13 @@ mod tests {
 
     #[test]
     fn test_question_comment_starts_with_marker() {
-        let comment = question_comment("M042", 1, "A or B?");
+        let comment = question_comment("M042", 1, 1, "A or B?");
         assert!(
             comment.starts_with("<!-- gru:question minion_id=M042 n=1 -->\n"),
             "{comment}"
         );
         assert!(comment.contains("\n\nA or B?\n\n"), "{comment}");
-        let long = question_comment("M042", 1, &"é".repeat(70_000));
+        let long = question_comment("M042", 1, 1, &"é".repeat(70_000));
         assert!(long.chars().count() < 65_536);
     }
 }

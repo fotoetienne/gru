@@ -889,6 +889,11 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
         }
     }
 
+    // To tell a new question from one that was asked before this run.
+    let asked_before = question::load_info(&wt_ctx.minion_id)
+        .await?
+        .questions_asked;
+
     // Phase 3: Spawn background worker
     let worker = spawn_worker(
         issue,
@@ -947,13 +952,21 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
     let outcome = with_registry(move |registry| {
         Ok(registry
             .get(&lookup_id)
-            .map(|info| worker_outcome(&info.orchestration_phase, info.quota_paused_until)))
+            .map(|info| worker_outcome(info, asked_before)))
     })
     .await?
     .unwrap_or(WorkerOutcome::Done);
     match outcome {
         WorkerOutcome::Done => Ok(0),
         WorkerOutcome::Failed => Ok(1),
+        WorkerOutcome::StillWaiting => {
+            println!(
+                "❌ Minion {minion_id} failed before its agent could continue; see {}. It is still \
+                 waiting; try again with `gru resume {minion_id}`.",
+                wt_ctx.minion_dir.join("gru.log").display()
+            );
+            Ok(1)
+        }
         WorkerOutcome::Waiting => {
             println!(
                 "❓ Minion {minion_id} asked a question on issue #{issue_str} and is waiting for \
@@ -981,17 +994,21 @@ enum WorkerOutcome {
     Failed,
     /// The agent asked a question; resumable once it is answered.
     Waiting,
+    /// The run failed before its agent phase, leaving the Minion waiting on a
+    /// question it asked earlier.
+    StillWaiting,
     /// Agent stopped on an exhausted quota; resumable after the given time.
     QuotaPaused(chrono::DateTime<Utc>),
 }
 
-fn worker_outcome(
-    phase: &OrchestrationPhase,
-    quota_paused_until: Option<chrono::DateTime<Utc>>,
-) -> WorkerOutcome {
-    match (phase, quota_paused_until) {
+/// `asked_before` is the Minion's `questions_asked` from before the run.
+fn worker_outcome(info: &crate::minion_registry::MinionInfo, asked_before: u32) -> WorkerOutcome {
+    match (&info.orchestration_phase, info.quota_paused_until) {
         (OrchestrationPhase::Failed, _) => WorkerOutcome::Failed,
-        (OrchestrationPhase::Waiting, _) => WorkerOutcome::Waiting,
+        (OrchestrationPhase::Waiting, _) if info.questions_asked > asked_before => {
+            WorkerOutcome::Waiting
+        }
+        (OrchestrationPhase::Waiting, _) => WorkerOutcome::StillWaiting,
         // Phase is RunningAgent while paused; any later phase means the
         // agent got past the pause and the field is stale.
         (OrchestrationPhase::RunningAgent, Some(until)) => WorkerOutcome::QuotaPaused(until),
@@ -1041,30 +1058,41 @@ mod tests {
     #[test]
     fn test_worker_outcome() {
         let until = Utc::now() + chrono::Duration::hours(1);
+        let outcome = |phase, quota_paused_until| {
+            let info = crate::minion_registry::MinionInfo {
+                orchestration_phase: phase,
+                quota_paused_until,
+                questions_asked: 1,
+                ..crate::minion_registry::test_support::minion_info()
+            };
+            (worker_outcome(&info, 0), worker_outcome(&info, 1))
+        };
+        // The question was asked in this run, or in an earlier one.
         assert_eq!(
-            worker_outcome(&OrchestrationPhase::RunningAgent, Some(until)),
-            WorkerOutcome::QuotaPaused(until)
+            outcome(OrchestrationPhase::Waiting, None),
+            (WorkerOutcome::Waiting, WorkerOutcome::StillWaiting)
         );
-        assert_eq!(
-            worker_outcome(&OrchestrationPhase::Failed, Some(until)),
-            WorkerOutcome::Failed
-        );
-        assert_eq!(
-            worker_outcome(&OrchestrationPhase::Failed, None),
-            WorkerOutcome::Failed
-        );
-        assert_eq!(
-            worker_outcome(&OrchestrationPhase::Waiting, None),
-            WorkerOutcome::Waiting
-        );
-        assert_eq!(
-            worker_outcome(&OrchestrationPhase::MonitoringPr, Some(until)),
-            WorkerOutcome::Done
-        );
-        assert_eq!(
-            worker_outcome(&OrchestrationPhase::Completed, None),
-            WorkerOutcome::Done
-        );
+        for (phase, quota, expected) in [
+            (
+                OrchestrationPhase::RunningAgent,
+                Some(until),
+                WorkerOutcome::QuotaPaused(until),
+            ),
+            (
+                OrchestrationPhase::Failed,
+                Some(until),
+                WorkerOutcome::Failed,
+            ),
+            (OrchestrationPhase::Failed, None, WorkerOutcome::Failed),
+            (
+                OrchestrationPhase::MonitoringPr,
+                Some(until),
+                WorkerOutcome::Done,
+            ),
+            (OrchestrationPhase::Completed, None, WorkerOutcome::Done),
+        ] {
+            assert_eq!(outcome(phase, quota).1, expected);
+        }
     }
 
     #[test]

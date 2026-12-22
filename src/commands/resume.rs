@@ -1358,6 +1358,8 @@ esac"#,
             let info = fx.info().await;
             assert_eq!(info.orchestration_phase, OrchestrationPhase::Failed);
             assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+            assert_eq!(info.questions_left(), 3, "nobody saw the question");
+            assert!(!info.answer_pending);
 
             // GitHub is back: the session continues and asks again.
             Fixture::script(
@@ -1368,6 +1370,69 @@ esac"#,
             let gh = fx.gh_calls();
             assert!(
                 gh.contains("<!-- gru:question minion_id=M001 n=2 -->"),
+                "{gh}"
+            );
+            assert!(gh.contains("(1 of at most 3)"), "{gh}");
+            assert_eq!(fx.info().await.questions_left(), 2);
+        }
+
+        #[tokio::test]
+        async fn test_interrupted_resume_still_mentions_question() {
+            if ran_in_child("test_interrupted_resume_still_mentions_question") {
+                return;
+            }
+            // Asks, fails, then commits.
+            let script = format!(
+                "if [ -f \"$HOME/failed\" ]; then {COMMIT}; exit; fi\n\
+                 if [ -f \"$HOME/ran\" ]; then : > \"$HOME/failed\"; exit 1; fi\n\
+                 : > \"$HOME/ran\"\n{}",
+                question_script()
+            );
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &script).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.resume(None).await.unwrap(), 1);
+            let info = fx.info().await;
+            assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+            assert!(info.answer_pending);
+            // The failed run ends with its process, which is this one here.
+            with_registry(|reg| {
+                reg.update("M001", |info| {
+                    info.pid = None;
+                    info.mode = MinionMode::Stopped;
+                })
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            let claude = fx.claude_calls();
+            assert_eq!(fx.claude_runs(), 3, "{claude}");
+            assert_eq!(
+                claude.matches("You stopped to ask a question").count(),
+                2,
+                "{claude}"
+            );
+            assert!(!fx.info().await.answer_pending);
+        }
+
+        #[tokio::test]
+        async fn test_leftover_waiting_label_is_removed_with_pr() {
+            if ran_in_child("test_leftover_waiting_label_is_removed_with_pr") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, COMMIT).await;
+            Fixture::script(
+                &fx.home.join("gh"),
+                r#"printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    "pr create"*) echo https://github.com/o/r/pull/7 ;;
+    "issue view"*) echo '{"title":"t","body":"","labels":[{"name":"gru:waiting"}]}' ;;
+esac"#,
+            );
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            let gh = fx.gh_calls();
+            assert!(
+                gh.contains("issue edit 42 --repo o/r --remove-label gru:waiting"),
                 "{gh}"
             );
         }

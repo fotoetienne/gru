@@ -127,7 +127,9 @@ pub(crate) async fn run_agent_phase(
     if let Err(e) = &info {
         log::warn!("⚠️  Failed to read the Minion's questions: {e:#}");
     }
-    let was_waiting = implements && info.as_ref().is_ok_and(|i| i.was_waiting());
+    // Also true if an earlier resume was interrupted before the agent could
+    // read the answer.
+    let answer_pending = implements && info.as_ref().is_ok_and(|i| i.answer_pending);
     let questions_left = match &info {
         Ok(info) if implements => info.questions_left(),
         _ => 0,
@@ -151,7 +153,7 @@ pub(crate) async fn run_agent_phase(
         &detached_ctx
     };
 
-    if let Some(issue_num) = issue_ctx.issue_num.filter(|_| was_waiting) {
+    if let Some(issue_num) = issue_ctx.issue_num.filter(|_| answer_pending) {
         if let Err(e) = crate::github::mark_issue_resumed_via_cli(
             &issue_ctx.host,
             &issue_ctx.owner,
@@ -175,7 +177,7 @@ pub(crate) async fn run_agent_phase(
     let mut result = if use_resume {
         let mut prompt = match (prompts.resume_prompt, issue_ctx.issue_num) {
             (Some(prompt), _) => prompt.to_string(),
-            (None, Some(n)) if was_waiting => question::waiting_continuation_prompt(n),
+            (None, Some(n)) if answer_pending => question::waiting_continuation_prompt(n),
             (None, issue_num) => continuation_prompt(prompts.command, issue_num),
         };
         // The session may have been told that it can ask.
@@ -197,6 +199,14 @@ pub(crate) async fn run_agent_phase(
     };
 
     adopt_session_of(wt_ctx, &result);
+
+    // A run with the user's own prompt wasn't told to look for the answer.
+    if answer_pending
+        && prompts.resume_prompt.is_none()
+        && matches!(&result, Ok(r) if r.status.success())
+    {
+        question::clear_answer_pending(&wt_ctx.minion_id).await;
+    }
 
     // Before the PR phase, a successful run may need follow-up runs: the agent
     // asked a question it isn't allowed to ask, or left uncommitted changes

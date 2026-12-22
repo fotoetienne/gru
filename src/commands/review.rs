@@ -235,6 +235,8 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         run_dir: None,
         managed_checkout: None,
         questions_asked: 0,
+        last_question_number: 0,
+        answer_pending: false,
         no_questions: false,
     };
 

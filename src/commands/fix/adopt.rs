@@ -536,6 +536,8 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         run_dir: None,
         managed_checkout: None,
         questions_asked: 0,
+        last_question_number: 0,
+        answer_pending: false,
         no_questions: false,
     };
     let mid = minion_id.clone();
@@ -1015,6 +1017,8 @@ mod tests {
             run_dir: None,
             managed_checkout: None,
             questions_asked: 0,
+            last_question_number: 0,
+            answer_pending: false,
             no_questions: false,
         }
     }

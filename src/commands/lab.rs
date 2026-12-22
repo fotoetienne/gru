@@ -6777,6 +6777,8 @@ esac
             run_dir: None,
             managed_checkout: None,
             questions_asked: 0,
+            last_question_number: 0,
+            answer_pending: false,
             no_questions: false,
         }
     }
@@ -7230,6 +7232,8 @@ esac
                 run_dir: None,
                 managed_checkout: None,
                 questions_asked: 0,
+                last_question_number: 0,
+                answer_pending: false,
                 no_questions: false,
             },
         }

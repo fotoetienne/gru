@@ -594,9 +594,31 @@ async fn finalize_pr(
                 log::warn!("⚠️  Failed to update issue label: {:#}", e);
             }
         }
+        remove_leftover_waiting_label(issue_ctx, issue_num).await;
     }
 
     Ok(())
+}
+
+/// Removes `gru:waiting` if it is still on the issue, because removing it
+/// failed when the Minion was resumed or the issue was claimed (best-effort).
+///
+/// Looks first: `gh` fails on removing a label that the repo doesn't have.
+async fn remove_leftover_waiting_label(issue_ctx: &IssueContext, issue_num: u64) {
+    let IssueContext {
+        host, owner, repo, ..
+    } = issue_ctx;
+    let waiting = crate::labels::WAITING;
+    let result = match crate::github::get_issue_via_cli(owner, repo, host, issue_num).await {
+        Ok(issue) if issue.labels.iter().any(|l| l.name == waiting) => {
+            crate::github::edit_labels_via_cli(host, owner, repo, issue_num, &[], &[waiting]).await
+        }
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = result {
+        log::warn!("⚠️  Failed to check issue #{issue_num} for a leftover '{waiting}': {e:#}");
+    }
 }
 
 /// Attempts to recover an existing PR for the given branch.

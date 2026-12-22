@@ -285,8 +285,9 @@ When making changes, keep docs in sync:
 ### Clarifying Questions
 - The agent ends its turn with a `<gru-question>` block; `src/commands/fix/question.rs` parses it, posts it with a hidden `<!-- gru:question minion_id=M042 n=1 -->` marker, and moves the issue from `gru:in-progress` to `gru:waiting`
 - The Minion's phase becomes `Waiting`: not active (the Lab doesn't resume it) and not terminal (`gru resume` and `gru do` continue its session). `gru clean` and the archive TTL leave it alone while the issue is open
-- At most `MAX_QUESTIONS` (3) per Minion. Past that, or with `gru do --no-questions` / `questions = false` in the config, Gru ignores the block and tells the agent once to go on with its best guess
-- `gh` rejects removing a label the repo doesn't have, so only transitions out of waiting remove `gru:waiting`
+- `answer_pending` in the registry outlives the `Waiting` phase: it is cleared only when an agent run that was told to look for the answer succeeds, so an interrupted resume doesn't lose the question
+- At most `MAX_QUESTIONS` (3) posted questions per Minion (failed posts don't count, but their marker number isn't reused). Past that, or with `gru do --no-questions` / `questions = false` in the config, Gru ignores the block and tells the agent once to go on with its best guess
+- `gh` rejects removing a label the repo doesn't have, so only transitions out of waiting remove `gru:waiting`. Finishing a PR also removes a leftover one, after checking that the issue has it
 
 ### Worktree Management
 - Worktree paths use branch names as directory paths (e.g., `minion/issue-42-M001/`)

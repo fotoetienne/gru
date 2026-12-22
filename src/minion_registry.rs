@@ -833,9 +833,21 @@ pub(crate) struct MinionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) managed_checkout: Option<bool>,
 
-    /// How many questions this Minion has asked on its issue.
+    /// How many questions this Minion has posted on its issue.
     #[serde(default)]
     pub(crate) questions_asked: u32,
+
+    /// The number in the marker of the last question Gru tried to post. Ahead
+    /// of `questions_asked` if a post failed: GitHub may have accepted the
+    /// comment anyway, so its number isn't used again.
+    #[serde(default)]
+    pub(crate) last_question_number: u32,
+
+    /// Set when a question is posted, cleared once an agent run that was told
+    /// to look for the answer succeeds. Outlives the `Waiting` phase, so the
+    /// next resume still mentions the question if that run is interrupted.
+    #[serde(default)]
+    pub(crate) answer_pending: bool,
 
     /// Set by `gru do --no-questions` or `questions = false` in the config:
     /// the agent is told not to ask, and any question it asks is ignored.
@@ -945,13 +957,6 @@ impl MinionInfo {
         } else {
             MAX_QUESTIONS.saturating_sub(self.questions_asked)
         }
-    }
-
-    /// Whether this Minion asked a question and hasn't been resumed since. A
-    /// Minion can also be marked `Failed` while waiting (an expired deadline).
-    pub(crate) fn was_waiting(&self) -> bool {
-        self.orchestration_phase == OrchestrationPhase::Waiting
-            || self.failed_phase == Some(OrchestrationPhase::Waiting)
     }
 
     /// The agent name to show users: the profile name when one was used,
@@ -1772,6 +1777,8 @@ pub(crate) mod test_support {
             run_dir: None,
             managed_checkout: None,
             questions_asked: 0,
+            last_question_number: 0,
+            answer_pending: false,
             no_questions: false,
         }
     }
