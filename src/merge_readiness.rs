@@ -345,6 +345,10 @@ impl CheckResult for CheckRun {
     fn is_skipped(&self) -> bool {
         self.conclusion.as_deref() == Some("skipped")
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.conclusion.as_deref() == Some("cancelled")
+    }
 }
 
 /// Combined commit status from the legacy Statuses API.

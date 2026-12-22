@@ -163,6 +163,10 @@ impl CheckResult for CheckRun {
     fn is_skipped(&self) -> bool {
         self.conclusion == Some(CheckConclusion::Skipped)
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.conclusion == Some(CheckConclusion::Cancelled)
+    }
 }
 
 /// Deserializes the `output` field accepting either a JSON string or an object

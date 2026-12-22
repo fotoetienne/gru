@@ -209,6 +209,10 @@ impl CheckResult for CheckRunInfo {
     fn is_skipped(&self) -> bool {
         self.conclusion.as_deref() == Some("skipped")
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.conclusion.as_deref() == Some("cancelled")
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -927,6 +927,10 @@ impl CheckResult for CheckRunStatus {
     fn is_skipped(&self) -> bool {
         self.conclusion.as_deref() == Some("skipped")
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.conclusion.as_deref() == Some("cancelled")
+    }
 }
 
 /// Parse newline-delimited check-run JSON (one object per line).

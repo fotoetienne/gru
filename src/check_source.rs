@@ -85,8 +85,8 @@ enum Origin {
 
 type CheckKey = (Option<String>, Origin);
 
-/// Whether the run wasn't skipped, then its ID.
-type Rank = (bool, Option<u64>);
+/// A run's priority, then its ID.
+type Rank = (u8, Option<u64>);
 
 impl CheckSource {
     fn suite_id(&self) -> Option<u64> {
@@ -128,33 +128,57 @@ impl CheckSource {
 pub(crate) trait CheckResult {
     /// The run completed without running anything.
     fn is_skipped(&self) -> bool;
+    fn is_cancelled(&self) -> bool;
 }
 
 /// Drops check runs that a newer run of the same check superseded.
 ///
-/// A skipped run supersedes only skipped ones, because it says nothing about
-/// the commit. Otherwise an event that skips the job, such as adding a label,
-/// would hide an earlier failure.
+/// The newest run counts, unless it was skipped: then it says nothing about
+/// the commit, and an event that skips the job, such as adding a label, must
+/// not hide an earlier failure. In that case the newest run that was neither
+/// skipped nor cancelled counts. If there is none, a cancelled run counts
+/// before a skipped one, so "cancelled, then skipped" doesn't pass: the check
+/// never ran to its end on this commit.
 ///
-/// Runs in the newest run's check suite are all kept: GitHub already leaves
-/// out earlier attempts within a suite, so several runs with one name there
-/// are different jobs (e.g. a matrix whose jobs share a name).
+/// Runs in the same check suite as the one that counts are all kept: GitHub
+/// already leaves out earlier attempts within a suite, so several runs with
+/// one name there are different jobs (e.g. a matrix whose jobs share a name).
 pub(crate) fn latest<T: CheckResult>(runs: Vec<(CheckSource, T)>) -> Vec<T> {
-    // The rank and suite of the run that counts.
-    let mut newest: HashMap<CheckKey, (Rank, Option<u64>)> = HashMap::new();
-    for (source, run) in &runs {
-        let rank = (!run.is_skipped(), source.id);
-        let entry = newest
+    let newest = best_suites(&runs, |_, _| 0);
+    let counting = best_suites(&runs, |source, run| {
+        if run.is_skipped() {
+            0
+        } else if newest[&source.key()] == source.suite_id() {
+            3
+        } else if run.is_cancelled() {
+            1
+        } else {
+            2
+        }
+    });
+    runs.into_iter()
+        .filter(|(source, _)| counting[&source.key()] == source.suite_id())
+        .map(|(_, run)| run)
+        .collect()
+}
+
+/// The suite of each check's run with the highest priority, the newest one if
+/// several have it.
+fn best_suites<T>(
+    runs: &[(CheckSource, T)],
+    priority: impl Fn(&CheckSource, &T) -> u8,
+) -> HashMap<CheckKey, Option<u64>> {
+    let mut best: HashMap<CheckKey, (Rank, Option<u64>)> = HashMap::new();
+    for (source, run) in runs {
+        let rank = (priority(source, run), source.id);
+        let entry = best
             .entry(source.key())
             .or_insert((rank, source.suite_id()));
         if rank > entry.0 {
             *entry = (rank, source.suite_id());
         }
     }
-    runs.into_iter()
-        .filter(|(source, _)| newest[&source.key()].1 == source.suite_id())
-        .map(|(_, run)| run)
-        .collect()
+    best.into_iter().map(|(k, (_, suite))| (k, suite)).collect()
 }
 
 /// [`latest`] for check runs from the REST API.
@@ -291,6 +315,21 @@ pub(crate) fn test_cases() -> Vec<(&'static str, Vec<serde_json::Value>, bool)> 
             vec![n(1, 7, "SUCCESS"), n(2, 7, "SKIPPED")],
             true,
         ),
+        (
+            "passed, then cancelled, then skipped",
+            vec![n(1, 7, "SUCCESS"), n(2, 7, "CANCELLED"), n(3, 7, "SKIPPED")],
+            true,
+        ),
+        (
+            "failed, then cancelled, then skipped",
+            vec![n(1, 7, "FAILURE"), n(2, 7, "CANCELLED"), n(3, 7, "SKIPPED")],
+            false,
+        ),
+        (
+            "cancelled, then skipped",
+            vec![n(1, 7, "CANCELLED"), n(2, 7, "SKIPPED")],
+            false,
+        ),
         ("only cancelled", vec![n(1, 7, "CANCELLED")], false),
         (
             "passed, then cancelled",
@@ -308,11 +347,17 @@ mod tests {
         fn is_skipped(&self) -> bool {
             false
         }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
     }
 
     impl CheckResult for &str {
         fn is_skipped(&self) -> bool {
             *self == "skipped"
+        }
+        fn is_cancelled(&self) -> bool {
+            *self == "cancelled"
         }
     }
 
@@ -344,10 +389,22 @@ mod tests {
     }
 
     #[test]
-    fn a_skipped_run_supersedes_only_skipped_ones() {
+    fn a_partly_skipped_newest_suite_counts() {
+        let runs = vec![
+            (actions(1, "t", 10, 7, "push"), "passed"),
+            (actions(2, "t", 11, 7, "push"), "cancelled"),
+            (actions(3, "t", 11, 7, "push"), "skipped"),
+        ];
+        assert_eq!(latest(runs), ["cancelled", "skipped"]);
+    }
+
+    #[test]
+    fn a_skipped_run_does_not_hide_one_that_ran() {
         let run = |id, result| (actions(id, "t", 10 + id, 7, "pull_request"), result);
         let runs = vec![run(1, "old"), run(2, "failed"), run(3, "skipped")];
         assert_eq!(latest(runs), ["failed"]);
+        let runs = vec![run(1, "running"), run(2, "cancelled"), run(3, "skipped")];
+        assert_eq!(latest(runs), ["running"]);
         assert_eq!(
             latest(vec![run(1, "skipped"), run(2, "skipped")]),
             ["skipped"]
