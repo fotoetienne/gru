@@ -373,9 +373,10 @@ async fn sleep_until_next_look(state: &MonitorLoopState, ctx: &MonitorContext<'_
 }
 
 /// Continues the agent's work with the replies to its question, or with its
-/// default if no maintainer answered in time. If that run fails, the question stays open, and the agent gets another try once there is
-/// a newer reply (or, if its quota ran out, after the reset; or, if it was
-/// interrupted, when monitoring starts again).
+/// default if no maintainer answered in time. If that run fails, the question
+/// stays open, and the agent gets another try once there is a newer reply (or, if
+/// its quota ran out, after the reset; or, if it was interrupted, when monitoring
+/// starts again).
 async fn pass_on_answer(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,

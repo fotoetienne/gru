@@ -772,10 +772,23 @@ pub(crate) fn questions_enabled((host, owner, repo): (&str, &str, &str)) -> bool
 }
 
 /// How long to wait for an answer to a question, for the PR monitor and for
-/// telling people so. `gru lab` uses the config it started with.
-/// `None` if it waits indefinitely, or if the config can't be loaded.
+/// telling people so. For questions on issues, `gru lab` uses the config it
+/// started with. `None` to wait indefinitely, or if the config can't be loaded.
 pub(crate) fn question_timeout() -> Option<Duration> {
-    match try_load_config_strict() {
+    question_timeout_in(current_config_path())
+}
+
+/// What [`question_timeout`] is in a process that `gru lab` starts.
+/// `lab_config`: the Lab's `--config`, if given.
+pub(crate) fn question_timeout_in_worker(lab_config: Option<&Path>) -> Option<Duration> {
+    question_timeout_in(resolve_config_path(lab_config.map(Into::into)))
+}
+
+fn question_timeout_in(path: Option<PathBuf>) -> Option<Duration> {
+    let config = path
+        .filter(|path| path.exists())
+        .map(|path| LabConfig::load_partial(&path));
+    match config.transpose() {
         Ok(Some(config)) => config.agent.question_timeout.0,
         Ok(None) => QuestionTimeout::default().0,
         Err(e) => {

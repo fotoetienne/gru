@@ -371,10 +371,7 @@ pub(crate) async fn handle_attach(
         reg.update(&mid, |info| {
             info.mode = MinionMode::Interactive;
             // The answer to its question may be given in there.
-            info.input_since_question |= info.has_open_question();
-            if let Some(question) = &mut info.pr_question {
-                question.other_input = true;
-            }
+            info.note_attached();
             info.pid = pid_at_spawn;
             info.pid_start_time =
                 pid_at_spawn.and_then(crate::minion_registry::get_process_start_time);

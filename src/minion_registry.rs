@@ -1036,6 +1036,15 @@ impl MinionInfo {
         self.orchestration_phase == OrchestrationPhase::Waiting || self.pr_question.is_some()
     }
 
+    /// Records that someone talks to the agent directly, which may answer its
+    /// open question.
+    pub(crate) fn note_attached(&mut self) {
+        self.input_since_question |= self.has_open_question();
+        if let Some(question) = &mut self.pr_question {
+            question.other_input = true;
+        }
+    }
+
     /// Whether the Minion's `--timeout` deadline has passed.
     pub(crate) fn deadline_passed(&self) -> bool {
         self.timeout_deadline.is_some_and(|d| Utc::now() >= d)
@@ -1899,6 +1908,28 @@ mod tests {
             mode: MinionMode::Autonomous,
             ..test_support::minion_info()
         }
+    }
+
+    #[test]
+    fn test_attaching_may_answer_the_question() {
+        let mut info = test_minion_info();
+        info.note_attached();
+        assert!(!info.input_since_question && info.pr_question.is_none());
+
+        // An entry saved before `other_input` existed.
+        let question = serde_json::from_str(r#"{"n": 1, "text": "A or B?"}"#).unwrap();
+        info.pr_question = Some(question);
+        assert!(!info.pr_question.as_ref().unwrap().other_input);
+        info.note_attached();
+        assert!(!info.input_since_question, "nothing asked on the issue");
+        let saved = serde_json::to_string(&info).unwrap();
+        let info: MinionInfo = serde_json::from_str(&saved).unwrap();
+        assert!(info.pr_question.unwrap().other_input);
+
+        let mut info = test_minion_info();
+        info.answer_pending = true;
+        info.note_attached();
+        assert!(info.input_since_question);
     }
 
     #[test]

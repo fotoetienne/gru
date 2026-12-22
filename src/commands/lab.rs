@@ -1872,7 +1872,11 @@ async fn find_minions_needing_wake(
         let answer = match &info.pr_question {
             Some(q) => {
                 let repo = (&*host, &*owner, &*repo_name);
-                let timeout = config.agent.question_timeout.0;
+                // The woken monitor decides by its own config. If that said
+                // otherwise, the Minion would be woken in vain until it has no
+                // attempts left.
+                let lab_config = lab_config_path().map(|p| p.as_path());
+                let timeout = crate::config::question_timeout_in_worker(lab_config);
                 let answer = find_pr_answer(repo, &pr_number, &minion_id, q, timeout).await;
                 if answer.is_none() {
                     log::debug!("{minion_id} waits for an answer on PR #{pr_number}");
@@ -6980,7 +6984,7 @@ esac
         if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
             return;
         }
-        let (home, mut config) = waiting_minion_fixture().await;
+        let (home, config) = waiting_minion_fixture().await;
         std::fs::write(
             home.join("gh"),
             r#"#!/bin/sh
@@ -7047,7 +7051,12 @@ esac
         let calls = std::fs::read_to_string(home.join("gh.calls")).unwrap();
         assert_eq!(calls.matches("gru resume M001 --timeout").count(), 1);
 
-        config.agent.question_timeout = crate::config::QuestionTimeout(None);
+        // Turned off since the Lab started: the monitor would only wait.
+        std::fs::write(
+            home.join(".gru/config.toml"),
+            "[agent]\nquestion_timeout = \"none\"\n",
+        )
+        .unwrap();
         let info = scan(&config, 31, None, false).await;
         assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
     }

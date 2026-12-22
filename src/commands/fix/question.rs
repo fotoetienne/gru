@@ -981,7 +981,11 @@ pub(super) fn expired_on_pr_comment(minion_id: &str, monitored: bool) -> String 
     let (effect, next) = if monitored {
         (
             "it doesn't go ahead with its default",
-            "To continue, answer the question in a comment.".to_string(),
+            format!(
+                "To continue, answer the question in a comment. If the Minion's process has \
+                 ended, run `gru resume {minion_id} --timeout <duration>`, which also lets it go \
+                 ahead with its default."
+            ),
         )
     } else {
         (
@@ -1002,8 +1006,9 @@ pub(super) fn expired_on_pr_comment(minion_id: &str, monitored: bool) -> String 
 }
 
 /// Says on the PR that the Minion can't continue with the answer `reply` (or, if
-/// nobody answered in time, the question's ID), because its deadline has passed. The Lab doesn't come back to that reply. If the
-/// comment can't be posted, it isn't recorded, so the Lab tries again.
+/// nobody answered in time, the question's ID), because its deadline has passed.
+/// The Lab doesn't come back to that reply. If the comment can't be posted, it
+/// isn't recorded, so the Lab tries again.
 pub(crate) async fn report_expired_on_pr(
     (host, owner, repo): (&str, &str, &str),
     pr_num: u64,
