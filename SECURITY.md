@@ -69,7 +69,7 @@ In lab (daemon) mode, additional merge controls apply:
 
 ### GitHub Labels as State
 
-Gru uses GitHub labels (`gru:todo`, `gru:in-progress`, `gru:done`, `gru:failed`, `gru:blocked`) to track Minion state. Labels are reversible — you can re-label an issue at any time to change its state.
+Gru uses GitHub labels (`gru:todo`, `gru:in-progress`, `gru:done`, `gru:failed`, `gru:blocked`, `gru:waiting`) to track Minion state. Labels are reversible — you can re-label an issue at any time to change its state.
 
 ### Credential Handling
 

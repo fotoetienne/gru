@@ -535,6 +535,10 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         failed_phase: None,
         run_dir: None,
         managed_checkout: None,
+        questions_asked: 0,
+        last_question_number: 0,
+        answer_pending: false,
+        no_questions: false,
     };
     let mid = minion_id.clone();
     let repo_for_register = repo_name.clone();
@@ -605,6 +609,7 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         detach: opts.detach,
         discuss: false,
         ignore_deps: true,
+        no_questions: false,
         worker: None,
     };
     let worker = spawn_worker(
@@ -1011,6 +1016,10 @@ mod tests {
             failed_phase: None,
             run_dir: None,
             managed_checkout: None,
+            questions_asked: 0,
+            last_question_number: 0,
+            answer_pending: false,
+            no_questions: false,
         }
     }
 
@@ -1102,6 +1111,7 @@ mod tests {
             status: std::process::ExitStatus::from_raw((code & 0xff) << 8),
             captured_session_id: captured,
             quota: None,
+            question: None,
         }
     }
 

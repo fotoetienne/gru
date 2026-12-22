@@ -765,6 +765,10 @@ fn build_minion_registry_info(
         session_established,
         run_dir: Some(ws.run_dir.clone()).filter(|d| *d != ws.workspace_path),
         managed_checkout: Some(ws.managed),
+        questions_asked: 0,
+        last_question_number: 0,
+        answer_pending: false,
+        no_questions: false,
     }
 }
 

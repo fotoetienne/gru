@@ -134,6 +134,10 @@ pub(super) async fn setup_worktree(
         failed_phase: None,
         run_dir: None,
         managed_checkout: None,
+        questions_asked: 0,
+        last_question_number: 0,
+        answer_pending: false,
+        no_questions: opts.no_questions,
     };
 
     let minion_id_clone = minion_id.clone();

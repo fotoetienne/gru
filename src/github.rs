@@ -1156,7 +1156,7 @@ pub(crate) async fn mark_pr_ready_via_cli(
 ///
 /// Uses GitHub's search qualifiers to exclude:
 /// - Issues in GitHub's native blocked state (`-is:blocked`)
-/// - Issues labeled `gru:blocked`
+/// - Issues labeled `gru:blocked` or `gru:waiting`
 /// - Issues already claimed (`gru:in-progress`)
 ///
 /// # Arguments
@@ -1171,9 +1171,10 @@ pub(crate) async fn mark_pr_ready_via_cli(
 fn build_ready_issues_search_query(label: &str) -> String {
     let escaped_label = label.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
-        "label:\"{}\" -is:blocked -label:\"{}\" -label:\"{}\"",
+        "label:\"{}\" -is:blocked -label:\"{}\" -label:\"{}\" -label:\"{}\"",
         escaped_label,
         labels::BLOCKED,
+        labels::WAITING,
         labels::IN_PROGRESS,
     )
 }
@@ -1840,6 +1841,20 @@ pub(crate) async fn edit_labels_via_cli(
     add: &[&str],
     remove: &[&str],
 ) -> Result<()> {
+    edit_labels_with_retries(host, owner, repo, number, add, remove, None).await
+}
+
+/// [`edit_labels_via_cli`], retrying transient failures up to `max_retries`
+/// times (`None`: fail fast, see [`run_gh`]).
+async fn edit_labels_with_retries(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    add: &[&str],
+    remove: &[&str],
+    max_retries: Option<u32>,
+) -> Result<()> {
     if add.is_empty() && remove.is_empty() {
         return Ok(());
     }
@@ -1857,7 +1872,10 @@ pub(crate) async fn edit_labels_via_cli(
         args.push(label);
     }
 
-    run_gh(host, &args).await?;
+    match max_retries {
+        Some(max_retries) => run_gh_with_max_retries(host, &args, max_retries).await?,
+        None => run_gh(host, &args).await?,
+    };
 
     Ok(())
 }
@@ -1948,7 +1966,8 @@ pub(crate) async fn claim_issue_via_cli(
     .await
 }
 
-/// Mark an issue as done: add gru:done, remove in-progress/blocked/failed.
+/// Mark an issue as done: add gru:done, remove in-progress/blocked/failed and
+/// a leftover gru:waiting.
 ///
 /// A resumed Minion can finish an issue that an earlier run blocked or failed.
 ///
@@ -1963,13 +1982,17 @@ pub(crate) async fn mark_issue_done_via_cli(
     repo: &str,
     number: u64,
 ) -> Result<()> {
-    edit_labels_via_cli(
+    let remove = [labels::IN_PROGRESS, labels::BLOCKED, labels::FAILED];
+    let leftover = [labels::WAITING];
+    transition_labels(
         host,
         owner,
         repo,
         number,
-        &[labels::DONE],
-        &[labels::IN_PROGRESS, labels::BLOCKED, labels::FAILED],
+        labels::DONE,
+        &remove,
+        &leftover,
+        None,
     )
     .await
 }
@@ -1987,13 +2010,17 @@ pub(crate) async fn mark_issue_failed_via_cli(
     repo: &str,
     number: u64,
 ) -> Result<()> {
-    edit_labels_via_cli(
+    let remove = [labels::IN_PROGRESS, labels::BLOCKED];
+    let leftover = [labels::WAITING];
+    transition_labels(
         host,
         owner,
         repo,
         number,
-        &[labels::FAILED],
-        &[labels::IN_PROGRESS, labels::BLOCKED],
+        labels::FAILED,
+        &remove,
+        &leftover,
+        None,
     )
     .await
 }
@@ -2067,15 +2094,104 @@ pub(crate) async fn mark_issue_blocked_via_cli(
     repo: &str,
     number: u64,
 ) -> Result<()> {
-    edit_labels_via_cli(
+    let remove = [labels::IN_PROGRESS, labels::DONE, labels::FAILED];
+    let leftover = [labels::WAITING];
+    transition_labels(
         host,
         owner,
         repo,
         number,
-        &[labels::BLOCKED],
-        &[labels::IN_PROGRESS, labels::DONE, labels::FAILED],
+        labels::BLOCKED,
+        &remove,
+        &leftover,
+        None,
     )
     .await
+}
+
+/// Adds the state label `add` to an issue and removes those of `remove` and
+/// `leftover` that it has.
+///
+/// Looks first, because `gh` fails on removing a label the repo doesn't have.
+/// If the labels can't be read, tries to remove all of `remove`, but not
+/// `leftover`: labels an earlier transition should already have removed.
+#[allow(clippy::too_many_arguments)]
+async fn transition_labels(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    add: &str,
+    remove: &[&str],
+    leftover: &[&str],
+    max_retries: Option<u32>,
+) -> Result<()> {
+    let present = match get_issue_via_cli(owner, repo, host, number).await {
+        Ok(issue) => remove
+            .iter()
+            .chain(leftover)
+            .copied()
+            .filter(|label| {
+                issue
+                    .labels
+                    .iter()
+                    .any(|l| l.name.eq_ignore_ascii_case(label))
+            })
+            .collect(),
+        Err(e) => {
+            log::debug!("Failed to read the labels of issue #{number}: {e:#}");
+            remove.to_vec()
+        }
+    };
+    edit_labels_with_retries(host, owner, repo, number, &[add], &present, max_retries).await
+}
+
+/// [`transition_labels`] with retries, creating the label `add` if the repo
+/// doesn't have it (e.g. because it was set up by an older Gru version).
+async fn transition_creating_label(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    add: &str,
+    remove: &[&str],
+) -> Result<()> {
+    let retries = Some(DEFAULT_MAX_RETRIES);
+    let Err(e) = transition_labels(host, owner, repo, number, add, remove, &[], retries).await
+    else {
+        return Ok(());
+    };
+    if !format!("{e:#}").contains(&format!("'{add}' not found")) {
+        return Err(e);
+    }
+    let (color, description) =
+        labels::get_label_info(add).with_context(|| format!("{add} is not in ALL_LABELS"))?;
+    create_label_via_cli(host, owner, repo, add, color, description).await?;
+    transition_labels(host, owner, repo, number, add, remove, &[], retries).await
+}
+
+/// Mark an issue as waiting for an answer: add gru:waiting, remove
+/// in-progress/blocked/failed.
+pub(crate) async fn mark_issue_waiting_via_cli(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<()> {
+    let remove = [labels::IN_PROGRESS, labels::BLOCKED, labels::FAILED];
+    transition_creating_label(host, owner, repo, number, labels::WAITING, &remove).await
+}
+
+/// Mark a waiting issue as being worked on again: add gru:in-progress, remove
+/// gru:waiting.
+pub(crate) async fn mark_issue_resumed_via_cli(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<()> {
+    let remove = [labels::WAITING];
+    transition_creating_label(host, owner, repo, number, labels::IN_PROGRESS, &remove).await
 }
 
 // ============================================================================
@@ -2524,7 +2640,8 @@ mod tests {
         let query = build_ready_issues_search_query("gru:todo");
         assert_eq!(
             query,
-            "label:\"gru:todo\" -is:blocked -label:\"gru:blocked\" -label:\"gru:in-progress\""
+            "label:\"gru:todo\" -is:blocked -label:\"gru:blocked\" -label:\"gru:waiting\" \
+             -label:\"gru:in-progress\""
         );
     }
 
@@ -3041,6 +3158,14 @@ mod tests {
         let (eligible, reason) = check_issue_eligibility("OPEN", &labels);
         assert!(!eligible);
         assert!(reason.unwrap().contains("gru:blocked"));
+    }
+
+    #[test]
+    fn test_eligibility_waiting_label_overrides_ready_label() {
+        let labels = make_labels(&["gru:todo", "gru:waiting"]);
+        let (eligible, reason) = check_issue_eligibility("OPEN", &labels);
+        assert!(!eligible);
+        assert!(reason.unwrap().contains("gru:waiting"));
     }
 
     #[test]
@@ -4361,6 +4486,7 @@ pub(crate) mod fake_gh {
     /// (and `_2`) those of the query for their comments. Threads are ones `main`
     /// requires to be resolved; `FAKE_RULES=fail` (or `hang`) makes reading that rule fail, and
     /// `FAKE_AUTO_MERGE=off` turns the repo's auto-merge off. No repo has a merge policy.
+    /// `FAKE_ISSUE` is the JSON `gh issue view` prints.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
@@ -4489,6 +4615,8 @@ case "$*" in
         printf '%s\n' "$FAKE_REVIEW_COMMENTS" ;;
     "api user"*)
         printf 'gru-bot\n' ;;
+    "issue view"*)
+        [ -n "$FAKE_ISSUE" ] && printf '%s\n' "$FAKE_ISSUE" ;;
     *) ;;
 esac
 "#;

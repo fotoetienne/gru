@@ -5,7 +5,7 @@ use crate::minion_registry::with_registry;
 use crate::pr_state::PrState;
 use anyhow::{Context, Result};
 use std::path::Path;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncSeekExt};
 use tokio::process::Command as TokioCommand;
 
 /// Typed errors produced by the PR creation phase.
@@ -96,7 +96,19 @@ const MAX_FINAL_MESSAGE_CHARS: usize = 4000;
 /// Uses a `BufReader` so memory stays bounded on long sessions dominated by
 /// tool-use events.
 pub(super) async fn extract_final_assistant_message(events_path: &Path) -> Option<String> {
-    let file = tokio::fs::File::open(events_path).await.ok()?;
+    final_assistant_message_since(events_path, 0)
+        .await
+        .map(|m| truncate_message(&m, MAX_FINAL_MESSAGE_CHARS))
+}
+
+/// Like [`extract_final_assistant_message`], but untruncated and only for
+/// events after byte `offset`: `events.jsonl` holds every run of the Minion.
+pub(super) async fn final_assistant_message_since(
+    events_path: &Path,
+    offset: u64,
+) -> Option<String> {
+    let mut file = tokio::fs::File::open(events_path).await.ok()?;
+    file.seek(std::io::SeekFrom::Start(offset)).await.ok()?;
     let mut reader = tokio::io::BufReader::new(file);
     let mut line = String::new();
 
@@ -149,13 +161,13 @@ pub(super) async fn extract_final_assistant_message(events_path: &Path) -> Optio
         }
     }
 
-    last_completed.map(|m| truncate_message(&m, MAX_FINAL_MESSAGE_CHARS))
+    last_completed
 }
 
 /// Truncates `message` to at most `limit` chars, appending an ellipsis marker
 /// when truncation occurs. Operates on characters (not bytes) to avoid slicing
 /// inside a multi-byte codepoint.
-fn truncate_message(message: &str, limit: usize) -> String {
+pub(super) fn truncate_message(message: &str, limit: usize) -> String {
     if message.chars().count() <= limit {
         return message.to_string();
     }

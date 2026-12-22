@@ -254,7 +254,10 @@ impl SilenceWatchdog {
                 self.running_tools.clear();
                 self.base_phase = Phase::BetweenTurns;
             }
-            AgentEvent::Error { .. } | AgentEvent::ModelInfo { .. } | AgentEvent::Ping => {}
+            AgentEvent::Error { .. }
+            | AgentEvent::ModelInfo { .. }
+            | AgentEvent::Question { .. }
+            | AgentEvent::Ping => {}
         }
     }
 

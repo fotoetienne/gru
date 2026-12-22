@@ -3,6 +3,7 @@ mod agent;
 mod helpers;
 pub(crate) mod monitor;
 mod pr;
+mod question;
 mod resolve;
 mod types;
 mod worker;
@@ -28,6 +29,7 @@ use crate::agent_runner::{
     is_stuck_or_timeout_error, parse_timeout, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
     EXIT_QUOTA_EXHAUSTED,
 };
+use crate::commands::resume::{deadline_after, deadline_error, extend_deadline, remaining_timeout};
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{with_registry, MinionMode, OrchestrationPhase};
 use crate::session_claim::SessionClaimError;
@@ -405,6 +407,19 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
             .await;
             return Ok(EXIT_QUOTA_EXHAUSTED);
         }
+        if result.question.is_some() {
+            // Waiting for an answer: release ownership so a resume can claim
+            // the Minion (the phase is already Waiting).
+            let mid = wt_ctx.minion_id.clone();
+            let _ = with_registry(move |reg| {
+                reg.update(&mid, |info| {
+                    info.clear_pid();
+                    info.mode = MinionMode::Stopped;
+                })
+            })
+            .await;
+            return Ok(0);
+        }
         if !result.status.success() {
             return Ok(crate::agent_runner::non_reserved_exit_code(
                 result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED),
@@ -601,6 +616,11 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     // The worker receives the resolved name via `--agent`.
     opts.agent = Some(agent_name.clone());
     let agent_name = &agent_name;
+    // Stored on the Minion below, so the worker doesn't need the flag. The
+    // config only applies to new Minions: one that is resumed keeps its setting
+    // unless `--no-questions` was passed.
+    let explicit_no_questions = opts.no_questions;
+    opts.no_questions |= !crate::config::questions_enabled(repo_target);
 
     // Check for unresolved blockers (unless --ignore-deps)
     if !ignore_deps {
@@ -767,6 +787,26 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
                             info.agent_display_name()
                         )
                         })?;
+                        // As in `gru resume`: the time a Minion was started with
+                        // keeps running while it waits for an answer.
+                        let extended_deadline = opts
+                            .timeout
+                            .as_deref()
+                            .map(deadline_after)
+                            .transpose()
+                            .context("Invalid --timeout value")?;
+                        if opts.timeout.is_none() && info.has_open_question() {
+                            if let Some(deadline) = info.timeout_deadline {
+                                opts.timeout =
+                                    Some(remaining_timeout(deadline).ok_or_else(|| {
+                                        deadline_error(
+                                            &minion_id,
+                                            deadline,
+                                            "Its question is still open.",
+                                        )
+                                    })?);
+                            }
+                        }
                         // Count this auto-resume (refunded if it stops on quota) and
                         // drop the pause from the previous run. Otherwise a worker
                         // that fails before its agent phase clears it would leave
@@ -777,6 +817,9 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
                             reg.update(&mid, |info| {
                                 info.record_resume_attempt();
                                 info.quota_paused_until = None;
+                                info.no_questions |= explicit_no_questions;
+                                info.timeout_deadline =
+                                    extend_deadline(info.timeout_deadline, extended_deadline);
                             })
                         })
                         .await
@@ -826,8 +869,11 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
     // Uses build_full_prompt so the user sees exactly what the agent will receive.
     // Loops after append so the user can verify the final prompt before proceeding.
     if discuss {
+        let questions_left = question::load_info(&wt_ctx.minion_id)
+            .await?
+            .questions_left();
         loop {
-            let prompt = agent::build_full_prompt(&issue_ctx, &wt_ctx);
+            let prompt = agent::build_full_prompt(&issue_ctx, &wt_ctx, questions_left);
             println!("\n--- Assembled Prompt ---");
             println!("{}", prompt);
             println!("--- End Prompt ---\n");
@@ -867,6 +913,11 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
             }
         }
     }
+
+    // To tell a new question from one that was asked before this run.
+    let asked_before = question::load_info(&wt_ctx.minion_id)
+        .await?
+        .questions_asked;
 
     // Phase 3: Spawn background worker
     let worker = spawn_worker(
@@ -926,13 +977,28 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
     let outcome = with_registry(move |registry| {
         Ok(registry
             .get(&lookup_id)
-            .map(|info| worker_outcome(&info.orchestration_phase, info.quota_paused_until)))
+            .map(|info| worker_outcome(info, asked_before)))
     })
     .await?
     .unwrap_or(WorkerOutcome::Done);
     match outcome {
         WorkerOutcome::Done => Ok(0),
         WorkerOutcome::Failed => Ok(1),
+        WorkerOutcome::StillWaiting => {
+            println!(
+                "❌ Minion {minion_id} failed before its agent could continue; see {}. It is still \
+                 waiting; try again with `gru resume {minion_id}`.",
+                wt_ctx.minion_dir.join("gru.log").display()
+            );
+            Ok(1)
+        }
+        WorkerOutcome::Waiting => {
+            println!(
+                "❓ Minion {minion_id} asked a question on issue #{issue_str} and is waiting for \
+                 an answer. Answer it there, then run `gru resume {minion_id}`."
+            );
+            Ok(0)
+        }
         WorkerOutcome::QuotaPaused(until) => {
             println!(
                 "⏸️  Minion {} paused until {}: the agent's usage quota is exhausted. \
@@ -951,16 +1017,23 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
 enum WorkerOutcome {
     Done,
     Failed,
+    /// The agent asked a question; resumable once it is answered.
+    Waiting,
+    /// The run failed before its agent phase, leaving the Minion waiting on a
+    /// question it asked earlier.
+    StillWaiting,
     /// Agent stopped on an exhausted quota; resumable after the given time.
     QuotaPaused(chrono::DateTime<Utc>),
 }
 
-fn worker_outcome(
-    phase: &OrchestrationPhase,
-    quota_paused_until: Option<chrono::DateTime<Utc>>,
-) -> WorkerOutcome {
-    match (phase, quota_paused_until) {
+/// `asked_before` is the Minion's `questions_asked` from before the run.
+fn worker_outcome(info: &crate::minion_registry::MinionInfo, asked_before: u32) -> WorkerOutcome {
+    match (&info.orchestration_phase, info.quota_paused_until) {
         (OrchestrationPhase::Failed, _) => WorkerOutcome::Failed,
+        (OrchestrationPhase::Waiting, _) if info.questions_asked > asked_before => {
+            WorkerOutcome::Waiting
+        }
+        (OrchestrationPhase::Waiting, _) => WorkerOutcome::StillWaiting,
         // Phase is RunningAgent while paused; any later phase means the
         // agent got past the pause and the field is stale.
         (OrchestrationPhase::RunningAgent, Some(until)) => WorkerOutcome::QuotaPaused(until),
@@ -1010,26 +1083,41 @@ mod tests {
     #[test]
     fn test_worker_outcome() {
         let until = Utc::now() + chrono::Duration::hours(1);
+        let outcome = |phase, quota_paused_until| {
+            let info = crate::minion_registry::MinionInfo {
+                orchestration_phase: phase,
+                quota_paused_until,
+                questions_asked: 1,
+                ..crate::minion_registry::test_support::minion_info()
+            };
+            (worker_outcome(&info, 0), worker_outcome(&info, 1))
+        };
+        // The question was asked in this run, or in an earlier one.
         assert_eq!(
-            worker_outcome(&OrchestrationPhase::RunningAgent, Some(until)),
-            WorkerOutcome::QuotaPaused(until)
+            outcome(OrchestrationPhase::Waiting, None),
+            (WorkerOutcome::Waiting, WorkerOutcome::StillWaiting)
         );
-        assert_eq!(
-            worker_outcome(&OrchestrationPhase::Failed, Some(until)),
-            WorkerOutcome::Failed
-        );
-        assert_eq!(
-            worker_outcome(&OrchestrationPhase::Failed, None),
-            WorkerOutcome::Failed
-        );
-        assert_eq!(
-            worker_outcome(&OrchestrationPhase::MonitoringPr, Some(until)),
-            WorkerOutcome::Done
-        );
-        assert_eq!(
-            worker_outcome(&OrchestrationPhase::Completed, None),
-            WorkerOutcome::Done
-        );
+        for (phase, quota, expected) in [
+            (
+                OrchestrationPhase::RunningAgent,
+                Some(until),
+                WorkerOutcome::QuotaPaused(until),
+            ),
+            (
+                OrchestrationPhase::Failed,
+                Some(until),
+                WorkerOutcome::Failed,
+            ),
+            (OrchestrationPhase::Failed, None, WorkerOutcome::Failed),
+            (
+                OrchestrationPhase::MonitoringPr,
+                Some(until),
+                WorkerOutcome::Done,
+            ),
+            (OrchestrationPhase::Completed, None, WorkerOutcome::Done),
+        ] {
+            assert_eq!(outcome(phase, quota).1, expected);
+        }
     }
 
     #[test]
@@ -1104,7 +1192,7 @@ mod tests {
             }),
         };
 
-        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx);
+        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx, 0);
         assert!(prompt.starts_with("# Issue #42: Fix the widget"));
         assert!(prompt.contains("octocat/hello-world/issues/42"));
         assert!(prompt.contains("The widget is broken"));
@@ -1125,7 +1213,7 @@ mod tests {
             details: None,
         };
 
-        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx);
+        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx, 0);
         assert_eq!(prompt, "/do 42");
     }
 
@@ -1146,7 +1234,7 @@ mod tests {
             }),
         };
 
-        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx);
+        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx, 0);
         assert!(prompt.contains("# Issue #7: Add feature"));
         assert!(!prompt.contains("Labels:"));
     }
@@ -1168,7 +1256,7 @@ mod tests {
             }),
         };
 
-        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx);
+        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx, 0);
 
         // Verify template variables were substituted (no {{ }} patterns remaining
         // for known variables)
@@ -1218,7 +1306,7 @@ CUSTOM: Fix #{{ issue_number }} - {{ issue_title }}"#,
             }),
         };
 
-        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx);
+        let prompt = agent::build_fix_prompt(&ctx, &wt_ctx, 0);
         assert_eq!(prompt, "CUSTOM: Fix #55 - Custom test");
     }
 
@@ -1297,7 +1385,7 @@ CUSTOM: Fix #{{ issue_number }} - {{ issue_title }}"#,
         let extra_path = wt_ctx.minion_dir.join(agent::EXTRA_CONTEXT_FILENAME);
         std::fs::write(&extra_path, "use the new API, not the deprecated one").unwrap();
 
-        let prompt = agent::build_full_prompt(&ctx, &wt_ctx);
+        let prompt = agent::build_full_prompt(&ctx, &wt_ctx, 0);
         assert!(prompt.contains("## Additional Context from User"));
         assert!(prompt.contains("use the new API, not the deprecated one"));
         // Base prompt should still be present
@@ -1325,7 +1413,7 @@ CUSTOM: Fix #{{ issue_number }} - {{ issue_title }}"#,
         let extra_path = wt_ctx.minion_dir.join(agent::EXTRA_CONTEXT_FILENAME);
         std::fs::write(&extra_path, "   \n  ").unwrap();
 
-        let prompt = agent::build_full_prompt(&ctx, &wt_ctx);
+        let prompt = agent::build_full_prompt(&ctx, &wt_ctx, 0);
         assert!(!prompt.contains("## Additional Context from User"));
     }
 
@@ -1347,7 +1435,7 @@ CUSTOM: Fix #{{ issue_number }} - {{ issue_title }}"#,
         };
 
         // No extra_context.txt — normal case without --discuss
-        let prompt = agent::build_full_prompt(&ctx, &wt_ctx);
+        let prompt = agent::build_full_prompt(&ctx, &wt_ctx, 0);
         assert!(!prompt.contains("## Additional Context from User"));
         assert!(prompt.contains("# Issue #42: Fix the widget"));
     }

@@ -88,6 +88,14 @@ pub(crate) enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+    /// The agent ended its turn with a question for a human. Written by Gru
+    /// when it posts the question on the issue, not by a backend.
+    Question {
+        /// 1 for the Minion's first question.
+        n: u32,
+        /// The full question.
+        text: String,
+    },
     /// Keepalive / heartbeat signal
     Ping,
 }

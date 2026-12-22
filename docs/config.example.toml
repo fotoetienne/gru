@@ -165,6 +165,13 @@
 # resolution. A repo's review_agent (see the per-repo section) overrides this.
 # Review responses (addressing review comments) stay on the Minion's agent.
 # review_agent = "claude-opus"
+#
+# Whether a Minion may stop to ask a question on its issue when the issue
+# leaves a costly decision open. The issue then waits with gru:waiting until
+# the Minion is resumed. `gru do --no-questions` turns this off for one
+# Minion, and a repo's `questions` (see the per-repo section) overrides it.
+# Applies to Minions started afterwards.
+# questions = true
 
 # [agent.claude]
 # Override the Claude Code CLI binary path. Useful if claude is
@@ -299,9 +306,12 @@
 # `review_agent` does the same for automated self-reviews and the merge
 # judge, overriding [agent] review_agent.
 #
+# `questions` overrides [agent] questions.
+#
 # [repos."owner/repo"]
 # agent = "agy-high"
 # review_agent = "claude-opus"
+# questions = false
 
 # ─────────────────────────────────────────────────────────────────────
 # Merge readiness

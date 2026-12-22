@@ -55,6 +55,8 @@ URL: https://github.com/{{ repo_owner }}/{{ repo_name }}/issues/{{ issue_number 
 - **If the issue is focused and ready to fix:**
   - Proceed to the next step
 
+{{ question_instructions }}
+
 ## 2. Plan the Fix
 - Explore the codebase to understand the relevant code
 - Create a detailed plan using TodoWrite with specific steps to fix the issue

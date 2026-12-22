@@ -1989,6 +1989,21 @@ async fn should_resume_candidate(
         }
     }
 
+    // A newer Minion for this issue (`--force-new`) replaced this one and waits
+    // for an answer.
+    if let Some(issue) = candidate.info.issue {
+        if let Some(waiting) = waiting_owner(&candidate.info.repo, issue).await {
+            log::info!(
+                "Skipping {} (issue #{}, {}): Minion {} is waiting for an answer",
+                candidate.minion_id,
+                issue,
+                candidate.info.repo,
+                waiting,
+            );
+            return false;
+        }
+    }
+
     // Skip minions whose issue is already closed (PR merged or issue resolved)
     let (owner, repo_name) = match candidate.info.repo.split_once('/') {
         Some(parts) => parts,
@@ -2198,6 +2213,43 @@ async fn quota_paused_owner(repo_full: &str, issue: u64) -> Option<String> {
         log::warn!("⚠️  Failed to read registry for issue #{}: {:#}", issue, e);
         None
     })
+}
+
+/// The Minion waiting for an answer to a question on an issue, if any (see
+/// [`find_waiting_owner`]).
+async fn waiting_owner(repo_full: &str, issue: u64) -> Option<String> {
+    let repo = repo_full.to_string();
+    with_registry(move |registry| Ok(find_waiting_owner(&registry.find_by_issue(&repo, issue))))
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!("⚠️  Failed to read registry for issue #{}: {:#}", issue, e);
+            None
+        })
+}
+
+/// Labels an issue `gru:waiting` that the Lab found without that label although
+/// `minion_id` waits for an answer on it (see [`waiting_owner`]).
+async fn restore_waiting_label(host: &str, owner: &str, repo: &str, issue: u64, minion_id: &str) {
+    log::info!(
+        "⏸️  Leaving issue #{issue} in {owner}/{repo} alone: Minion {minion_id} asked a question \
+         on it. Labeling it {}; continue with `gru resume {minion_id}`",
+        labels::WAITING
+    );
+    if let Err(e) = github::mark_issue_waiting_via_cli(host, owner, repo, issue).await {
+        log::warn!("⚠️  Failed to label issue #{issue} in {owner}/{repo}: {e:#}");
+    }
+}
+
+/// Picks the issue's latest Minion if it asked a question and can still be
+/// resumed. An older one doesn't count: `--force-new` replaced it.
+fn find_waiting_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
+    minions
+        .iter()
+        .max_by_key(|(_, info)| info.last_activity)
+        .filter(|(_, info)| {
+            info.orchestration_phase == OrchestrationPhase::Waiting && info.has_resumable_dir()
+        })
+        .map(|(id, _)| id.clone())
 }
 
 /// Picks a non-terminal Minion with a recorded quota pause and an existing
@@ -2740,6 +2792,19 @@ async fn spawn_for_candidate_issues(
                 continue;
             }
 
+            // `gru do` would continue a Minion that waits for an answer.
+            if let Some(minion_id) = waiting_owner(&ctx.full, candidate.number).await {
+                restore_waiting_label(
+                    &ctx.host,
+                    &ctx.owner,
+                    &ctx.repo,
+                    candidate.number,
+                    &minion_id,
+                )
+                .await;
+                continue;
+            }
+
             // `gru do` auto-resumes an existing Minion on its own agent,
             // whichever agent Lab passes, so don't claim the issue (even with
             // the fallback) while that Minion's agent is paused.
@@ -3143,6 +3208,20 @@ async fn dispatch_due_retries(
         // The eligibility check fails open; don't spawn during shutdown.
         if shutting_down() {
             retry_queue.reinsert(entry);
+            continue;
+        }
+
+        // A Minion that was resumed by hand meanwhile has asked a question. That
+        // is no failure to retry, so drop the entry.
+        if let Some(minion_id) = waiting_owner(&full_repo, entry.issue_number).await {
+            restore_waiting_label(
+                &entry.host,
+                &entry.owner,
+                &entry.repo,
+                entry.issue_number,
+                &minion_id,
+            )
+            .await;
             continue;
         }
 
@@ -3733,6 +3812,7 @@ async fn fallback_list_issues(
                 })
                 .unwrap_or_default();
             !labels::has_label(&label_names, labels::BLOCKED)
+                && !labels::has_label(&label_names, labels::WAITING)
                 && !labels::has_label(&label_names, labels::IN_PROGRESS)
         })
         .filter_map(|issue| {
@@ -3896,6 +3976,13 @@ async fn recover_stuck_in_progress_issues(
                     repo_spec,
                     owner
                 );
+                continue;
+            }
+
+            // A Minion that asked a question owns the issue too. It should be
+            // labeled gru:waiting, so that label change must have failed.
+            if let Some(minion_id) = waiting_owner(&full_repo, issue.number).await {
+                restore_waiting_label(&host, &owner, &repo, issue.number, &minion_id).await;
                 continue;
             }
 
@@ -6034,6 +6121,159 @@ esac
         assert_eq!(owner(&gone), None);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_recovery_relabels_waiting_issue() {
+        let test = "commands::lab::tests::test_recovery_relabels_waiting_issue";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        // Replace the shared fake (HOME is its directory) with one that lists
+        // a stuck issue #42.
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    "issue list"*) echo '[{"number":42,"updatedAt":"2020-01-01T00:00:00Z"}]' ;;
+esac
+"#,
+        )
+        .unwrap();
+        let mut info = make_resumable("M001", "o/r", Some(42)).info;
+        info.worktree = home.join("work");
+        std::fs::create_dir_all(info.worktree.join("checkout/.git")).unwrap();
+        info.mode = MinionMode::Stopped;
+        info.pid = None;
+        info.set_phase(OrchestrationPhase::Waiting);
+        with_registry(move |reg| reg.register("M001".to_string(), info))
+            .await
+            .unwrap();
+
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["o/r".to_string()];
+        assert!(find_resumable_minions(&config).await.unwrap().is_empty());
+        recover_stuck_in_progress_issues(&config, &mut RecoveryTracker::new())
+            .await
+            .unwrap();
+        let calls = std::fs::read_to_string(home.join("gh.calls")).unwrap();
+        assert!(calls.contains("--add-label gru:waiting"), "{calls}");
+        assert!(!calls.contains("--add-label gru:todo"), "{calls}");
+        assert!(!calls.contains("issue comment"), "{calls}");
+    }
+
+    /// Issue #42 has the ready label because Gru's label changes failed, and an
+    /// older Minion was interrupted before a newer one asked a question.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_lab_starts_nothing_on_waiting_issue() {
+        let test = "commands::lab::tests::test_lab_starts_nothing_on_waiting_issue";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    "issue list"*) echo '[{"number":42,"title":"t","body":"","labels":[{"name":"gru:todo"}]}]' ;;
+    "issue view"*) echo '{"title":"t","body":"","state":"OPEN","labels":[{"name":"gru:todo"}]}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        let minion = |id: &str, phase, age_mins| {
+            let mut minion = make_resumable(id, "o/r", Some(42));
+            let info = &mut minion.info;
+            info.worktree = home.join(id);
+            std::fs::create_dir_all(info.worktree.join("checkout/.git")).unwrap();
+            info.mode = MinionMode::Stopped;
+            info.pid = None;
+            info.set_phase(phase);
+            info.last_activity = Utc::now() - chrono::Duration::minutes(age_mins);
+            minion
+        };
+        let old = minion("M001", OrchestrationPhase::RunningAgent, 60);
+        let waiting = minion("M002", OrchestrationPhase::Waiting, 1);
+        for m in [&old, &waiting] {
+            let (id, info) = (m.minion_id.clone(), m.info.clone());
+            with_registry(move |reg| reg.register(id, info))
+                .await
+                .unwrap();
+        }
+        let calls = || std::fs::read_to_string(home.join("gh.calls")).unwrap_or_default();
+
+        assert!(!should_resume_candidate(&old, "github.com", 3).await);
+        assert_eq!(calls(), "", "decided from the registry alone");
+
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["o/r".to_string()];
+        let mut children = Vec::new();
+        let mut available = 2;
+        let mut retries = RetryQueue::new(3, 0);
+        let spawned = spawn_for_candidate_issues(
+            &config,
+            &mut children,
+            &mut available,
+            labels::TODO,
+            &AtomicBool::new(false),
+            &mut retries,
+        )
+        .await
+        .unwrap();
+        assert_eq!(spawned, 0);
+        assert!(calls().contains("--add-label gru:waiting"), "{}", calls());
+
+        std::fs::remove_file(home.join("gh.calls")).unwrap();
+        assert!(retries.enqueue_failure(
+            "github.com",
+            "o",
+            "r",
+            42,
+            0,
+            "failed",
+            None,
+            None,
+            labels::TODO
+        ));
+        let dispatched = dispatch_due_retries(&config, &mut retries, &mut children, &mut available)
+            .await
+            .unwrap();
+        assert_eq!(dispatched, 0);
+        assert!(retries.is_empty(), "the retry is dropped");
+        assert!(children.is_empty());
+        assert!(calls().contains("--add-label gru:waiting"), "{}", calls());
+        assert!(!calls().contains("gru:in-progress"), "{}", calls());
+    }
+
+    #[test]
+    fn test_find_waiting_owner() {
+        let worktree = tempfile::tempdir().unwrap();
+        let mut waiting = make_resumable("M001", "fotoetienne/gru", Some(42)).info;
+        waiting.worktree = worktree.path().to_path_buf();
+        waiting.set_phase(OrchestrationPhase::Waiting);
+        let owner = |minions: &[&MinionInfo]| {
+            let minions: Vec<_> = minions
+                .iter()
+                .enumerate()
+                .map(|(i, info)| (format!("M{i:03}"), (*info).clone()))
+                .collect();
+            find_waiting_owner(&minions)
+        };
+        assert_eq!(owner(&[&waiting]), Some("M000".to_string()));
+
+        let mut gone = waiting.clone();
+        gone.worktree = worktree.path().join("missing");
+        assert_eq!(owner(&[&gone]), None);
+        // A Minion started later (`--force-new`) replaced it.
+        let mut newer = waiting.clone();
+        newer.set_phase(OrchestrationPhase::RunningAgent);
+        newer.last_activity += chrono::Duration::seconds(1);
+        assert_eq!(owner(&[&waiting, &newer]), None);
+    }
+
     #[test]
     fn test_quota_paused_minion_ids_skips_terminal_and_unpaused() {
         let mut paused = make_resumable("M001", "fotoetienne/gru", Some(42)).info;
@@ -6143,7 +6383,7 @@ esac
             "fotoetienne/barehand".to_string(),
             crate::config::RepoConfig {
                 agent: Some("agy-high".to_string()),
-                review_agent: None,
+                ..Default::default()
             },
         );
         config
@@ -6659,6 +6899,10 @@ esac
             failed_phase: None,
             run_dir: None,
             managed_checkout: None,
+            questions_asked: 0,
+            last_question_number: 0,
+            answer_pending: false,
+            no_questions: false,
         }
     }
 
@@ -7110,6 +7354,10 @@ esac
                 failed_phase: None,
                 run_dir: None,
                 managed_checkout: None,
+                questions_asked: 0,
+                last_question_number: 0,
+                answer_pending: false,
+                no_questions: false,
             },
         }
     }

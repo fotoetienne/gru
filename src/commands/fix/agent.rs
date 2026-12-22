@@ -26,7 +26,13 @@ pub(crate) const EXTRA_CONTEXT_FILENAME: &str = "extra_context.txt";
 /// or legacy `.gru/prompts/fix.md`), builds a `PromptContext` from the issue
 /// details, and renders the template.
 /// Falls back to `/do <issue_num>` when issue details are unavailable.
-pub(super) fn build_fix_prompt(ctx: &IssueContext, wt_ctx: &WorktreeContext) -> String {
+///
+/// `questions_left` is how many questions the Minion may ask on the issue.
+pub(super) fn build_fix_prompt(
+    ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    questions_left: u32,
+) -> String {
     let Some(ref details) = ctx.details else {
         return format!(
             "/do {}",
@@ -78,6 +84,10 @@ pub(super) fn build_fix_prompt(ctx: &IssueContext, wt_ctx: &WorktreeContext) -> 
     // Value is "Labels: x, y" when present or empty string when none.
     // The template places {{ labels }} on its own line to handle both cases.
     variables.insert("labels".to_string(), labels_value);
+    variables.insert(
+        "question_instructions".to_string(),
+        super::question::prompt_section(questions_left),
+    );
 
     render_template(template_content, &variables)
 }
@@ -86,8 +96,12 @@ pub(super) fn build_fix_prompt(ctx: &IssueContext, wt_ctx: &WorktreeContext) -> 
 ///
 /// Calls `build_fix_prompt` for the base prompt, then appends the contents
 /// of `extra_context.txt` in the minion directory if present and non-empty.
-pub(super) fn build_full_prompt(issue_ctx: &IssueContext, wt_ctx: &WorktreeContext) -> String {
-    let mut prompt = build_fix_prompt(issue_ctx, wt_ctx);
+pub(super) fn build_full_prompt(
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    questions_left: u32,
+) -> String {
+    let mut prompt = build_fix_prompt(issue_ctx, wt_ctx, questions_left);
 
     let extra_path = wt_ctx.minion_dir.join(EXTRA_CONTEXT_FILENAME);
     match std::fs::read_to_string(&extra_path) {
@@ -137,6 +151,7 @@ pub(crate) fn build_fresh_start_prompt(
     wt_ctx: &WorktreeContext,
     stored_prompt: Option<&str>,
     resume_prompt: Option<&str>,
+    questions_left: u32,
 ) -> String {
     let mut prompt = if command == "prompt" {
         let path = wt_ctx.minion_dir.join(PROMPT_FILENAME);
@@ -152,7 +167,7 @@ pub(crate) fn build_fresh_start_prompt(
             }
         }
     } else {
-        build_full_prompt(issue_ctx, wt_ctx)
+        build_full_prompt(issue_ctx, wt_ctx, questions_left)
     };
 
     if let Some(extra) = resume_prompt.map(str::trim).filter(|p| !p.is_empty()) {
@@ -312,6 +327,12 @@ async fn run_agent_session_inner(
     // come back with a replacement ID).
     let on_session_id = session_id_persister(wt_ctx.minion_id.clone());
 
+    // `events.jsonl` may already hold earlier runs, with their own questions.
+    let events_path = wt_ctx.minion_dir.join("events.jsonl");
+    let events_start = tokio::fs::metadata(&events_path)
+        .await
+        .map_or(0, |m| m.len());
+
     let run_result = run_agent_with_stream_monitoring(
         cmd,
         backend,
@@ -425,12 +446,21 @@ async fn run_agent_session_inner(
     }
 
     let agent_run = run_result?;
+    let question = if agent_run.status.success() {
+        super::pr::final_assistant_message_since(&events_path, events_start)
+            .await
+            .and_then(|message| super::question::parse_question(&message))
+    } else {
+        None
+    };
 
     // Post final completion comment
     {
         progress_tracker.set_phase(MinionPhase::Completed);
 
-        let final_message = if agent_run.status.success() {
+        let final_message = if question.is_some() {
+            "❓ Stopped with a question.".to_string()
+        } else if agent_run.status.success() {
             if agent_run.token_usage.total_tokens() > 0 {
                 format!(
                     "✅ Task completed successfully! (tokens: {})",
@@ -468,7 +498,9 @@ async fn run_agent_session_inner(
     }
 
     // Finish the progress display
-    if agent_run.status.success() {
+    if question.is_some() {
+        progress.finish_with_message("❓ Stopped with a question");
+    } else if agent_run.status.success() {
         progress.finish_with_message(&format!(
             "✅ Completed issue {}",
             issue_ctx
@@ -495,6 +527,7 @@ async fn run_agent_session_inner(
         status: agent_run.status,
         captured_session_id: agent_run.captured_session_id,
         quota: agent_run.quota,
+        question,
     })
 }
 
@@ -1026,6 +1059,7 @@ mod tests {
             &wt,
             Some("truncated preview"),
             Some("Also update the docs"),
+            0,
         );
 
         assert!(prompt.starts_with("Original custom task"), "{prompt}");
@@ -1043,7 +1077,7 @@ mod tests {
         let wt = wt_ctx(tmp.path().to_path_buf(), Some(false));
 
         let prompt =
-            build_fresh_start_prompt("prompt", &issue_ctx(), &wt, Some("stored task"), None);
+            build_fresh_start_prompt("prompt", &issue_ctx(), &wt, Some("stored task"), None, 0);
 
         assert_eq!(prompt, "stored task");
     }
@@ -1059,6 +1093,7 @@ mod tests {
             &wt,
             Some("/do 42"),
             Some("Focus on tests"),
+            0,
         );
 
         // No issue details → `build_fix_prompt` falls back to `/do <n>`.
@@ -1071,9 +1106,28 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let wt = wt_ctx(tmp.path().to_path_buf(), None);
         assert_eq!(
-            build_fresh_start_prompt("do", &issue_ctx(), &wt, None, None),
-            build_full_prompt(&issue_ctx(), &wt)
+            build_fresh_start_prompt("do", &issue_ctx(), &wt, None, None, 3),
+            build_full_prompt(&issue_ctx(), &wt, 3)
         );
+    }
+
+    #[test]
+    fn test_do_prompt_explains_questions_only_if_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = wt_ctx(tmp.path().to_path_buf(), None);
+        let mut issue = issue_ctx();
+        issue.details = Some(crate::commands::fix::types::IssueDetails {
+            title: "t".to_string(),
+            body: "b".to_string(),
+            labels: Vec::new(),
+        });
+
+        let prompt = build_full_prompt(&issue, &wt, 2);
+        assert!(prompt.contains("<gru-question>"), "{prompt}");
+        assert!(prompt.contains("can still ask: 2"), "{prompt}");
+        let prompt = build_full_prompt(&issue, &wt, 0);
+        assert!(!prompt.contains("gru-question"), "{prompt}");
+        assert!(!prompt.contains("question_instructions"), "{prompt}");
     }
 
     fn recording_persister(calls: &Arc<Mutex<Vec<String>>>) -> SessionIdCallback {

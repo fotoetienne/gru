@@ -102,6 +102,7 @@ The fallback has these limits:
 | `gru:done` | Issue | PR opened; the Minion keeps monitoring it |
 | `gru:failed` | Issue | The Minion failed: a resumed agent exited with an error, resume attempts ran out, or the Lab found an expired `--timeout` deadline when resuming |
 | `gru:blocked` | Issue | Needs a human; see [When things go wrong](#when-things-go-wrong) |
+| `gru:waiting` | Issue | The Minion asked a question and is paused; see [`gru:waiting`](#gruwaiting) |
 | `gru:auto-merge` | Issue or PR | Merge the PR automatically when it's ready |
 | `gru:ready-to-merge` | PR | All merge-readiness checks pass |
 | `gru:needs-human-review` | PR | The merge judge wants a human to look |
@@ -166,7 +167,7 @@ To trial a policy, set `policy_mode = "observe"` under `[merge]` in `~/.gru/conf
 
 ## When things go wrong
 
-Gru stops and asks for help instead of looping. There are three outcomes.
+Gru stops and asks for help instead of looping. There are four outcomes.
 
 ### `gru:blocked`
 
@@ -177,7 +178,7 @@ The issue gets `gru:blocked` and a comment when:
 - The agent finishes without making any commits.
 - The agent leaves uncommitted changes to tracked files. Gru hands them back to the agent once; if any are still there, it doesn't create a PR. Commit, stash or discard any edits that aren't the Minion's, then run `gru resume <id>` to continue the agent's session.
 - Gru can't push the Minion's commits to the PR. The PR also gets `gru:needs-human-review`, so the auto-merge sweep won't merge it without the fix.
-- A `gru do` process started by the Lab fails more than `daemon.max_retry_attempts` times (default 3). This includes setup errors and workers that record a failed phase. The Lab retries with backoff before giving up, unless the issue already has `gru:done`, `gru:failed`, or `gru:blocked`.
+- A `gru do` process started by the Lab fails more than `daemon.max_retry_attempts` times (default 3). This includes setup errors and workers that record a failed phase. The Lab retries with backoff before giving up, unless the issue already has `gru:done`, `gru:failed`, `gru:blocked`, or `gru:waiting`.
 - The issue sits in `gru:in-progress` with no live Minion. Once the issue hasn't been updated for `daemon.recovery_threshold_mins` (default 30), the Lab resets it to `daemon.label` (`gru:todo` by default). The clock runs from the issue's last update on GitHub, so any activity on it, including a comment, starts the wait over. The Lab checks every 5 minutes and skips the first check after it starts, so a reset can come several minutes after the threshold. After `daemon.auto_recovery.max_resets` resets (default 2) within `window_hours` (default 2), the next one marks it `gru:blocked` instead. The Lab keeps this reset count in memory, so restarting the Lab starts the count over.
 
 To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:todo` again. For a failed push, run `gru resume <id>` once the branch is sorted out. After a stuck or timed-out agent, `gru resume <id>` continues its session. If the `--timeout` deadline from `gru do` has passed, add `--timeout <duration>` to give it more time. That also moves the stored deadline, so the Lab can resume the Minion until then.
@@ -195,6 +196,14 @@ The issue gets `gru:failed` when:
 - The Lab finds a Minion to resume whose `gru do --timeout` deadline has passed. The Lab posts a comment and labels the issue.
 
 Outside the Lab, when a `gru do` Minion's agent exits with a non-zero status, the issue gets `gru:failed` right away. A stuck or timed-out agent gets `gru:blocked` instead, as above. If you run `gru resume` yourself, without `--timeout`, after a Minion's `--timeout` deadline has passed, Gru marks the Minion failed in its registry but doesn't change the issue's labels.
+
+### `gru:waiting`
+
+When an issue leaves a decision open and a wrong guess would be costly, the Minion can stop and ask. Gru posts the question as an issue comment and moves the issue from `gru:in-progress` to `gru:waiting`. The agent process exits, so a waiting Minion uses no tokens and no slot. Its worktree (including uncommitted changes) and its session are kept, and the Lab leaves the issue alone. `gru status` shows the Minion as `waiting (question)`, and `gru clean` keeps its worktree until the issue is closed.
+
+To continue, answer in a comment and run `gru resume <id>`, or pass the answer with `gru resume <id> --prompt "..."`. Without an answer, a resumed Minion goes with the default it named in the question. Resuming puts the issue back to `gru:in-progress`; if that fails, the Minion keeps waiting. Changing the labels by hand doesn't continue it: the Lab sets `gru:waiting` again. To start over instead, run `gru do <issue> --force-new`. Resuming after a question doesn't count toward `max_resume_attempts`. If the Minion was started with `--timeout`, its deadline keeps running while it waits; once it has passed, add `--timeout <duration>` to `gru resume` or `gru do`.
+
+A Minion can ask at most 3 questions. After that it goes with its best guess. To turn questions off, use `gru do --no-questions`, or set `questions = false` under `[agent]` or `[repos."<spec>"]` in `~/.gru/config.toml`. The Minion learns how to ask from the built-in `do` prompt; a custom `.gru/prompts/do.md` needs `{{ question_instructions }}` where those instructions should go.
 
 ### The Minion stops monitoring without a label change
 

@@ -194,7 +194,7 @@ pub(crate) fn parse_timeout(timeout_str: &str) -> Result<Duration> {
 ///
 /// Each event is wrapped in a `TimestampedEvent` so the wall-clock time
 /// is persisted alongside the event data.
-async fn log_event(dir: &Path, event: &AgentEvent) -> Result<()> {
+pub(crate) async fn log_event(dir: &Path, event: &AgentEvent) -> Result<()> {
     let events_file = dir.join("events.jsonl");
     let mut file = OpenOptions::new()
         .create(true)
