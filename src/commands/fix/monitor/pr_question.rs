@@ -251,7 +251,7 @@ async fn refund_attempts(minion_id: &str) {
 /// Runs `fut`, which only talks to GitHub, unless monitoring is interrupted or
 /// its time (`left`) runs out: such calls can wait long for a rate limit. The
 /// error says how the loop goes on; it notices by itself that time is up.
-async fn bounded<T>(
+pub(super) async fn bounded<T>(
     ctx: &MonitorContext<'_>,
     left: Duration,
     fut: impl std::future::Future<Output = T>,
@@ -545,7 +545,7 @@ pub(super) async fn save_leftovers(state: &mut MonitorLoopState, ctx: &MonitorCo
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::agent::test_support::ScriptBackend;
     use crate::minion_registry::{test_support::minion_info, MinionInfo};
@@ -557,15 +557,15 @@ mod tests {
 
     /// PR #9 of `o/r` with M001's branch checked out and pushed to a local
     /// remote. Runs only in the child of `run_in_child`, which has its own HOME.
-    struct Fixture {
-        home: PathBuf,
+    pub(in super::super) struct Fixture {
+        pub(in super::super) home: PathBuf,
         backend: ScriptBackend,
         issue_ctx: IssueContext,
         wt_ctx: WorktreeContext,
     }
 
     impl Fixture {
-        async fn new(change: fn(&mut MinionInfo)) -> Self {
+        pub(in super::super) async fn new(change: fn(&mut MinionInfo)) -> Self {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
             std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
             for role in ["AUTHOR", "COMMITTER"] {
@@ -674,7 +674,7 @@ esac
             }
         }
 
-        fn ctx(&self) -> MonitorContext<'_> {
+        pub(in super::super) fn ctx(&self) -> MonitorContext<'_> {
             MonitorContext {
                 backend: &self.backend,
                 judge_backend: None,
@@ -686,19 +686,19 @@ esac
             }
         }
 
-        fn agent(&self, script: &str) {
+        pub(in super::super) fn agent(&self, script: &str) {
             std::fs::write(self.home.join("agent.sh"), script).unwrap();
         }
 
         /// The prompts the agent got since the last call.
-        fn prompts(&self) -> String {
+        pub(in super::super) fn prompts(&self) -> String {
             let path = self.home.join("prompts");
             let prompts = std::fs::read_to_string(&path).unwrap_or_default();
             let _ = std::fs::remove_file(path);
             prompts
         }
 
-        fn gh_calls(&self) -> String {
+        pub(in super::super) fn gh_calls(&self) -> String {
             std::fs::read_to_string(self.home.join("gh.calls")).unwrap_or_default()
         }
 
@@ -716,7 +716,7 @@ esac
             std::fs::write(path, format!("{comments}{comment}\n")).unwrap();
         }
 
-        async fn info(&self) -> MinionInfo {
+        pub(in super::super) async fn info(&self) -> MinionInfo {
             question::load_info("M001").await.unwrap()
         }
 
@@ -766,7 +766,7 @@ esac
         }
     }
 
-    fn new_state() -> MonitorLoopState {
+    pub(in super::super) fn new_state() -> MonitorLoopState {
         MonitorLoopState::new(Utc::now(), 8, PolicyMode::Observe)
     }
 

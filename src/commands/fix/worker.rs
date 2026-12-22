@@ -1045,9 +1045,7 @@ pub(crate) async fn monitor_pr_phase(
         // monitor_pr_lifecycle handles CI internally when a PR is present.
         let ci_passed = monitor_ci_after_fix(
             backend,
-            &issue_ctx.host,
-            &issue_ctx.owner,
-            &issue_ctx.repo,
+            issue_ctx,
             &wt_ctx.branch_name,
             &wt_ctx.checkout_path,
             &wt_ctx.minion_dir,

@@ -103,6 +103,8 @@ Minion polls the PR (backs off to 5m) ◄─────────────
         ├─ CI failed ──► auto-fix (up to 2 attempts) ─────────────┤
         │                  still failing ──► gru:blocked,         │
         │                                    keep polling ────────┤
+        │                  not started over billing ──►           │
+        │                    gru:blocked until rerun, no fix ─────┤
         │                                                         │
         ├─ ready to merge ──► gru:ready-to-merge                  │
         │     no gru:auto-merge ──► wait for a human ─────────────┤

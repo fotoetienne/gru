@@ -2108,10 +2108,34 @@ pub(crate) async fn remove_blocked_label(
     pr_number: u64,
     issue_number: u64,
 ) -> Result<()> {
+    remove_blocked_label_from_pr(host, owner, repo, pr_number).await?;
+
+    // Restore gru:in-progress on the issue (blocking removed it)
+    let _ = edit_labels_via_cli(
+        host,
+        owner,
+        repo,
+        issue_number,
+        &[labels::IN_PROGRESS],
+        &[labels::BLOCKED],
+    )
+    .await;
+
+    Ok(())
+}
+
+/// Remove `gru:blocked` from a PR, where the CI escalation path adds it.
+///
+/// Idempotent: silently succeeds if the label is not present.
+pub(crate) async fn remove_blocked_label_from_pr(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> Result<()> {
     let repo_full = repo_slug(owner, repo);
     let pr_str = pr_number.to_string();
 
-    // Remove gru:blocked from the PR (where ci.rs adds it)
     // Ignore "not found" errors — label may not be present
     if let Err(e) = run_gh(
         host,
@@ -2132,17 +2156,6 @@ pub(crate) async fn remove_blocked_label(
             return Err(e);
         }
     }
-
-    // Restore gru:in-progress on the issue (blocking removed it)
-    let _ = edit_labels_via_cli(
-        host,
-        owner,
-        repo,
-        issue_number,
-        &[labels::IN_PROGRESS],
-        &[labels::BLOCKED],
-    )
-    .await;
 
     Ok(())
 }
@@ -4558,7 +4571,9 @@ pub(crate) mod fake_gh {
     /// `FAKE_LABEL` is one more label on the PR, for the PR-gate and snapshot queries.
     /// `FAKE_ISSUE` is the JSON `gh issue view` prints. `FAKE_CI=fail` gives every
     /// commit a failed check, `fail_first` only the first one asked about, and with
-    /// `pending` checks never finish.
+    /// `pending` checks never finish. With `refused`, one check failed and GitHub
+    /// refused to start another over billing. `FAKE_ANNOTATIONS=fail` makes reading
+    /// the reason fail.
     /// `FAKE_WORKFLOW_RUNS` is the output of listing a commit's workflow runs (or `fail`).
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
@@ -4580,8 +4595,19 @@ case "$*" in
         status=COMPLETED
         [ "$FAKE_CI" = pending ] && status=IN_PROGRESS
         result=SUCCESS
+        more=''
+        if [ "$FAKE_CI" = refused ]; then
+            result=FAILURE
+            more='{"__typename":"CheckRun","databaseId":4,"name":"lint","status":"COMPLETED","conclusion":"FAILURE","title":"lint ran"},'
+        fi
         if [ "$FAKE_CI" = fail ] || [ "$sha" = "$first" ]; then result=FAILURE; fi
-        printf '%s\n' '{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","name":"test","status":"'"$status"'","conclusion":"'"$result"'","title":"tests ran"}]}}}}}}' ;;
+        printf '%s\n' '{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":['"$more"'{"__typename":"CheckRun","databaseId":5,"name":"test","status":"'"$status"'","conclusion":"'"$result"'","title":"tests ran"}]}}}}}}' ;;
+    *check-runs/*/annotations*)
+        [ "$FAKE_ANNOTATIONS" = fail ] && exit 1
+        case "$FAKE_CI $*" in
+            refused*check-runs/5/*) printf '%s\n' '[{"path":".github","annotation_level":"failure","message":"The job was not started because recent account payments have failed or your spending limit needs to be increased."}]' ;;
+            *) printf '%s\n' '[{"path":"a.rs","annotation_level":"failure","message":"Process completed with exit code 1."}]' ;;
+        esac ;;
     "pr list"*)
         printf '%s\n' '[{"number":'"$FAKE_PR"',"labels":[{"name":"gru:auto-merge"}],"headRefName":"b","headRefOid":"abc","baseRefName":"main"}]' ;;
     *PrPendingReviews*)

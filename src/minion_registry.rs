@@ -908,6 +908,12 @@ pub(crate) struct MinionInfo {
     #[serde(default)]
     pub(crate) waiting_label_left: bool,
 
+    /// GitHub refused to start CI jobs on the PR over billing, and the PR says so.
+    /// Cleared, together with `gru:blocked`, once the checks have run. Keeps a
+    /// restarted monitor from posting that comment again.
+    #[serde(default)]
+    pub(crate) ci_refused: bool,
+
     /// Node IDs of the PR comments the agent got as replies to its questions, so
     /// the PR monitor doesn't hand them to it again as new comments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1891,6 +1897,7 @@ pub(crate) mod test_support {
             input_since_question: false,
             pr_question: None,
             waiting_label_left: false,
+            ci_refused: false,
             answered_comments: Vec::new(),
             no_questions: false,
         }

@@ -387,6 +387,7 @@ mod tests {
             input_since_question: false,
             pr_question: None,
             waiting_label_left: false,
+            ci_refused: false,
             answered_comments: Vec::new(),
             no_questions: false,
         }

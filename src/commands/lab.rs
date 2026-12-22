@@ -1,7 +1,7 @@
 use crate::agent_quota::{pause_end, QuotaTarget};
 use crate::agent_registry::quota_target;
 use crate::agent_runner::{EXIT_ALREADY_RUNNING, EXIT_QUOTA_EXHAUSTED};
-use crate::commands::fix::QuestionThread;
+use crate::commands::fix::{monitor::ci_refusal, QuestionThread};
 use crate::config::{parse_repo_entry_with_hosts, LabConfig, PolicyMode};
 use crate::github::{self, list_ready_issues_via_cli};
 use crate::labels;
@@ -1722,8 +1722,9 @@ async fn settle_pr_question(
     }
 }
 
-/// Scan Completed minions for open PRs with new external reviews, merge conflicts, or
-/// an answer to their question (or none in time),
+/// Scan Completed minions for open PRs with new external reviews, merge conflicts,
+/// an answer to their question (or none in time), or failed CI that GitHub had refused
+/// to run before,
 /// and flip them back to `MonitoringPr` so the resume chain picks them up.
 ///
 /// `wake_check_times` is an in-memory map of (repo, pr_number) → last GitHub API poll time,
@@ -1841,6 +1842,21 @@ async fn find_minions_needing_wake(
 
         let repo = (&*host, &*owner, &*repo_name);
         settle_pr_question(repo, &pr_number, &minion_id, &info, wake_state.is_open()).await;
+        // GitHub had refused to run CI over billing. If that is over, the PR is
+        // unblocked, or the Minion fixes what failed (if it still can).
+        let mut ci_failed = false;
+        if info.ci_refused && wake_state != pr_monitor::PrWakeState::Closed {
+            let settled =
+                ci_refusal::settle_unmonitored(repo, &pr_number, info.issue, &minion_id).await;
+            match settled {
+                Ok(failed) => {
+                    ci_failed = failed && info.has_resumable_dir() && !info.deadline_passed();
+                }
+                Err(e) => log::warn!(
+                    "⚠️  Failed to check for rerun CI jobs of {minion_id} on PR #{pr_number}: {e:#}"
+                ),
+            }
+        }
         let mergeable = match wake_state {
             pr_monitor::PrWakeState::Open { mergeable } => mergeable,
             pr_monitor::PrWakeState::Merged => {
@@ -1899,6 +1915,7 @@ async fn find_minions_needing_wake(
         if !should_wake_minion(true, unaddressed, has_merge_conflict)
             && !quota_wait_over
             && !answered
+            && !ci_failed
         {
             log::debug!(
                 "No wake needed for {} (unaddressed={}, conflict={})",
@@ -1935,6 +1952,16 @@ async fn find_minions_needing_wake(
                     pr_number
                 );
                 format!("Continue with the answer to the question on PR #{pr_number}")
+            }
+            _ if ci_failed => {
+                tprintln!(
+                    "🔔 Waking up {} (issue #{}, {}): GitHub runs CI on PR #{} again, and it failed",
+                    minion_id,
+                    issue_display,
+                    info.repo,
+                    pr_number
+                );
+                format!("Fix CI on PR #{pr_number}")
             }
             (true, true) => {
                 tprintln!(
@@ -6977,6 +7004,89 @@ esac
         }
     }
 
+    /// Billing can take longer to fix than a monitor runs. The Lab then unblocks
+    /// the PR if the rerun checks pass, and wakes the Minion only if they fail.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_lab_settles_refused_ci() {
+        let test = "commands::lab::tests::test_lab_settles_refused_ci";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let (home, config) = waiting_minion_fixture().await;
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    "pr view"*headRefOid*) echo abc ;;
+    *check-runs/5/annotations*)
+        [ -f "$HOME/refused" ] && echo '[{"message":"The job was not started because of a billing issue."}]' || echo '[]' ;;
+    *check-runs*) read -r result < "$HOME/result"
+        echo '{"id":5,"name":"test","status":"completed","conclusion":"'$result'"}' ;;
+    *statusCheckRollup*) echo '{}' ;;
+    *graphql*) exit 1 ;;
+    *pulls/9/reviews*) ;;
+    *pulls/9*) echo '{"state":"open","merged":false,"mergeable":true,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z"}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        // Scans once, and returns the Minion and the `gh` calls that change labels.
+        async fn scan(home: &Path, config: &LabConfig, expired: bool) -> (MinionInfo, String) {
+            with_registry(move |reg| {
+                reg.update("M001", |info| {
+                    info.pr = Some("9".to_string());
+                    info.attempt_count = 0;
+                    info.answer_pending = false;
+                    info.timeout_deadline =
+                        expired.then(|| Utc::now() - chrono::Duration::minutes(1));
+                    info.set_phase(OrchestrationPhase::Completed);
+                    info.ci_refused = true;
+                })
+            })
+            .await
+            .unwrap();
+            let _ = std::fs::remove_file(home.join("gh.calls"));
+            let (mut times, mut session) = (HashMap::new(), HashSet::new());
+            let stop = AtomicBool::new(false);
+            find_minions_needing_wake(config, 3, &mut times, &mut session, &stop)
+                .await
+                .unwrap();
+            let info = with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
+                .await
+                .unwrap();
+            let calls = std::fs::read_to_string(home.join("gh.calls")).unwrap();
+            let edits = calls.lines().filter(|c| c.contains("-label"));
+            (info, edits.collect::<Vec<_>>().join("\n"))
+        }
+
+        std::fs::write(home.join("result"), "failure\n").unwrap();
+        std::fs::write(home.join("refused"), "").unwrap();
+        let (info, edits) = scan(&home, &config, false).await;
+        assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+        assert!(info.ci_refused);
+        assert_eq!(edits, "");
+
+        // The monitor removes the label before it starts the fix.
+        std::fs::remove_file(home.join("refused")).unwrap();
+        let (info, _) = scan(&home, &config, false).await;
+        assert_eq!(info.orchestration_phase, OrchestrationPhase::MonitoringPr);
+        let (info, _) = scan(&home, &config, true).await;
+        assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+
+        std::fs::write(home.join("result"), "success\n").unwrap();
+        let (info, edits) = scan(&home, &config, true).await;
+        assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+        assert!(!info.ci_refused);
+        assert!(
+            edits.contains("pr edit 9 --repo o/r --remove-label gru:blocked"),
+            "{edits}"
+        );
+        assert!(edits.contains("issue edit 42"), "{edits}");
+        assert!(edits.contains("--add-label gru:done"), "{edits}");
+    }
+
     /// Without a monitor, the Lab wakes the Minion for a question on its PR that
     /// timed out. The `--timeout` deadline still holds.
     #[cfg(unix)]
@@ -7942,6 +8052,7 @@ esac
             input_since_question: false,
             pr_question: None,
             waiting_label_left: false,
+            ci_refused: false,
             answered_comments: Vec::new(),
             no_questions: false,
         }
@@ -8404,6 +8515,7 @@ esac
                 input_since_question: false,
                 pr_question: None,
                 waiting_label_left: false,
+                ci_refused: false,
                 answered_comments: Vec::new(),
                 no_questions: false,
             },

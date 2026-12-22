@@ -17,6 +17,7 @@ use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
 
+pub(crate) mod ci_refusal;
 mod pr_question;
 
 /// Format a duration in seconds into a human-readable string (e.g. "2h15m", "5m", "30s").
@@ -1007,6 +1008,8 @@ struct MonitorLoopState {
     review_round: usize,
     issue_comment_round: usize,
     ci_escalated: bool,
+    /// See [`minion_registry::MinionInfo::ci_refused`].
+    ci_refused: bool,
     issue_was_blocked: bool,
     rebase_attempts: usize,
     judge_state: JudgeState,
@@ -1227,6 +1230,7 @@ impl MonitorLoopState {
             review_round: 0,
             issue_comment_round: 0,
             ci_escalated: false,
+            ci_refused: false,
             issue_was_blocked: false,
             rebase_attempts: 0,
             judge_state: JudgeState::new(),
@@ -1340,6 +1344,9 @@ async fn handle_ready_to_merge(
     }
 
     // All merge gates pass — remove gru:blocked if it was stale
+    if state.ci_refused {
+        ci_refusal::clear(state, ctx).await;
+    }
     if state.issue_was_blocked {
         if let Ok(pr_num) = ctx.pr_number.parse::<u64>() {
             if let Some(issue_num) = ctx.issue_ctx.issue_num {
@@ -2900,6 +2907,10 @@ async fn handle_failed_checks(
         return LoopAction::Continue;
     }
 
+    if let Some(action) = ci_refusal::hold_if_refused(state, ctx).await {
+        return action;
+    }
+
     println!(
         "❌ Detected {} failed CI check(s) on PR #{}, attempting auto-fix...",
         count, ctx.pr_number
@@ -3038,6 +3049,11 @@ async fn fix_ci(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) -> LoopA
             println!("⏸️  CI fix agent quota exhausted; will retry after the reset\n");
         }
         Err(e) if ci::is_ci_interrupted(&e) => {}
+        Err(e) if ci::ci_refused(&e).is_some() => {
+            if let Some(refusal) = ci::ci_refused(&e) {
+                return ci_refusal::hold(state, ctx, refusal).await;
+            }
+        }
         Err(e) if ci::ci_question(&e).is_some() => {
             let text = ci::ci_question(&e).unwrap_or_default();
             if let Err(e) = pr_question::ask(state, ctx, text).await {
@@ -4159,6 +4175,7 @@ pub(crate) async fn monitor_pr_lifecycle(
 
     let mut state = MonitorLoopState::new(initial_baseline, confidence_threshold, policy_mode);
     questions.put_into(&mut state);
+    state.ci_refused = ci_refusal::load(&wt_ctx.minion_id).await;
     // A failed startup reconcile stays pending, so it's retried on the
     // bounded periodic check even if the PR stays quiet.
     if !reconciled {
@@ -4224,6 +4241,15 @@ pub(crate) async fn monitor_pr_lifecycle(
         }
         let checkpoint_pending = quota_checkpoint_pending(&state, &ctx);
 
+        // Jobs that GitHub refused to start may have been rerun since. Passing
+        // checks are no event if the PR isn't ready to merge otherwise.
+        if let Some(action) = ci_refusal::clear_if_passed(&mut state, &ctx).await {
+            match action {
+                LoopAction::Continue => continue,
+                LoopAction::Break => break,
+            }
+        }
+
         // While the Minion's own agent is paused on quota, review and
         // comment responses can't run. Hold that feedback (without moving
         // the baseline) so conflicts and failed CI, which can use a
@@ -4286,6 +4312,10 @@ pub(crate) async fn monitor_pr_lifecycle(
     }
 
     pr_question::save_leftovers(&mut state, &ctx).await;
+    if matches!(state.terminal_result, Some(MonitorResult::Merged)) {
+        // Someone may merge as soon as the rerun checks pass.
+        ci_refusal::clear_if_passed(&mut state, &ctx).await;
+    }
 
     // Monitoring ended (timeout, interrupt) while the agent is paused on
     // quota, so held feedback may still be waiting. Record the pause on the
@@ -4347,14 +4377,13 @@ pub(crate) async fn monitor_pr_lifecycle(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn monitor_ci_after_fix(
     backend: &dyn AgentBackend,
-    host: &str,
-    owner: &str,
-    repo: &str,
+    issue_ctx: &IssueContext,
     branch: &str,
     worktree_path: &Path,
     events_dir: &Path,
     minion_id: &str,
 ) -> Result<bool> {
+    let (host, owner, repo) = (&*issue_ctx.host, &*issue_ctx.owner, &*issue_ctx.repo);
     let pr_number = match ci::get_pr_number(host, owner, repo, branch, None).await? {
         Some(num) => num,
         None => {
@@ -4396,7 +4425,7 @@ pub(crate) async fn monitor_ci_after_fix(
     }
 
     eprintln!("🔍 Monitoring CI for PR #{}", pr_number);
-    ci::monitor_and_fix_ci(
+    let result = ci::monitor_and_fix_ci(
         backend,
         host,
         owner,
@@ -4411,7 +4440,12 @@ pub(crate) async fn monitor_ci_after_fix(
         // No Ctrl-C handler is installed here, so it ends Gru itself.
         &crate::shutdown::ShutdownSignal::new(),
     )
-    .await
+    .await;
+    if let Some(refusal) = result.as_ref().err().and_then(ci::ci_refused) {
+        // The Lab goes on once the checks have run.
+        ci_refusal::report_unmonitored(issue_ctx, pr_number, minion_id, refusal).await;
+    }
+    result
 }
 
 #[cfg(test)]
