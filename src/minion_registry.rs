@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agent::{AgentBackend, TokenUsage};
 use crate::agent_quota::QuotaTarget;
+use crate::agent_runner::SpawnCallback;
 use crate::file_lock::lock_with_timeout;
 use crate::github::{
     infer_github_host, is_issue_closed_via_cli, is_pr_merged_via_cli, is_pr_open_via_cli,
@@ -1667,38 +1668,30 @@ impl MinionRegistry {
     /// `Autonomous`). All callbacks unconditionally set `pid` and
     /// `last_activity`.
     ///
-    /// The callback uses synchronous `MinionRegistry::load` because the
-    /// `on_spawn` contract is `FnOnce(u32) + Send` (not async). The registry
-    /// update is dispatched to a background thread so that lock contention
-    /// (with retry backoff) does not block the Tokio worker thread.
-    pub(crate) fn pid_callback(
-        minion_id: String,
-        mode: Option<MinionMode>,
-    ) -> Box<dyn FnOnce(u32) + Send> {
+    /// The agent runner awaits the update, so it can't land after the cleanup of
+    /// an agent that exits immediately and mark the Minion as running again.
+    /// Failures are only logged.
+    pub(crate) fn pid_callback(minion_id: String, mode: Option<MinionMode>) -> SpawnCallback {
         Box::new(move |pid: u32| {
             // Capture the process start time immediately so we can detect PID reuse later.
             let start_time = get_process_start_time(pid);
-            let _ = std::thread::Builder::new()
-                .name("pid-callback".into())
-                .spawn(move || match MinionRegistry::load(None) {
-                    Ok(mut registry) => {
-                        if let Err(e) = registry.update(&minion_id, |info| {
-                            info.pid = Some(pid);
-                            info.pid_start_time = start_time;
-                            if let Some(m) = mode {
-                                info.mode = m;
-                            }
-                            info.last_activity = Utc::now();
-                        }) {
-                            log::warn!(
-                                "pid_callback: failed to update registry for {minion_id}: {e:#}"
-                            );
+            Box::pin(async move {
+                let id = minion_id.clone();
+                let result = with_registry(move |registry| {
+                    registry.update(&id, |info| {
+                        info.pid = Some(pid);
+                        info.pid_start_time = start_time;
+                        if let Some(m) = mode {
+                            info.mode = m;
                         }
-                    }
-                    Err(e) => {
-                        log::warn!("pid_callback: failed to load registry for {minion_id}: {e:#}");
-                    }
-                });
+                        info.last_activity = Utc::now();
+                    })
+                })
+                .await;
+                if let Err(e) = result {
+                    log::warn!("pid_callback: failed to update registry for {minion_id}: {e:#}");
+                }
+            })
         })
     }
 

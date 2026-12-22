@@ -21,12 +21,18 @@ use tokio::time::{timeout, Duration};
 /// Exit code returned when a process is terminated by a signal (shell convention).
 pub(crate) const EXIT_CODE_SIGNAL_TERMINATED: i32 = 128;
 
+/// Awaited callback invoked once with the agent's PID, right after it spawns.
+///
+/// Awaited before Gru reads events or returns, so the write that records the PID
+/// can't land after the caller's cleanup, even if the agent exits immediately.
+pub(crate) type SpawnCallback =
+    Box<dyn FnOnce(u32) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
 /// Awaited, fallible callback invoked once with the session ID a backend
 /// assigned to the current invocation (see `AgentBackend::captured_session_id`).
 ///
-/// Unlike `on_spawn`, this is awaited inline by the stream loop so the write
-/// completes before Gru reads further events or returns, even when the child
-/// exits immediately. An `Err` aborts the run: the child is killed and the
+/// This is awaited inline by the stream loop so the write completes before Gru
+/// reads further events or returns, even when the child exits immediately. An `Err` aborts the run: the child is killed and the
 /// error is returned from `run_agent_with_stream_monitoring`.
 pub(crate) type SessionIdCallback =
     Box<dyn FnOnce(String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send>;
@@ -222,9 +228,9 @@ pub(crate) async fn log_event(dir: &Path, event: &AgentEvent) -> Result<()> {
 /// This is typically the minion directory, separate from the git checkout
 /// where the agent runs (which is set via `cmd.current_dir()` by the caller).
 ///
-/// `on_spawn` is called synchronously with the child PID immediately after the
-/// process is spawned, before stream processing begins. This ensures the PID
-/// is recorded before the process can exit.
+/// `on_spawn` is awaited with the child PID immediately after the process is
+/// spawned, before stream processing begins. This ensures the PID is recorded
+/// before this function returns.
 ///
 /// `on_session_id` is awaited at most once, as soon as
 /// `backend.captured_session_id()` first returns `Some` after parsing a line.
@@ -235,7 +241,7 @@ pub(crate) async fn run_agent_with_stream_monitoring<F>(
     events_dir: &Path,
     timeout_opt: Option<&str>,
     output_callback: Option<F>,
-    on_spawn: Option<Box<dyn FnOnce(u32) + Send>>,
+    on_spawn: Option<SpawnCallback>,
     on_session_id: Option<SessionIdCallback>,
 ) -> Result<AgentRunResult>
 where
@@ -272,7 +278,7 @@ async fn run_agent_with_limits<F>(
     events_dir: &Path,
     timeout_opt: Option<&str>,
     mut output_callback: Option<F>,
-    on_spawn: Option<Box<dyn FnOnce(u32) + Send>>,
+    on_spawn: Option<SpawnCallback>,
     mut on_session_id: Option<SessionIdCallback>,
     limits: SilenceLimits,
 ) -> Result<AgentRunResult>
@@ -314,7 +320,7 @@ where
     // Report the child PID to the caller if a callback was provided.
     if let Some(callback) = on_spawn {
         if let Some(pid) = child.id() {
-            callback(pid);
+            callback(pid).await;
         }
     }
 
@@ -1275,6 +1281,35 @@ mod tests {
         let mut cmd = TokioCommand::new("sh");
         cmd.arg("-c").arg(script);
         cmd
+    }
+
+    #[tokio::test]
+    async fn test_on_spawn_finishes_before_return_on_fast_failure() {
+        // The agent is long gone by the time its PID is recorded.
+        let recorded = Arc::new(Mutex::new(None));
+        let on_spawn: SpawnCallback = {
+            let recorded = recorded.clone();
+            Box::new(move |pid| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    *recorded.lock().unwrap() = Some(pid);
+                })
+            })
+        };
+        let events_dir = tempfile::tempdir().unwrap();
+        let result = run_agent_with_stream_monitoring(
+            sh("exit 7"),
+            &ScriptBackend::new("", false),
+            events_dir.path(),
+            None,
+            None::<fn(&AgentEvent)>,
+            Some(on_spawn),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status.code(), Some(7));
+        assert!(recorded.lock().unwrap().is_some());
     }
 
     #[tokio::test]
