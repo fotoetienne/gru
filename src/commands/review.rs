@@ -237,6 +237,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         questions_asked: 0,
         last_question_number: 0,
         answer_pending: false,
+        branch_held_back: false,
         no_questions: false,
     };
 

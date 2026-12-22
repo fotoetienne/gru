@@ -137,6 +137,7 @@ pub(super) async fn setup_worktree(
         questions_asked: 0,
         last_question_number: 0,
         answer_pending: false,
+        branch_held_back: false,
         no_questions: opts.no_questions,
     };
 

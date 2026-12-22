@@ -1389,15 +1389,8 @@ esac"#,
             assert!(fx.gh_calls().contains("pr create"));
         }
 
-        /// Gru doesn't push commits that the agent held back, even if the run
-        /// that was told to push them fails.
-        #[tokio::test]
-        async fn test_failed_push_run_leaves_branch_unpushed() {
-            if ran_in_child("test_failed_push_run_leaves_branch_unpushed") {
-                return;
-            }
-            let script = format!("[ -f \"$HOME/ran\" ] && exit 7; {COMMIT}; : > \"$HOME/ran\"");
-            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+        /// Gives the checkout a real remote, so a push by Gru would succeed.
+        async fn add_remote(fx: &Fixture) -> PathBuf {
             let checkout = fx.home.join(".gru/work/o/r/minion/issue-42-M001/checkout");
             let remote = fx.home.join("remote.git");
             let remote = remote.to_str().unwrap();
@@ -1408,29 +1401,85 @@ esac"#,
                 let out = crate::git::git_output(&checkout, args).await.unwrap();
                 assert!(out.status.success(), "{args:?}: {out:?}");
             }
-            assert_eq!(fx.resume(None).await.unwrap(), 7);
-            assert_eq!(fx.claude_runs(), 2);
+            checkout
+        }
 
-            // The same when a resume goes back to the agent. The failed run ends
-            // with its process, which is this one here.
+        async fn remote_refs(checkout: &Path) -> String {
+            let out = crate::git::git_output(checkout, &["ls-remote", "origin"])
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        /// A failed run ends with its process, which is this one here.
+        async fn end_process() {
             with_registry(|reg| {
                 reg.update("M001", |info| {
                     info.pid = None;
                     info.mode = MinionMode::Stopped;
-                    info.failed_phase = Some(OrchestrationPhase::CreatingPr);
                 })
             })
             .await
             .unwrap();
-            assert_eq!(fx.resume(None).await.unwrap(), 7);
-            assert_eq!(fx.claude_runs(), 3);
+        }
 
-            let refs = crate::git::git_output(&checkout, &["ls-remote", "origin"])
-                .await
-                .unwrap();
-            assert!(refs.status.success() && refs.stdout.is_empty(), "{refs:?}");
-            let info = fx.info().await;
-            assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+        /// Gru never pushes commits that the agent held back, however many runs
+        /// fail, and each resume tells the agent that they aren't pushed.
+        #[tokio::test]
+        async fn test_failed_push_runs_leave_branch_unpushed() {
+            if ran_in_child("test_failed_push_runs_leave_branch_unpushed") {
+                return;
+            }
+            let script = format!(
+                "if [ -f \"$HOME/finish\" ]; then {FINISH}; exit; fi\n\
+                 [ -f \"$HOME/ran\" ] && exit 7; {COMMIT}; : > \"$HOME/ran\""
+            );
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let checkout = add_remote(&fx).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(fx.claude_runs(), 2);
+            let gh = fx.gh_calls();
+            assert!(gh.contains("stopped with 1 commit(s)"), "{gh}");
+            assert!(gh.contains("gru resume M001"), "{gh}");
+
+            for told in 2..4 {
+                end_process().await;
+                let info = fx.info().await;
+                assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+                assert!(info.branch_held_back);
+                assert_eq!(fx.resume(None).await.unwrap(), 7);
+                assert_eq!(fx.claude_runs(), told + 1);
+                assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), told);
+                assert_eq!(remote_refs(&checkout).await, "");
+            }
+
+            end_process().await;
+            std::fs::write(fx.home.join("finish"), "").unwrap();
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 5);
+            assert_ready_pr(&fx);
+            assert!(!fx.info().await.branch_held_back);
+        }
+
+        /// Once the branch is on GitHub, a failed run is rescued as usual.
+        #[tokio::test]
+        async fn test_branch_pushed_since_is_no_longer_held_back() {
+            if ran_in_child("test_branch_pushed_since_is_no_longer_held_back") {
+                return;
+            }
+            let script = format!("[ -f \"$HOME/ran\" ] && exit 7; {COMMIT}; : > \"$HOME/ran\"");
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let checkout = add_remote(&fx).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(remote_refs(&checkout).await, "");
+
+            end_process().await;
+            std::fs::write(fx.home.join("pushed"), "").unwrap();
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), 1);
+            assert!(!fx.info().await.branch_held_back);
+            assert!(remote_refs(&checkout).await.contains("issue-42-M001"));
         }
 
         #[tokio::test]

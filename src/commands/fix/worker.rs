@@ -8,7 +8,7 @@ use super::helpers::{
 use super::monitor::{monitor_ci_after_fix, monitor_pr_lifecycle};
 use super::pr::{
     ensure_changes_committed, format_changes, handle_pr_creation, has_unpushed_branch,
-    is_already_blocked, needs_agent,
+    is_already_blocked, is_branch_pushed, needs_agent, report_held_back_branch,
 };
 use super::question;
 use super::types::{AgentResult, IssueContext, WorktreeContext};
@@ -203,6 +203,16 @@ pub(crate) async fn run_agent_phase(
 
     let started = Instant::now();
 
+    // The agent held its branch back in this or an earlier `gru` process.
+    let mut held_back = if prompts.unpushed {
+        set_branch_held_back(&wt_ctx.minion_id, true).await;
+        true
+    } else {
+        implements
+            && info.as_ref().is_ok_and(|i| i.branch_held_back)
+            && still_held_back(issue_ctx, wt_ctx).await
+    };
+
     // Resume only if the agent has already run and its session is real.
     // Interrupted during Setup, or never established: start fresh.
     let use_resume = should_resume_session(backend, start_phase, wt_ctx.session_established);
@@ -212,8 +222,8 @@ pub(crate) async fn run_agent_phase(
             (None, Some(n)) if answer_pending => question::waiting_continuation_prompt(n),
             (None, issue_num) => continuation_prompt(prompts.command, issue_num),
         };
-        if prompts.unpushed {
-            println!("📤 The branch was never pushed — going back to the agent");
+        if held_back {
+            println!("📤 The branch was never pushed — telling the agent");
             prompt.push_str("\n\n");
             prompt.push_str(&unpushed_prompt(wt_ctx));
         }
@@ -264,7 +274,7 @@ pub(crate) async fn run_agent_phase(
     let mut handback_failure = None;
     let (mut refused, mut handed_back) = (false, false);
     // This run may already have been the chance to push.
-    let mut told_unpushed = prompts.unpushed;
+    let mut told_unpushed = held_back;
     while matches!(&result, Ok(r) if r.status.success()) && implements {
         let asked = result.as_mut().ok().and_then(|r| r.question.take());
         if let (Some(text), Some(issue_num)) = (&asked, issue_ctx.issue_num) {
@@ -335,6 +345,7 @@ pub(crate) async fn run_agent_phase(
         else {
             break;
         };
+        held_back = true;
         result = follow_up;
         adopt_session_of(wt_ctx, &result);
     }
@@ -346,19 +357,15 @@ pub(crate) async fn run_agent_phase(
     // the same user-visible #847 symptom when the branch has committed work,
     // so preservation runs for all three.
     //
-    // Not after telling the agent to push, though: it had ended its turn with an
-    // unpushed branch, maybe because its review wasn't finished, and once the
-    // branch is on GitHub the next resume would open a PR for it.
+    // Not if the agent held the branch back, though (see
+    // `MinionInfo::branch_held_back`): once it is on GitHub, a later run that
+    // succeeds leads to a PR, whether or not the review was finished.
     let agent_failed = match &result {
         Ok(r) => !r.status.success(),
         Err(_) => true,
     };
-    if agent_failed && told_unpushed {
-        log::warn!(
-            "⚠️  Not pushing branch '{}' for the agent; any unpushed commits are in {}",
-            wt_ctx.branch_name,
-            wt_ctx.checkout_path.display()
-        );
+    if agent_failed && held_back && still_held_back(issue_ctx, wt_ctx).await {
+        report_held_back_branch(issue_ctx, wt_ctx).await;
     } else if agent_failed && implements {
         try_preserve_branch_work(
             &issue_ctx.host,
@@ -499,6 +506,42 @@ async fn hand_back_uncommitted_changes(
     .await
 }
 
+/// Records whether the agent held its branch back
+/// (see [`MinionInfo::branch_held_back`]).
+async fn set_branch_held_back(minion_id: &str, held_back: bool) {
+    let mid = minion_id.to_string();
+    if let Err(e) = crate::minion_registry::with_registry(move |registry| {
+        registry.update(&mid, |info| info.branch_held_back = held_back)
+    })
+    .await
+    {
+        log::warn!("⚠️  Failed to record whether {minion_id} pushed its branch: {e:#}");
+    }
+}
+
+/// Whether a branch the agent held back is still missing on GitHub. Clears the
+/// record if not. If GitHub can't be asked, the branch counts as held back.
+async fn still_held_back(issue_ctx: &IssueContext, wt_ctx: &WorktreeContext) -> bool {
+    match is_branch_pushed(
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+        &issue_ctx.host,
+        &wt_ctx.branch_name,
+    )
+    .await
+    {
+        Ok(true) => {
+            set_branch_held_back(&wt_ctx.minion_id, false).await;
+            false
+        }
+        Ok(false) => true,
+        Err(e) => {
+            log::warn!("⚠️  Failed to check if the branch was pushed: {e:#}");
+            true
+        }
+    }
+}
+
 /// Tells the agent that its branch isn't on GitHub. Gru doesn't push it itself:
 /// the agent may have held it back because its review wasn't finished.
 fn unpushed_prompt(wt_ctx: &WorktreeContext) -> String {
@@ -541,6 +584,7 @@ async fn continue_unpushed_work(
         return None;
     }
     println!("📤 The agent didn't push its commits — asking it to finish");
+    set_branch_held_back(&wt_ctx.minion_id, true).await;
     run_follow_up(
         backend,
         issue_ctx,
