@@ -543,6 +543,17 @@ pub(crate) struct DaemonConfig {
     #[serde(default = "default_archive_ttl_hours")]
     pub(crate) archive_ttl_hours: u64,
 
+    /// Whether the Lab deletes build output (ignored directories with a
+    /// `CACHEDIR.TAG`, such as Cargo's `target/`) from a Minion's worktree once
+    /// its PR has merged (default: true).
+    #[serde(default = "default_clean_build_output")]
+    pub(crate) clean_build_output: bool,
+
+    /// The Lab starts and resumes no Minions while the disk that holds `~/.gru`
+    /// has less free space than this, in GB (default: 10, 0 = no minimum).
+    #[serde(default = "default_min_free_disk_gb")]
+    pub(crate) min_free_disk_gb: u64,
+
     /// Minutes an issue can be gru:in-progress without a live Minion before
     /// auto-recovery resets it to the configured daemon pickup label (`daemon.label`).
     /// Set to 0 to disable (recommended for multi-lab deployments where another
@@ -638,6 +649,8 @@ impl Default for DaemonConfig {
             max_retry_backoff_secs: default_max_retry_backoff_secs(),
             poll_interval_max_secs: default_poll_interval_max(),
             archive_ttl_hours: default_archive_ttl_hours(),
+            clean_build_output: default_clean_build_output(),
+            min_free_disk_gb: DEFAULT_MIN_FREE_DISK_GB,
             recovery_threshold_mins: default_recovery_threshold_mins(),
             auto_recovery: AutoRecoveryConfig::default(),
             logs: LabLogsConfig::default(),
@@ -982,6 +995,17 @@ fn default_poll_interval_max() -> u64 {
 
 /// Default TTL (in hours) before a stopped Minion with no signal is auto-archived.
 pub(crate) const DEFAULT_ARCHIVE_TTL_HOURS: u64 = 24;
+
+fn default_clean_build_output() -> bool {
+    true
+}
+
+/// Default free disk space, in GB, below which the Lab starts no Minions.
+pub(crate) const DEFAULT_MIN_FREE_DISK_GB: u64 = 10;
+
+fn default_min_free_disk_gb() -> u64 {
+    DEFAULT_MIN_FREE_DISK_GB
+}
 
 fn default_archive_ttl_hours() -> u64 {
     DEFAULT_ARCHIVE_TTL_HOURS
@@ -1452,6 +1476,14 @@ impl LabConfig {
 #
 # # Hours before a stopped Minion with no signal is auto-archived (default: 24)
 # archive_ttl_hours = 24
+#
+# # Delete build output such as Cargo's target/ from a Minion's worktree once
+# # its PR has merged (default: true)
+# clean_build_output = true
+#
+# # Start no Minions while the disk has less free space than this, in GB
+# # (default: 10, 0 = no minimum)
+# min_free_disk_gb = 10
 
 # [daemon.auto_recovery]
 # # Maximum resets within the window before escalating to gru:blocked (0 = disabled).
@@ -2724,6 +2756,22 @@ repos = ["owner/repo"]
         assert_eq!(config.daemon.label, "gru:todo");
         assert_eq!(config.daemon.max_resume_attempts, 3);
         assert_eq!(config.daemon.archive_ttl_hours, 24);
+        assert!(config.daemon.clean_build_output);
+        assert_eq!(config.daemon.min_free_disk_gb, 10);
+    }
+
+    #[test]
+    fn test_disk_settings_custom() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(
+                b"[daemon]\nrepos = [\"owner/repo\"]\nclean_build_output = false\n\
+                  min_free_disk_gb = 0\n",
+            )
+            .unwrap();
+        let config = LabConfig::load(temp_file.path()).unwrap();
+        assert!(!config.daemon.clean_build_output);
+        assert_eq!(config.daemon.min_free_disk_gb, 0);
     }
 
     #[test]

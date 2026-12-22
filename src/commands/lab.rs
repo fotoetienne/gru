@@ -11,7 +11,7 @@ use crate::pr_monitor;
 use crate::retry_queue::{RetryKind, RetryQueue};
 use crate::tmux::TmuxGuard;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -31,10 +31,11 @@ macro_rules! tprintln {
     }};
     ($($arg:tt)*) => {{
         let message = format!($($arg)*);
-        println!("[{}] {}", Local::now().format("%H:%M:%S"), message);
+        println!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), message);
         crate::lab_log::record(&message);
     }};
 }
+pub(crate) use tprintln;
 
 /// Quota waits in a row after which a quota exit counts as an ordinary
 /// failure, so a misdetected quota message can't requeue an issue forever.
@@ -457,6 +458,12 @@ pub(crate) async fn handle_lab(
         });
     }
 
+    let mut build_output_cleaner = crate::build_output::Cleaner::new(&config);
+    build_output_cleaner.tick();
+
+    let mut disk_paused = false;
+    note_disk_space(&config, &mut disk_paused);
+
     // Perform initial poll immediately for faster feedback
     if let Err(e) = poll_and_spawn(
         &config,
@@ -505,6 +512,9 @@ pub(crate) async fn handle_lab(
             _ = sleep(current_interval) => {
                 // Clean up finished child processes and enqueue retries for failures
                 reap_children(&config, &mut children, &mut retry_queue, &mut resumed_this_session).await;
+
+                build_output_cleaner.tick();
+                note_disk_space(&config, &mut disk_paused);
 
                 match poll_and_spawn(
                     &config,
@@ -575,7 +585,11 @@ pub(crate) async fn handle_lab(
                 //         start the timer without scanning so minions can re-register
                 //         after a lab restart.
                 // Some  → scan when RECOVERY_SCAN_INTERVAL has elapsed, then reset.
-                if config.daemon.recovery_threshold_mins > 0 {
+                if disk_paused || low_disk(&config) {
+                    // Interrupted Minions can't be resumed now. That mustn't
+                    // count as a reset, nor right after the pause.
+                    last_recovery_scan = None;
+                } else if config.daemon.recovery_threshold_mins > 0 {
                     match last_recovery_scan {
                         None => {
                             // First main-loop iteration after the initial startup poll:
@@ -653,6 +667,30 @@ pub(crate) async fn handle_lab(
     }
 
     Ok(0)
+}
+
+/// Logs when the Lab stops starting Minions for lack of disk space, and when it
+/// goes on.
+fn note_disk_space(config: &LabConfig, paused: &mut bool) {
+    let shortage =
+        crate::disk_space::shortage(config.daemon.min_free_disk_gb).unwrap_or_else(|e| {
+            log::warn!("⚠️  Failed to check free disk space: {e:#}");
+            None
+        });
+    match &shortage {
+        Some(shortage) if !*paused => tprintln!(
+            "⏸️  Paused for disk space: {shortage}. Starting no Minions until there is more; \
+             `gru clean` removes the worktrees of finished Minions"
+        ),
+        None if *paused => tprintln!("▶️  Enough disk space again; starting Minions"),
+        _ => {}
+    }
+    *paused = shortage.is_some();
+}
+
+/// Whether the Lab may start no Minion for lack of disk space.
+fn low_disk(config: &LabConfig) -> bool {
+    crate::disk_space::is_low(config.daemon.min_free_disk_gb)
 }
 
 /// Remove finished child processes from the tracking vec.
@@ -1417,7 +1455,7 @@ fn configured_repos(config: &LabConfig) -> HashSet<String> {
 
 /// Resolve the host for a given `owner/repo` from the Lab config.
 /// Returns `None` if the repo is not in the config.
-fn host_for_repo(config: &LabConfig, owner_repo: &str) -> Option<String> {
+pub(crate) fn host_for_repo(config: &LabConfig, owner_repo: &str) -> Option<String> {
     for spec in &config.daemon.repos {
         if let Some((host, owner, repo)) = parse_repo_entry_with_hosts(spec, &config.github_hosts) {
             if github::repo_slug(&owner, &repo) == owner_repo {
@@ -2686,7 +2724,7 @@ async fn resume_interrupted_minions(
     let mut resumed = 0;
 
     for candidate in &resumable {
-        if *available == 0 || shutting_down() {
+        if *available == 0 || shutting_down() || low_disk(config) {
             break;
         }
 
@@ -2832,7 +2870,7 @@ async fn resume_answered_minions(
         return Ok(resumed);
     }
     for candidate in find_waiting_minions(config).await? {
-        if *available == 0 || shutting_down() {
+        if *available == 0 || shutting_down() || low_disk(config) {
             break;
         }
         let (minion_id, info) = (&candidate.minion_id, &candidate.info);
@@ -3132,7 +3170,7 @@ async fn spawn_for_candidate_issues(
     let mut spawned = 0usize;
 
     for repo_spec in &config.daemon.repos {
-        if *available == 0 || shutdown_flag.load(Ordering::Acquire) {
+        if *available == 0 || shutdown_flag.load(Ordering::Acquire) || low_disk(config) {
             break;
         }
 
@@ -3190,7 +3228,7 @@ async fn spawn_for_candidate_issues(
         let mut spawned_this_repo = 0usize;
 
         for candidate in &candidates {
-            if *available == 0 || shutdown_flag.load(Ordering::Acquire) {
+            if *available == 0 || shutdown_flag.load(Ordering::Acquire) || low_disk(config) {
                 break;
             }
 
@@ -3369,6 +3407,14 @@ async fn poll_and_spawn(
     }
 
     if shutdown_flag.load(Ordering::Acquire) {
+        return Ok(PollResult {
+            spawned: 0,
+            slots_full: false,
+        });
+    }
+
+    // Retries stay queued and nothing is claimed, so no attempts are used up.
+    if low_disk(config) {
         return Ok(PollResult {
             spawned: 0,
             slots_full: false,
@@ -3580,8 +3626,8 @@ async fn dispatch_due_retries(
     let mut dispatched = 0usize;
 
     for entry in due {
-        if *available == 0 || shutting_down() {
-            // No slots left (or shutting down) — re-insert with original due_at preserved
+        if *available == 0 || shutting_down() || low_disk(config) {
+            // No slots or disk space left (or shutting down) — re-insert with original due_at preserved
             // so the backoff timer isn't reset on every slot-full poll cycle.
             retry_queue.reinsert(entry);
             continue;
@@ -4135,7 +4181,7 @@ async fn spawn_minion(
     )
     .with_context(|| format!("Invalid repo format: '{}'", repo))?;
 
-    let exe = std::env::current_exe().context("Failed to get current executable path")?;
+    let exe = gru_exe().context("Failed to get current executable path")?;
     let log_name = format_log_name(host, repo, issue_number);
     let (stdout_file, stderr_file, log_path) = setup_log_file(&log_name).await?;
 
@@ -6681,6 +6727,7 @@ esac
 
         let mut config = LabConfig::default();
         config.daemon.repos = vec!["o/r".to_string()];
+        config.daemon.min_free_disk_gb = 0;
         let mut children = Vec::new();
         let mut available = 2;
         let mut retries = RetryQueue::new(3, 0);
@@ -6717,6 +6764,130 @@ esac
         assert!(children.is_empty());
         assert!(calls().contains("--add-label gru:waiting"), "{}", calls());
         assert!(!calls().contains("gru:in-progress"), "{}", calls());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_lab_starts_nothing_while_disk_space_is_low() {
+        let test = "commands::lab::tests::test_lab_starts_nothing_while_disk_space_is_low";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        // Issue 42 has a retry, 43 an interrupted Minion, and 44 is new.
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    "issue list"*) echo '[{"number":44,"title":"t","body":"","labels":[{"name":"gru:todo"}]}]' ;;
+    "issue view"*) echo '{"title":"t","body":"","state":"OPEN","labels":[{"name":"gru:todo"}]}' ;;
+    *"--jq .state") echo open ;;
+esac
+"#,
+        )
+        .unwrap();
+        let gru = home.join("gru");
+        std::fs::write(&gru, "#!/bin/sh\nsleep 1\n").unwrap();
+        std::fs::set_permissions(&gru, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        std::env::set_var("GRU_TEST_EXE", &gru);
+        let mut info = make_resumable("M001", "o/r", Some(43)).info;
+        info.worktree = home.join("work");
+        std::fs::create_dir_all(info.worktree.join("checkout/.git")).unwrap();
+        info.mode = MinionMode::Stopped;
+        info.pid = None;
+        info.pr = None;
+        info.set_phase(OrchestrationPhase::RunningAgent);
+        info.attempt_count = 1;
+        with_registry(move |reg| reg.register("M001".to_string(), info))
+            .await
+            .unwrap();
+
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["o/r".to_string()];
+        config.daemon.max_slots = 5;
+        config.daemon.min_free_disk_gb = u64::MAX;
+        let mut retries = RetryQueue::new(3, 0);
+        assert!(retries.enqueue_failure(
+            "github.com",
+            "o",
+            "r",
+            42,
+            1,
+            "failed",
+            None,
+            None,
+            labels::TODO
+        ));
+        let attempt = retries.pending_entries()[0].attempt;
+        let (mut children, mut resumed) = (Vec::new(), HashSet::new());
+        let (mut checks, shutdown) = (HashMap::new(), AtomicBool::new(false));
+        let mut paused = false;
+        note_disk_space(&config, &mut paused);
+        assert!(paused);
+
+        // Also if space runs out in the middle of a poll.
+        let (mut free, no_retries) = (5, RetryQueue::new(3, 0));
+        let started = dispatch_due_retries(&config, &mut retries, &mut children, &mut free).await;
+        assert_eq!(started.unwrap(), 0);
+        let started = resume_interrupted_minions(
+            &config,
+            &mut children,
+            &mut free,
+            3,
+            &mut resumed,
+            &no_retries,
+        );
+        assert_eq!(started.await.unwrap(), 0);
+        let started = spawn_for_candidate_issues(
+            &config,
+            &mut children,
+            &mut free,
+            labels::TODO,
+            &shutdown,
+            &mut retries,
+        );
+        assert_eq!(started.await.unwrap(), 0);
+        let poll = poll_and_spawn(
+            &config,
+            &mut children,
+            &mut retries,
+            false,
+            &mut resumed,
+            &mut checks,
+            &shutdown,
+        );
+        assert_eq!(poll.await.unwrap().spawned, 0);
+        assert!(children.is_empty() && resumed.is_empty());
+        let calls = std::fs::read_to_string(home.join("gh.calls")).unwrap_or_default();
+        assert!(!calls.contains("issue edit"), "nothing claimed: {calls}");
+        let entries = retries.pending_entries();
+        assert_eq!((entries.len(), entries[0].attempt), (1, attempt));
+        let count = with_registry(|reg| Ok(reg.get("M001").unwrap().attempt_count));
+        assert_eq!(count.await.unwrap(), 1);
+
+        config.daemon.min_free_disk_gb = 0;
+        note_disk_space(&config, &mut paused);
+        assert!(!paused);
+        let poll = poll_and_spawn(
+            &config,
+            &mut children,
+            &mut retries,
+            false,
+            &mut resumed,
+            &mut checks,
+            &shutdown,
+        );
+        assert_eq!(
+            poll.await.unwrap().spawned,
+            3,
+            "retry, resume and new issue"
+        );
+        for child in &mut children {
+            child.child.wait().await.unwrap();
+        }
     }
 
     #[test]
@@ -6776,6 +6947,7 @@ esac
             .unwrap();
         let mut config = LabConfig::default();
         config.daemon.repos = vec!["o/r".to_string()];
+        config.daemon.min_free_disk_gb = 0;
         (home, config)
     }
 
@@ -6847,6 +7019,19 @@ esac
         let answer = comment_line(3, "me", "OWNER", "A");
         set_comments(&answer);
         assert!(!poll(0).await, "no free slot");
+        let mut low = config.clone();
+        low.daemon.min_free_disk_gb = u64::MAX;
+        let resumed = resume_answered_minions(
+            &low,
+            &mut Vec::new(),
+            &mut 1,
+            3,
+            &mut HashSet::new(),
+            &mut *retries.lock().await,
+        )
+        .await;
+        assert_eq!(resumed.unwrap(), 0, "not enough disk space");
+        assert!(!log.exists());
 
         // GitHub is unreachable for the report: tried again, but not right away.
         std::fs::write(home.join("offline"), "").unwrap();

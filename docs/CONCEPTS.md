@@ -19,7 +19,7 @@ Each Minion works in an isolated **git worktree** under `~/.gru/work/`. Your mai
 └── checkout/   ← the actual git worktree
 ```
 
-The worktree's branch is named `minion/issue-42-M001`. Worktrees persist after the PR merges; run `gru clean` to remove them.
+The worktree's branch is named `minion/issue-42-M001`. Worktrees persist after the PR merges; run `gru clean` to remove them. The Lab deletes only their [build output](LAB.md#build-output) earlier.
 
 ## Labels as State
 

@@ -1627,6 +1627,28 @@ impl<'a> Claims<'a> {
     }
 }
 
+/// Locks every Minion that owns `dir` or something in it, so none can start
+/// there while the locks are held. Fails if one of them is running or waits for
+/// an answer.
+pub(crate) fn lock_idle_owners(dir: &Path) -> Result<Vec<crate::minion_lock::MinionLock>> {
+    let acquire = |id: &str| match crate::minion_lock::MinionLock::try_acquire_for_cleanup(id) {
+        Ok(lock) => Some(lock),
+        Err(e) => {
+            let held = e.downcast_ref::<crate::session_claim::SessionClaimError>();
+            if held.is_none() {
+                log::warn!("⚠️  Failed to lock Minion {id}: {e:#}");
+            }
+            None
+        }
+    };
+    let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire)
+        .with_refresh(Box::new(reload_registry_owners));
+    claims
+        .claim(dir, None)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(claims.held.into_values().collect())
+}
+
 /// Remove cleanable worktrees and orphaned registry entries from disk.
 ///
 /// Also prunes stale worktree references from bare repos. Handles git worktree

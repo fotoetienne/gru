@@ -62,7 +62,7 @@ On each poll, the Lab works in this order:
 3. Resumes interrupted Minions and the ones marked in step 1.
 4. Claims new `gru:todo` issues.
 
-Steps 2 to 4 only use free slots. A slot is taken by any running Minion on the machine, including Minions started with `gru do` and Minions left running by an earlier Lab. When all `max_slots` are busy, the Lab waits for the next poll.
+While [disk space is low](#low-disk-space), the Lab does none of this. Steps 2 to 4 only use free slots. A slot is taken by any running Minion on the machine, including Minions started with `gru do` and Minions left running by an earlier Lab. When all `max_slots` are busy, the Lab waits for the next poll.
 
 Within a repo, issues with a `priority:critical` label go first, then `priority:high`, then `priority:medium`, then unlabeled issues, then `priority:low`. Claiming an issue swaps `gru:todo` for `gru:in-progress`.
 
@@ -246,6 +246,31 @@ In these cases the Minion stops monitoring the PR and labels stay as they are:
 If a rebase failed, the Minion posts an escalation comment on the PR. If reviews are left unaddressed when it stops, it posts a comment saying so, with the `gru resume <id>` command that restarts it.
 
 The PR then waits for you. If the Lab is running, a later review or merge conflict wakes the Minion up again (see below), as long as its resume count is below `max_resume_attempts`. If the PR is labeled `gru:auto-merge`, the auto-merge sweep merges it once it's ready and passes any merge policy (for example after a human approves it or CI goes green), unless it's labeled `gru:needs-human-review` or its Minion is `Failed`.
+
+## Disk space
+
+### Build output
+
+Each Minion builds in its own worktree, which for a Rust repo can take 4 to 15 GB. When a Minion's PR has merged and its process has ended, the Lab deletes the build output from its worktree. The rest of the worktree, the logs and the branch stay until you run `gru clean`.
+
+The Lab looks for merged PRs at startup and then about every 5 minutes. It asks GitHub about a PR that hasn't merged less and less often, down to every 30 minutes, so the deletion can come that much later. It covers every Minion in the local registry, including those started with `gru do`. Without a running Lab, build output stays until `gru clean`.
+
+A directory is deleted only if all of these hold:
+
+- Git ignores it.
+- It has no tracked files.
+- It isn't a symlink.
+- It contains a valid [`CACHEDIR.TAG`](https://bford.info/cachedir/) file. Cargo writes one in `target/`; some other tools mark their caches the same way. `node_modules/`, for example, has none and stays.
+
+The worktree of a Minion that is running, waiting for an answer, or whose PR isn't merged is never touched. To turn this off, set `clean_build_output = false` under `[daemon]`.
+
+### Low disk space
+
+Before the Lab starts or resumes a Minion, it checks the free space on the disk that holds `~/.gru`. Below `min_free_disk_gb` (under `[daemon]`, default 10; 0 turns the check off), it starts, resumes and wakes up nothing. It says so once in its log and continues by itself on the first poll that finds enough space, which can be up to `poll_interval_max_secs` later.
+
+Issues keep their labels meanwhile, and retries stay queued, so the pause uses up no retry or resume attempts. A `--timeout` deadline from `gru do` keeps running, though: if it passes during the pause, an interrupted Minion fails as described under [`gru:failed`](#grufailed). Running Minions continue, and the Lab still deletes build output. To make room yourself, run `gru clean`.
+
+`gru status` shows the pause too. It checks the disk itself, with the setting in `~/.gru/config.toml`. For a Lab started with another `--config`, run `GRU_CONFIG_PATH=<file> gru status`.
 
 ## Restarts
 
