@@ -75,6 +75,19 @@
 # to disable TTL-based archiving.
 # archive_ttl_hours = 24
 
+# Delete the build output in a Minion's worktree once its PR has merged and its
+# process has ended. The rest of the worktree stays until `gru clean`. Only
+# directories that git ignores, that have no tracked files, and that contain a
+# CACHEDIR.TAG file (such as Cargo's target/) are deleted.
+# clean_build_output = true
+
+# Free space, in GB, that the disk with ~/.gru must have for the Lab to start or
+# resume Minions. Below it, the Lab waits until there is space again, without
+# using up retries. Running Minions continue. Only the space that is free right
+# now counts, not what they are still going to use, so set this to about
+# max_slots times the size of one build. Set to 0 to turn this off.
+# min_free_disk_gb = 10
+
 # Minutes an issue can be gru:in-progress with no live Minion before the
 # lab auto-resets it to the configured daemon pickup label (`daemon.label`).
 # Set to 0 to disable (recommended for multi-lab deployments where another

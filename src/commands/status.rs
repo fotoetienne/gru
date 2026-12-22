@@ -189,6 +189,22 @@ fn quota_pause_display(
     ))
 }
 
+/// Says that the Lab starts no Minions for lack of disk space, if so.
+fn low_disk_notice(min_gb: u64) -> Option<String> {
+    match crate::disk_space::shortage(min_gb) {
+        Ok(shortage) => shortage.map(|shortage| {
+            format!(
+                "⏸️  Low disk space: {shortage}. gru lab is paused, starting no Minions until \
+                 there is more."
+            )
+        }),
+        Err(e) => Some(format!(
+            "⏸️  Can't check free disk space: {e:#}. gru lab is paused, starting no Minions \
+             until it can."
+        )),
+    }
+}
+
 /// Lists agents whose usage quota is exhausted, if any.
 fn print_paused_agents(pauses: &[crate::agent_quota::QuotaPause]) {
     if pauses.is_empty() {
@@ -394,6 +410,15 @@ pub(crate) async fn handle_status(
 ) -> Result<i32> {
     // Spawn non-blocking version check in background (runs while we do real work)
     let mut version_rx = crate::version_check::spawn_version_check();
+
+    // First, because the steps below may fail on a full disk.
+    let min_gb = config::try_load_config().map_or(config::DEFAULT_MIN_FREE_DISK_GB, |c| {
+        c.daemon.min_free_disk_gb
+    });
+    if let Some(notice) = low_disk_notice(min_gb) {
+        println!("{notice}");
+        println!();
+    }
 
     // Prune stale entries using the shared three-phase approach that checks
     // GitHub PR status before removing entries with open PRs.
@@ -697,6 +722,18 @@ mod tests {
     }
 
     // --- calculate_uptime tests ---
+
+    #[test]
+    fn test_low_disk_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(low_disk_notice(0), None);
+        let notice = low_disk_notice(u64::MAX).unwrap();
+        assert!(
+            notice.contains("Low disk space") && notice.contains("gru lab is paused"),
+            "{notice}"
+        );
+    }
 
     #[test]
     fn test_quota_pause_display() {

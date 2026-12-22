@@ -147,6 +147,8 @@ git commit --no-verify
 - `src/merge_readiness.rs` - PR merge readiness assessment
 - `src/session_claim.rs` - Session/workspace claiming logic
 - `src/version_check.rs` - Latest-release lookup and startup "new version available" notice
+- `src/build_output.rs` - Deletes build output (ignored directories with a `CACHEDIR.TAG`) of Minions whose PR has merged; run in the background by `gru lab`
+- `src/disk_space.rs` - Free-space check on the disk with `~/.gru`; below `daemon.min_free_disk_gb` the Lab starts no Minions
 - `src/silence_watchdog.rs` - Decides when a silent agent is stuck (phase-aware idle limits, hard cap)
 - `src/process_activity.rs` - CPU and disk usage sampling for an agent's process tree
 - `src/shutdown.rs` - Process-wide shutdown signal; lets long sleeps (e.g. rate-limit backoff) return early on Ctrl-C

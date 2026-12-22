@@ -585,6 +585,7 @@ dependencies = [
  "once_cell",
  "regex",
  "rmcp",
+ "rustix",
  "schemars",
  "serde",
  "serde-saphyr",

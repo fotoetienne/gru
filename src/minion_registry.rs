@@ -1133,7 +1133,7 @@ impl MinionInfo {
     /// only when its auto-created path ends with its (non-empty) branch. Anything
     /// inside a `checkout/` component is a borrowed subdirectory. Keep in sync
     /// with `Workspace::work_dir` and the prompt workspace setup.
-    fn is_managed_dir(&self, work_dir: &Path) -> bool {
+    pub(crate) fn is_managed_dir(&self, work_dir: &Path) -> bool {
         match self.command.as_str() {
             "do" | "adopt" | "review" => return self.worktree.starts_with(work_dir),
             // An explicit flag from `gru prompt` wins, even for a checkout

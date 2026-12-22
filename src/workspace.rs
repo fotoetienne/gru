@@ -27,7 +27,6 @@ thread_local! {
 /// - `state`: State files (e.g., minion ID counter)
 #[derive(Clone)]
 pub(crate) struct Workspace {
-    #[allow(dead_code)] // Accessed via root() in tests
     root: PathBuf,
     repos: PathBuf,
     work: PathBuf,
@@ -146,7 +145,6 @@ impl Workspace {
     }
 
     /// Returns a reference to the workspace root directory path (`~/.gru`).
-    #[cfg(test)]
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
