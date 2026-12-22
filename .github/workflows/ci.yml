@@ -7,8 +7,8 @@ on:
   pull_request:
 
 jobs:
-  check:
-    name: Check
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -19,10 +19,37 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # No shared-key: each job needs a cache of its own, because the first job
+      # to finish saves it and the others then can't.
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "cargo-deps"
+
+      - name: Install Just
+        uses: extractions/setup-just@v4
+
+      - name: Check formatting
+        run: just fmt-check
+
+      - name: Run clippy
+        run: just lint
+
+      - name: Check without dev-dependencies
+        run: just check-bin
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # No shared-key: each job needs a cache of its own, because the first job
+      # to finish saves it and the others then can't.
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Install Just
         uses: extractions/setup-just@v4
@@ -30,8 +57,10 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@cargo-nextest
 
-      - name: Run checks
-        run: just check
+      - name: Run tests
+        run: just test
+        env:
+          NEXTEST_PROFILE: ci
 
   audit:
     name: Security Audit
@@ -42,11 +71,6 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "cargo-deps"
 
       - name: Install Just
         uses: extractions/setup-just@v4

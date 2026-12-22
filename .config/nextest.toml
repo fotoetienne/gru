@@ -1,0 +1,5 @@
+# Used in GitHub Actions through NEXTEST_PROFILE=ci.
+[profile.ci]
+# The runners have 4 cores, but the slowest tests mostly wait for timeouts and
+# subprocesses, so run more tests at once than there are cores.
+test-threads = 12

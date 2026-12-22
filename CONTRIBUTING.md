@@ -63,7 +63,7 @@ Before submitting a PR, run:
 just check
 ```
 
-This runs a formatting check, linting, tests, and a build in one command. The pre-commit hooks run these same checks automatically if you've enabled them.
+This runs a formatting check, linting, a compile check without dev-dependencies, and tests in one command. The pre-commit hooks run formatting, linting and tests automatically if you've enabled them.
 
 ## Pre-Commit Hooks
 
@@ -74,6 +74,8 @@ The `.githooks/pre-commit` hook runs on every commit:
 3. **Clippy linter** (`just lint`)
 4. **Tests** (`just test`)
 5. **TODO/FIXME warnings** (non-blocking)
+
+`just lint` and `just test` remember the files they passed for (`.githooks/run-check`), and the hook skips them if the commit has exactly those files. Running `cargo` directly isn't remembered.
 
 If a hook fails, fix the issue and re-commit. Do not use `git add -A` or `git add .` — always stage files explicitly.
 
