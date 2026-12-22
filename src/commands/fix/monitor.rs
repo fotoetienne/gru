@@ -1010,9 +1010,8 @@ struct MonitorLoopState {
     ci_escalated: bool,
     /// See [`minion_registry::MinionInfo::ci_refused`].
     ci_refused: bool,
-    /// Since when the checks have passed after a refusal
-    /// (see [`ci_refusal::clear_if_passed`]).
-    ci_passed_since: Option<tokio::time::Instant>,
+    /// This monitor has set `gru:blocked` for the refusal.
+    ci_refusal_labelled: bool,
     issue_was_blocked: bool,
     rebase_attempts: usize,
     judge_state: JudgeState,
@@ -1234,7 +1233,7 @@ impl MonitorLoopState {
             issue_comment_round: 0,
             ci_escalated: false,
             ci_refused: false,
-            ci_passed_since: None,
+            ci_refusal_labelled: false,
             issue_was_blocked: false,
             rebase_attempts: 0,
             judge_state: JudgeState::new(),
@@ -4291,7 +4290,6 @@ pub(crate) async fn monitor_pr_lifecycle(
         let interval = if state.judge_state.has_pending_merge()
             || state.judge_state.has_pending_escalation()
             || state.judge_state.has_pending_cancel()
-            || state.ci_passed_since.is_some()
         {
             PENDING_MERGE_CHECK_INTERVAL
         } else {

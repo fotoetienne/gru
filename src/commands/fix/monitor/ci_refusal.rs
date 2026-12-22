@@ -14,10 +14,6 @@ use crate::minion_registry::with_registry;
 /// billing, and it stops every PR of the account, so there's no hurry.
 const REFUSED_POLL_UNITS: u32 = 300;
 
-/// How long the checks have to pass before a refusal is over, in
-/// [`MONITOR_SLEEP_UNIT`]s. Right after a push, only some may be registered.
-const PASSED_UNITS: u32 = 60;
-
 /// Whether the registry says that a refusal was reported and isn't over.
 pub(super) async fn load(minion_id: &str) -> bool {
     match question::load_info(minion_id).await {
@@ -62,27 +58,29 @@ fn refusal_comment(refusal: &CiRefused, minion_id: &str) -> String {
     )
 }
 
-/// Comments on the PR and labels it and the issue `gru:blocked`. An error if the
-/// comment couldn't be posted.
+/// Posts the comment on the PR.
 async fn report(
     issue: &IssueContext,
     pr_num: u64,
     minion_id: &str,
     refusal: &CiRefused,
 ) -> Result<()> {
-    let (host, owner, repo) = (&*issue.host, &*issue.owner, &*issue.repo);
     let body = refusal_comment(refusal, minion_id);
-    ci::post_escalation_comment_body(host, owner, repo, pr_num, &body).await?;
-    if let Some(issue_num) = issue.issue_num {
-        let marked = github::mark_issue_blocked_via_cli(host, owner, repo, issue_num).await;
-        if let Err(e) = marked {
-            log::warn!("⚠️  Failed to update the labels of issue #{issue_num}: {e:#}");
-        }
-    }
-    Ok(())
+    ci::post_pr_comment(&issue.host, &issue.owner, &issue.repo, pr_num, &body).await
 }
 
-/// [`report`]s a refusal for a Minion without a PR monitor, unless it was already.
+/// Labels the PR and the issue `gru:blocked`. Can be repeated.
+async fn label(issue: &IssueContext, pr_num: u64) -> Result<()> {
+    let (host, owner, repo) = (&*issue.host, &*issue.owner, &*issue.repo);
+    let pr = ci::add_blocked_label(host, owner, repo, pr_num).await;
+    if let Some(issue_num) = issue.issue_num {
+        github::mark_issue_blocked_via_cli(host, owner, repo, issue_num).await?;
+    }
+    pr
+}
+
+/// [`report`]s and [`label`]s a refusal for a Minion without a PR monitor, unless it
+/// was already. Nothing here tries again if the labels fail.
 pub(super) async fn report_unmonitored(
     issue: &IssueContext,
     pr_num: u64,
@@ -94,7 +92,8 @@ pub(super) async fn report_unmonitored(
     }
     let reported = async {
         report(issue, pr_num, minion_id, refusal).await?;
-        save(minion_id, true).await
+        save(minion_id, true).await?;
+        label(issue, pr_num).await
     };
     if let Err(e) = reported.await {
         log::warn!("⚠️  Failed to report refused CI jobs on PR #{pr_num}: {e:#}");
@@ -108,14 +107,19 @@ pub(super) async fn hold(
     refusal: &CiRefused,
 ) -> LoopAction {
     println!("💳 PR #{}: {refusal}", ctx.pr_number);
+    let Ok(pr_num) = ctx.pr_number.parse() else {
+        return wait(state, ctx).await;
+    };
     if !state.ci_refused {
-        let reported = match ctx.pr_number.parse() {
-            Ok(pr) => report(ctx.issue_ctx, pr, &ctx.wt_ctx.minion_id, refusal).await,
-            Err(e) => Err(anyhow::Error::new(e)),
-        };
-        match reported {
+        match report(ctx.issue_ctx, pr_num, &ctx.wt_ctx.minion_id, refusal).await {
             Ok(()) => state.ci_refused = true,
             Err(e) => log::warn!("⚠️  Failed to report that, trying again later: {e:#}"),
+        }
+    }
+    if state.ci_refused && !state.ci_refusal_labelled {
+        match label(ctx.issue_ctx, pr_num).await {
+            Ok(()) => state.ci_refusal_labelled = true,
+            Err(e) => log::warn!("⚠️  Failed to set the labels, trying again later: {e:#}"),
         }
     }
     if state.ci_refused {
@@ -168,7 +172,10 @@ pub(super) async fn hold_if_refused(
             } else if state.ci_refused {
                 // The labels stay for the failure that was escalated before.
                 match save(&ctx.wt_ctx.minion_id, false).await {
-                    Ok(()) => state.ci_refused = false,
+                    Ok(()) => {
+                        state.ci_refused = false;
+                        state.ci_refusal_labelled = false;
+                    }
                     Err(e) => log::warn!("⚠️  {e:#}; trying again"),
                 }
             }
@@ -200,16 +207,8 @@ pub(super) async fn clear_if_passed(
     if !state.ci_refused {
         return None;
     }
-    let passed_since = state.ci_passed_since.take();
     match look(state, ctx).await {
-        Ok(Ok(PrChecks::Passed)) => {
-            let since = *state
-                .ci_passed_since
-                .insert(passed_since.unwrap_or_else(tokio::time::Instant::now));
-            if since.elapsed() >= MONITOR_SLEEP_UNIT * PASSED_UNITS {
-                clear(state, ctx).await;
-            }
-        }
+        Ok(Ok(PrChecks::Passed)) => clear(state, ctx).await,
         Ok(Ok(_)) => {}
         Ok(Err(e)) => log::warn!("⚠️  Failed to look for rerun checks: {e:#}"),
         Err(action) => return Some(action),
@@ -233,7 +232,7 @@ pub(super) async fn clear(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>
                 ctx.pr_number
             );
             state.ci_refused = false;
-            state.ci_passed_since = None;
+            state.ci_refusal_labelled = false;
             // These go with the labels.
             state.ci_escalated = false;
             state.issue_was_blocked = false;
@@ -259,8 +258,8 @@ async fn unblock(
 }
 
 /// For a Minion with a reported refusal and no running monitor: removes
-/// `gru:blocked` if the checks pass now or the PR is `merged`. Returns whether they really failed, so
-/// that the Minion has something to fix.
+/// `gru:blocked` if the checks pass now or the PR is `merged`. Returns whether they
+/// really failed, so that the Minion has something to fix.
 pub(crate) async fn settle_unmonitored(
     repo: (&str, &str, &str),
     pr_number: &str,
@@ -291,6 +290,7 @@ printf '%s\n' "$*" >> "$HOME/gh.calls"
 read -r ci < "$HOME/ci"
 case "$*" in
     "pr comment"*) if [ -f "$HOME/offline" ]; then echo "HTTP 403" >&2; exit 1; fi ;;
+    *--add-label" "gru:blocked*) if [ -f "$HOME/no_labels" ]; then echo "HTTP 403" >&2; exit 1; fi ;;
     *--remove-label*) if [ -f "$HOME/offline" ]; then echo "HTTP 403" >&2; exit 1; fi ;;
     "pr view"*headRefOid*) echo abc ;;
     "issue view"*) echo '{"title":"t","body":"","state":"OPEN","labels":[{"name":"gru:blocked"}]}' ;;
@@ -302,9 +302,11 @@ case "$*" in
         esac ;;
     *check-runs*)
         status=completed; result=failure
+        at=2026-01-01T00:00:00Z
         [ "$ci" = passed ] && result=success
+        [ "$ci" = just_passed ] && result=success && at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
         [ "$ci" = rerunning ] && status=in_progress
-        echo '{"id":5,"name":"test","status":"'$status'","conclusion":"'$result'"}' ;;
+        echo '{"id":5,"name":"test","status":"'$status'","conclusion":"'$result'","completed_at":"'$at'"}' ;;
     *statusCheckRollup*) echo '{}' ;;
     *pulls/9*) echo '{"state":"open","merged":false,"mergeable":true,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z","labels":[]}' ;;
 esac
@@ -329,12 +331,6 @@ esac
     async fn failed_checks(fx: &Fixture, state: &mut MonitorLoopState) {
         let action = handle_failed_checks(state, &fx.ctx(), 1).await;
         assert!(matches!(action, LoopAction::Continue));
-    }
-
-    async fn look_twice(fx: &Fixture, state: &mut MonitorLoopState) {
-        clear_if_passed(state, &fx.ctx()).await;
-        tokio::time::sleep(MONITOR_SLEEP_UNIT * PASSED_UNITS).await;
-        clear_if_passed(state, &fx.ctx()).await;
     }
 
     fn comments(fx: &Fixture) -> usize {
@@ -365,7 +361,7 @@ esac
         // Nor does a restarted monitor repeat it.
         let mut state = new_state();
         state.ci_refused = load("M001").await;
-        for ci in ["refused", "unreadable", "rerunning"] {
+        for ci in ["refused", "unreadable", "rerunning", "just_passed"] {
             set_ci(&fx, ci);
             failed_checks(&fx, &mut state).await;
             clear_if_passed(&mut state, &fx.ctx()).await;
@@ -389,14 +385,10 @@ esac
         // The labels have to go, so that is tried again too.
         set_ci(&fx, "passed");
         std::fs::write(fx.home.join("offline"), "").unwrap();
-        look_twice(&fx, &mut state).await;
+        clear_if_passed(&mut state, &fx.ctx()).await;
         assert!(state.ci_refused && fx.info().await.ci_refused);
         std::fs::remove_file(fx.home.join("offline")).unwrap();
-        // Other checks may have passed before all are registered.
-        state.ci_passed_since = None;
         clear_if_passed(&mut state, &fx.ctx()).await;
-        assert!(state.ci_refused);
-        look_twice(&fx, &mut state).await;
         assert!(!state.ci_refused && !fx.info().await.ci_refused);
         let gh = fx.gh_calls();
         assert!(gh.contains("pr edit 9 --repo o/r --remove-label gru:blocked"));
@@ -453,12 +445,37 @@ esac
         set_ci(&fx, "refused");
         failed_checks(&fx, &mut state).await;
         set_ci(&fx, "passed");
-        look_twice(&fx, &mut state).await;
+        clear_if_passed(&mut state, &fx.ctx()).await;
         assert!(!state.ci_refused && !state.ci_escalated && !state.issue_was_blocked);
         assert!(fx
             .gh_calls()
             .contains("pr edit 9 --repo o/r --remove-label gru:blocked"));
         assert_eq!(fx.prompts(), "");
+    }
+
+    /// The comment is posted only once, but missing labels are tried again.
+    #[tokio::test]
+    async fn test_failed_labels_are_retried() {
+        if ran_in_child("test_failed_labels_are_retried") {
+            return;
+        }
+        let fx = fixture().await;
+        let mut state = new_state();
+        set_ci(&fx, "refused");
+        std::fs::write(fx.home.join("no_labels"), "").unwrap();
+        failed_checks(&fx, &mut state).await;
+        assert!(state.ci_refused && !state.ci_refusal_labelled);
+        std::fs::remove_file(fx.home.join("no_labels")).unwrap();
+        for _ in 0..2 {
+            failed_checks(&fx, &mut state).await;
+            assert!(state.ci_refusal_labelled);
+        }
+        let gh = fx.gh_calls();
+        for target in ["pr edit 9", "issue edit 42"] {
+            let add = format!("{target} --repo o/r --add-label gru:blocked");
+            assert_eq!(gh.matches(&add).count(), 2, "{gh}");
+        }
+        assert_eq!(comments(&fx), 1);
     }
 
     /// As after a fix was pushed: the fix loop itself runs into the refusal.

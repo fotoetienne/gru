@@ -477,6 +477,7 @@ impl From<RawCheckRun> for CheckRun {
         });
         CheckRun {
             id: None,
+            completed_at: None,
             name: raw.name,
             status: raw.status,
             conclusion: raw.conclusion,
@@ -1077,6 +1078,7 @@ fn check_runs_from_poll(data: &graphql::PrPollData) -> Vec<CheckRun> {
         .iter()
         .map(|cr| CheckRun {
             id: None,
+            completed_at: None,
             name: String::new(),
             status: cr
                 .status
@@ -4214,6 +4216,7 @@ mod tests {
     fn make_check(conclusion: Option<crate::ci::CheckConclusion>) -> CheckRun {
         CheckRun {
             id: None,
+            completed_at: None,
             name: String::new(),
             status: Default::default(),
             conclusion,
@@ -4229,6 +4232,7 @@ mod tests {
     ) -> CheckRun {
         CheckRun {
             id: None,
+            completed_at: None,
             name: String::new(),
             status,
             conclusion,

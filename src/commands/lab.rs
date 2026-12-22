@@ -7031,7 +7031,9 @@ case "$*" in
     *check-runs/5/annotations*)
         [ -f "$HOME/refused" ] && echo '[{"message":"The job was not started because of a billing issue."}]' || echo '[]' ;;
     *check-runs*) read -r result < "$HOME/result"
-        echo '{"id":5,"name":"test","status":"completed","conclusion":"'$result'"}' ;;
+        at=2026-01-01T00:00:00Z
+        [ -f "$HOME/recent" ] && at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        echo '{"id":5,"name":"test","status":"completed","conclusion":"'$result'","completed_at":"'$at'"}' ;;
     *statusCheckRollup*) echo '{}' ;;
     *graphql*) exit 1 ;;
     *pulls/9/reviews*) ;;
@@ -7086,7 +7088,14 @@ esac
         let (info, _) = scan(&home, &config, true).await;
         assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
 
+        // Just after a push, the only check registered so far has passed.
         std::fs::write(home.join("result"), "success\n").unwrap();
+        std::fs::write(home.join("recent"), "").unwrap();
+        let (info, edits) = scan(&home, &config, true).await;
+        assert!(info.ci_refused);
+        assert_eq!(edits, "");
+
+        std::fs::remove_file(home.join("recent")).unwrap();
         let (info, edits) = scan(&home, &config, true).await;
         assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
         assert!(!info.ci_refused);
