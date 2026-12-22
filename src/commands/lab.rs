@@ -5763,7 +5763,8 @@ async fn judge_workdir() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-/// Returns `true` if the Minion has an unfinished quota-interrupted response.
+/// Returns `true` if the Minion has an unfinished quota-interrupted response or
+/// CI fix.
 /// `MinionInfo.worktree` is the Minion directory, where the marker lives. A
 /// lookup error counts as pending, so a PR isn't released on a failed check.
 fn has_pending_quota_response(info: &MinionInfo) -> bool {
@@ -5771,6 +5772,7 @@ fn has_pending_quota_response(info: &MinionInfo) -> bool {
         .join(crate::commands::fix::monitor::QUOTA_PENDING_MARKER)
         .try_exists()
         .unwrap_or(true)
+        || crate::ci::is_follow_up_pending(&info.worktree)
 }
 
 /// Predicate: returns `true` if a non-archived entry in `minions` matches the
@@ -8926,19 +8928,21 @@ esac
             "42",
             |_| false
         ));
-        std::fs::write(
-            dir.path()
-                .join(crate::commands::fix::monitor::QUOTA_PENDING_MARKER),
-            "{}",
-        )
-        .unwrap();
         let minions = vec![("M001".to_string(), info)];
-        assert!(minion_has_pr_entry_with(
-            &minions,
-            "owner/repo",
-            "42",
-            |_| false
-        ));
+        for marker in [
+            crate::commands::fix::monitor::QUOTA_PENDING_MARKER,
+            crate::ci::FOLLOW_UP_MARKER,
+        ] {
+            let marker = dir.path().join(marker);
+            std::fs::write(&marker, "{}").unwrap();
+            assert!(minion_has_pr_entry_with(
+                &minions,
+                "owner/repo",
+                "42",
+                |_| false
+            ));
+            std::fs::remove_file(&marker).unwrap();
+        }
     }
 
     #[test]

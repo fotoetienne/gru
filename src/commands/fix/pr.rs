@@ -69,7 +69,7 @@ pub(crate) fn needs_agent(err: &anyhow::Error) -> bool {
 const MAX_LISTED_CHANGES: usize = 20;
 
 /// Joins `git status` lines for display, capped at [`MAX_LISTED_CHANGES`].
-pub(super) fn format_changes(changes: &[String]) -> String {
+pub(crate) fn format_changes(changes: &[String]) -> String {
     let mut lines: Vec<String> = changes.iter().take(MAX_LISTED_CHANGES).cloned().collect();
     if changes.len() > MAX_LISTED_CHANGES {
         lines.push(format!(

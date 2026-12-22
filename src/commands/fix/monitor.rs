@@ -1329,6 +1329,15 @@ async fn handle_ready_to_merge(
         );
         return LoopAction::Continue;
     }
+    if ci::is_follow_up_pending(&ctx.wt_ctx.minion_dir) {
+        println!(
+            "⏸️  PR #{} has a CI fix that was cut off — not merging until it finishes (to \
+             dismiss, delete {})",
+            ctx.pr_number,
+            ctx.wt_ctx.minion_dir.join(ci::FOLLOW_UP_MARKER).display()
+        );
+        return LoopAction::Continue;
+    }
 
     // All merge gates pass — remove gru:blocked if it was stale
     if state.issue_was_blocked {
@@ -2592,6 +2601,12 @@ async fn push_pending_commits(
     pr_number: &str,
     what: &str,
 ) -> bool {
+    // These commits may be half of a CI fix. They are pushed once its follow-up
+    // run is done.
+    if ci::is_follow_up_pending(&wt_ctx.minion_dir) {
+        println!("⏸️  Not pushing {what} yet: a CI fix that was cut off has to finish first");
+        return true;
+    }
     // While a quota-interrupted response is unfinished, what's pushed may lack
     // edits it still has to make. GitHub's own auto-merge or queue entry
     // (which Gru deliberately leaves in place on repos without a merge policy)
@@ -2889,7 +2904,40 @@ async fn handle_failed_checks(
         "❌ Detected {} failed CI check(s) on PR #{}, attempting auto-fix...",
         count, ctx.pr_number
     );
+    fix_ci(state, ctx).await
+}
 
+/// Finishes a CI fix whose follow-up run was cut off by the agent's quota or a
+/// restart. Until then, its commits aren't pushed ([`push_pending_commits`]) and
+/// the PR isn't merged. Returns `None` if there is none, or no agent for it yet.
+async fn continue_ci_follow_up(
+    state: &mut MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+) -> Option<LoopAction> {
+    if !ci::is_follow_up_pending(&ctx.wt_ctx.minion_dir) {
+        return None;
+    }
+    if crate::agent_quota::backend_paused_until(ctx.backend).is_some()
+        && crate::agent_quota::aux_fallback_backend(ctx.backend).is_none()
+    {
+        return None;
+    }
+    println!(
+        "🔄 Continuing the CI fix on PR #{} that was cut off...",
+        ctx.pr_number
+    );
+    let action = fix_ci(state, ctx).await;
+    if matches!(action, LoopAction::Continue) && ci::is_follow_up_pending(&ctx.wt_ctx.minion_dir) {
+        // Don't try again right away.
+        return sleep_with_timeout(Duration::from_secs(READY_TO_MERGE_SLEEP_SECS), state, ctx)
+            .await
+            .or(Some(LoopAction::Continue));
+    }
+    Some(action)
+}
+
+/// Waits for CI on the PR and has the agent fix failures.
+async fn fix_ci(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) -> LoopAction {
     let pr_num_u64 = match ctx.pr_number.parse::<u64>() {
         Ok(n) => n,
         Err(_) => {
@@ -2909,7 +2957,8 @@ async fn handle_failed_checks(
         }
     }
     let questions_left = pr_question::questions_left_for_ci(state, ctx).await;
-    match ci::monitor_and_fix_ci(
+    let interrupted = crate::shutdown::ShutdownSignal::new();
+    let fix = ci::monitor_and_fix_ci(
         quota_fallback.as_deref().unwrap_or(ctx.backend),
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
@@ -2920,9 +2969,19 @@ async fn handle_failed_checks(
         &ctx.wt_ctx.minion_dir,
         &ctx.wt_ctx.minion_id,
         questions_left,
-    )
-    .await
-    {
+        &interrupted,
+    );
+    tokio::pin!(fix);
+    // Ctrl-C reaches the agent too. Tell the fix loop, so that it ends without
+    // starting the agent again.
+    let result = loop {
+        tokio::select! {
+            biased;
+            Ok(()) = tokio::signal::ctrl_c() => interrupted.trigger(),
+            result = &mut fix => break result,
+        }
+    };
+    match result {
         Ok(true) => {
             println!("✅ CI checks now pass after auto-fix");
             if state.issue_was_blocked {
@@ -2955,14 +3014,13 @@ async fn handle_failed_checks(
                     &ctx.issue_ctx.repo,
                     issue_num,
                     &format!(
-                        "CI auto-fix failed after {} attempts. See PR #{} for details. Human intervention required.",
-                        ci::MAX_CI_FIX_ATTEMPTS,
+                        "CI checks failed and could not be auto-fixed. See PR #{} for details. Human intervention required.",
                         ctx.pr_number
                     ),
                 )
                 .await;
             }
-            println!("⚠️  CI auto-fix escalated to human after max attempts");
+            println!("⚠️  CI auto-fix escalated to human");
             println!(
                 "   Review the checks at: https://{}/{}/{}/pull/{}/checks",
                 ctx.issue_ctx.host, ctx.issue_ctx.owner, ctx.issue_ctx.repo, ctx.pr_number
@@ -2979,6 +3037,7 @@ async fn handle_failed_checks(
         Err(e) if ci::is_ci_quota_paused(&e) => {
             println!("⏸️  CI fix agent quota exhausted; will retry after the reset\n");
         }
+        Err(e) if ci::is_ci_interrupted(&e) => {}
         Err(e) if ci::ci_question(&e).is_some() => {
             let text = ci::ci_question(&e).unwrap_or_default();
             if let Err(e) = pr_question::ask(state, ctx, text).await {
@@ -3000,6 +3059,9 @@ async fn handle_failed_checks(
             );
             println!("🔄 Will retry CI auto-fix on subsequent monitoring cycles...\n");
         }
+    }
+    if interrupted.is_triggered() {
+        return handle_interrupted(ctx);
     }
     LoopAction::Continue
 }
@@ -3025,11 +3087,13 @@ async fn handle_merge_conflict(
     // The auto-rebase needs a clean worktree, and a pending quota checkpoint
     // may have left untracked files for the continuation to commit or
     // delete. Wait for it rather than spend rebase attempts on a refusal.
-    if quota_checkpoint_pending(state, ctx)
-        && !crate::ci::is_checkout_clean(&ctx.wt_ctx.checkout_path).await
+    // The same goes for a CI fix that was cut off.
+    if ci::is_follow_up_pending(&ctx.wt_ctx.minion_dir)
+        || (quota_checkpoint_pending(state, ctx)
+            && !crate::ci::is_checkout_clean(&ctx.wt_ctx.checkout_path).await)
     {
         println!(
-            "⏸️  Merge conflict on PR #{}: rebasing after the response interrupted by the \
+            "⏸️  Merge conflict on PR #{}: rebasing after the work interrupted by the \
              agent's quota finishes",
             ctx.pr_number
         );
@@ -4142,6 +4206,14 @@ pub(crate) async fn monitor_pr_lifecycle(
             }
         }
 
+        // Finish a CI fix that was cut off, before anything else is pushed.
+        if let Some(action) = continue_ci_follow_up(&mut state, &ctx).await {
+            match action {
+                LoopAction::Continue => continue,
+                LoopAction::Break => break,
+            }
+        }
+
         // Finish a review response a quota cut off. Its threads may all
         // have replies already, so no feedback event would bring it back.
         if let Some(action) = continue_quota_checkpoint(&mut state, &ctx).await {
@@ -4336,6 +4408,8 @@ pub(crate) async fn monitor_ci_after_fix(
         minion_id,
         // Nothing here waits for an answer.
         0,
+        // No Ctrl-C handler is installed here, so it ends Gru itself.
+        &crate::shutdown::ShutdownSignal::new(),
     )
     .await
 }
@@ -4700,6 +4774,35 @@ mod tests {
         assert!(!own_backend_paused_without_fallback(true, true));
         assert!(!own_backend_paused_without_fallback(false, false));
         assert!(!own_backend_paused_without_fallback(false, true));
+    }
+
+    /// A CI fix that was cut off holds back its commits and the merge.
+    #[tokio::test]
+    async fn test_pending_ci_follow_up_holds_push_and_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = DummyBackend;
+        let (issue_ctx, mut wt_ctx) = make_test_fixtures();
+        wt_ctx.minion_dir = dir.path().to_path_buf();
+        // No checkout: a push would fail.
+        wt_ctx.checkout_path = dir.path().join("checkout");
+        std::fs::write(dir.path().join(ci::FOLLOW_UP_MARKER), "{}").unwrap();
+        assert!(push_pending_commits(&issue_ctx, &wt_ctx, "123", "commits").await);
+
+        let ctx = MonitorContext {
+            backend: &backend,
+            judge_backend: None,
+            issue_ctx: &issue_ctx,
+            wt_ctx: &wt_ctx,
+            pr_number: "123",
+            timeout_opt: None,
+            monitor_timeout: Duration::from_secs(7200),
+        };
+        let mut state = MonitorLoopState::new(Utc::now(), 0, PolicyMode::Enforce);
+        state.issue_was_blocked = true;
+        let action = handle_ready_to_merge(&mut state, &ctx, Some(false), false).await;
+        assert!(matches!(action, LoopAction::Continue));
+        // It returned before the merge gates.
+        assert!(state.issue_was_blocked && !state.judge_label_ensured);
     }
 
     #[test]

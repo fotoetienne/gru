@@ -13,6 +13,7 @@ mod worktree;
 pub(crate) use adopt::{handle_adopt, run_adopted_pipeline, AdoptOptions, ADOPT_COMMAND};
 pub(crate) use agent::{continuation_prompt, EXTRA_CONTEXT_FILENAME, PROMPT_FILENAME};
 pub(crate) use helpers::update_orchestration_phase;
+pub(crate) use pr::format_changes;
 pub(crate) use question::{
     format_wait, report_expired_on_pr, report_missing_question, report_unstarted_resume,
     QuestionThread, Replies,

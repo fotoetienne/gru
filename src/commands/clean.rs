@@ -2322,7 +2322,8 @@ pub(crate) fn is_gru_metadata_file(name: &str) -> bool {
     matches!(
         name,
         "events.jsonl" | ".gru_pr_state.json" | "PR_DESCRIPTION.md"
-    ) || name == PROMPT_FILENAME
+    ) || name == crate::ci::FOLLOW_UP_MARKER
+        || name == PROMPT_FILENAME
         || name == EXTRA_CONTEXT_FILENAME
 }
 
