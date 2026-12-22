@@ -761,6 +761,10 @@ mod tests {
         fs::rename(&away, &f.source).unwrap();
         git(&checkout, &["reset", "-q", "--hard", &head]);
 
+        git(&checkout, &["bisect", "start"]);
+        assert_eq!(kept().await, "a bisect is in progress");
+        git(&checkout, &["bisect", "reset"]);
+
         git(&checkout, &["checkout", "-q", "--detach"]);
         assert_eq!(kept().await, "it has no branch checked out");
         // Another branch, whose commits are all in the PR.
