@@ -855,8 +855,8 @@ pub(crate) struct MinionInfo {
     #[serde(default)]
     pub(crate) branch_held_back: bool,
 
-    /// Comment ID of the newest reply to a question whose resume failed. The
-    /// Lab waits for a newer reply before it tries again.
+    /// Comment ID of the newest reply to a question whose resume failed, or of
+    /// the question itself if it failed without an answer. The Lab waits for a newer reply before it tries again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failed_answer: Option<u64>,
 
@@ -864,6 +864,12 @@ pub(crate) struct MinionInfo {
     /// say, or if an older version posted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) question_comment_id: Option<u64>,
+
+    /// Someone talked to the agent since the last question, with
+    /// `gru resume --prompt` or `gru attach`. That may have been the answer, so
+    /// Gru doesn't claim that there was none.
+    #[serde(default)]
+    pub(crate) input_since_question: bool,
 
     /// Set by `gru do --no-questions` or `questions = false` in the config:
     /// the agent is told not to ask, and any question it asks is ignored.
@@ -1811,6 +1817,7 @@ pub(crate) mod test_support {
             branch_held_back: false,
             failed_answer: None,
             question_comment_id: None,
+            input_since_question: false,
             no_questions: false,
         }
     }

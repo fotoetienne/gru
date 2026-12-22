@@ -1934,6 +1934,38 @@ esac"#,
             assert_eq!(events.lines().filter(|l| logged(l)).count(), 2, "{events}");
         }
 
+        /// The answer came with `--prompt`, but that run was cut off. The next
+        /// one must not claim that nobody answered.
+        #[tokio::test]
+        async fn test_answer_by_prompt_is_not_overridden() {
+            if ran_in_child("test_answer_by_prompt_is_not_overridden") {
+                return;
+            }
+            let script = format!(
+                "echo >> \"$HOME/runs\"\n\
+                 case $(grep -c '' \"$HOME/runs\") in 2) exit 7 ;; 3) {COMMIT}; exit ;; esac\n{}",
+                question_script()
+            );
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &script).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert!(!fx.info().await.input_since_question);
+            gh_with_replies(&fx);
+            let comments = std::fs::read_to_string(fx.home.join("comments")).unwrap();
+            let question = comments.lines().next().unwrap();
+            std::fs::write(fx.home.join("comments"), question).unwrap();
+
+            assert_eq!(fx.resume(Some("Use C")).await.unwrap(), 7);
+            assert!(fx.info().await.input_since_question);
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            let claude = fx.claude_calls();
+            assert!(
+                claude.contains("If you already have the answer"),
+                "{claude}"
+            );
+            assert!(!claude.contains("Nobody answered"), "{claude}");
+            assert!(!fx.gh_calls().contains("gru:no-answer"));
+        }
+
         #[tokio::test]
         async fn test_failed_answer_run_keeps_waiting() {
             if ran_in_child("test_failed_answer_run_keeps_waiting") {

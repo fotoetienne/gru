@@ -182,7 +182,10 @@ impl Default for QuestionTimeout {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "invalid question_timeout: use a duration like \"30m\", or 0 or \"none\""
+)]
 enum RawQuestionTimeout {
     Number(i64),
     Text(String),
@@ -5074,7 +5077,7 @@ agent = "pi"
             assert_eq!(parse(off).unwrap(), QuestionTimeout(None), "{off}");
         }
         for bad in [
-            "30", "-1", "\"30\"", "\"-5m\"", "\"m\"", "\"5µ\"", "\"soon\"",
+            "30", "0.5", "true", "-1", "\"30\"", "\"-5m\"", "\"m\"", "\"5µ\"", "\"soon\"",
         ] {
             let err = format!("{:#}", parse(bad).unwrap_err());
             assert!(err.contains("invalid question_timeout"), "{bad}: {err}");

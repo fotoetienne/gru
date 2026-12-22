@@ -205,6 +205,13 @@ pub(crate) async fn run_agent_phase(
         &detached_ctx
     };
 
+    // Recorded first, in case this run is interrupted: a later one, without the
+    // prompt, must not claim that nobody answered.
+    let has_user_prompt = answer_pending && prompts.resume_prompt.is_some();
+    if has_user_prompt {
+        question::note_input(&wt_ctx.minion_id).await;
+    }
+
     // If they can't be read, the agent is told to read them itself.
     let mut replies = None;
     if let (true, Ok(info), Some(issue_num)) = (answer_pending, &info, issue_ctx.issue_num) {
@@ -218,7 +225,10 @@ pub(crate) async fn run_agent_phase(
         )
         .await
         {
-            Ok(question::QuestionThread::Found(found)) => replies = Some(found),
+            Ok(question::QuestionThread::Found(mut found)) => {
+                found.other_input |= has_user_prompt;
+                replies = Some(found);
+            }
             Ok(question::QuestionThread::Missing { .. }) => {
                 log::warn!("⚠️  The question is gone from issue #{issue_num}")
             }

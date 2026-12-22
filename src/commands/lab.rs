@@ -2363,7 +2363,7 @@ async fn waiting_owner(repo_full: &str, issue: u64) -> Option<String> {
 async fn restore_waiting_label(host: &str, owner: &str, repo: &str, issue: u64, minion_id: &str) {
     log::info!(
         "⏸️  Leaving issue #{issue} in {owner}/{repo} alone: Minion {minion_id} asked a question \
-         on it. Labeling it {}; the Minion continues once a maintainer replies",
+         on it. Labeling it {}; the Minion continues once a maintainer replies or the question times out",
         labels::WAITING
     );
     if let Err(e) = github::mark_issue_waiting_via_cli(host, owner, repo, issue).await {
@@ -7485,6 +7485,7 @@ esac
             branch_held_back: false,
             failed_answer: None,
             question_comment_id: None,
+            input_since_question: false,
             no_questions: false,
         }
     }
@@ -7943,6 +7944,7 @@ esac
                 branch_held_back: false,
                 failed_answer: None,
                 question_comment_id: None,
+                input_since_question: false,
                 no_questions: false,
             },
         }
