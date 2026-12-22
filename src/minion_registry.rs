@@ -860,6 +860,11 @@ pub(crate) struct MinionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failed_answer: Option<u64>,
 
+    /// Comment ID of the last question posted. `None` if GitHub's reply didn't
+    /// say, or if an older version posted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) question_comment_id: Option<u64>,
+
     /// Set by `gru do --no-questions` or `questions = false` in the config:
     /// the agent is told not to ask, and any question it asks is ignored.
     #[serde(default)]
@@ -1805,6 +1810,7 @@ pub(crate) mod test_support {
             answer_pending: false,
             branch_held_back: false,
             failed_answer: None,
+            question_comment_id: None,
             no_questions: false,
         }
     }

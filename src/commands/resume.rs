@@ -1841,7 +1841,12 @@ esac"#,
             }
             let fx = Fixture::new(OrchestrationPhase::RunningAgent, &ask_then_commit()).await;
             let session = fx.info().await.session_id;
+            Fixture::script(
+                &fx.home.join("gh"),
+                r#"case "$*" in *gru:question*) echo "https://github.com/o/r/issues/42#issuecomment-1" ;; esac"#,
+            );
             assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.info().await.question_comment_id, Some(1));
             gh_with_replies(&fx);
             assert_eq!(fx.resume(None).await.unwrap(), 0);
 

@@ -2682,15 +2682,8 @@ async fn resume_answered_minions(
         {
             continue;
         }
-        let thread = crate::commands::fix::Replies::fetch(
-            &host,
-            owner,
-            repo,
-            issue,
-            minion_id,
-            info.last_question_number,
-        )
-        .await;
+        let thread =
+            crate::commands::fix::Replies::fetch(&host, owner, repo, issue, minion_id, info).await;
         let reply = match thread {
             Ok(QuestionThread::Found(replies)) => replies.latest_answer(info.failed_answer),
             Ok(QuestionThread::Missing { reported }) => {
@@ -7416,6 +7409,7 @@ esac
             answer_pending: false,
             branch_held_back: false,
             failed_answer: None,
+            question_comment_id: None,
             no_questions: false,
         }
     }
@@ -7873,6 +7867,7 @@ esac
                 answer_pending: false,
                 branch_held_back: false,
                 failed_answer: None,
+                question_comment_id: None,
                 no_questions: false,
             },
         }

@@ -205,7 +205,7 @@ When an issue leaves a decision open and a wrong guess would be costly, the Mini
 
 To continue, answer in a comment. On its next poll with a free slot, the Lab resumes the Minion's session with the question and every reply so far in its prompt. Only an answer from an owner, member or collaborator of the repo resumes it; comments by other people are passed on as background, and those by bots or Gru itself are ignored. The replies are also logged in `events.jsonl`.
 
-If that resume fails, the issue stays `gru:waiting` and Gru comments with the reason. The Lab tries again once a maintainer posts another comment. If the question's own comment was deleted or its hidden first line edited out, the Lab can't match answers to it; it says so on the issue once, and you continue with `gru resume <id> --prompt "..."`.
+If that resume fails, the issue stays `gru:waiting` and Gru comments with the reason. The Lab tries again once a maintainer posts another comment. If the question's own comment was deleted, the Lab can't match answers to it; it says so on the issue once, and you continue with `gru resume <id> --prompt "..."`.
 
 Gru posts from your account and recognizes its own comments by a signature or a hidden tag. If your own tools or agents comment on issues, have them end the comment with the line `<!-- gru -->`, or the Lab takes it for an answer.
 

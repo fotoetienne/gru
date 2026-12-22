@@ -213,7 +213,7 @@ pub(crate) async fn run_agent_phase(
             &issue_ctx.repo,
             issue_num,
             &wt_ctx.minion_id,
-            info.last_question_number,
+            info,
         )
         .await
         {
@@ -275,11 +275,14 @@ pub(crate) async fn run_agent_phase(
             questions_left,
         );
         if let Some(issue_num) = issue_ctx.issue_num.filter(|_| answer_pending) {
-            prompt.push_str(&question::fresh_start_note(
+            let note = question::fresh_start_note(
                 &wt_ctx.minion_id,
                 issue_num,
                 replies.as_ref(),
-            ));
+                info.as_ref().ok().and_then(|i| i.question_comment_id),
+                prompt.len(),
+            );
+            prompt.push_str(&note);
         }
         run_agent_session(backend, issue_ctx, wt_ctx, &prompt, quiet, timeout_opt).await
     };

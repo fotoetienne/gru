@@ -1763,10 +1763,23 @@ pub(crate) async fn post_comment_via_cli(
     number: u64,
     body: &str,
 ) -> Result<()> {
+    post_comment_for_id(host, owner, repo, number, body).await?;
+    Ok(())
+}
+
+/// Like [`post_comment_via_cli`]. Returns the new comment's ID, if `gh` printed
+/// its URL.
+pub(crate) async fn post_comment_for_id(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    body: &str,
+) -> Result<Option<u64>> {
     let repo_full = repo_slug(owner, repo);
     let number_str = number.to_string();
     let body = crate::progress_comments::tag_gru_comment(body);
-    run_gh(
+    let stdout = run_gh(
         host,
         &[
             "issue",
@@ -1780,7 +1793,13 @@ pub(crate) async fn post_comment_via_cli(
     )
     .await?;
 
-    Ok(())
+    Ok(comment_id_from_url(&stdout))
+}
+
+/// The ID in `https://<host>/<owner>/<repo>/issues/42#issuecomment-<id>`.
+fn comment_id_from_url(url: &str) -> Option<u64> {
+    let (_, id) = url.trim().rsplit_once("#issuecomment-")?;
+    id.parse().ok()
 }
 
 /// A comment on an issue, as listed by [`list_issue_comments`].

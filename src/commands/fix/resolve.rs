@@ -383,6 +383,7 @@ mod tests {
             answer_pending: false,
             branch_held_back: false,
             failed_answer: None,
+            question_comment_id: None,
             no_questions: false,
         }
     }
