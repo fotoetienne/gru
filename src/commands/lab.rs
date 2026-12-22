@@ -537,13 +537,13 @@ pub(crate) async fn handle_lab(
                             result.spawned,
                         );
                     }
-                    Ok(result) if result.slots_full => {
-                        // All slots occupied — reset to base interval so we
-                        // pick up new issues promptly when a slot frees up.
+                    Ok(result) if result.held_back => {
+                        // No slots or disk space — reset to base interval so we
+                        // pick up new issues promptly once there is some.
                         let prev = current_interval.as_secs();
                         consecutive_idle_cycles = 0;
                         log::debug!(
-                            "Lab poll interval: {}s → {}s (slots full, reset backoff)",
+                            "Lab poll interval: {}s → {}s (no slots or disk space, reset backoff)",
                             prev,
                             base_interval.as_secs(),
                         );
@@ -3375,8 +3375,9 @@ async fn spawn_for_candidate_issues(
 struct PollResult {
     /// Number of Minions spawned or resumed.
     spawned: usize,
-    /// True when no slots were available and issue polling was skipped.
-    slots_full: bool,
+    /// True when issue polling was skipped because no slots were available, or
+    /// too little disk space. Work may be waiting, so the poll wasn't idle.
+    held_back: bool,
 }
 
 /// Poll GitHub for ready issues and spawn Minions if slots are available.
@@ -3409,7 +3410,7 @@ async fn poll_and_spawn(
     if shutdown_flag.load(Ordering::Acquire) {
         return Ok(PollResult {
             spawned: 0,
-            slots_full: false,
+            held_back: false,
         });
     }
 
@@ -3417,7 +3418,7 @@ async fn poll_and_spawn(
     if low_disk(config) {
         return Ok(PollResult {
             spawned: 0,
-            slots_full: false,
+            held_back: true,
         });
     }
 
@@ -3442,7 +3443,7 @@ async fn poll_and_spawn(
     if shutdown_flag.load(Ordering::Acquire) {
         return Ok(PollResult {
             spawned: 0,
-            slots_full: false,
+            held_back: false,
         });
     }
 
@@ -3453,7 +3454,7 @@ async fn poll_and_spawn(
         // All slots occupied, skip issue polling
         return Ok(PollResult {
             spawned: 0,
-            slots_full: true,
+            held_back: true,
         });
     }
 
@@ -3466,14 +3467,14 @@ async fn poll_and_spawn(
         }
         return Ok(PollResult {
             spawned,
-            slots_full: false,
+            held_back: false,
         });
     }
 
     if shutdown_flag.load(Ordering::Acquire) {
         return Ok(PollResult {
             spawned,
-            slots_full: false,
+            held_back: false,
         });
     }
 
@@ -3513,7 +3514,7 @@ async fn poll_and_spawn(
     if shutdown_flag.load(Ordering::Acquire) {
         return Ok(PollResult {
             spawned,
-            slots_full: false,
+            held_back: false,
         });
     }
 
@@ -3523,7 +3524,7 @@ async fn poll_and_spawn(
         }
         return Ok(PollResult {
             spawned,
-            slots_full: false,
+            held_back: false,
         });
     }
 
@@ -3544,7 +3545,7 @@ async fn poll_and_spawn(
 
     Ok(PollResult {
         spawned,
-        slots_full: false,
+        held_back: false,
     })
 }
 
@@ -6859,7 +6860,9 @@ esac
             &mut checks,
             &shutdown,
         );
-        assert_eq!(poll.await.unwrap().spawned, 0);
+        let poll = poll.await.unwrap();
+        assert_eq!(poll.spawned, 0);
+        assert!(poll.held_back, "keeps polling at the base interval");
         assert!(children.is_empty() && resumed.is_empty());
         let calls = std::fs::read_to_string(home.join("gh.calls")).unwrap_or_default();
         assert!(!calls.contains("issue edit"), "nothing claimed: {calls}");

@@ -25,7 +25,7 @@ poll_interval_max_secs = 300
 label = "gru:todo"          # label that marks an issue as ready
 ```
 
-When a poll finds nothing to do, the interval doubles each cycle up to `poll_interval_max_secs`. It drops back to `poll_interval_secs` when the Lab spawns a Minion or all slots are full.
+When a poll finds nothing to do, the interval doubles each cycle up to `poll_interval_max_secs`. It drops back to `poll_interval_secs` when the Lab spawns a Minion, all slots are full, or [disk space is low](#low-disk-space).
 
 The same section holds the retry and recovery limits described under [When things go wrong](#when-things-go-wrong). [`config.example.toml`](config.example.toml) documents every field.
 
@@ -262,13 +262,17 @@ A directory is deleted only if all of these hold:
 - It isn't a symlink.
 - It contains a valid [`CACHEDIR.TAG`](https://bford.info/cachedir/) file. Cargo writes one in `target/`; some other tools mark their caches the same way. `node_modules/`, for example, has none and stays.
 
+If git ignores a parent directory as a whole, only that parent is checked. With `/build` ignored, a marked `build/target` stays unless `build` itself is marked.
+
 The worktree of a Minion that is running, waiting for an answer, or whose PR isn't merged is never touched. To turn this off, set `clean_build_output = false` under `[daemon]`.
 
 ### Low disk space
 
-Before the Lab starts or resumes a Minion, it checks the free space on the disk that holds `~/.gru`. Below `min_free_disk_gb` (under `[daemon]`, default 10; 0 turns the check off), it starts, resumes and wakes up nothing. It says so once in its log and continues by itself on the first poll that finds enough space, which can be up to `poll_interval_max_secs` later.
+Before the Lab starts or resumes a Minion, it checks the free space on the disk that holds `~/.gru`. Below `min_free_disk_gb` (under `[daemon]`, default 10; 0 turns the check off), it starts, resumes and wakes up nothing. It says so once in its log and continues by itself on the first poll that finds enough space. Meanwhile it keeps polling every `poll_interval_secs`.
 
-Issues keep their labels meanwhile, and retries stay queued, so the pause uses up no retry or resume attempts. A `--timeout` deadline from `gru do` keeps running, though: if it passes during the pause, an interrupted Minion fails as described under [`gru:failed`](#grufailed). Running Minions continue, and the Lab still deletes build output. To make room yourself, run `gru clean`.
+The check only looks at the space that is free right now, not at what running Minions are still going to use. Set the minimum to about `max_slots` times the size of one build: with 2 slots and builds of 15 GB, that is 30. The default of 10 is too low for large Rust repos.
+
+Issues keep their labels meanwhile, and retries stay queued, so the pause uses up no retry or resume attempts. A `--timeout` deadline from `gru do` keeps running, though: if it passes during the pause, an interrupted Minion fails as described under [`gru:failed`](#grufailed). Running Minions continue, and the Lab still deletes build output. To make room yourself, run `gru clean`. On a completely full disk, the Lab may not be able to create the lock files it needs to delete build output, and logs a warning. Free a little space by hand then.
 
 `gru status` shows the pause too. It checks the disk itself, with the setting in `~/.gru/config.toml`. For a Lab started with another `--config`, run `GRU_CONFIG_PATH=<file> gru status`.
 

@@ -83,7 +83,9 @@
 
 # Free space, in GB, that the disk with ~/.gru must have for the Lab to start or
 # resume Minions. Below it, the Lab waits until there is space again, without
-# using up retries. Running Minions continue. Set to 0 to turn this off.
+# using up retries. Running Minions continue. Only the space that is free right
+# now counts, not what they are still going to use, so set this to about
+# max_slots times the size of one build. Set to 0 to turn this off.
 # min_free_disk_gb = 10
 
 # Minutes an issue can be gru:in-progress with no live Minion before the
