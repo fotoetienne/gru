@@ -1846,15 +1846,23 @@ async fn find_minions_needing_wake(
         // unblocked, or the Minion fixes what failed (if it still can).
         let mut ci_failed = false;
         if info.ci_refused && wake_state != pr_monitor::PrWakeState::Closed {
+            let merged = wake_state == pr_monitor::PrWakeState::Merged;
             let settled =
-                ci_refusal::settle_unmonitored(repo, &pr_number, info.issue, &minion_id).await;
+                ci_refusal::settle_unmonitored(repo, &pr_number, info.issue, &minion_id, merged)
+                    .await;
             match settled {
                 Ok(failed) => {
                     ci_failed = failed && info.has_resumable_dir() && !info.deadline_passed();
                 }
-                Err(e) => log::warn!(
-                    "⚠️  Failed to check for rerun CI jobs of {minion_id} on PR #{pr_number}: {e:#}"
-                ),
+                Err(e) => {
+                    log::warn!(
+                        "⚠️  Failed to settle refused CI jobs of {minion_id} on PR #{pr_number}: {e:#}"
+                    );
+                    if merged {
+                        // Marked as merged, it wouldn't be looked at again.
+                        continue;
+                    }
+                }
             }
         }
         let mergeable = match wake_state {
@@ -7027,7 +7035,10 @@ case "$*" in
     *statusCheckRollup*) echo '{}' ;;
     *graphql*) exit 1 ;;
     *pulls/9/reviews*) ;;
-    *pulls/9*) echo '{"state":"open","merged":false,"mergeable":true,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z"}' ;;
+    *--remove-label*) if [ -f "$HOME/offline" ]; then echo "HTTP 403" >&2; exit 1; fi ;;
+    *pulls/9*)
+        merged=false; [ -f "$HOME/merged" ] && merged=true
+        echo '{"state":"open","merged":'$merged',"mergeable":true,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z"}' ;;
 esac
 "#,
         )
@@ -7085,6 +7096,18 @@ esac
         );
         assert!(edits.contains("issue edit 42"), "{edits}");
         assert!(edits.contains("--add-label gru:done"), "{edits}");
+
+        // Merged by hand while GitHub still refuses to run CI.
+        std::fs::write(home.join("result"), "failure\n").unwrap();
+        for file in ["refused", "merged", "offline"] {
+            std::fs::write(home.join(file), "").unwrap();
+        }
+        let (info, _) = scan(&home, &config, false).await;
+        assert!(info.ci_refused && !info.pr_merged, "tried again later");
+        std::fs::remove_file(home.join("offline")).unwrap();
+        let (info, edits) = scan(&home, &config, false).await;
+        assert!(!info.ci_refused && info.pr_merged);
+        assert!(edits.contains("--remove-label gru:blocked"), "{edits}");
     }
 
     /// Without a monitor, the Lab wakes the Minion for a question on its PR that

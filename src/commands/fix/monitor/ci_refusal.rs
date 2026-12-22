@@ -14,6 +14,10 @@ use crate::minion_registry::with_registry;
 /// billing, and it stops every PR of the account, so there's no hurry.
 const REFUSED_POLL_UNITS: u32 = 300;
 
+/// How long the checks have to pass before a refusal is over, in
+/// [`MONITOR_SLEEP_UNIT`]s. Right after a push, only some may be registered.
+const PASSED_UNITS: u32 = 60;
+
 /// Whether the registry says that a refusal was reported and isn't over.
 pub(super) async fn load(minion_id: &str) -> bool {
     match question::load_info(minion_id).await {
@@ -118,6 +122,7 @@ pub(super) async fn hold(
         if let Err(e) = save(&ctx.wt_ctx.minion_id, true).await {
             log::warn!("⚠️  {e:#}; trying again");
         }
+        pr_question::refund_attempts(&ctx.wt_ctx.minion_id).await;
     }
     wait(state, ctx).await
 }
@@ -158,8 +163,14 @@ pub(super) async fn hold_if_refused(
     match checks {
         Ok(PrChecks::Refused(refusal)) => Some(hold(state, ctx, &refusal).await),
         Ok(PrChecks::Failed) => {
-            if state.ci_refused {
+            if state.ci_refused && !state.ci_escalated {
                 clear(state, ctx).await;
+            } else if state.ci_refused {
+                // The labels stay for the failure that was escalated before.
+                match save(&ctx.wt_ctx.minion_id, false).await {
+                    Ok(()) => state.ci_refused = false,
+                    Err(e) => log::warn!("⚠️  {e:#}; trying again"),
+                }
             }
             None
         }
@@ -189,8 +200,16 @@ pub(super) async fn clear_if_passed(
     if !state.ci_refused {
         return None;
     }
+    let passed_since = state.ci_passed_since.take();
     match look(state, ctx).await {
-        Ok(Ok(PrChecks::Passed)) => clear(state, ctx).await,
+        Ok(Ok(PrChecks::Passed)) => {
+            let since = *state
+                .ci_passed_since
+                .insert(passed_since.unwrap_or_else(tokio::time::Instant::now));
+            if since.elapsed() >= MONITOR_SLEEP_UNIT * PASSED_UNITS {
+                clear(state, ctx).await;
+            }
+        }
         Ok(Ok(_)) => {}
         Ok(Err(e)) => log::warn!("⚠️  Failed to look for rerun checks: {e:#}"),
         Err(action) => return Some(action),
@@ -209,8 +228,15 @@ pub(super) async fn clear(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>
     };
     match cleared.await {
         Ok(()) => {
-            println!("✅ GitHub runs CI on PR #{} again", ctx.pr_number);
+            println!(
+                "✅ PR #{} no longer waits for refused CI jobs",
+                ctx.pr_number
+            );
             state.ci_refused = false;
+            state.ci_passed_since = None;
+            // These go with the labels.
+            state.ci_escalated = false;
+            state.issue_was_blocked = false;
         }
         Err(e) => log::warn!("⚠️  Failed to unblock PR #{}: {e:#}", ctx.pr_number),
     }
@@ -233,15 +259,20 @@ async fn unblock(
 }
 
 /// For a Minion with a reported refusal and no running monitor: removes
-/// `gru:blocked` if the checks pass now. Returns whether they really failed, so
+/// `gru:blocked` if the checks pass now or the PR is `merged`. Returns whether they really failed, so
 /// that the Minion has something to fix.
 pub(crate) async fn settle_unmonitored(
     repo: (&str, &str, &str),
     pr_number: &str,
     issue_num: Option<u64>,
     minion_id: &str,
+    merged: bool,
 ) -> Result<bool> {
     let pr_num = pr_number.parse().context("Bad PR number")?;
+    if merged {
+        unblock(repo, pr_num, issue_num, minion_id).await?;
+        return Ok(false);
+    }
     let checks = ci::look_at_pr_checks(repo.0, repo.1, repo.2, pr_num).await?;
     if checks == PrChecks::Passed {
         unblock(repo, pr_num, issue_num, minion_id).await?;
@@ -285,7 +316,7 @@ esac
     }
 
     async fn fixture() -> Fixture {
-        let fx = Fixture::new(|_| {}).await;
+        let fx = Fixture::new(|info| info.attempt_count = 2).await;
         std::fs::write(fx.home.join("gh"), GH).unwrap();
         fx.agent("exit 0");
         fx
@@ -298,6 +329,12 @@ esac
     async fn failed_checks(fx: &Fixture, state: &mut MonitorLoopState) {
         let action = handle_failed_checks(state, &fx.ctx(), 1).await;
         assert!(matches!(action, LoopAction::Continue));
+    }
+
+    async fn look_twice(fx: &Fixture, state: &mut MonitorLoopState) {
+        clear_if_passed(state, &fx.ctx()).await;
+        tokio::time::sleep(MONITOR_SLEEP_UNIT * PASSED_UNITS).await;
+        clear_if_passed(state, &fx.ctx()).await;
     }
 
     fn comments(fx: &Fixture) -> usize {
@@ -322,7 +359,9 @@ esac
 
         failed_checks(&fx, &mut state).await;
         failed_checks(&fx, &mut state).await;
-        assert!(fx.info().await.ci_refused);
+        let info = fx.info().await;
+        assert!(info.ci_refused);
+        assert_eq!(info.attempt_count, 0, "the Lab may still wake the Minion");
         // Nor does a restarted monitor repeat it.
         let mut state = new_state();
         state.ci_refused = load("M001").await;
@@ -350,10 +389,14 @@ esac
         // The labels have to go, so that is tried again too.
         set_ci(&fx, "passed");
         std::fs::write(fx.home.join("offline"), "").unwrap();
-        clear_if_passed(&mut state, &fx.ctx()).await;
+        look_twice(&fx, &mut state).await;
         assert!(state.ci_refused && fx.info().await.ci_refused);
         std::fs::remove_file(fx.home.join("offline")).unwrap();
+        // Other checks may have passed before all are registered.
+        state.ci_passed_since = None;
         clear_if_passed(&mut state, &fx.ctx()).await;
+        assert!(state.ci_refused);
+        look_twice(&fx, &mut state).await;
         assert!(!state.ci_refused && !fx.info().await.ci_refused);
         let gh = fx.gh_calls();
         assert!(gh.contains("pr edit 9 --repo o/r --remove-label gru:blocked"));
@@ -384,6 +427,54 @@ esac
         assert_ne!(fx.prompts(), "");
         assert!(!state.ci_refused && !fx.info().await.ci_refused);
         assert!(state.ci_escalated, "the agent used up its attempts");
+    }
+
+    /// A person pushes a fix after an escalation, and GitHub refuses to run CI.
+    #[tokio::test]
+    async fn test_refusal_after_escalated_failure() {
+        if ran_in_child("test_refusal_after_escalated_failure") {
+            return;
+        }
+        let fx = fixture().await;
+        let mut state = new_state();
+        state.ci_escalated = true;
+        state.issue_was_blocked = true;
+        for _ in 0..2 {
+            set_ci(&fx, "refused");
+            failed_checks(&fx, &mut state).await;
+            assert!(state.ci_refused);
+            // Still that failure: it stays escalated and labelled.
+            set_ci(&fx, "failed");
+            failed_checks(&fx, &mut state).await;
+            assert!(!state.ci_refused && state.ci_escalated);
+        }
+        assert!(!fx.gh_calls().contains("--remove-label gru:blocked"));
+
+        set_ci(&fx, "refused");
+        failed_checks(&fx, &mut state).await;
+        set_ci(&fx, "passed");
+        look_twice(&fx, &mut state).await;
+        assert!(!state.ci_refused && !state.ci_escalated && !state.issue_was_blocked);
+        assert!(fx
+            .gh_calls()
+            .contains("pr edit 9 --repo o/r --remove-label gru:blocked"));
+        assert_eq!(fx.prompts(), "");
+    }
+
+    /// As after a fix was pushed: the fix loop itself runs into the refusal.
+    #[tokio::test]
+    async fn test_refusal_in_fix_loop_is_reported() {
+        if ran_in_child("test_refusal_in_fix_loop_is_reported") {
+            return;
+        }
+        let fx = fixture().await;
+        let mut state = new_state();
+        set_ci(&fx, "refused");
+        let action = fix_ci(&mut state, &fx.ctx()).await;
+        assert!(matches!(action, LoopAction::Continue));
+        assert!(state.ci_refused && !state.ci_escalated);
+        assert_eq!(comments(&fx), 1);
+        assert_eq!(fx.prompts(), "");
     }
 
     #[tokio::test]

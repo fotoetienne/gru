@@ -241,7 +241,7 @@ pub(super) async fn wait_for_answer(
 /// Waiting for an answer isn't a failed attempt. Without this, the Lab might not
 /// wake the Minion for an answer after this monitor ends. Attempts that don't get
 /// this far still count.
-async fn refund_attempts(minion_id: &str) {
+pub(super) async fn refund_attempts(minion_id: &str) {
     // Usually done already, which saves writing the registry at each look.
     if !matches!(question::load_info(minion_id).await, Ok(info) if info.attempt_count == 0) {
         reset_attempt_count(minion_id).await;

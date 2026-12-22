@@ -2070,7 +2070,7 @@ pub(crate) async fn post_escalation_comment_body(
     .await?;
 
     // Add the blocked label (best-effort)
-    let _ = github::run_gh(
+    let labelled = github::run_gh(
         host,
         &[
             "pr",
@@ -2083,6 +2083,9 @@ pub(crate) async fn post_escalation_comment_body(
         ],
     )
     .await;
+    if let Err(e) = labelled {
+        log::warn!("⚠️  Failed to label PR #{pr_number}: {e:#}");
+    }
 
     Ok(())
 }
@@ -2345,7 +2348,12 @@ async fn monitor_and_fix_ci_within(
             ci_timeouts += 1;
         }
         if let CiResult::Failed(checks) = &ci_result {
-            match find_refusal(host, owner, repo, checks).await {
+            let refusal = tokio::select! {
+                biased;
+                () = interrupted.wait() => return Err(CiInterrupted.into()),
+                refusal = find_refusal(host, owner, repo, checks) => refusal,
+            };
+            match refusal {
                 Ok(Some(refusal)) => return Err(refusal.into()),
                 Ok(None) => {}
                 Err(e) => log::warn!("⚠️  Failed to check why CI failed: {e:#}"),
@@ -5228,7 +5236,11 @@ mod tests {
         };
         let interrupted = ShutdownSignal::new();
         let press_ctrl_c = async {
-            sleep(Duration::from_secs(3)).await;
+            // Once Gru has asked about CI, however long that takes.
+            let log = std::env::var("GRU_FAKE_GH_LOG").unwrap();
+            while !std::fs::read_to_string(&log).is_ok_and(|calls| calls.contains(" sha=")) {
+                sleep(Duration::from_millis(50)).await;
+            }
             interrupted.trigger();
         };
         let (result, ()) = tokio::join!(l.run_until(&["exit 0"], &interrupted), press_ctrl_c);

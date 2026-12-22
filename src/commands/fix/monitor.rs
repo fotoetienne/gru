@@ -1010,6 +1010,9 @@ struct MonitorLoopState {
     ci_escalated: bool,
     /// See [`minion_registry::MinionInfo::ci_refused`].
     ci_refused: bool,
+    /// Since when the checks have passed after a refusal
+    /// (see [`ci_refusal::clear_if_passed`]).
+    ci_passed_since: Option<tokio::time::Instant>,
     issue_was_blocked: bool,
     rebase_attempts: usize,
     judge_state: JudgeState,
@@ -1231,6 +1234,7 @@ impl MonitorLoopState {
             issue_comment_round: 0,
             ci_escalated: false,
             ci_refused: false,
+            ci_passed_since: None,
             issue_was_blocked: false,
             rebase_attempts: 0,
             judge_state: JudgeState::new(),
@@ -2898,17 +2902,20 @@ async fn handle_failed_checks(
     ctx: &MonitorContext<'_>,
     count: usize,
 ) -> LoopAction {
+    if let Some(action) = ci_refusal::hold_if_refused(state, ctx).await {
+        return action;
+    }
+
     if state.ci_escalated {
         // Already escalated — wait for human intervention
         println!(
             "ℹ️  CI still failing ({} check(s)) on PR #{}, waiting for human fix",
             count, ctx.pr_number
         );
-        return LoopAction::Continue;
-    }
-
-    if let Some(action) = ci_refusal::hold_if_refused(state, ctx).await {
-        return action;
+        // monitor_pr reports failed checks again right away.
+        return sleep_with_timeout(MONITOR_SLEEP_UNIT * 30, state, ctx)
+            .await
+            .unwrap_or(LoopAction::Continue);
     }
 
     println!(
@@ -3049,7 +3056,7 @@ async fn fix_ci(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) -> LoopA
             println!("⏸️  CI fix agent quota exhausted; will retry after the reset\n");
         }
         Err(e) if ci::is_ci_interrupted(&e) => {}
-        Err(e) if ci::ci_refused(&e).is_some() => {
+        Err(e) if ci::ci_refused(&e).is_some() && !interrupted.is_triggered() => {
             if let Some(refusal) = ci::ci_refused(&e) {
                 return ci_refusal::hold(state, ctx, refusal).await;
             }
@@ -4284,6 +4291,7 @@ pub(crate) async fn monitor_pr_lifecycle(
         let interval = if state.judge_state.has_pending_merge()
             || state.judge_state.has_pending_escalation()
             || state.judge_state.has_pending_cancel()
+            || state.ci_passed_since.is_some()
         {
             PENDING_MERGE_CHECK_INTERVAL
         } else {
@@ -4312,9 +4320,9 @@ pub(crate) async fn monitor_pr_lifecycle(
     }
 
     pr_question::save_leftovers(&mut state, &ctx).await;
-    if matches!(state.terminal_result, Some(MonitorResult::Merged)) {
-        // Someone may merge as soon as the rerun checks pass.
-        ci_refusal::clear_if_passed(&mut state, &ctx).await;
+    if state.ci_refused && matches!(state.terminal_result, Some(MonitorResult::Merged)) {
+        // Whatever the checks say: someone may have merged without them.
+        ci_refusal::clear(&mut state, &ctx).await;
     }
 
     // Monitoring ended (timeout, interrupt) while the agent is paused on
