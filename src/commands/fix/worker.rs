@@ -7,14 +7,15 @@ use super::helpers::{
 };
 use super::monitor::{monitor_ci_after_fix, monitor_pr_lifecycle};
 use super::pr::{
-    ensure_changes_committed, format_changes, handle_pr_creation, is_already_blocked, needs_agent,
+    ensure_changes_committed, format_changes, handle_pr_creation, has_unpushed_branch,
+    is_already_blocked, needs_agent,
 };
 use super::question;
 use super::types::{AgentResult, IssueContext, WorktreeContext};
 use crate::agent::AgentBackend;
 use crate::agent_runner::EXIT_CODE_SIGNAL_TERMINATED;
 use crate::minion_registry::{
-    is_pr_monitoring_command, is_session_established, OrchestrationPhase,
+    is_pr_monitoring_command, is_session_established, MinionInfo, OrchestrationPhase,
 };
 use crate::pr_monitor;
 use anyhow::Result;
@@ -31,6 +32,9 @@ pub(crate) struct AgentPhasePrompts<'a> {
     /// The registry's stored prompt, used as a fallback when a `prompt`
     /// minion's `prompt.txt` is missing.
     pub(crate) stored_prompt: Option<&'a str>,
+    /// The minion never pushed its commits (see [`stopped_before_push`]): run
+    /// the agent although its phase is over, and tell it what is missing.
+    pub(crate) unpushed: bool,
 }
 
 /// Works out the phase a minion resumes from.
@@ -85,11 +89,35 @@ pub(crate) fn should_resume_session(
     *start_phase > OrchestrationPhase::Setup && is_session_established(backend, session_established)
 }
 
+/// Whether a minion whose agent phase is over must go back to its agent
+/// session: PR creation has nothing to work with, because the agent finished
+/// with commits on a branch that isn't on GitHub (any more: someone may have
+/// pushed it since).
+///
+/// `start_phase` should already be normalized via [`effective_start_phase`].
+pub(crate) async fn stopped_before_push(
+    backend: &dyn AgentBackend,
+    start_phase: &OrchestrationPhase,
+    info: &MinionInfo,
+    host: &str,
+) -> bool {
+    let Some((owner, repo)) = info.repo.split_once('/') else {
+        return false;
+    };
+    *start_phase == OrchestrationPhase::CreatingPr
+        && is_pr_monitoring_command(&info.command)
+        // With a PR, a missing branch was deleted rather than never pushed.
+        && info.pr.is_none()
+        && is_session_established(backend, info.session_established)
+        && has_unpushed_branch(host, owner, repo, &info.checkout_path(), &info.branch).await
+}
+
 /// Runs the agent session phase (Phase 3).
 ///
 /// Returns `Ok(Some(AgentResult))` when the agent ran (the result may indicate
 /// a non-zero exit — callers must check `result.status.success()`).
-/// Returns `Ok(None)` if the phase was already completed (resume skip).
+/// Returns `Ok(None)` if the phase was already completed (resume skip). A
+/// minion that never pushed its commits isn't skipped (`prompts.unpushed`).
 /// Returns `Err` on stuck/timeout or other failures that should stop the pipeline.
 ///
 /// `start_phase` should already be normalized via [`effective_start_phase`].
@@ -117,7 +145,7 @@ pub(crate) async fn run_agent_phase(
     timeout_opt: Option<&str>,
     prompts: AgentPhasePrompts<'_>,
 ) -> Result<Option<AgentResult>> {
-    if *start_phase > OrchestrationPhase::RunningAgent {
+    if *start_phase > OrchestrationPhase::RunningAgent && !prompts.unpushed {
         println!("⏭️  Skipping agent session (already completed)");
         return Ok(None);
     }
@@ -184,6 +212,11 @@ pub(crate) async fn run_agent_phase(
             (None, Some(n)) if answer_pending => question::waiting_continuation_prompt(n),
             (None, issue_num) => continuation_prompt(prompts.command, issue_num),
         };
+        if prompts.unpushed {
+            println!("📤 The branch was never pushed — going back to the agent");
+            prompt.push_str("\n\n");
+            prompt.push_str(&unpushed_prompt(wt_ctx));
+        }
         // The session may have been told that it can ask.
         if implements && questions_left == 0 {
             prompt.push_str("\n\n");
@@ -225,10 +258,13 @@ pub(crate) async fn run_agent_phase(
     }
 
     // Before the PR phase, a successful run may need follow-up runs: the agent
-    // asked a question it isn't allowed to ask, or left uncommitted changes
-    // (which the PR phase refuses). It gets one chance to deal with each.
+    // asked a question it isn't allowed to ask, left uncommitted changes (which
+    // the PR phase refuses), or didn't push its commits. It gets one chance to
+    // deal with each.
     let mut handback_failure = None;
     let (mut refused, mut handed_back) = (false, false);
+    // This run may already have been the chance to push.
+    let mut told_unpushed = prompts.unpushed;
     while matches!(&result, Ok(r) if r.status.success()) && implements {
         let asked = result.as_mut().ok().and_then(|r| r.question.take());
         if let (Some(text), Some(issue_num)) = (&asked, issue_ctx.issue_num) {
@@ -268,22 +304,38 @@ pub(crate) async fn run_agent_phase(
                 continue;
             }
         }
-        if handed_back {
+        if !handed_back {
+            if let Some(handback) = hand_back_uncommitted_changes(
+                backend,
+                issue_ctx,
+                wt_ctx,
+                quiet,
+                timeout_opt,
+                started,
+            )
+            .await
+            {
+                handed_back = true;
+                handback_failure = match &handback {
+                    Ok(r) if r.status.success() || r.quota.is_some() => None,
+                    Ok(r) => Some(format!("the agent stopped with {}", r.status)),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                result = handback;
+                adopt_session_of(wt_ctx, &result);
+                continue;
+            }
+        }
+        if told_unpushed {
             break;
         }
-        handed_back = true;
-        let Some(handback) =
-            hand_back_uncommitted_changes(backend, issue_ctx, wt_ctx, quiet, timeout_opt, started)
-                .await
+        told_unpushed = true;
+        let Some(follow_up) =
+            continue_unpushed_work(backend, issue_ctx, wt_ctx, quiet, timeout_opt, started).await
         else {
             break;
         };
-        handback_failure = match &handback {
-            Ok(r) if r.status.success() || r.quota.is_some() => None,
-            Ok(r) => Some(format!("the agent stopped with {}", r.status)),
-            Err(e) => Some(format!("{e:#}")),
-        };
-        result = handback;
+        result = follow_up;
         adopt_session_of(wt_ctx, &result);
     }
 
@@ -293,11 +345,21 @@ pub(crate) async fn run_agent_phase(
     // three failure arms below (non-zero exit, stuck/timeout, other error) hit
     // the same user-visible #847 symptom when the branch has committed work,
     // so preservation runs for all three.
+    //
+    // Not after telling the agent to push, though: it had ended its turn with an
+    // unpushed branch, maybe because its review wasn't finished, and once the
+    // branch is on GitHub the next resume would open a PR for it.
     let agent_failed = match &result {
         Ok(r) => !r.status.success(),
         Err(_) => true,
     };
-    if agent_failed && implements {
+    if agent_failed && told_unpushed {
+        log::warn!(
+            "⚠️  Not pushing branch '{}' for the agent; any unpushed commits are in {}",
+            wt_ctx.branch_name,
+            wt_ctx.checkout_path.display()
+        );
+    } else if agent_failed && implements {
         try_preserve_branch_work(
             &issue_ctx.host,
             &issue_ctx.owner,
@@ -433,6 +495,60 @@ async fn hand_back_uncommitted_changes(
         timeout_opt,
         started,
         &prompt,
+    )
+    .await
+}
+
+/// Tells the agent that its branch isn't on GitHub. Gru doesn't push it itself:
+/// the agent may have held it back because its review wasn't finished.
+fn unpushed_prompt(wt_ctx: &WorktreeContext) -> String {
+    format!(
+        "You ended your turn with commits on branch `{}`, but the branch hasn't been pushed, so \
+         Gru can't create a PR. Any background task you were waiting for (such as a review \
+         subagent) may have been stopped before it finished. If your review isn't finished, \
+         finish it now, running it again if needed, and address its findings. Don't end your \
+         turn while a background task is still running: that stops it. Then push the branch and \
+         write the PR description to `{}`.",
+        wt_ctx.branch_name,
+        wt_ctx.minion_dir.join("PR_DESCRIPTION.md").display()
+    )
+}
+
+/// Resumes the agent's session to finish and push the commits it left unpushed.
+/// Returns `None` if there are none, if uncommitted changes would keep Gru from
+/// creating a PR anyway, or if no time is left (see [`run_follow_up`]).
+async fn continue_unpushed_work(
+    backend: &dyn AgentBackend,
+    issue_ctx: &IssueContext,
+    wt_ctx: &WorktreeContext,
+    quiet: bool,
+    timeout_opt: Option<&str>,
+    started: Instant,
+) -> Option<Result<AgentResult>> {
+    crate::git::uncommitted_tracked_changes(&wt_ctx.checkout_path)
+        .await
+        .ok()
+        .filter(|changes| changes.is_empty())?;
+    if !has_unpushed_branch(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+        &wt_ctx.checkout_path,
+        &wt_ctx.branch_name,
+    )
+    .await
+    {
+        return None;
+    }
+    println!("📤 The agent didn't push its commits — asking it to finish");
+    run_follow_up(
+        backend,
+        issue_ctx,
+        wt_ctx,
+        quiet,
+        timeout_opt,
+        started,
+        &unpushed_prompt(wt_ctx),
     )
     .await
 }

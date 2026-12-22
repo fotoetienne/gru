@@ -359,6 +359,27 @@ pub(crate) async fn is_branch_pushed(
     ))
 }
 
+/// Whether the checkout has commits ahead of the base on a branch that isn't on
+/// GitHub. False if either can't be determined.
+pub(super) async fn has_unpushed_branch(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    checkout_path: &Path,
+    branch_name: &str,
+) -> bool {
+    match is_branch_pushed(owner, repo, host, branch_name).await {
+        Ok(true) => false,
+        Ok(false) => commits_ahead_of_base(checkout_path, host, owner, repo)
+            .await
+            .is_some_and(|n| n > 0),
+        Err(e) => {
+            log::warn!("⚠️  Failed to check if the branch was pushed: {e:#}");
+            false
+        }
+    }
+}
+
 /// Creates a WIP PR title and body template
 fn create_wip_template(
     minion_id: &str,
