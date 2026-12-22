@@ -849,8 +849,7 @@ pub(crate) struct MinionInfo {
     #[serde(default)]
     pub(crate) answer_pending: bool,
 
-    /// Set when the agent ended its turn without pushing its commits and is told
-    /// to finish, cleared once the branch is on GitHub. Until then Gru doesn't
+    /// Set when the agent ended its turn without pushing its commits, cleared once the branch is on GitHub. Until then Gru doesn't
     /// push the branch itself, even if a later run fails: the agent may have
     /// held it back because its review wasn't finished.
     #[serde(default)]

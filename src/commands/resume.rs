@@ -1462,6 +1462,74 @@ esac"#,
             assert!(!fx.info().await.branch_held_back);
         }
 
+        /// The agent ends its turn with a commit it didn't push, and the next run
+        /// fails, whatever that run was for. Returns the prompts sent so far.
+        async fn assert_held_back(first_run: &str, change: fn(&mut MinionInfo)) -> String {
+            let script =
+                format!("[ -f \"$HOME/ran\" ] && exit 7; : > \"$HOME/ran\"; {COMMIT}\n{first_run}");
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let checkout = add_remote(&fx).await;
+            with_registry(move |reg| reg.update("M001", change))
+                .await
+                .unwrap();
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(fx.claude_runs(), 2);
+            assert_eq!(remote_refs(&checkout).await, "");
+            assert!(fx.info().await.branch_held_back);
+            let gh = fx.gh_calls();
+            assert!(gh.contains("stopped with 1 commit(s)"), "{gh}");
+            let first_calls = fx.claude_calls();
+            assert!(!first_calls.contains(NOT_PUSHED), "{first_calls}");
+
+            end_process().await;
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(remote_refs(&checkout).await, "");
+            assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), 1);
+            first_calls
+        }
+
+        #[tokio::test]
+        async fn test_failed_handback_leaves_branch_unpushed() {
+            if ran_in_child("test_failed_handback_leaves_branch_unpushed") {
+                return;
+            }
+            let claude = assert_held_back("echo three > file.txt", |_| {}).await;
+            assert!(claude.contains("uncommitted changes to tracked files"));
+        }
+
+        #[tokio::test]
+        async fn test_failed_question_refusal_leaves_branch_unpushed() {
+            if ran_in_child("test_failed_question_refusal_leaves_branch_unpushed") {
+                return;
+            }
+            let claude =
+                assert_held_back(&question_script(), |info| info.no_questions = true).await;
+            assert!(claude.contains("Gru didn't post your question"));
+        }
+
+        /// A quota stop isn't a failure, but the branch stays held back too.
+        #[tokio::test]
+        async fn test_quota_stop_leaves_branch_unpushed() {
+            if ran_in_child("test_quota_stop_leaves_branch_unpushed") {
+                return;
+            }
+            let script = format!(
+                "if [ -f \"$HOME/ran\" ]; then echo '{{\"type\":\"result\",\"subtype\":\"success\",\
+                 \"is_error\":true,\"result\":\"Claude AI usage limit reached\"}}'; exit 1; fi\n\
+                 {COMMIT}; : > \"$HOME/ran\""
+            );
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let checkout = add_remote(&fx).await;
+            for told in 1..3 {
+                assert_eq!(fx.resume(None).await.unwrap(), EXIT_QUOTA_EXHAUSTED);
+                assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), told);
+                assert_eq!(remote_refs(&checkout).await, "");
+                let info = fx.info().await;
+                assert_eq!(info.orchestration_phase, OrchestrationPhase::RunningAgent);
+                assert!(info.branch_held_back);
+            }
+        }
+
         /// Once the branch is on GitHub, a failed run is rescued as usual.
         #[tokio::test]
         async fn test_branch_pushed_since_is_no_longer_held_back() {

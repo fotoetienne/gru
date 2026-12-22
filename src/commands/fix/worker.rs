@@ -295,6 +295,21 @@ pub(crate) async fn run_agent_phase(
         if !is_session_established(backend, wt_ctx.session_established) {
             break;
         }
+        // Before any follow-up run: if one fails, Gru must not push commits
+        // that the agent held back when it ended its turn.
+        if !held_back
+            && has_unpushed_branch(
+                &issue_ctx.host,
+                &issue_ctx.owner,
+                &issue_ctx.repo,
+                &wt_ctx.checkout_path,
+                &wt_ctx.branch_name,
+            )
+            .await
+        {
+            held_back = true;
+            set_branch_held_back(&wt_ctx.minion_id, true).await;
+        }
         if asked.is_some() && !refused {
             refused = true;
             println!("❓ Ignoring the agent's question: it may not ask (any more)");
@@ -336,7 +351,7 @@ pub(crate) async fn run_agent_phase(
                 continue;
             }
         }
-        if told_unpushed {
+        if told_unpushed || !held_back {
             break;
         }
         told_unpushed = true;
@@ -345,7 +360,6 @@ pub(crate) async fn run_agent_phase(
         else {
             break;
         };
-        held_back = true;
         result = follow_up;
         adopt_session_of(wt_ctx, &result);
     }
@@ -584,7 +598,6 @@ async fn continue_unpushed_work(
         return None;
     }
     println!("📤 The agent didn't push its commits — asking it to finish");
-    set_branch_held_back(&wt_ctx.minion_id, true).await;
     run_follow_up(
         backend,
         issue_ctx,
