@@ -231,8 +231,21 @@ pub(super) async fn wait_for_answer(
             LoopAction::Continue
         }
         Look::GoOn(replies) => pass_on_answer(state, ctx, question, &replies).await,
-        Look::Nothing => sleep_until_next_look(state, ctx).await,
+        Look::Nothing => {
+            refund_attempts(&ctx.wt_ctx.minion_id).await;
+            sleep_until_next_look(state, ctx).await
+        }
     })
+}
+
+/// Waiting for an answer isn't a failed attempt. Without this, the Lab might not
+/// wake the Minion for an answer after this monitor ends. Attempts that don't get
+/// this far still count.
+async fn refund_attempts(minion_id: &str) {
+    // Usually done already, which saves writing the registry at each look.
+    if !matches!(question::load_info(minion_id).await, Ok(info) if info.attempt_count == 0) {
+        reset_attempt_count(minion_id).await;
+    }
 }
 
 /// Runs `fut`, which only talks to GitHub, unless monitoring is interrupted or
@@ -296,27 +309,27 @@ async fn look_for_answer(
         report_expired(state, ctx, question_id, &replies).await;
         return Ok(Look::Nothing);
     }
-    match replies
+    if let Err(e) = replies
         .report_no_answer_on_pr(repo, pr_num, minion_id)
         .await
     {
-        Ok(false) => Ok(Look::GoOn(replies)),
-        // An answer may have come in just before.
-        Ok(true) => Ok(match fetch().await? {
-            Some(mut replies) => {
-                // Its own comment may not be listed yet.
-                replies.no_answer_reported = true;
-                go_on(ctx, pr_num, replies).await
-            }
-            None => Look::QuestionGone,
-        }),
-        Err(e) => {
-            log::warn!(
-                "⚠️  Not going on without an answer yet, because PR #{pr_num} doesn't say so: {e:#}"
-            );
-            Ok(Look::Nothing)
-        }
+        log::warn!(
+            "⚠️  Not going on without an answer yet, because PR #{pr_num} doesn't say so: {e:#}"
+        );
+        return Ok(Look::Nothing);
     }
+    // All of this may have taken a while. An answer that came in counts, and
+    // without one, the deadline does.
+    let Some(mut replies) = fetch().await? else {
+        return Ok(Look::QuestionGone);
+    };
+    // Gru's own comment may not be listed yet.
+    replies.no_answer_reported = true;
+    if !replies.is_answered() && question::load_info(minion_id).await?.deadline_passed() {
+        report_expired(state, ctx, question_id, &replies).await;
+        return Ok(Look::Nothing);
+    }
+    Ok(go_on(ctx, pr_num, replies).await)
 }
 
 /// [`Look::GoOn`], after correcting the PR if it wrongly says that nobody
@@ -448,6 +461,8 @@ async fn pass_on_answer(
             if !interrupted && e.downcast_ref::<ResponseQuotaPaused>().is_none() {
                 log::warn!("⚠️  The agent couldn't continue after its question: {e:#}");
                 question.failed_answer = Some(replies.latest_id());
+                // Each further try needs a person, as for a question on an issue.
+                refund_attempts(minion_id).await;
                 let comment = question::failed_pr_answer_comment(minion_id, &format!("{e:#}"));
                 post_comment(ctx, &comment).await;
             }
@@ -572,6 +587,7 @@ case "$*" in
         [ -f "$HOME/break_registry" ] && echo broken > "$HOME/.gru/state/minions.json"
         if [ -f "$HOME/offline" ]; then echo "HTTP 403" >&2; exit 1; fi
         [ -f "$HOME/late" ] && mv "$HOME/late" "$HOME/comments"
+        [ -f "$HOME/late_registry" ] && mv "$HOME/late_registry" "$HOME/.gru/state/minions.json"
         echo "https://github.com/o/r/pull/9#issuecomment-10" ;;
     *issues/9/labels*DELETE*)
         if [ -f "$HOME/keep_label" ]; then echo "HTTP 403" >&2; exit 1; fi
@@ -580,7 +596,10 @@ case "$*" in
     *check-runs*)
         echo '{"name":"test","status":"completed","conclusion":"failure","output_text":"boom"}' ;;
     *statusCheckRollup*) echo "{}" ;;
-    *issues/9/comments*) cat "$HOME/comments" ;;
+    *issues/9/comments*)
+        cat "$HOME/comments"
+        [ -f "$HOME/after_list" ] && mv "$HOME/after_list" "$HOME/comments"
+        : ;;
     *autoMergeRequest*)
         echo '{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"},"mergeQueueEntry":null,"labels":{"nodes":[]},"timelineItems":{"nodes":[]}}}}}' ;;
     *pulls/9" "*)
@@ -1453,6 +1472,91 @@ esac
         fx.add_comment(11, "OWNER", "Take B");
         assert!(goes_on(fx.look(&mut state).await));
         assert!(fx.prompts().contains("> Take B"));
+    }
+
+    /// Posting the assumption can take long.
+    #[tokio::test]
+    async fn test_deadline_passes_while_posting() {
+        if ran_in_child("test_deadline_passes_while_posting") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        fx.asked(&mut state, 31).await;
+        // The registry as it is after the deadline, put in place by the post.
+        let registry = fx.home.join(".gru/state/minions.json");
+        let before = std::fs::read(&registry).unwrap();
+        with_registry(|reg| {
+            reg.update("M001", |info| {
+                info.timeout_deadline = Some(Utc::now() - chrono::Duration::minutes(1));
+            })
+        })
+        .await
+        .unwrap();
+        std::fs::rename(&registry, fx.home.join("late_registry")).unwrap();
+        std::fs::write(&registry, before).unwrap();
+
+        assert!(goes_on(fx.look(&mut state).await));
+        assert_eq!(fx.prompts(), "");
+        let gh = fx.gh_calls();
+        assert_eq!(gh.matches("<!-- gru:no-answer").count(), 1, "{gh}");
+        assert_eq!(gh.matches("gru:question-expired").count(), 1, "{gh}");
+        assert!(state.question.is_some() && fx.labelled());
+    }
+
+    /// The PR has the assumption already, and an answer comes in after the first
+    /// look at the comments.
+    #[tokio::test]
+    async fn test_answer_beats_repeated_run() {
+        if ran_in_child("test_answer_beats_repeated_run") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        fx.agent("");
+        fx.asked(&mut state, 31).await;
+        fx.add_comment(11, "OWNER", "<!-- gru:no-answer minion_id=M001 n=1 -->\n");
+        let comments = fx.home.join("comments");
+        let before = std::fs::read(&comments).unwrap();
+        fx.add_comment(12, "OWNER", "Take B");
+        std::fs::rename(&comments, fx.home.join("after_list")).unwrap();
+        std::fs::write(&comments, before).unwrap();
+        assert!(goes_on(fx.look(&mut state).await));
+        let prompt = fx.prompts();
+        assert!(prompt.contains("> Take B"), "{prompt}");
+        assert!(!prompt.contains("Nobody answered"), "{prompt}");
+    }
+
+    /// The Lab may wake the Minion again after an attempt that ended in waiting.
+    #[tokio::test]
+    async fn test_waiting_gives_back_attempts() {
+        if ran_in_child("test_waiting_gives_back_attempts") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        fx.agent("exit 7");
+        fx.asked(&mut state, 31).await;
+        // First the assumption can't be posted, then the agent fails.
+        for offline in [true, false] {
+            let path = fx.home.join("offline");
+            if offline {
+                std::fs::write(&path, "").unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            with_registry(|reg| reg.update("M001", |info| info.attempt_count = 1))
+                .await
+                .unwrap();
+            assert!(goes_on(fx.look(&mut state).await));
+            assert_eq!(fx.prompts().is_empty(), offline);
+            let mut info = fx.info().await;
+            assert!(info.pr_question.is_some());
+            info.set_phase(minion_registry::OrchestrationPhase::Completed);
+            let minions = [("M001".to_string(), info)];
+            let candidates = crate::commands::lab::find_wake_candidates(&minions, 1);
+            assert_eq!(candidates, ["M001"], "offline: {offline}");
+        }
     }
 
     /// GitHub may accept a comment although posting it seems to fail.

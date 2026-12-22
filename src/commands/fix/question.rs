@@ -680,7 +680,7 @@ impl Replies {
     }
 
     /// Says on the PR that the Minion goes ahead with its default, unless a
-    /// comment there says so already. Returns whether it posted one. Tries only
+    /// comment there says so already. Tries only
     /// once: a comment may exist although posting it seemed to fail, so the
     /// caller has to read the comments again first.
     pub(super) async fn report_no_answer_on_pr(
@@ -688,13 +688,12 @@ impl Replies {
         (host, owner, repo): (&str, &str, &str),
         pr_num: u64,
         minion_id: &str,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         if self.no_answer_reported {
-            return Ok(false);
+            return Ok(());
         }
         let comment = self.no_answer_comment(minion_id, Utc::now());
-        crate::github::post_comment_via_cli(host, owner, repo, pr_num, &comment).await?;
-        Ok(true)
+        crate::github::post_comment_via_cli(host, owner, repo, pr_num, &comment).await
     }
 
     /// If a maintainer answered although the PR says that nobody did, says there,
