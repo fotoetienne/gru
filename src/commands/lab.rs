@@ -6936,7 +6936,8 @@ esac
         ));
         let attempt = retries.pending_entries()[0].attempt;
         let (mut children, mut resumed) = (Vec::new(), HashSet::new());
-        let (mut checks, shutdown) = (HashMap::new(), AtomicBool::new(false));
+        let (mut checks, mut refusal_checks) = (HashMap::new(), HashMap::new());
+        let shutdown = AtomicBool::new(false);
         let mut paused = false;
         note_disk_space(&config, &mut paused);
         assert!(paused);
@@ -6970,6 +6971,7 @@ esac
             false,
             &mut resumed,
             &mut checks,
+            &mut refusal_checks,
             &shutdown,
         );
         let poll = poll.await.unwrap();
@@ -6993,6 +6995,7 @@ esac
             false,
             &mut resumed,
             &mut checks,
+            &mut refusal_checks,
             &shutdown,
         );
         assert_eq!(
