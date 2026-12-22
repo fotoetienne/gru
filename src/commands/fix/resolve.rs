@@ -388,6 +388,7 @@ mod tests {
             pr_question: None,
             waiting_label_left: false,
             ci_refusal: None,
+            stop_survivors: Vec::new(),
             answered_comments: Vec::new(),
             no_questions: false,
         }

@@ -937,6 +937,11 @@ pub(crate) struct MinionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ci_refusal: Option<CiRefusal>,
 
+    /// Processes that were still running when `gru stop` gave up, so that the
+    /// next one finds them even if nothing else ties them to the Minion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) stop_survivors: Vec<StopSurvivor>,
+
     /// Node IDs of the PR comments the agent got as replies to its questions, so
     /// the PR monitor doesn't hand them to it again as new comments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1285,6 +1290,13 @@ impl MinionInfo {
 /// `"prompt"` exit immediately when resumed past the agent phase.
 pub(crate) fn is_pr_monitoring_command(command: &str) -> bool {
     command == "do" || command == "fix" || command == "adopt"
+}
+
+/// A process of a Minion that outlived `gru stop`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StopSurvivor {
+    pub(crate) pid: u32,
+    pub(crate) start_time: Option<i64>,
 }
 
 /// Checks whether a process with the given PID is still alive.
@@ -1913,6 +1925,7 @@ pub(crate) mod test_support {
             pr_question: None,
             waiting_label_left: false,
             ci_refusal: None,
+            stop_survivors: Vec::new(),
             answered_comments: Vec::new(),
             no_questions: false,
         }

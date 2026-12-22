@@ -93,9 +93,12 @@ impl Running {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+        // The registry has the worker's PID, or already the agent's.
+        let recorded = fixture.minion().1["pid"].as_u64();
+        let mut cleanup = Cleanup(recorded.map(|pid| pid as u32).into_iter().collect());
         let agent = read_pid(&fixture.home.join("agent.pid"));
         let worker = parent_of(agent);
-        let cleanup = Cleanup(vec![worker, agent]);
+        cleanup.0 = vec![worker, agent];
         wait_until("the agent's PID in the registry", || {
             (fixture.minion().1["pid"] == agent).then_some(())
         });
@@ -135,6 +138,7 @@ impl Running {
     /// registry has the worker's PID, and nothing records the agent's.
     fn switch_to_rebase(&mut self, agent_setup: &str) -> Child {
         self.assert_stopped(&self.stop(&[]));
+        self.cleanup.0.clear();
         let pid_file = self.fixture.home.join("agent.pid");
         fs::remove_file(&pid_file).unwrap();
         let agent = self.fixture.root.path().join("bin/claude");
@@ -256,4 +260,39 @@ fn reports_agent_that_ignores_sigterm_and_force_kills_it() {
     assert_eq!(entry["pid"], minion.agent);
 
     minion.assert_stopped(&minion.stop(&["--force"]));
+}
+
+/// Nothing but the first `gru stop` ties this process to the Minion.
+#[test]
+fn force_kills_every_process_that_was_reported() {
+    let mut minion = Running::start("");
+    // In its own session, and orphaned once the agent has ended.
+    let tool = "(trap '' TERM; exec perl -MPOSIX -e 'setsid(); $SIG{TERM} = \"IGNORE\"; \
+                open(F, \">$ENV{HOME}/tool.tmp\"); print F $$; close F; \
+                rename \"$ENV{HOME}/tool.tmp\", \"$ENV{HOME}/tool.pid\"; \
+                chdir \"/\"; sleep 1 while 1') & trap '' TERM";
+    let mut worker = minion.switch_to_rebase(tool);
+    let tool = read_pid(&minion.fixture.home.join("tool.pid"));
+    minion.cleanup.0.push(tool);
+
+    let output = minion.stop(&[]);
+    worker.wait().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for pid in [minion.agent, tool] {
+        assert!(stderr.contains(&format!("PID {pid}:")), "{stderr}");
+    }
+
+    // Now the tool has no parent that leads to it.
+    let status = Command::new("kill")
+        .args(["-9", &minion.agent.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    wait_until("the agent to end", || {
+        (!is_running(minion.agent)).then_some(())
+    });
+    let output = minion.stop(&["--force"]);
+    minion.assert_stopped(&output);
+    assert!(!is_running(tool), "{output:?}");
 }

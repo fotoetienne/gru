@@ -1,9 +1,9 @@
 use crate::agent_registry::all_process_names;
 use crate::minion_lock::MinionLock;
-use crate::minion_registry::{with_registry, MinionMode};
+use crate::minion_registry::{with_registry, MinionMode, StopSurvivor};
 use crate::minion_resolver;
 use crate::session_claim::SessionClaimError;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -21,11 +21,6 @@ fn send_signal(pid: u32, signal: i32) -> bool {
         return false;
     };
     unsafe { libc::kill(pid_i32, signal) == 0 }
-}
-
-#[cfg(not(unix))]
-fn send_signal(_pid: u32, _signal: i32) -> bool {
-    false
 }
 
 /// How long processes get to end after SIGTERM.
@@ -58,12 +53,12 @@ pub(crate) async fn handle_stop(id: String, force: bool) -> Result<i32> {
     let checkout_path = minion.checkout_path();
     println!("📂 Workspace: {}", checkout_path.display());
 
-    let stopped =
-        stop_processes(&minion.minion_id, &minion.worktree_path, force, Lock::Take).await?;
+    let how = if force { How::Kill } else { How::Terminate };
+    let stopped = stop_processes(&minion.minion_id, &minion.worktree_path, how, Lock::Take).await?;
 
     if !stopped.is_complete() {
         report_incomplete(&minion.minion_id, &stopped, force);
-        record_survivor(&minion.minion_id, &stopped.remaining).await;
+        record_survivors(&minion.minion_id, &stopped.remaining).await;
         return Ok(1);
     }
 
@@ -98,22 +93,17 @@ pub(crate) async fn handle_stop(id: String, force: bool) -> Result<i32> {
 
     // Update registry to mark minion as stopped
     let minion_id = minion.minion_id.clone();
-    match with_registry(move |registry| {
+    with_registry(move |registry| {
         registry.update(&minion_id, |info| {
             info.status = "stopped".to_string();
             info.clear_pid();
+            info.stop_survivors.clear();
             info.mode = MinionMode::Stopped;
         })
     })
     .await
-    {
-        Ok(()) => {
-            println!("📝 Updated registry: status = stopped");
-        }
-        Err(e) => {
-            log::warn!("⚠️  Could not update registry: {:#}", e);
-        }
-    }
+    .context("The Minion's processes have ended, but it couldn't be recorded as stopped")?;
+    println!("📝 Updated registry: status = stopped");
     drop(stopped);
 
     println!("\n✅ Minion {} stopped", minion.minion_id);
@@ -141,10 +131,11 @@ fn report_incomplete(minion_id: &str, stopped: &Stopped, force: bool) {
     }
 }
 
-/// Records a process that outlived the recorded one, so that the Minion still
-/// counts as running: `gru lab` doesn't resume it next to that process, and
-/// `gru clean` keeps its checkout.
-async fn record_survivor(minion_id: &str, remaining: &[Process]) {
+/// Records the processes that are still running. If the recorded one has ended,
+/// another takes its place, so that the Minion still counts as running: `gru
+/// lab` doesn't resume it next to that process, and `gru clean` keeps its
+/// checkout.
+async fn record_survivors(minion_id: &str, remaining: &[Process]) {
     let names = agent_process_match_names();
     let Some(survivor) = remaining
         .iter()
@@ -153,28 +144,53 @@ async fn record_survivor(minion_id: &str, remaining: &[Process]) {
     else {
         return;
     };
-    let pid = survivor.pid;
-    // A recorded worker that isn't in here has ended, even if its PID is still
-    // taken because its parent hasn't waited for it.
-    let still_running: HashSet<u32> = remaining.iter().map(|p| p.pid).collect();
-    let start_time = crate::minion_registry::get_process_start_time(pid);
+    let survivors: Vec<StopSurvivor> = remaining
+        .iter()
+        .map(|p| StopSurvivor {
+            pid: p.pid,
+            start_time: crate::minion_registry::get_process_start_time(p.pid),
+        })
+        .collect();
+    let main = StopSurvivor {
+        pid: survivor.pid,
+        start_time: crate::minion_registry::get_process_start_time(survivor.pid),
+    };
     let id = minion_id.to_string();
     let recorded = with_registry(move |registry| {
-        let recorded = registry.get(&id).map(|info| info.pid);
-        if recorded.map_or(true, |pid| {
-            pid.is_some_and(|pid| still_running.contains(&pid))
-        }) {
+        if registry.get(&id).is_none() {
             return Ok(());
         }
         registry.update(&id, |info| {
-            info.pid = Some(pid);
-            info.pid_start_time = start_time;
+            // A recorded worker that isn't among the survivors has ended, even
+            // if its PID is still taken because its parent hasn't waited for
+            // it.
+            if !survivors.iter().any(|s| Some(s.pid) == info.pid) {
+                info.pid = Some(main.pid);
+                info.pid_start_time = main.start_time;
+            }
+            // A Minion that was recorded as stopped before.
+            if info.mode == MinionMode::Stopped {
+                info.mode = MinionMode::Autonomous;
+                info.status = "active".to_string();
+            }
+            info.stop_survivors = survivors;
         })
     })
     .await;
     if let Err(e) = recorded {
-        log::warn!("⚠️  Could not record PID {pid} in the registry: {e:#}");
+        log::warn!("⚠️  Could not record in the registry what is still running: {e:#}");
     }
+}
+
+/// How [`stop_processes`] ends processes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum How {
+    /// SIGTERM.
+    Terminate,
+    /// SIGKILL.
+    Kill,
+    /// SIGTERM, then SIGKILL for those that don't end in time.
+    TerminateThenKill,
 }
 
 /// Whether [`stop_processes`] takes the Minion's lock.
@@ -203,29 +219,33 @@ impl Stopped {
 }
 
 /// Signals a Minion's worker and all processes it started, and waits for them
-/// to end: SIGKILL with `force`, SIGTERM otherwise.
+/// to end.
 ///
 /// Looks again until nothing is left, so a process that was started while the
 /// worker was ending is stopped too. Fails if the processes can't be listed.
 pub(crate) async fn stop_processes(
     minion_id: &str,
     minion_dir: &Path,
-    force: bool,
+    how: How,
     lock: Lock,
 ) -> Result<Stopped> {
-    let (signal, grace) = signal_and_grace(force);
-    let mut processes = MinionProcesses::new(minion_id, Some(minion_dir.to_path_buf()));
+    if !cfg!(unix) {
+        anyhow::bail!("Gru can't stop a Minion's processes on this platform");
+    }
+    let mut kill = how == How::Kill;
+    let mut processes = MinionProcesses::new(minion_id, minion_dir.to_path_buf());
+    let mut stopped = HashSet::new();
+    // Those that got the current signal.
     let mut signalled = HashSet::new();
     let mut held_lock = None;
-    let started = Instant::now();
+    let mut started = Instant::now();
     loop {
         let live = processes.refresh().await?;
-        let expired = started.elapsed() >= grace;
 
         if live.is_empty() {
             if lock == Lock::Ignore || held_lock.is_some() {
                 return Ok(Stopped {
-                    signalled: signalled.len(),
+                    signalled: stopped.len(),
                     remaining: live,
                     lock_missing: false,
                     _lock: held_lock,
@@ -242,13 +262,19 @@ pub(crate) async fn stop_processes(
                 Err(_) => {}
             }
         }
-        if expired {
-            return Ok(Stopped {
-                signalled: signalled.len(),
-                lock_missing: live.is_empty(),
-                remaining: live,
-                _lock: held_lock,
-            });
+        if started.elapsed() >= if kill { KILL_GRACE } else { TERM_GRACE } {
+            if kill || how != How::TerminateThenKill || live.is_empty() {
+                return Ok(Stopped {
+                    signalled: stopped.len(),
+                    lock_missing: live.is_empty(),
+                    remaining: live,
+                    _lock: held_lock,
+                });
+            }
+            println!("Killing what is left of Minion {minion_id}: it didn't stop in time.");
+            kill = true;
+            signalled.clear();
+            started = Instant::now();
         }
 
         let worker_ending =
@@ -256,10 +282,11 @@ pub(crate) async fn stop_processes(
         for process in &live {
             if (process.is_gru() || !worker_ending)
                 && !signalled.contains(&process.pid)
-                && send_signal(process.pid, signal)
+                && send_stop_signal(process.pid, kill)
             {
-                log::info!("Sent signal {signal} to {}", process.describe());
+                log::info!("Signalled {}", process.describe());
                 signalled.insert(process.pid);
+                stopped.insert(process.pid);
             }
         }
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -267,17 +294,13 @@ pub(crate) async fn stop_processes(
 }
 
 #[cfg(unix)]
-fn signal_and_grace(force: bool) -> (i32, Duration) {
-    if force {
-        (libc::SIGKILL, KILL_GRACE)
-    } else {
-        (libc::SIGTERM, TERM_GRACE)
-    }
+fn send_stop_signal(pid: u32, kill: bool) -> bool {
+    send_signal(pid, if kill { libc::SIGKILL } else { libc::SIGTERM })
 }
 
 #[cfg(not(unix))]
-fn signal_and_grace(force: bool) -> (i32, Duration) {
-    (0, if force { KILL_GRACE } else { TERM_GRACE })
+fn send_stop_signal(_pid: u32, _kill: bool) -> bool {
+    false
 }
 
 /// Returns the names that identify an agent process: every registered agent
@@ -394,15 +417,24 @@ async fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
         return Some(path);
     }
-    let output = Command::new("lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-        .output()
-        .await
-        .ok()?;
+    let mut lsof = Command::new("lsof");
+    lsof.args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"]);
+    let output = output_in_time(lsof).await?;
     if !output.status.success() {
         return None;
     }
     parse_lsof_cwd(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Runs a helper command such as `lsof`. `None` if it fails to start or hangs.
+async fn output_in_time(mut command: Command) -> Option<std::process::Output> {
+    command
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(5), command.output())
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Extracts the path from `lsof -Fn` output (the line starting with `n`).
@@ -467,7 +499,7 @@ fn contains_name_token(cmdline: &str, name: &str) -> bool {
 /// Deliberately matches the token anywhere (not just argv[0]) so a space in
 /// the IDE's install path can't hide it. The cost is that an unrelated
 /// flagless command mentioning `.../antigravity` is also skipped, which is the
-/// safe direction for a fallback kill.
+/// safe direction.
 fn is_non_headless_antigravity(cmdline: &str) -> bool {
     contains_name_token(cmdline, "antigravity") && !has_headless_agy_flag(cmdline)
 }
@@ -560,7 +592,7 @@ mod tests {
     /// many there were.
     #[cfg(unix)]
     async fn signal_agents_in(worktree: &Path) -> usize {
-        let mut processes = MinionProcesses::new("TEST-no-such-minion", Some(worktree.into()));
+        let mut processes = MinionProcesses::new("TEST-no-such-minion", worktree.into());
         let strays = processes.strays_without_gru().await;
         for pid in &strays {
             assert!(send_signal(*pid, libc::SIGTERM));
@@ -569,13 +601,13 @@ mod tests {
     }
 
     /// Spawns real processes named `antigravity` (a symlink to `yes`, which runs
-    /// forever and accepts any arguments) and checks which ones the fallback
-    /// scan terminates. Covers the headless agy shape (flags, worktree only as
+    /// forever and accepts any arguments) and checks which ones the search
+    /// for stray agents finds. Covers the headless agy shape (flags, worktree only as
     /// cwd), an IDE-like launch (no flags, worktree as an argument, install
     /// path containing a space), and a bare interactive session.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_fallback_scan_against_real_antigravity_processes() {
+    async fn test_stray_agents_against_real_antigravity_processes() {
         use std::process::{Child, Command as StdCommand, Stdio};
 
         if StdCommand::new("ps").arg("-p").arg("1").output().is_err() {
@@ -667,7 +699,7 @@ mod tests {
     /// the cwd, and the prompt mentions an Antigravity path.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_fallback_scan_against_real_barehand_processes() {
+    async fn test_stray_agents_against_real_barehand_processes() {
         use std::process::{Child, Command as StdCommand, Stdio};
 
         if StdCommand::new("ps").arg("-p").arg("1").output().is_err() {

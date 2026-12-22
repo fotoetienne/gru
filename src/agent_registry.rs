@@ -75,8 +75,8 @@ fn construct_backend(agent_name: &str, overrides: AgentOverrides) -> Option<Box<
 /// Because this routes through `construct_backend` against `AVAILABLE_AGENTS`,
 /// adding a backend there automatically covers it here too.
 ///
-/// Used to build a process-scan pattern (e.g., for `gru stop`'s fallback path)
-/// that covers all backends instead of hardcoding specific process names.
+/// Used by `gru stop` to recognize agents whose worker is already gone; it
+/// covers all backends instead of hardcoding specific process names.
 pub(crate) fn all_process_names() -> Vec<String> {
     let mut names: Vec<String> = AVAILABLE_AGENTS
         .iter()

@@ -244,6 +244,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         pr_question: None,
         waiting_label_left: false,
         ci_refusal: None,
+        stop_survivors: Vec::new(),
         answered_comments: Vec::new(),
         no_questions: false,
     };

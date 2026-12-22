@@ -497,16 +497,13 @@ fn unsupported_attach_message(agent_name: &str, minion_id: &str) -> Option<Strin
 /// left after the grace period. Fails if something survives even that: two
 /// agents must not work in the same checkout.
 async fn auto_stop_minion(minion_id: &str, worktree_path: &std::path::Path) -> Result<()> {
-    use super::stop::{stop_processes, Lock};
+    use super::stop::{stop_processes, How, Lock};
 
     println!("Stopping Minion {}... attaching.", minion_id);
 
     // The lock is taken later, just before the agent starts.
-    let mut stopped = stop_processes(minion_id, worktree_path, false, Lock::Ignore).await?;
-    if !stopped.is_complete() {
-        println!("Force-killing Minion {minion_id}: it didn't stop in time.");
-        stopped = stop_processes(minion_id, worktree_path, true, Lock::Ignore).await?;
-    }
+    let how = How::TerminateThenKill;
+    let stopped = stop_processes(minion_id, worktree_path, how, Lock::Ignore).await?;
     if let Some(process) = stopped.remaining.first() {
         anyhow::bail!(
             "Cannot attach to Minion {minion_id}: {} is still running",
