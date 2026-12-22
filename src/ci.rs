@@ -1323,6 +1323,8 @@ struct LeftoverWork {
     operation: Option<&'static str>,
     /// Uncommitted changes to tracked files, as `git status --porcelain` lines.
     changes: Vec<String>,
+    /// Those changes themselves (`git diff HEAD`).
+    diff: String,
     /// Whether HEAD moved, i.e. there are new commits.
     commits: bool,
 }
@@ -1333,12 +1335,19 @@ impl LeftoverWork {
         Ok(Self {
             operation: crate::git::operation_in_progress(worktree).await?,
             changes: crate::git::uncommitted_tracked_changes(worktree).await?,
+            diff: git_in(worktree, &["diff", "HEAD"]).await?,
             commits: get_head_sha(worktree).await? != since,
         })
     }
 
-    fn is_empty(&self) -> bool {
-        self.operation.is_none() && self.changes.is_empty() && !self.commits
+    /// Whether there are uncommitted changes that weren't there `before`.
+    fn has_new_changes(&self, before: &Self) -> bool {
+        !self.changes.is_empty() && (self.changes != before.changes || self.diff != before.diff)
+    }
+
+    /// Whether a run that started with `before` left any work.
+    fn is_new(&self, before: &Self) -> bool {
+        self.operation.is_some() || self.commits || self.has_new_changes(before)
     }
 
     /// The changes as a Markdown code block.
@@ -1408,7 +1417,8 @@ fn follow_up_prompt(
     }
     prompt.push_str(
         "\nReview this work, including new untracked files. If it is right, finish it, check it, \
-         and commit it. Finish a merge or rebase that is in progress. If the work is wrong or \
+         and commit it. Finish a merge that is in progress, but abort a rebase: Gru can't push \
+         rewritten commits. If you need changes from the base branch, merge it. If the work is wrong or \
          can't be finished soon, undo it: abort the operation in progress and revert that \
          agent's changes. You have less time than that agent had, so don't start anything new. \
          Don't end your turn with a merge or rebase in progress or with changes of the fix \
@@ -1425,11 +1435,16 @@ fn follow_up_prompt(
 /// Section of an escalation comment about work left in `worktree`. Empty if
 /// there is none.
 async fn leftover_section(worktree: &Path) -> String {
+    // The comment may be public, so leave out the user name in the home directory.
+    let path = crate::display_utils::shorten_path_home(worktree);
     let left = match LeftoverWork::find(worktree, "").await {
         Ok(left) => left,
         Err(e) => {
             log::warn!("⚠️  Could not check the worktree for unfinished work: {e:#}");
-            return String::new();
+            return format!(
+                "\n### Work left in the worktree\n\n\
+                 Gru couldn't check the Minion's worktree for unfinished work. It is in `{path}`.\n"
+            );
         }
     };
     let what = match (left.operation, left.changes.is_empty()) {
@@ -1446,8 +1461,7 @@ async fn leftover_section(worktree: &Path) -> String {
     format!(
         "\n### Work left in the worktree\n\n\
          The Minion's worktree has {what}, which Gru left as it is. Finish or discard it in \
-         `{}`.{changes}\n",
-        worktree.display()
+         `{path}`.{changes}\n"
     )
 }
 
@@ -1455,7 +1469,7 @@ async fn leftover_section(worktree: &Path) -> String {
 /// agent had.
 fn escalation_intro(fix_runs: u32) -> String {
     if fix_runs == 0 {
-        return "No automated CI fix was attempted. Human intervention required.".to_string();
+        return "Gru couldn't get CI to pass. Human intervention required.".to_string();
     }
     format!(
         "Automated CI fix failed after **{fix_runs}/{MAX_CI_FIX_ATTEMPTS}** attempts. \
@@ -2330,6 +2344,48 @@ async fn escalate_exhaustion(
     CiFixLoopAction::Return(false)
 }
 
+/// Escalate after a run that failed and may have left commits unpushed. If it
+/// did, monitoring must stop, as with a refused push: the PR lacks these commits.
+#[allow(clippy::too_many_arguments)]
+async fn escalate_failed_run(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    branch: &str,
+    mut reason: String,
+    fix_runs: u32,
+    worktree_path: &Path,
+    minion_id: &str,
+) -> CiFixLoopAction {
+    let unpushed = !matches!(
+        crate::git::has_unpushed_commits(worktree_path, branch).await,
+        Ok(false)
+    );
+    if unpushed {
+        reason.push_str(&format!(
+            "\n\nThere are commits in the worktree that haven't been pushed to `{branch}`. Once \
+             the work there is finished or discarded, run `gru resume {minion_id}` to push them."
+        ));
+    }
+    let escalated = escalate_exhaustion(
+        host,
+        owner,
+        repo,
+        pr_number,
+        &reason,
+        fix_runs,
+        worktree_path,
+        minion_id,
+    )
+    .await;
+    if unpushed {
+        CiFixLoopAction::PushRefused
+    } else {
+        escalated
+    }
+}
+
 /// Redacts sensitive content from `git push` stderr before posting to a PR.
 ///
 /// Strips credential config values, redacts URL userinfo (user:pass@host),
@@ -2476,7 +2532,7 @@ async fn run_ci_fix_attempt(
                 log::warn!("⚠️  Could not check what the CI fix left behind: {e:#}");
                 LeftoverWork::default()
             });
-        if !left.is_empty() {
+        if left.is_new(&before) {
             eprintln!(
                 "⏱️  The CI fix stopped with unfinished work ({timeout}); asking {} to finish it...",
                 backend.name()
@@ -2501,11 +2557,10 @@ async fn run_ci_fix_attempt(
                 Err(e) => Some(format!("{e:#}")),
             };
             let unfinished = match LeftoverWork::find(worktree_path, head_sha).await {
-                Ok(left) if left.operation.is_some() => {
+                Ok(left) if left.operation.is_some() || left.has_new_changes(&before) => {
                     Some(failure.unwrap_or_else(|| "it didn't finish the work".to_string()))
                 }
-                Ok(left) if !left.changes.is_empty() => failure,
-                // Nothing is left half done. Commits are pushed and CI checks them.
+                // Nothing is left half done. If there are commits, CI can check them.
                 Ok(_) => {
                     if let Some(failure) = failure {
                         eprintln!("⚠️  The follow-up run failed: {failure}");
@@ -2518,40 +2573,23 @@ async fn run_ci_fix_attempt(
                 eprintln!(
                     "🚨 The follow-up run left unfinished work ({failure}), escalating to human"
                 );
-                // As with a refused push, monitoring must not go on while commits are missing
-                // from the PR.
-                let unpushed = !matches!(
-                    crate::git::has_unpushed_commits(worktree_path, branch).await,
-                    Ok(false)
-                );
-                let mut reason = format!(
+                let reason = format!(
                     "The CI fix stopped before it was done: {timeout}. A follow-up run to \
                      finish its work failed too: {}.",
                     sanitize_push_failure_stderr(&failure)
                 );
-                if unpushed {
-                    reason.push_str(&format!(
-                        "\n\nThere are commits on `{branch}` in the worktree that haven't been \
-                         pushed. Once the work there is finished or discarded, run `gru resume \
-                         {minion_id}` to push them."
-                    ));
-                }
-                let escalated = escalate_exhaustion(
+                return Ok(escalate_failed_run(
                     host,
                     owner,
                     repo,
                     pr_number,
-                    &reason,
+                    branch,
+                    reason,
                     attempt,
                     worktree_path,
                     minion_id,
                 )
-                .await;
-                return Ok(if unpushed {
-                    CiFixLoopAction::PushRefused
-                } else {
-                    escalated
-                });
+                .await);
             }
             fix_result = Ok(0);
         }
@@ -2576,12 +2614,13 @@ async fn run_ci_fix_attempt(
                         "🚨 Max fix attempts ({}) reached with CI fix error, escalating to human",
                         MAX_CI_FIX_ATTEMPTS
                     );
-                    return Ok(escalate_exhaustion(
+                    return Ok(escalate_failed_run(
                         host,
                         owner,
                         repo,
                         pr_number,
-                        &format!("CI fix process failed: {}", e),
+                        branch,
+                        format!("CI fix process failed: {}", e),
                         attempt,
                         worktree_path,
                         minion_id,
@@ -4108,6 +4147,11 @@ mod tests {
         /// Runs the loop. The agent's n-th run executes `runs[n - 1]` in the
         /// checkout, where `hang` keeps it going until its time is up.
         async fn run(&self, runs: &[&str]) -> Result<bool> {
+            self.run_until(runs, &AtomicBool::new(false)).await
+        }
+
+        /// [`run`](Self::run) with the flag that Ctrl-C sets.
+        async fn run_until(&self, runs: &[&str], interrupted: &AtomicBool) -> Result<bool> {
             let cases: String = runs
                 .iter()
                 .enumerate()
@@ -4145,7 +4189,7 @@ mod tests {
                 &self.tmp.path().join("events"),
                 "M001",
                 0,
-                &AtomicBool::new(false),
+                interrupted,
             )
             .await
         }
@@ -4337,5 +4381,89 @@ mod tests {
         };
         assert!(!l.run(&["kill -INT $$; sleep 5"]).await.unwrap());
         assert!(l.prompt(2).is_none());
+    }
+
+    /// Ctrl-C during a run that then times out: no follow-up either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_no_follow_up_after_interrupt() {
+        let l = match FixLoop::start("test_no_follow_up_after_interrupt", "fail") {
+            Ok(l) => l,
+            Err(calls) => {
+                let comment = escalation(&calls);
+                assert!(comment.contains("**1/2** attempts"), "{comment}");
+                assert!(comment.contains("has uncommitted work"), "{comment}");
+                return;
+            }
+        };
+        let interrupted = AtomicBool::new(false);
+        let press_ctrl_c = async {
+            while l.prompt(1).is_none() {
+                sleep(Duration::from_millis(20)).await;
+            }
+            interrupted.store(true, Ordering::Relaxed);
+        };
+        let runs = ["echo half > f; hang"];
+        let (passed, ()) = tokio::join!(l.run_until(&runs, &interrupted), press_ctrl_c);
+        assert!(!passed.unwrap());
+        assert!(l.prompt(2).is_none());
+    }
+
+    /// A follow-up that ends normally but leaves changes didn't finish the work,
+    /// so its commits aren't pushed without them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_follow_up_that_leaves_changes_escalates() {
+        let test = "test_follow_up_that_leaves_changes_escalates";
+        let l = match FixLoop::start(test, "fail_first") {
+            Ok(l) => l,
+            Err(calls) => {
+                let comment = escalation(&calls);
+                assert!(comment.contains("didn't finish the work"), "{comment}");
+                assert!(comment.contains("haven't been pushed"), "{comment}");
+                return;
+            }
+        };
+        let first = "echo half > f; echo x > g; git add g; hang";
+        let err = l.run(&[first, "git commit -qm part"]).await.unwrap_err();
+        assert!(is_ci_push_refused(&err), "{err:#}");
+        assert_eq!(l.git(&["diff", "--name-only"]), "f");
+        assert_eq!(l.pushed("%s"), "pr");
+    }
+
+    /// Someone else's edits from before the fix aren't work it left behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_earlier_changes_do_not_count_as_leftover_work() {
+        let test = "test_earlier_changes_do_not_count_as_leftover_work";
+        let l = match FixLoop::start(test, "fail_first") {
+            Ok(l) => l,
+            Err(calls) => {
+                assert!(
+                    !calls.iter().any(|c| c.contains("pr comment")),
+                    "{calls:#?}"
+                );
+                return;
+            }
+        };
+        std::fs::write(l.repo.join("f"), "someone's edit\n").unwrap();
+        // The first run leaves nothing new, so the second one is a full fix run.
+        let second = "echo x > g; git add g; git commit -qm fix";
+        assert!(l.run(&["hang", second]).await.unwrap());
+        assert!(l.prompt(2).unwrap().contains("(attempt 2/2)"));
+        assert_eq!(l.pushed("%s"), "fix");
+        assert_eq!(l.git(&["diff", "--name-only"]), "f");
+    }
+
+    #[test]
+    fn test_follow_up_prompt_aborts_a_rebase() {
+        let left = LeftoverWork {
+            operation: Some("rebase"),
+            ..Default::default()
+        };
+        let before = LeftoverWork::default();
+        let prompt = follow_up_prompt(&left, &before, &[], "abc", Path::new("/nonexistent"));
+        assert!(prompt.contains("A rebase is in progress"), "{prompt}");
+        assert!(prompt.contains("abort a rebase"), "{prompt}");
     }
 }
