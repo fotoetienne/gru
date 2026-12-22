@@ -174,10 +174,10 @@
 # Applies to Minions started afterwards.
 # questions = true
 #
-# How long `gru lab` waits for an answer to such a question before the Minion
-# goes ahead with the default it named: a duration like "45m" or "2h". Set to 0
-# or "none" to wait indefinitely. A running `gru lab` picks up a change after
-# it restarts.
+# How long to wait for an answer to such a question, on the issue or the PR,
+# before the Minion goes ahead with the default it named: a duration like "45m"
+# or "2h". Set to 0 or "none" to wait indefinitely. A running `gru lab` picks up
+# a change after it restarts.
 # question_timeout = "30m"
 
 # [agent.claude]

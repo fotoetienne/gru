@@ -684,13 +684,19 @@ pub(crate) struct PrQuestion {
     /// `None` if GitHub's reply to posting it didn't say.
     #[serde(default)]
     pub(crate) comment_id: Option<u64>,
-    /// Comment ID of the newest reply the agent failed to deal with. The next
-    /// try needs a newer one.
+    /// Comment ID of the newest reply the agent failed to deal with, or of the
+    /// question itself if it failed without an answer. The next try needs a
+    /// newer reply.
     #[serde(default)]
     pub(crate) failed_answer: Option<u64>,
     /// Just before it was posted, so older comments needn't be fetched.
+    /// The time without an answer counts from here.
     #[serde(default)]
     pub(crate) asked_at: Option<DateTime<Utc>>,
+    /// Someone talked to the agent with `gru attach` since. That may have been
+    /// the answer, so the question doesn't time out.
+    #[serde(default)]
+    pub(crate) other_input: bool,
 }
 
 /// Generates a default session ID for backwards compatibility
@@ -1028,6 +1034,11 @@ impl MinionInfo {
     /// isn't its fault, so it doesn't fail for it.
     pub(crate) fn waits_for_answer(&self) -> bool {
         self.orchestration_phase == OrchestrationPhase::Waiting || self.pr_question.is_some()
+    }
+
+    /// Whether the Minion's `--timeout` deadline has passed.
+    pub(crate) fn deadline_passed(&self) -> bool {
+        self.timeout_deadline.is_some_and(|d| Utc::now() >= d)
     }
 
     /// Lets the next monitor pass on an answer again that failed before: someone

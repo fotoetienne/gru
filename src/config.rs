@@ -158,8 +158,8 @@ pub(crate) struct AgentConfig {
     #[serde(default = "default_questions")]
     pub(crate) questions: bool,
 
-    /// How long `gru lab` waits for an answer to a question before the Minion
-    /// goes ahead with its default.
+    /// How long to wait for an answer to a question, on the issue or the PR,
+    /// before the Minion goes ahead with its default.
     #[serde(default)]
     pub(crate) question_timeout: QuestionTimeout,
 
@@ -771,7 +771,8 @@ pub(crate) fn questions_enabled((host, owner, repo): (&str, &str, &str)) -> bool
     }
 }
 
-/// How long `gru lab` waits for an answer to a question, for telling people so.
+/// How long to wait for an answer to a question, for the PR monitor and for
+/// telling people so. `gru lab` uses the config it started with.
 /// `None` if it waits indefinitely, or if the config can't be loaded.
 pub(crate) fn question_timeout() -> Option<Duration> {
     match try_load_config_strict() {
@@ -1473,7 +1474,7 @@ impl LabConfig {
 # # Let Minions pause an issue (gru:waiting) to ask a question (default: true)
 # questions = true
 #
-# # How long `gru lab` waits for an answer before the Minion goes ahead with
+# # How long to wait for an answer before the Minion goes ahead with
 # # its default; 0 or "none" waits indefinitely (default: "30m")
 # question_timeout = "30m"
 

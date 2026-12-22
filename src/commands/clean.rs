@@ -3890,6 +3890,7 @@ mod tests {
             comment_id: Some(1),
             failed_answer: None,
             asked_at: None,
+            other_input: false,
         }
     }
 
