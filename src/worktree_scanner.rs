@@ -200,12 +200,12 @@ impl Worktree {
         Ok(self.count_prs_in_state("all").await? > 0)
     }
 
-    /// Whether PR number `pr` of this repo is in the given state.
-    async fn is_pr_in_state(&self, pr: &str, state: &str) -> Result<bool> {
+    /// Whether PR number `pr` of `repo` is in the given state.
+    async fn is_pr_in_state(&self, repo: &str, pr: &str, state: &str) -> Result<bool> {
         let pr_state = github::run_gh(
             &self.host,
             &[
-                "pr", "view", pr, "--repo", &self.repo, "--json", "state", "--jq", ".state",
+                "pr", "view", pr, "--repo", repo, "--json", "state", "--jq", ".state",
             ],
         )
         .await?;
@@ -223,7 +223,7 @@ impl Worktree {
     ///   Callers decide the conservative default for their use case.
     async fn count_prs_in_state(&self, state: &str) -> Result<u64> {
         if let Some(pr) = &self.pr_number {
-            return Ok(u64::from(self.is_pr_in_state(pr, state).await?));
+            return Ok(u64::from(self.is_pr_in_state(&self.repo, pr, state).await?));
         }
         if self.branch.is_empty() {
             // `gh` would count the PRs of every branch.
@@ -350,17 +350,25 @@ impl Worktree {
     }
 
     /// Like [`Self::check_has_open_pr`], but also looks at `minion_prs`, the PRs
-    /// that the registry has for this worktree's Minions.
-    pub(crate) async fn has_open_pr(&self, minion_prs: &[String]) -> Result<bool> {
+    /// (repo, number) that the registry has for this worktree's Minions. Their
+    /// repo isn't `self.repo` if the branch is a fork's.
+    pub(crate) async fn has_open_pr(&self, minion_prs: &[(String, String)]) -> Result<bool> {
         if self.check_has_open_pr().await? {
             return Ok(true);
         }
-        for pr in minion_prs {
-            if self.pr_number.as_ref() != Some(pr) && self.is_pr_in_state(pr, "open").await? {
+        for (repo, pr) in minion_prs {
+            let checked = self.pr_number.as_ref() == Some(pr) && *repo == self.repo;
+            if !checked && self.is_pr_in_state(repo, pr, "open").await? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Whether [`Self::has_open_pr`] has anything to go by. A `gru prompt` in an
+    /// existing checkout is registered without a branch or PR.
+    pub(crate) fn can_look_up_prs(&self, minion_prs: &[(String, String)]) -> bool {
+        !self.branch.is_empty() || self.pr_number.is_some() || !minion_prs.is_empty()
     }
 
     /// Determine the overall status of this worktree
