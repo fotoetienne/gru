@@ -76,10 +76,20 @@
 # archive_ttl_hours = 24
 
 # Delete the build output in a Minion's worktree once its PR has merged and its
-# process has ended. The rest of the worktree stays until `gru clean`. Only
+# process has ended. The rest of the worktree is up to clean_worktrees. Only
 # directories that git ignores, that have no tracked files, and that contain a
 # CACHEDIR.TAG file (such as Cargo's target/) are deleted.
 # clean_build_output = true
+
+# Remove a Minion's worktree, local branch and registry entry once its PR has
+# merged, with the same checks as `gru clean`: a worktree with uncommitted
+# changes, unpushed commits or files of yours stays. The Minion's event log moves
+# to ~/.gru/archive/. Worktrees of closed PRs or issues are left to `gru clean`.
+# clean_worktrees = true
+
+# Minutes to wait after the merge before removing the worktree. While the disk
+# has less free space than min_free_disk_gb, the Lab doesn't wait.
+# clean_worktrees_grace_mins = 60
 
 # Free space, in GB, that the disk with ~/.gru must have for the Lab to start or
 # resume Minions. Below it, the Lab waits until there is space again, without
@@ -121,6 +131,10 @@
 # On Lab startup, delete Minion worker logs not modified in this many days.
 # Logs of running Minions are never deleted. Set to 0 to keep all logs.
 # minion_log_retention_days = 30
+#
+# Delete event logs in ~/.gru/archive/ this many days after the Lab moved them
+# there (see clean_worktrees). Set to 0 to keep them all.
+# archived_log_retention_days = 30
 
 # ─────────────────────────────────────────────────────────────────────
 # Agent backend

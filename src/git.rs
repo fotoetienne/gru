@@ -1485,6 +1485,7 @@ async fn run_git_remote_in(worktree_path: &Path, args: &[&str]) -> Result<std::p
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
         .env("LC_ALL", "C")
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("Failed to execute git {}", args.join(" ")))
@@ -1544,6 +1545,33 @@ async fn is_ancestor(worktree_path: &Path, ancestor: &str, descendant: &str) -> 
             String::from_utf8_lossy(&out.stderr).trim()
         ),
     }
+}
+
+/// Longest time [`fetch_and_prune`] may take.
+const FETCH_AND_PRUNE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Makes the `origin/*` branches of a bare repo match the remote, dropping those
+/// that are gone there. Never touches local branches, whatever refspec the repo
+/// has configured.
+pub(crate) async fn fetch_and_prune(bare_repo: &Path) -> Result<()> {
+    let args = [
+        "fetch",
+        "--prune",
+        "--refmap=",
+        "origin",
+        "+refs/heads/*:refs/remotes/origin/*",
+    ];
+    let fetch = run_git_remote_in(bare_repo, &args);
+    let output = tokio::time::timeout(FETCH_AND_PRUNE_TIMEOUT, fetch)
+        .await
+        .context("git fetch timed out")??;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git fetch failed: {}",
+            redact_credentials(String::from_utf8_lossy(&output.stderr).trim())
+        );
+    }
+    Ok(())
 }
 
 /// Fetches `origin/<branch>` into `refs/remotes/origin/<branch>` and returns

@@ -486,6 +486,48 @@ pub(crate) async fn discover_worktrees(repos_dir: &Path) -> Result<Vec<Worktree>
     Ok(worktrees)
 }
 
+/// The worktree whose checkout is at `checkout`, or `None` if it has no branch
+/// checked out. `repo` and `host` are those of its `origin`.
+pub(crate) async fn worktree_at(
+    checkout: &Path,
+    repo: &str,
+    host: &str,
+) -> Result<Option<Worktree>> {
+    let git = |dir: &Path, args: &[&str]| {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR");
+        // With a broken `.git`, don't use a repository further up instead.
+        if let Some(parent) = dir.parent() {
+            command.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+        let name = args[0].to_string();
+        async move {
+            let output = command.output().await.context("Failed to run git")?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                anyhow::bail!("git {name} failed: {}", stderr.trim());
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+    };
+    let real = checkout.canonicalize()?;
+    let common_dir = git(&real, &["rev-parse", "--git-common-dir"]).await?;
+    let bare_repo = real
+        .join(common_dir.trim_end_matches('\n'))
+        .canonicalize()?;
+    let list = git(&bare_repo, &["worktree", "list", "--porcelain"]).await?;
+    Ok(parse_worktree_list(&list, repo, host, &bare_repo)
+        .into_iter()
+        .find(|worktree| worktree.path.canonicalize().is_ok_and(|path| path == real)))
+}
+
 /// Recursively find all bare repositories in the given directory
 async fn find_bare_repos(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut bare_repos = Vec::new();

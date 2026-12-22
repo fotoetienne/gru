@@ -148,6 +148,7 @@ git commit --no-verify
 - `src/session_claim.rs` - Session/workspace claiming logic
 - `src/version_check.rs` - Latest-release lookup and startup "new version available" notice
 - `src/build_output.rs` - Deletes build output (ignored directories with a `CACHEDIR.TAG`) of Minions whose PR has merged; run in the background by `gru lab`
+- `src/worktree_cleanup.rs` - Removes worktree, local branch and registry entry of Minions whose PR has merged, after a grace period, and archives their event logs; same background task as `build_output.rs`, same checks as `gru clean` (`remove_worktree` in `clean.rs`)
 - `src/disk_space.rs` - Free-space check on the disk with `~/.gru`; below `daemon.min_free_disk_gb` the Lab starts no Minions
 - `src/silence_watchdog.rs` - Decides when a silent agent is stuck (phase-aware idle limits, hard cap)
 - `src/process_activity.rs` - CPU and disk usage sampling for an agent's process tree
@@ -381,7 +382,9 @@ When making changes, keep docs in sync:
 │       ├── <backend>-<model>-<hash>.json  # {"backend", "binary", "model", "until", "message", "limited_by"}; ignored once expired.
 │       │                                  # <model> is "all" for a general limit, or "setting_..." for agents with that `model` setting; <hash> covers backend, binary and model
 │       └── <backend>-<model>-<hash>.lock  # Serializes updates of that pause
-└── archive/            # Completed work (future)
+└── archive/            # Event logs of Minions whose merged worktree the Lab removed; deleted after 30 days
+    └── <minion_id>/
+        └── events.jsonl
 ```
 
 **Path concepts:**

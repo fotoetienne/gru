@@ -250,9 +250,31 @@ The PR then waits for you. If the Lab is running, a later review or merge confli
 
 ## Disk space
 
+### Merged worktrees
+
+One hour after a Minion's PR has merged, the Lab removes the Minion's worktree, its local branch and its entry in the registry, as `gru clean` would. To change the wait, set `clean_worktrees_grace_mins` under `[daemon]`. While [disk space is low](#low-disk-space), the Lab doesn't wait. To turn this off, set `clean_worktrees = false`.
+
+This is only for merged PRs. Run `gru clean` for worktrees whose PR or issue was closed, whose remote branch is gone, or whose Minion stopped without a merged PR.
+
+The checks are those of `gru clean` without `--force`. The worktree stays if:
+
+- its Minion, or another one that uses it, is running or waiting for an answer
+- it has uncommitted changes
+- its branch has commits that are neither in the merged PR nor on another branch or the remote
+- the Minion's directory has files that Gru didn't create
+- the Lab can't check one of these, for example because the remote can't be reached
+
+The Lab then logs the reason once, tries again less and less often, down to every 30 minutes, and meanwhile deletes only the build output (see below).
+
+The Minion's event log, `events.jsonl`, moves to `~/.gru/archive/<minion-id>/`. If that fails, the worktree stays. Archived logs are deleted after 30 days; `archived_log_retention_days` under `[daemon.logs]` changes that, and 0 keeps them. `gru clean` itself archives nothing.
+
+After the removal, `gru resume`, `gru attach` and `gru logs` no longer find the Minion.
+
+The cleanup runs in the background and doesn't delay polling. If you stop the Lab while it removes a worktree, it waits up to 10 seconds for that to finish.
+
 ### Build output
 
-Each Minion builds in its own worktree, which for a Rust repo can take 4 to 15 GB. When a Minion's PR has merged and its process has ended, the Lab deletes the build output from its worktree. The rest of the worktree, the logs and the branch stay until you run `gru clean`.
+Each Minion builds in its own worktree, which for a Rust repo can take 4 to 15 GB. When a Minion's PR has merged and its process has ended, the Lab deletes the build output from its worktree right away. The rest of the worktree, the logs and the branch stay until the [whole worktree is removed](#merged-worktrees).
 
 The Lab looks for merged PRs at startup and then about every 5 minutes. It checks a worktree whose PR hasn't merged, or that has no build output, less and less often, down to every 30 minutes, so the deletion can come that much later. It covers every Minion in the local registry, including those started with `gru do`. Without a running Lab, build output stays until `gru clean`.
 
@@ -275,7 +297,7 @@ Before the Lab starts or resumes a Minion, it checks the free space on the disk 
 
 The check only looks at the space that is free right now, not at what running Minions are still going to use. Set the minimum to about `max_slots` times the size of one build: with 2 slots and builds of 15 GB, that is 30. The default of 10 is too low for large Rust repos.
 
-Issues keep their labels meanwhile, and retries stay queued, so the pause uses up no retry or resume attempts. A `--timeout` deadline from `gru do` keeps running, though: if it passes during the pause, an interrupted Minion fails as described under [`gru:failed`](#grufailed). Running Minions continue, and the Lab still deletes build output. To make room yourself, run `gru clean`. On a completely full disk, the Lab may not be able to create the lock files it needs to delete build output, and logs a warning. Free a little space by hand then.
+Issues keep their labels meanwhile, and retries stay queued, so the pause uses up no retry or resume attempts. A `--timeout` deadline from `gru do` keeps running, though: if it passes during the pause, an interrupted Minion fails as described under [`gru:failed`](#grufailed). Running Minions continue, and the Lab still deletes build output and removes merged worktrees, without waiting for the grace period. To make room yourself, run `gru clean`. On a completely full disk, the Lab may not be able to create the lock files it needs for that, and logs a warning. Free a little space by hand then.
 
 `gru status` shows the pause too. It checks the disk itself, with the setting in `~/.gru/config.toml`. For a Lab started with another `--config`, run `GRU_CONFIG_PATH=<file> gru status`.
 

@@ -1,7 +1,8 @@
 //! Deletes the build output of Minions whose PR has merged, so it doesn't fill
-//! the disk until someone runs `gru clean`. The rest of the worktree stays.
+//! the disk while the rest of the worktree stays.
 //!
-//! `gru lab` looks for it every few minutes. A directory counts as build output
+//! `gru lab` looks for it every few minutes, after [`crate::worktree_cleanup`]
+//! has removed the worktrees it can. A directory counts as build output
 //! only if git ignores it, it has no tracked files, it isn't a symlink, and it
 //! has a valid `CACHEDIR.TAG` (<https://bford.info/cachedir/>).
 
@@ -23,6 +24,7 @@ use crate::config::{HostRegistry, LabConfig};
 use crate::minion_lock::CleanBarrier;
 use crate::minion_registry::{with_registry, MinionInfo, MinionRegistry};
 use crate::workspace::Workspace;
+use crate::worktree_cleanup;
 
 const TAG_FILE: &str = "CACHEDIR.TAG";
 const TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
@@ -252,20 +254,28 @@ fn find_build_output(checkout: &Path) -> Result<Vec<BuildDir>> {
 
 /// A Minion's worktree that nobody uses, whose PR may have merged.
 #[derive(Debug, Clone, PartialEq)]
-struct Candidate {
-    minion_id: String,
-    repo: String,
-    pr: String,
+pub(crate) struct Candidate {
+    pub(crate) minion_id: String,
+    pub(crate) repo: String,
+    pub(crate) pr: String,
     worktree: PathBuf,
-    checkout: PathBuf,
+    pub(crate) checkout: PathBuf,
     /// Whether the registry already says that the PR merged.
-    merged: bool,
+    pub(crate) merged: bool,
+}
+
+impl Candidate {
+    /// Whether `candidates` has the same checkout with the same PR.
+    pub(crate) fn is_in(&self, candidates: &[Candidate]) -> bool {
+        let key = |c: &Candidate| (c.checkout.clone(), c.repo.clone(), c.pr.clone());
+        candidates.iter().any(|c| key(c) == key(self))
+    }
 }
 
 /// The worktrees under `work_dir` that belong to stopped Minions with a PR. One
 /// that is also used by a Minion that is running, waiting for an answer, or
 /// working on something else is left out.
-fn candidates(entries: &[(String, MinionInfo)], work_dir: &Path) -> Vec<Candidate> {
+pub(crate) fn candidates(entries: &[(String, MinionInfo)], work_dir: &Path) -> Vec<Candidate> {
     let Ok(real_work_dir) = work_dir.canonicalize() else {
         return Vec::new();
     };
@@ -323,10 +333,7 @@ fn clean(candidate: &Candidate) -> Result<Vec<PathBuf>> {
     };
     // Things may have changed since the scan.
     let entries = MinionRegistry::load(None)?.list();
-    let unchanged = candidates(&entries, workspace.work()).iter().any(|c| {
-        (&c.checkout, &c.repo, &c.pr) == (&candidate.checkout, &candidate.repo, &candidate.pr)
-    });
-    if !unchanged {
+    if !candidate.is_in(&candidates(&entries, workspace.work())) {
         return Ok(Vec::new());
     }
     let root = candidate.checkout.canonicalize()?;
@@ -346,9 +353,9 @@ fn clean(candidate: &Candidate) -> Result<Vec<PathBuf>> {
 /// Worktrees not to look at again before a certain time, because their PR
 /// wasn't merged, they had no build output, or something failed. The key includes [`Candidate::merged`], so
 /// a worktree is looked at right away once the registry says the PR merged.
-type Holds = HashMap<(PathBuf, bool), (Instant, Duration)>;
+pub(crate) type Holds = HashMap<(PathBuf, bool), (Instant, Duration)>;
 
-fn hold(holds: &mut Holds, key: (PathBuf, bool), now: Instant) {
+pub(crate) fn hold(holds: &mut Holds, key: (PathBuf, bool), now: Instant) {
     let delay = match holds.get(&key) {
         Some((_, last)) => (*last * 2).min(MAX_HOLD),
         None => SCAN_INTERVAL,
@@ -366,10 +373,11 @@ async fn pr_host(config: &LabConfig, candidate: &Candidate) -> Result<String> {
     Ok(host)
 }
 
-async fn is_merged(config: &LabConfig, candidate: &Candidate) -> Result<bool> {
-    if candidate.merged {
-        return Ok(true);
-    }
+/// Where a candidate's PR is: host, owner, repo and number.
+pub(crate) async fn pr_location(
+    config: &LabConfig,
+    candidate: &Candidate,
+) -> Result<(String, String, String, u64)> {
     let (owner, repo) = candidate
         .repo
         .split_once('/')
@@ -379,13 +387,32 @@ async fn is_merged(config: &LabConfig, candidate: &Candidate) -> Result<bool> {
         .pr
         .parse()
         .with_context(|| format!("Malformed PR number '{}'", candidate.pr))?;
-    crate::github::is_pr_merged_via_cli(owner, repo, &host, number).await
+    Ok((host, owner.to_string(), repo.to_string(), number))
 }
 
-/// Checks one candidate. Returns whether it is done with, rather than to be
-/// looked at again later.
-async fn process(config: &LabConfig, candidate: &Candidate) -> Result<bool> {
-    if !is_merged(config, candidate).await? {
+async fn is_merged(config: &LabConfig, candidate: &Candidate) -> Result<bool> {
+    if candidate.merged {
+        return Ok(true);
+    }
+    let (host, owner, repo, number) = pr_location(config, candidate).await?;
+    crate::github::is_pr_merged_via_cli(&owner, &repo, &host, number).await
+}
+
+pub(crate) async fn load_candidates() -> Result<Vec<Candidate>> {
+    let entries = with_registry(|registry| Ok(registry.list())).await?;
+    // Looks at every worktree, so not while holding the registry's lock.
+    let work_dir = Workspace::global()?.work().to_path_buf();
+    Ok(tokio::task::spawn_blocking(move || candidates(&entries, &work_dir)).await?)
+}
+
+/// Checks one candidate; `merged` is the answer if GitHub was already asked.
+/// Returns whether it is done with, rather than to be looked at again later.
+async fn process(config: &LabConfig, candidate: &Candidate, merged: Option<bool>) -> Result<bool> {
+    let merged = match merged {
+        Some(merged) => merged,
+        None => is_merged(config, candidate).await?,
+    };
+    if !merged {
         return Ok(false);
     }
     // Deleting gigabytes takes a while. Unlike a blocking task of the runtime,
@@ -410,11 +437,19 @@ async fn process(config: &LabConfig, candidate: &Candidate) -> Result<bool> {
     Ok(true)
 }
 
-async fn scan(config: &LabConfig, holds: &mut Holds) -> Result<()> {
-    let entries = with_registry(|registry| Ok(registry.list())).await?;
-    // Looks at every worktree, so not while holding the registry's lock.
-    let work_dir = Workspace::global()?.work().to_path_buf();
-    let mut found = tokio::task::spawn_blocking(move || candidates(&entries, &work_dir)).await?;
+/// `answers` says for some checkouts whether their PR has merged.
+async fn scan(
+    config: &LabConfig,
+    holds: &mut Holds,
+    answers: &HashMap<PathBuf, bool>,
+) -> Result<()> {
+    if !config.daemon.clean_build_output {
+        return Ok(());
+    }
+    let mut found = load_candidates().await?;
+    for candidate in &mut found {
+        candidate.merged |= answers.get(&candidate.checkout) == Some(&true);
+    }
     // Those that need no call to GitHub first.
     found.sort_by_key(|c| !c.merged);
     holds.retain(|(checkout, _), _| found.iter().any(|c| c.checkout == *checkout));
@@ -432,7 +467,11 @@ async fn scan(config: &LabConfig, holds: &mut Holds) -> Result<()> {
         let done = match output {
             // Held too: looking through large ignored directories takes a while.
             Ok(false) => Ok(false),
-            Ok(true) => process(config, candidate).await,
+            Ok(true) => {
+                let merged = answers.get(&candidate.checkout).copied();
+                let merged = merged.filter(|_| !candidate.merged);
+                process(config, candidate, merged).await
+            }
             Err(e) => Err(e),
         };
         match done {
@@ -452,19 +491,48 @@ async fn scan(config: &LabConfig, holds: &mut Holds) -> Result<()> {
     Ok(())
 }
 
-/// Runs the scans in the background of `gru lab`.
+async fn prune_archive(days: u64) -> Result<()> {
+    let archive = Workspace::global()?.archive().to_path_buf();
+    let now = std::time::SystemTime::now();
+    let prune = move || worktree_cleanup::prune_archive(&archive, days, now);
+    match tokio::task::spawn_blocking(prune).await?? {
+        0 => {}
+        n => tprintln!("🧹 Deleted {n} archived Minion log(s) older than {days} days"),
+    }
+    Ok(())
+}
+
+/// What the scans remember.
+#[derive(Default)]
+struct Memory {
+    worktrees: worktree_cleanup::State,
+    build_output: Holds,
+}
+
+/// Longest time the Lab waits at its end for a worktree that is being removed.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs the cleanup of merged Minions in the background of `gru lab`: their
+/// worktrees, or at least the build output, and old archived logs.
 pub(crate) struct Cleaner {
     config: LabConfig,
-    holds: Arc<Mutex<Holds>>,
+    memory: Arc<Mutex<Memory>>,
+    removing: worktree_cleanup::Removing,
     last_scan: Option<Instant>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Cleaner {
     pub(crate) fn new(config: &LabConfig) -> Self {
+        let removing = worktree_cleanup::Removing::default();
+        let memory = Memory {
+            worktrees: worktree_cleanup::State::new(removing.clone()),
+            ..Memory::default()
+        };
         Self {
             config: config.clone(),
-            holds: Arc::default(),
+            memory: Arc::new(Mutex::new(memory)),
+            removing,
             last_scan: None,
             task: None,
         }
@@ -474,16 +542,38 @@ impl Cleaner {
     pub(crate) fn tick(&mut self) {
         let waiting = self.last_scan.is_some_and(|t| t.elapsed() < SCAN_INTERVAL);
         let busy = self.task.as_ref().is_some_and(|t| !t.is_finished());
-        if !self.config.daemon.clean_build_output || waiting || busy {
+        if waiting || busy {
             return;
         }
         self.last_scan = Some(Instant::now());
-        let (config, holds) = (self.config.clone(), self.holds.clone());
+        let (config, memory) = (self.config.clone(), self.memory.clone());
         self.task = Some(tokio::spawn(async move {
-            if let Err(e) = scan(&config, &mut *holds.lock().await).await {
+            let memory = &mut *memory.lock().await;
+            let answers = worktree_cleanup::scan(&config, &mut memory.worktrees).await;
+            let answers = answers.unwrap_or_else(|e| {
+                log::warn!("⚠️  Failed to look for worktrees to remove: {e:#}");
+                HashMap::new()
+            });
+            if let Err(e) = scan(&config, &mut memory.build_output, &answers).await {
                 log::warn!("⚠️  Failed to look for build output to delete: {e:#}");
             }
+            if let Err(e) = prune_archive(config.daemon.logs.archived_log_retention_days).await {
+                log::warn!("⚠️  Failed to clean up archived Minion logs: {e:#}");
+            }
         }));
+    }
+
+    /// Ends the scan, but lets a removal that has begun finish: cut off halfway,
+    /// it would leave the branch and the registry entry behind.
+    pub(crate) async fn stop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let removal = tokio::time::timeout(STOP_TIMEOUT, self.removing.lock()).await;
+        if removal.is_err() {
+            log::warn!("⚠️  Still removing a worktree; `gru clean` removes what is left of it");
+        }
     }
 }
 
@@ -648,17 +738,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cleaner_scans_only_if_enabled() {
+    async fn test_cleaner_scans_when_due() {
         let tmp = tempfile::tempdir().unwrap();
         let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
-        let mut config = LabConfig::default();
-        config.daemon.clean_build_output = false;
-        let mut cleaner = Cleaner::new(&config);
-        cleaner.tick();
-        assert!(cleaner.task.is_none());
+        let config = LabConfig::default();
 
         // A scan that isn't due yet, then one that is.
-        config.daemon.clean_build_output = true;
         let mut cleaner = Cleaner::new(&config);
         cleaner.last_scan = Some(Instant::now());
         cleaner.tick();
@@ -667,6 +752,18 @@ mod tests {
         cleaner.tick();
         // Aborted before it runs: this test's runtime has a single thread.
         assert!(cleaner.task.is_some() && cleaner.last_scan.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_stop_waits_for_a_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::workspace::set_test_workspace(tmp.path().to_path_buf()).unwrap();
+        let mut cleaner = Cleaner::new(&LabConfig::default());
+        let removal = cleaner.removing.clone().lock_owned().await;
+        let stop = tokio::time::timeout(Duration::from_millis(100), cleaner.stop());
+        assert!(stop.await.is_err());
+        drop(removal);
+        cleaner.stop().await;
     }
 
     #[test]
@@ -773,18 +870,29 @@ mod tests {
             .unwrap();
         let config = LabConfig::default();
 
+        let mut off = config.clone();
+        off.daemon.clean_build_output = false;
+        fs::write(home.join("state"), "MERGED").unwrap();
+        scan(&off, &mut Holds::new(), &HashMap::new())
+            .await
+            .unwrap();
+        assert!(repo.join("target").exists(), "turned off");
+        assert_eq!(calls(), 0);
+
         fs::write(home.join("state"), "OPEN").unwrap();
         let mut holds = Holds::new();
-        scan(&config, &mut holds).await.unwrap();
+        scan(&config, &mut holds, &HashMap::new()).await.unwrap();
         assert!(repo.join("target").exists(), "not merged");
         assert_eq!(calls(), 1);
         fs::write(home.join("state"), "MERGED").unwrap();
-        scan(&config, &mut holds).await.unwrap();
+        scan(&config, &mut holds, &HashMap::new()).await.unwrap();
         assert_eq!(calls(), 1, "asked only a moment ago");
 
         // Its process hasn't ended.
         let lock = crate::minion_lock::MinionLock::try_acquire("M001").unwrap();
-        scan(&config, &mut Holds::new()).await.unwrap();
+        scan(&config, &mut Holds::new(), &HashMap::new())
+            .await
+            .unwrap();
         assert_eq!(calls(), 2);
         assert!(repo.join("target").exists(), "locked");
         drop(lock);
@@ -795,14 +903,18 @@ mod tests {
         let origin = |url| run_git(&repo, &["remote", "set-url", "origin", url]);
         fs::write(home.join("state"), "OPEN").unwrap();
         origin("https://ghe.example.com/o/r.git");
-        scan(&other, &mut Holds::new()).await.unwrap();
+        scan(&other, &mut Holds::new(), &HashMap::new())
+            .await
+            .unwrap();
         let log = fs::read_to_string(home.join("gh.calls")).unwrap();
         let last = log.lines().last().unwrap();
         assert!(last.starts_with("ghe.example.com pr view 7"), "{log}");
         fs::write(home.join("state"), "MERGED").unwrap();
         let before = calls();
         origin("https://unknown.example.com/o/r.git");
-        scan(&other, &mut Holds::new()).await.unwrap();
+        scan(&other, &mut Holds::new(), &HashMap::new())
+            .await
+            .unwrap();
         assert_eq!(calls(), before);
         assert!(repo.join("target").exists(), "unknown host");
         origin("https://github.com/o/r.git");
@@ -812,7 +924,7 @@ mod tests {
         let startup = CleanBarrier::enter_startup_in_dir(&state_dir).unwrap();
         let task = {
             let config = config.clone();
-            tokio::spawn(async move { scan(&config, &mut Holds::new()).await })
+            tokio::spawn(async move { scan(&config, &mut Holds::new(), &HashMap::new()).await })
         };
         while calls() == before {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -833,7 +945,9 @@ mod tests {
         assert!(repo.join("target").exists(), "in use");
         with_registry(|reg| reg.remove("M002")).await.unwrap();
 
-        scan(&config, &mut Holds::new()).await.unwrap();
+        scan(&config, &mut Holds::new(), &HashMap::new())
+            .await
+            .unwrap();
         assert!(!repo.join("target").exists());
         assert!(!repo.join("sub/target").exists());
         for kept in ["src/main.rs", "draft.rs", ".env", ".gitignore", ".git/HEAD"] {
@@ -842,7 +956,9 @@ mod tests {
         assert!(worktree.join("events.jsonl").exists());
 
         let before = calls();
-        scan(&config, &mut Holds::new()).await.unwrap();
+        scan(&config, &mut Holds::new(), &HashMap::new())
+            .await
+            .unwrap();
         assert_eq!(calls(), before, "nothing left to clean up");
 
         // The registry knows that it merged.
@@ -850,7 +966,7 @@ mod tests {
         with_registry(|reg| reg.mark_pr_merged("o/r", "7"))
             .await
             .unwrap();
-        scan(&config, &mut holds).await.unwrap();
+        scan(&config, &mut holds, &HashMap::new()).await.unwrap();
         assert!(!repo.join("target").exists());
         assert_eq!(calls(), before);
 
@@ -863,14 +979,18 @@ mod tests {
         let stuck = repo.join("sub/target/debug");
         let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
         fs::set_permissions(&stuck, mode(0o500)).unwrap();
-        scan(&config, &mut Holds::new()).await.unwrap();
+        scan(&config, &mut Holds::new(), &HashMap::new())
+            .await
+            .unwrap();
         fs::set_permissions(&stuck, mode(0o700)).unwrap();
         assert!(!repo.join("target").exists());
         assert!(
             repo.join("sub/target").join(TAG_FILE).exists(),
             "can be retried"
         );
-        scan(&config, &mut Holds::new()).await.unwrap();
+        scan(&config, &mut Holds::new(), &HashMap::new())
+            .await
+            .unwrap();
         assert!(!repo.join("sub/target").exists());
     }
 }
