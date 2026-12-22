@@ -240,6 +240,7 @@ pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>)
         branch_held_back: false,
         failed_answer: None,
         question_comment_id: None,
+        input_since_question: false,
         no_questions: false,
     };
 

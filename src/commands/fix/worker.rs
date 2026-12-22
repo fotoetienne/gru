@@ -1,5 +1,6 @@
 use super::agent::{
     build_fresh_start_prompt, continuation_prompt, resume_agent_session, run_agent_session,
+    AgentNotStarted,
 };
 use super::helpers::{
     label_eagerly_on_failure, try_mark_issue_blocked, try_mark_issue_failed,
@@ -133,7 +134,8 @@ pub(crate) async fn stopped_before_push(
 /// stop there. If the Minion may not ask (any more), the agent is told once to
 /// go on without an answer.
 ///
-/// A Minion with an open question gets the replies in its prompt. If that run
+/// A Minion with an open question gets the replies in its prompt, or is told to
+/// go ahead with its default, which Gru then says on the issue. If that run
 /// fails, the Minion goes back to waiting instead of being marked failed.
 ///
 /// One-shot commands (`review`, `prompt`) don't own the issue or the branch, so
@@ -166,7 +168,52 @@ pub(crate) async fn run_agent_phase(
         _ => 0,
     };
 
-    // Before anything else changes: with `gru:waiting` left on it, the Lab would
+    // Resume only if the agent has already run and its session is real.
+    // Interrupted during Setup, or never established: start fresh.
+    let use_resume = should_resume_session(backend, start_phase, wt_ctx.session_established);
+    let has_user_prompt = answer_pending && prompts.resume_prompt.is_some();
+    // A session continued with the user's own prompt isn't told to look for the
+    // answer.
+    let told_of_answer = answer_pending && !(use_resume && has_user_prompt);
+
+    // Before anything changes: the agent must not go ahead with its default
+    // unless the issue says so. Stopping here leaves the Minion as it was.
+    let mut replies = None;
+    if let (true, Ok(info), Some(issue_num)) = (answer_pending, &info, issue_ctx.issue_num) {
+        match question::Replies::fetch_for_run(issue_ctx, issue_num, &wt_ctx.minion_id, info).await
+        {
+            Ok(question::QuestionThread::Found(mut found)) => {
+                found.other_input |= has_user_prompt;
+                if told_of_answer {
+                    if let Err(e) = found.record(issue_ctx, issue_num, wt_ctx).await {
+                        crate::minion_registry::revert_to_stopped(&wt_ctx.minion_id).await;
+                        return Err(e.context(format!(
+                            "Failed to say on issue #{issue_num} that nobody answered, so Minion \
+                             {} was not continued",
+                            wt_ctx.minion_id
+                        )));
+                    }
+                }
+                replies = Some(found);
+            }
+            Ok(question::QuestionThread::Missing { .. }) => {
+                log::warn!("⚠️  The question is gone from issue #{issue_num}")
+            }
+            Err(e) if has_user_prompt => {
+                log::warn!("⚠️  Failed to read the replies to the question: {e:#}")
+            }
+            Err(e) => {
+                crate::minion_registry::revert_to_stopped(&wt_ctx.minion_id).await;
+                return Err(e.context(format!(
+                    "Failed to read the replies on issue #{issue_num}, so Minion {} was not \
+                     continued",
+                    wt_ctx.minion_id
+                )));
+            }
+        }
+    }
+
+    // Before the agent starts: with `gru:waiting` left on it, the Lab would
     // never retry the issue. Stopping here leaves the Minion as it was.
     if let Some(issue_num) = issue_ctx.issue_num.filter(|_| answer_pending) {
         if let Err(e) = crate::github::mark_issue_resumed_via_cli(
@@ -204,25 +251,10 @@ pub(crate) async fn run_agent_phase(
         &detached_ctx
     };
 
-    // If they can't be read, the agent is told to read them itself.
-    let mut replies = None;
-    if let (true, Ok(info), Some(issue_num)) = (answer_pending, &info, issue_ctx.issue_num) {
-        match question::Replies::fetch(
-            &issue_ctx.host,
-            &issue_ctx.owner,
-            &issue_ctx.repo,
-            issue_num,
-            &wt_ctx.minion_id,
-            info,
-        )
-        .await
-        {
-            Ok(question::QuestionThread::Found(found)) => replies = Some(found),
-            Ok(question::QuestionThread::Missing { .. }) => {
-                log::warn!("⚠️  The question is gone from issue #{issue_num}")
-            }
-            Err(e) => log::warn!("⚠️  Failed to read the replies to the question: {e:#}"),
-        }
+    // Recorded first, in case this run is interrupted: a later one, without the
+    // prompt, must not claim that nobody answered.
+    if has_user_prompt {
+        question::note_input(&wt_ctx.minion_id, true).await;
     }
 
     let started = Instant::now();
@@ -237,15 +269,6 @@ pub(crate) async fn run_agent_phase(
             && still_held_back(issue_ctx, wt_ctx).await
     };
 
-    // Resume only if the agent has already run and its session is real.
-    // Interrupted during Setup, or never established: start fresh.
-    let use_resume = should_resume_session(backend, start_phase, wt_ctx.session_established);
-    // A session continued with the user's own prompt isn't told to look for the
-    // answer.
-    let told_of_answer = answer_pending && (!use_resume || prompts.resume_prompt.is_none());
-    if let Some(replies) = replies.as_ref().filter(|_| told_of_answer) {
-        replies.log(&wt_ctx.minion_dir).await;
-    }
     let mut result = if use_resume {
         let mut prompt = match (prompts.resume_prompt, issue_ctx.issue_num) {
             (Some(prompt), _) => prompt.to_string(),
@@ -288,6 +311,14 @@ pub(crate) async fn run_agent_phase(
     };
 
     adopt_session_of(wt_ctx, &result);
+
+    // The agent never got the user's prompt.
+    if has_user_prompt
+        && matches!(&result, Err(e) if e.is::<AgentNotStarted>())
+        && !info.as_ref().is_ok_and(|i| i.input_since_question)
+    {
+        question::note_input(&wt_ctx.minion_id, false).await;
+    }
 
     // Only commands that own an issue can ask. Otherwise the caller would stop
     // as if the Minion were waiting, without marking it completed.
@@ -439,11 +470,13 @@ pub(crate) async fn run_agent_phase(
     // continues it.
     if let (Some(reason), Some(issue_num)) = (failed_with_question, issue_ctx.issue_num) {
         log::error!("🚨 Minion {} is waiting again: {reason}", wt_ctx.minion_id);
-        // Replies the agent wasn't given are still to be tried.
+        // Replies the agent wasn't given are still to be tried. The question
+        // counts as tried in any case, so it doesn't time out any more.
         let latest = replies
             .as_ref()
             .filter(|_| told_of_answer)
-            .and_then(question::Replies::latest_id);
+            .map(question::Replies::latest_id)
+            .or_else(|| info.as_ref().ok()?.question_comment_id);
         question::wait_again(issue_ctx, issue_num, &wt_ctx.minion_id, latest, &reason).await;
         return result.map(Some);
     }

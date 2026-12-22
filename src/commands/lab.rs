@@ -93,15 +93,15 @@ struct ResumedMinion {
     /// When the resume was spawned, to tell real progress from a quick
     /// quota exit (see [`QUOTA_WAIT_PROGRESS_THRESHOLD`]).
     spawned_at: Instant,
-    /// Set if the resume is for an answered question.
+    /// Set if the resume is for a question that was answered or timed out.
     answer: Option<AnswerResume>,
 }
 
-/// What it takes to report a resume for an answered question that fails before
-/// its agent runs.
+/// What it takes to report a resume for a question, answered or timed out, that
+/// fails before its agent runs.
 #[derive(Clone)]
 struct AnswerResume {
-    /// Comment ID of the answer.
+    /// Comment ID of the answer, or of the question if nobody answered in time.
     reply: u64,
     /// Length of the resume's log file before the resume started.
     log_start: u64,
@@ -2363,7 +2363,7 @@ async fn waiting_owner(repo_full: &str, issue: u64) -> Option<String> {
 async fn restore_waiting_label(host: &str, owner: &str, repo: &str, issue: u64, minion_id: &str) {
     log::info!(
         "⏸️  Leaving issue #{issue} in {owner}/{repo} alone: Minion {minion_id} asked a question \
-         on it. Labeling it {}; the Minion continues once a maintainer replies",
+         on it. Labeling it {}; the Minion continues once a maintainer replies or the question times out",
         labels::WAITING
     );
     if let Err(e) = github::mark_issue_waiting_via_cli(host, owner, repo, issue).await {
@@ -2648,9 +2648,9 @@ async fn find_waiting_minions(config: &LabConfig) -> Result<Vec<ResumableMinion>
 /// issue's comments before Gru says so.
 const MISSING_QUESTION_GRACE: chrono::Duration = chrono::Duration::minutes(5);
 
-/// Resumes waiting Minions whose question a maintainer has answered. `gru
-/// resume` reads the replies again and passes them to the agent. If the question
-/// is gone, says so on the issue, once.
+/// Resumes waiting Minions whose question a maintainer has answered, or nobody
+/// within `[agent] question_timeout`. `gru resume` reads the replies again, so a
+/// late one still counts, and passes them to the agent. If the question is gone, says so on the issue, once.
 ///
 /// Returns the number of Minions resumed.
 async fn resume_answered_minions(
@@ -2684,8 +2684,23 @@ async fn resume_answered_minions(
         }
         let thread =
             crate::commands::fix::Replies::fetch(&host, owner, repo, issue, minion_id, info).await;
-        let reply = match thread {
-            Ok(QuestionThread::Found(replies)) => replies.latest_answer(info.failed_answer),
+        let (reply, why) = match thread {
+            Ok(QuestionThread::Found(replies)) => {
+                let (failed, now) = (info.failed_answer, Utc::now());
+                let timeout = config.agent.question_timeout.0;
+                if let Some(answer) = replies.latest_answer(failed) {
+                    (answer, "its question was answered".to_string())
+                } else if let Some(question) = replies.timed_out(failed, timeout, now) {
+                    let waited = replies.waited(now).unwrap_or_default();
+                    let waited = crate::commands::fix::format_wait(waited);
+                    (
+                        question,
+                        format!("no answer to its question after {waited}"),
+                    )
+                } else {
+                    continue;
+                }
+            }
             Ok(QuestionThread::Missing { reported }) => {
                 // A question posted just now may not be listed yet.
                 let settled = Utc::now() - info.last_activity > MISSING_QUESTION_GRACE;
@@ -2713,13 +2728,12 @@ async fn resume_answered_minions(
                 continue;
             }
         };
-        let Some(reply) = reply else { continue };
         if !should_resume_candidate(&candidate, &host, max_attempts).await || shutting_down() {
             continue;
         }
 
         tprintln!(
-            "💬 Resuming {minion_id} (issue #{issue}, {}): its question was answered",
+            "💬 Resuming {minion_id} (issue #{issue}, {}): {why}",
             info.repo
         );
         let log_start = resume_log_path(minion_id)
@@ -2730,7 +2744,7 @@ async fn resume_answered_minions(
             if let Some(child) = children.last_mut().and_then(|c| c.resumed_minion.as_mut()) {
                 child.answer = Some(answer);
             }
-            // The answer starts a new run, which may be resumed if interrupted.
+            // This starts a new run, which may be resumed if interrupted.
             resumed_this_session.remove(minion_id);
             resumed += 1;
             *available -= 1;
@@ -3164,7 +3178,7 @@ struct PollResult {
 /// Poll GitHub for ready issues and spawn Minions if slots are available.
 ///
 /// Dispatch order: due retries (continuation first) → resumed minions → minions whose
-/// question was answered → new issues.
+/// question was answered or timed out → new issues.
 ///
 /// Checks between major phases for cooperative cancellation.
 /// When the flag is set (signal received), returns early at the next safe checkpoint
@@ -6694,6 +6708,67 @@ esac
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_lab_resumes_after_question_timeout_once() {
+        let test = "commands::lab::tests::test_lab_resumes_after_question_timeout_once";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let (home, mut config) = waiting_minion_fixture().await;
+        let ask = |mins_ago: i64| {
+            let question = serde_json::json!({
+                "id": 1, "author": "me", "author_type": "User", "association": "OWNER",
+                "body": "<!-- gru:question minion_id=M001 n=1 -->\nM001 asks\n\nA or B?",
+                "created_at": Utc::now() - chrono::Duration::minutes(mins_ago),
+            });
+            std::fs::write(home.join("comments"), question.to_string()).unwrap();
+        };
+        // Polls, and returns the replies of the resumes it started.
+        async fn poll(config: &LabConfig) -> Vec<u64> {
+            let mut retries = RetryQueue::new(3, 0);
+            let mut children = Vec::new();
+            resume_answered_minions(
+                config,
+                &mut children,
+                &mut 1,
+                3,
+                &mut HashSet::new(),
+                &mut retries,
+            )
+            .await
+            .unwrap();
+            let mut replies = Vec::new();
+            for child in &mut children {
+                let status = child.child.wait().await.unwrap();
+                let resumed = child.resumed_minion.as_ref().unwrap();
+                let answer = resumed.answer.as_ref().unwrap();
+                handle_answer_resume_exit(resumed, answer, status, &mut retries).await;
+                replies.push(answer.reply);
+            }
+            replies
+        }
+
+        ask(29);
+        assert!(poll(&config).await.is_empty(), "not yet");
+        ask(31);
+        let default = config.agent.question_timeout;
+        config.agent.question_timeout = crate::config::QuestionTimeout(None);
+        assert!(poll(&config).await.is_empty(), "turned off");
+        config.agent.question_timeout = default;
+        assert_eq!(poll(&config).await, [1]);
+
+        // The resume failed: that is reported, and not tried again.
+        let calls = std::fs::read_to_string(home.join("gh.calls")).unwrap();
+        assert_eq!(calls.matches("gru:resume-failed").count(), 1, "{calls}");
+        assert!(poll(&config).await.is_empty());
+        let info = with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+        assert_eq!(info.failed_answer, Some(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_lab_reports_missing_question_once() {
         let test = "commands::lab::tests::test_lab_reports_missing_question_once";
         if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
@@ -7410,6 +7485,7 @@ esac
             branch_held_back: false,
             failed_answer: None,
             question_comment_id: None,
+            input_since_question: false,
             no_questions: false,
         }
     }
@@ -7868,6 +7944,7 @@ esac
                 branch_held_back: false,
                 failed_answer: None,
                 question_comment_id: None,
+                input_since_question: false,
                 no_questions: false,
             },
         }

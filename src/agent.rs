@@ -109,6 +109,14 @@ pub(crate) enum AgentEvent {
         /// The full reply.
         text: String,
     },
+    /// No maintainer answered the Minion's question, so it goes on without an
+    /// answer. Written by Gru for every run that is told so, not by a backend.
+    NoAnswer {
+        /// The number of the question.
+        n: u32,
+        /// The default the Minion named in its question, if any.
+        default: Option<String>,
+    },
     /// Keepalive / heartbeat signal
     Ping,
 }

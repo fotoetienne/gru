@@ -158,10 +158,72 @@ pub(crate) struct AgentConfig {
     #[serde(default = "default_questions")]
     pub(crate) questions: bool,
 
+    /// How long `gru lab` waits for an answer to a question before the Minion
+    /// goes ahead with its default.
+    #[serde(default)]
+    pub(crate) question_timeout: QuestionTimeout,
+
     /// Agent (built-in backend or profile) for automated self-reviews and the
     /// merge-readiness judge. Unset means they use the usual agent resolution.
     #[serde(default)]
     pub(crate) review_agent: Option<String>,
+}
+
+/// `[agent] question_timeout`: a duration like `"30m"`, or `None` to wait
+/// indefinitely (`0` or `"none"` in TOML).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawQuestionTimeout", into = "RawQuestionTimeout")]
+pub(crate) struct QuestionTimeout(pub(crate) Option<Duration>);
+
+impl Default for QuestionTimeout {
+    fn default() -> Self {
+        Self(Some(Duration::from_secs(30 * 60)))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "invalid question_timeout: use a duration like \"30m\", or 0 or \"none\""
+)]
+enum RawQuestionTimeout {
+    Number(i64),
+    Text(String),
+}
+
+impl TryFrom<RawQuestionTimeout> for QuestionTimeout {
+    type Error = String;
+
+    fn try_from(raw: RawQuestionTimeout) -> Result<Self, String> {
+        let text = match raw {
+            RawQuestionTimeout::Number(n) => n.to_string(),
+            RawQuestionTimeout::Text(text) => text.trim().to_string(),
+        };
+        if text == "0" || text.eq_ignore_ascii_case("none") {
+            return Ok(Self(None));
+        }
+        // A number without a unit could be meant as minutes or seconds.
+        let has_unit = text.ends_with(['s', 'm', 'h']);
+        let timeout = has_unit
+            .then(|| crate::agent_runner::parse_timeout(&text).ok())
+            .flatten()
+            .ok_or_else(|| {
+                format!(
+                    "invalid question_timeout '{text}': use a duration like \"30m\" or \"2h\", \
+                     or 0 or \"none\" to wait indefinitely"
+                )
+            })?;
+        Ok(Self((!timeout.is_zero()).then_some(timeout)))
+    }
+}
+
+impl From<QuestionTimeout> for RawQuestionTimeout {
+    fn from(timeout: QuestionTimeout) -> Self {
+        Self::Text(match timeout.0 {
+            Some(timeout) => format!("{}s", timeout.as_secs()),
+            None => "none".to_string(),
+        })
+    }
 }
 
 fn default_quota_pause_mins() -> u64 {
@@ -249,6 +311,7 @@ impl Default for AgentConfig {
             quota_default_pause_mins: default_quota_pause_mins(),
             review_agent: None,
             questions: true,
+            question_timeout: QuestionTimeout::default(),
         }
     }
 }
@@ -704,6 +767,19 @@ pub(crate) fn questions_enabled((host, owner, repo): (&str, &str, &str)) -> bool
         Err(e) => {
             log::warn!("⚠️  Failed to load config.toml ({e:#}); Minions won't ask questions.");
             false
+        }
+    }
+}
+
+/// How long `gru lab` waits for an answer to a question, for telling people so.
+/// `None` if it waits indefinitely, or if the config can't be loaded.
+pub(crate) fn question_timeout() -> Option<Duration> {
+    match try_load_config_strict() {
+        Ok(Some(config)) => config.agent.question_timeout.0,
+        Ok(None) => QuestionTimeout::default().0,
+        Err(e) => {
+            log::warn!("⚠️  Failed to load config.toml: {e:#}");
+            None
         }
     }
 }
@@ -1396,6 +1472,10 @@ impl LabConfig {
 #
 # # Let Minions pause an issue (gru:waiting) to ask a question (default: true)
 # questions = true
+#
+# # How long `gru lab` waits for an answer before the Minion goes ahead with
+# # its default; 0 or "none" waits indefinitely (default: "30m")
+# question_timeout = "30m"
 
 # [agent.claude]
 # # Override the Claude Code CLI binary path
@@ -4979,6 +5059,33 @@ agent = "pi"
                 .unwrap();
         assert!(cfg.questions_for_repo("github.com", "a", "b"));
         assert!(!cfg.questions_for_repo("github.com", "a", "other"));
+    }
+
+    #[test]
+    fn test_question_timeout() {
+        let parse = |value: &str| {
+            load_partial_str(&format!("[agent]\nquestion_timeout = {value}\n"))
+                .map(|config| config.agent.question_timeout)
+        };
+        let mins = |n: u64| QuestionTimeout(Some(Duration::from_secs(n * 60)));
+        assert_eq!(LabConfig::default().agent.question_timeout, mins(30));
+        let unset = load_partial_str("[agent]\nquestions = true\n").unwrap();
+        assert_eq!(unset.agent.question_timeout, mins(30));
+        assert_eq!(parse("\"45m\"").unwrap(), mins(45));
+        assert_eq!(parse("\"2h\"").unwrap(), mins(120));
+        for off in ["0", "\"0\"", "\"0m\"", "\"none\"", "\"None\""] {
+            assert_eq!(parse(off).unwrap(), QuestionTimeout(None), "{off}");
+        }
+        for bad in [
+            "30", "0.5", "true", "-1", "\"30\"", "\"-5m\"", "\"m\"", "\"5µ\"", "\"soon\"",
+        ] {
+            let err = format!("{:#}", parse(bad).unwrap_err());
+            assert!(err.contains("invalid question_timeout"), "{bad}: {err}");
+        }
+        for timeout in [mins(45), QuestionTimeout(None)] {
+            let raw = RawQuestionTimeout::from(timeout);
+            assert_eq!(QuestionTimeout::try_from(raw), Ok(timeout));
+        }
     }
 
     #[test]
