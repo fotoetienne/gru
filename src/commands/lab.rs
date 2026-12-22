@@ -6083,6 +6083,48 @@ esac
         assert_eq!(owner(&gone), None);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_recovery_relabels_waiting_issue() {
+        let test = "commands::lab::tests::test_recovery_relabels_waiting_issue";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        // Replace the shared fake (HOME is its directory) with one that lists
+        // a stuck issue #42.
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    "issue list"*) echo '[{"number":42,"updatedAt":"2020-01-01T00:00:00Z"}]' ;;
+esac
+"#,
+        )
+        .unwrap();
+        let mut info = make_resumable("M001", "o/r", Some(42)).info;
+        info.worktree = home.join("work");
+        std::fs::create_dir_all(info.worktree.join("checkout/.git")).unwrap();
+        info.mode = MinionMode::Stopped;
+        info.pid = None;
+        info.set_phase(OrchestrationPhase::Waiting);
+        with_registry(move |reg| reg.register("M001".to_string(), info))
+            .await
+            .unwrap();
+
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["o/r".to_string()];
+        assert!(find_resumable_minions(&config).await.unwrap().is_empty());
+        recover_stuck_in_progress_issues(&config, &mut RecoveryTracker::new())
+            .await
+            .unwrap();
+        let calls = std::fs::read_to_string(home.join("gh.calls")).unwrap();
+        assert!(calls.contains("--add-label gru:waiting"), "{calls}");
+        assert!(!calls.contains("--add-label gru:todo"), "{calls}");
+        assert!(!calls.contains("issue comment"), "{calls}");
+    }
+
     #[test]
     fn test_find_waiting_owner() {
         let worktree = tempfile::tempdir().unwrap();

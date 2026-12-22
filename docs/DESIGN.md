@@ -719,6 +719,7 @@ async fn stream_input(&self, mut input: mpsc::Receiver<Vec<u8>>, minion: Arc<Min
 
 **Additional labels:**
 - `gru:blocked` — Minion needs human help
+- `gru:waiting` — Minion asked a question on the issue and is paused
 - `gru:ready-to-merge` — PR passes checks and is ready
 - `gru:auto-merge` — Auto-merge enabled on PR
 - `gru:needs-human-review` — PR requires human review before merge

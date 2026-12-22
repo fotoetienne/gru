@@ -207,7 +207,11 @@ pub(crate) async fn run_agent_phase(
         let asked = result.as_mut().ok().and_then(|r| r.question.take());
         if let (Some(text), Some(issue_num)) = (&asked, issue_ctx.issue_num) {
             if questions_left > 0 {
-                question::ask(issue_ctx, issue_num, wt_ctx, text).await?;
+                if let Err(e) = question::ask(issue_ctx, issue_num, wt_ctx, text).await {
+                    // Failed in the agent phase, so a resume continues there.
+                    crate::minion_registry::mark_minion_failed(&wt_ctx.minion_id).await;
+                    return Err(e);
+                }
                 return result.map(|r| {
                     Some(AgentResult {
                         question: asked,

@@ -1841,6 +1841,20 @@ pub(crate) async fn edit_labels_via_cli(
     add: &[&str],
     remove: &[&str],
 ) -> Result<()> {
+    edit_labels_with_retries(host, owner, repo, number, add, remove, None).await
+}
+
+/// [`edit_labels_via_cli`], retrying transient failures up to `max_retries`
+/// times (`None`: fail fast, see [`run_gh`]).
+async fn edit_labels_with_retries(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    add: &[&str],
+    remove: &[&str],
+    max_retries: Option<u32>,
+) -> Result<()> {
     if add.is_empty() && remove.is_empty() {
         return Ok(());
     }
@@ -1858,7 +1872,10 @@ pub(crate) async fn edit_labels_via_cli(
         args.push(label);
     }
 
-    run_gh(host, &args).await?;
+    match max_retries {
+        Some(max_retries) => run_gh_with_max_retries(host, &args, max_retries).await?,
+        None => run_gh(host, &args).await?,
+    };
 
     Ok(())
 }
@@ -2092,7 +2109,9 @@ pub(crate) async fn mark_issue_waiting_via_cli(
 ) -> Result<()> {
     let add = [labels::WAITING];
     let remove = [labels::IN_PROGRESS, labels::BLOCKED, labels::FAILED];
-    let Err(e) = edit_labels_via_cli(host, owner, repo, number, &add, &remove).await else {
+    let retries = Some(DEFAULT_MAX_RETRIES);
+    let Err(e) = edit_labels_with_retries(host, owner, repo, number, &add, &remove, retries).await
+    else {
         return Ok(());
     };
     if !format!("{e:#}").contains(&format!("'{}' not found", labels::WAITING)) {
@@ -2101,7 +2120,7 @@ pub(crate) async fn mark_issue_waiting_via_cli(
     let (color, description) =
         labels::get_label_info(labels::WAITING).context("gru:waiting is not in ALL_LABELS")?;
     create_label_via_cli(host, owner, repo, labels::WAITING, color, description).await?;
-    edit_labels_via_cli(host, owner, repo, number, &add, &remove).await
+    edit_labels_with_retries(host, owner, repo, number, &add, &remove, retries).await
 }
 
 /// Mark a waiting issue as being worked on again: add gru:in-progress, remove
@@ -2115,13 +2134,14 @@ pub(crate) async fn mark_issue_resumed_via_cli(
     repo: &str,
     number: u64,
 ) -> Result<()> {
-    edit_labels_via_cli(
+    edit_labels_with_retries(
         host,
         owner,
         repo,
         number,
         &[labels::IN_PROGRESS],
         &[labels::WAITING],
+        Some(DEFAULT_MAX_RETRIES),
     )
     .await
 }
@@ -4418,6 +4438,7 @@ pub(crate) mod fake_gh {
     /// (and `_2`) those of the query for their comments. Threads are ones `main`
     /// requires to be resolved; `FAKE_RULES=fail` (or `hang`) makes reading that rule fail, and
     /// `FAKE_AUTO_MERGE=off` turns the repo's auto-merge off. No repo has a merge policy.
+    /// `FAKE_ISSUE` is the JSON `gh issue view` prints.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
@@ -4546,6 +4567,8 @@ case "$*" in
         printf '%s\n' "$FAKE_REVIEW_COMMENTS" ;;
     "api user"*)
         printf 'gru-bot\n' ;;
+    "issue view"*)
+        [ -n "$FAKE_ISSUE" ] && printf '%s\n' "$FAKE_ISSUE" ;;
     *) ;;
 esac
 "#;

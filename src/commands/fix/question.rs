@@ -9,9 +9,14 @@ use super::types::{IssueContext, WorktreeContext};
 use crate::agent::AgentEvent;
 use crate::minion_registry::{with_registry, MinionInfo, OrchestrationPhase, MAX_QUESTIONS};
 use anyhow::{Context, Result};
+use tokio::time::Duration;
 
 const OPEN_TAG: &str = "<gru-question>";
 const CLOSE_TAG: &str = "</gru-question>";
+
+/// How often to try posting a question, and the wait after each failure.
+const POST_ATTEMPTS: u32 = 3;
+const POST_RETRY_DELAY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
 
 /// Longest question to post. GitHub rejects comments over 65536 characters.
 const MAX_QUESTION_CHARS: usize = 60_000;
@@ -70,7 +75,8 @@ as the very last thing in your message:
 {CLOSE_TAG}
 
 Leave out the options if there aren't any. Gru posts the block on the issue, so don't post it \
-yourself, and continues this session later. Questions you can still ask: {questions_left}."
+yourself, and continues this session later. This only works before the PR exists, not when you \
+respond to reviews. Questions you can still ask: {questions_left}."
     )
 }
 
@@ -93,8 +99,9 @@ fn question_comment(minion_id: &str, n: u32, question: &str) -> String {
 pub(super) fn waiting_continuation_prompt(issue_num: u64) -> String {
     format!(
         "You stopped to ask a question on issue #{issue_num}. Unless you already have the \
-         answer, read the comments posted after your question. If a maintainer answered it, \
-         follow the answer; otherwise go with the default you named. Then continue working on \
+         answer, read the comments posted after your question. If a maintainer answered it \
+         (someone whose `author_association` in the GitHub API is OWNER, MEMBER or \
+         COLLABORATOR), follow the answer; otherwise go with the default you named. Then continue working on \
          the issue where you left off: commit your work, push, and write PR_DESCRIPTION.md when \
          it is complete."
     )
@@ -110,10 +117,11 @@ pub(super) async fn load_info(minion_id: &str) -> Result<MinionInfo> {
 
 /// Posts `question` on the issue and leaves the Minion waiting for an answer.
 ///
-/// An error means the question isn't recorded as asked: the Minion stays in
-/// the agent phase, so a resume continues its session and it can ask again.
-/// Failing to change the label is only a warning, because the Lab's recovery
-/// scan sets it again.
+/// An error means the Minion isn't waiting: a resume continues its session and
+/// it can ask again. The number of the unposted question isn't used again, so
+/// two comments never carry the same marker for different questions. Failing to
+/// change the label is only a warning, because the Lab's recovery scan sets it
+/// again.
 pub(super) async fn ask(
     issue_ctx: &IssueContext,
     issue_num: u64,
@@ -121,7 +129,20 @@ pub(super) async fn ask(
     question: &str,
 ) -> Result<()> {
     let minion_id = &wt_ctx.minion_id;
-    let n = load_info(minion_id).await?.questions_asked + 1;
+    let mid = minion_id.clone();
+    let n = with_registry(move |reg| {
+        reg.update(&mid, |info| info.questions_asked += 1)?;
+        Ok(reg.get(&mid).map_or(1, |info| info.questions_asked))
+    })
+    .await
+    .context("Failed to record the question in the registry")?;
+
+    post(
+        issue_ctx,
+        issue_num,
+        &question_comment(minion_id, n, question),
+    )
+    .await?;
 
     let event = AgentEvent::Question {
         n,
@@ -131,26 +152,18 @@ pub(super) async fn ask(
         log::warn!("⚠️  Failed to log the question to events.jsonl: {e:#}");
     }
 
-    crate::github::post_comment_via_cli(
-        &issue_ctx.host,
-        &issue_ctx.owner,
-        &issue_ctx.repo,
-        issue_num,
-        &question_comment(minion_id, n, question),
-    )
-    .await
-    .with_context(|| format!("Failed to post the question on issue #{issue_num}"))?;
-
     let mid = minion_id.clone();
     with_registry(move |reg| {
         reg.update(&mid, |info| {
-            info.questions_asked = n;
+            // Asking is progress, so resuming with the answer must not use up
+            // the Lab's `max_resume_attempts`.
+            info.attempt_count = 0;
             info.set_phase(OrchestrationPhase::Waiting);
             info.last_activity = chrono::Utc::now();
         })
     })
     .await
-    .context("Failed to record the question in the registry")?;
+    .context("Failed to record that the Minion is waiting for an answer")?;
 
     match crate::github::mark_issue_waiting_via_cli(
         &issue_ctx.host,
@@ -174,6 +187,33 @@ pub(super) async fn ask(
          answer. Continue it with `gru resume {minion_id}`."
     );
     Ok(())
+}
+
+/// Posts the question comment, with a few attempts: it is the only place where
+/// anyone sees the question.
+async fn post(issue_ctx: &IssueContext, issue_num: u64, comment: &str) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        let result = crate::github::post_comment_via_cli(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            issue_num,
+            comment,
+        )
+        .await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < POST_ATTEMPTS => {
+                log::warn!("⚠️  Failed to post the question, trying again: {e:#}");
+                attempt += 1;
+                tokio::time::sleep(POST_RETRY_DELAY).await;
+            }
+            Err(e) => {
+                return Err(e.context(format!("Failed to post the question on issue #{issue_num}")))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -256,12 +256,20 @@ pub(super) async fn claim_issue(host: &str, owner: &str, repo: &str, issue_num: 
     let Some(issue_num) = issue_num else {
         return;
     };
-    let mut was_waiting = false;
     // Check current labels to detect race conditions
     match crate::github::get_issue_via_cli(owner, repo, host, issue_num).await {
         Ok(info) => {
             // A fresh start on an issue whose earlier Minion asked a question.
-            was_waiting = info.labels.iter().any(|l| l.name == crate::labels::WAITING);
+            if info.labels.iter().any(|l| l.name == crate::labels::WAITING) {
+                if let Err(e) =
+                    crate::github::mark_issue_resumed_via_cli(host, owner, repo, issue_num).await
+                {
+                    log::warn!(
+                        "⚠️  Failed to remove '{}' from issue #{issue_num}: {e:#}",
+                        crate::labels::WAITING
+                    );
+                }
+            }
             let has_in_progress = info
                 .labels
                 .iter()
@@ -295,16 +303,6 @@ pub(super) async fn claim_issue(host: &str, owner: &str, repo: &str, issue_num: 
         Err(e) => {
             log::warn!("⚠️  Failed to add label to issue: {:#}", e);
             log::warn!("   Continuing anyway...");
-        }
-    }
-    if was_waiting {
-        if let Err(e) =
-            crate::github::mark_issue_resumed_via_cli(host, owner, repo, issue_num).await
-        {
-            log::warn!(
-                "⚠️  Failed to remove '{}' from issue #{issue_num}: {e:#}",
-                crate::labels::WAITING
-            );
         }
     }
 }
@@ -679,5 +677,36 @@ mod tests {
             "Active non-terminal sibling must still be detected as AlreadyRunning, got: {:?}",
             result
         );
+    }
+
+    /// Starting over on an issue that waits for an answer takes it out of
+    /// waiting, even if it is also marked in progress.
+    #[cfg(unix)]
+    #[test]
+    fn claiming_waiting_issue_removes_waiting_label() {
+        use crate::github::fake_gh::{count, run_in_child};
+        let test = "commands::fix::resolve::tests::claiming_waiting_issue_removes_waiting_label";
+        let remove_waiting = format!("--remove-label {}", crate::labels::WAITING);
+        for (labels, removals) in [
+            (r#"{"name":"gru:waiting"}"#, 1),
+            (r#"{"name":"gru:waiting"},{"name":"gru:in-progress"}"#, 1),
+            // `gh` fails on removing a label the repo doesn't have.
+            (r#"{"name":"gru:todo"}"#, 0),
+        ] {
+            let issue = format!(r#"{{"title":"t","body":"","labels":[{labels}]}}"#);
+            let Some(calls) = run_in_child(test, &[("FAKE_ISSUE", &issue)]) else {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(claim_issue("github.com", "o", "r", Some(7)));
+                return;
+            };
+            assert_eq!(count(&calls, &remove_waiting), removals, "{calls:?}");
+            assert!(
+                count(&calls, "--add-label gru:in-progress") >= 1,
+                "{calls:?}"
+            );
+        }
     }
 }

@@ -215,19 +215,13 @@ async fn check_resumption_preconditions(
     let recorded_phase = info.orchestration_phase;
     let failed_phase = info.failed_phase;
     let wake_reason = info.wake_reason.clone();
+    let waiting = recorded_phase == OrchestrationPhase::Waiting;
 
     // Check if timeout_deadline has passed — fail instead of resuming, unless
     // the user granted more time with an explicit `--timeout`.
     if let Some(deadline) = timeout_deadline.filter(|_| timeout_opt.is_none()) {
         if Utc::now() >= deadline {
-            mark_minion_failed(&minion.minion_id).await;
-            bail!(
-                "Minion {} has passed its timeout deadline ({}). Marking as failed.\n\
-                 To continue it anyway, run `gru resume {} --timeout <duration>`.",
-                minion.minion_id,
-                deadline,
-                minion.minion_id
-            );
+            return Err(expire(&minion.minion_id, deadline, waiting).await);
         }
     }
 
@@ -356,14 +350,7 @@ async fn check_resumption_preconditions(
             Some(format!("{}s", remaining.num_seconds()))
         } else {
             // Deadline just passed between the check above and here — treat as expired
-            mark_minion_failed(&minion.minion_id).await;
-            bail!(
-                "Minion {} has passed its timeout deadline ({}). Marking as failed.\n\
-                 To continue it anyway, run `gru resume {} --timeout <duration>`.",
-                minion.minion_id,
-                deadline,
-                minion.minion_id
-            );
+            return Err(expire(&minion.minion_id, deadline, waiting).await);
         }
     } else {
         None
@@ -406,6 +393,23 @@ async fn check_resumption_preconditions(
         stored_prompt,
         _minion_lock: minion_lock,
     })
+}
+
+/// Handles a resume after the Minion's timeout deadline, and returns the error
+/// to report. The Minion is marked failed, unless it was waiting for an answer:
+/// that time isn't its fault, and a failed Minion's worktree can be cleaned up.
+async fn expire(minion_id: &str, deadline: DateTime<Utc>, waiting: bool) -> anyhow::Error {
+    let outcome = if waiting {
+        revert_to_stopped(minion_id).await;
+        "It is still waiting for an answer."
+    } else {
+        mark_minion_failed(minion_id).await;
+        "Marking as failed."
+    };
+    anyhow::anyhow!(
+        "Minion {minion_id} has passed its timeout deadline ({deadline}). {outcome}\n\
+         To continue it anyway, run `gru resume {minion_id} --timeout <duration>`."
+    )
 }
 
 /// The time `timeout` (a `--timeout` value) from now.
@@ -1284,6 +1288,7 @@ case "$*" in "pr create"*) echo https://github.com/o/r/pull/7 ;; esac"#,
             let info = fx.info().await;
             assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
             assert_eq!(info.questions_asked, 1);
+            assert_eq!(info.attempt_count, 0);
             assert_eq!((info.mode, info.pid), (MinionMode::Stopped, None));
             assert_eq!(info.session_id, session);
             let minion_dir = fx.home.join(".gru/work/o/r/minion/issue-42-M001");
@@ -1351,8 +1356,77 @@ esac"#,
             );
             assert!(fx.resume(None).await.is_err());
             let info = fx.info().await;
-            assert_eq!(info.orchestration_phase, OrchestrationPhase::RunningAgent);
-            assert_eq!(info.questions_asked, 0);
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Failed);
+            assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+
+            // GitHub is back: the session continues and asks again.
+            Fixture::script(
+                &fx.home.join("gh"),
+                r#"printf '%s\n' "$*" >> "$HOME/gh.calls""#,
+            );
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            let gh = fx.gh_calls();
+            assert!(
+                gh.contains("<!-- gru:question minion_id=M001 n=2 -->"),
+                "{gh}"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_waiting_minion_survives_expired_deadline() {
+            if ran_in_child("test_waiting_minion_survives_expired_deadline") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &ask_then_commit()).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            with_registry(|reg| {
+                reg.update("M001", |info| {
+                    info.timeout_deadline = Some(Utc::now() - chrono::Duration::hours(1));
+                })
+            })
+            .await
+            .unwrap();
+
+            let err = fx.resume(None).await.unwrap_err();
+            assert!(err.to_string().contains("--timeout"), "{err}");
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+            assert_eq!((info.mode, info.pid), (MinionMode::Stopped, None));
+
+            let timeout = Some("10m".to_string());
+            let code = handle_resume("M001".to_string(), None, timeout, true).await;
+            assert_eq!(code.unwrap(), 0);
+            assert!(fx.claude_calls().contains("You stopped to ask a question"));
+        }
+
+        #[tokio::test]
+        async fn test_worker_exits_after_question() {
+            if ran_in_child("test_worker_exits_after_question") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &question_script()).await;
+            let opts = crate::commands::fix::FixOptions {
+                timeout: None,
+                review_timeout: None,
+                monitor_timeout: None,
+                quiet: true,
+                force_new: false,
+                agent: None,
+                no_watch: true,
+                auto_merge: false,
+                detach: false,
+                discuss: false,
+                ignore_deps: true,
+                no_questions: false,
+                worker: Some("M001".to_string()),
+            };
+            let issue = "https://github.com/o/r/issues/42";
+            let code = crate::commands::fix::handle_fix(issue, opts).await;
+            assert_eq!(code.unwrap(), 0);
+            assert!(fx.gh_calls().contains(WAITING_EDIT), "{}", fx.gh_calls());
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+            assert_eq!((info.mode, info.pid), (MinionMode::Stopped, None));
         }
 
         /// The agent asks although it may not: it is told to go on, and does.

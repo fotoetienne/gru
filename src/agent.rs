@@ -93,7 +93,7 @@ pub(crate) enum AgentEvent {
     Question {
         /// 1 for the Minion's first question.
         n: u32,
-        /// The question as posted.
+        /// The full question.
         text: String,
     },
     /// Keepalive / heartbeat signal
