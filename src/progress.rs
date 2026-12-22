@@ -273,7 +273,7 @@ impl ProgressDisplay {
             }
             AgentEvent::Question { n, .. } => {
                 // The text was already shown as the agent's last message.
-                self.print_event(&format!("[{timestamp}] ❓ Asked question {n} on the issue"));
+                self.print_event(&format!("[{timestamp}] ❓ Asked question {n}"));
             }
             AgentEvent::Answer { n, author, .. } => {
                 self.print_event(&format!(

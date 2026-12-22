@@ -1,5 +1,6 @@
 use super::super::rebase::{fetch_base_branch, is_up_to_date};
-use super::agent::{invoke_agent_for_reviews, ResponseQuotaPaused};
+use super::agent::ResponseQuotaPaused;
+use super::question;
 use super::types::{IssueContext, WorktreeContext, MAX_REBASE_ATTEMPTS, MAX_REVIEW_ROUNDS};
 use crate::agent::AgentBackend;
 use crate::agent_quota::QuotaTarget;
@@ -15,6 +16,8 @@ use std::path::Path;
 use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
+
+mod pr_question;
 
 /// Format a duration in seconds into a human-readable string (e.g. "2h15m", "5m", "30s").
 fn format_duration(secs: u64) -> String {
@@ -1009,6 +1012,20 @@ struct MonitorLoopState {
     judge_state: JudgeState,
     judge_label_ensured: bool,
     terminal_result: Option<MonitorResult>,
+    /// The Minion's open question on the PR. While it is set, the loop only
+    /// waits for the answer.
+    question: Option<minion_registry::PrQuestion>,
+    /// Node IDs of comments the agent got as answers.
+    answered_comments: Vec<String>,
+    /// See [`minion_registry::MinionInfo::waiting_label_left`].
+    waiting_label_left: bool,
+    /// The registry doesn't have the three fields above as they are here.
+    question_unsaved: bool,
+    /// When [`quiet_reconcile`] last ran while a question was open.
+    question_reconciled: Option<tokio::time::Instant>,
+    /// A CI fix asked a question that couldn't be posted, so further ones may
+    /// not ask.
+    ci_question_failed: bool,
     consecutive_errors: u32,
     review_baseline: Option<DateTime<Utc>>,
     monitor_start: tokio::time::Instant,
@@ -1215,6 +1232,12 @@ impl MonitorLoopState {
             judge_state: JudgeState::new(),
             judge_label_ensured: false,
             terminal_result: None,
+            question: None,
+            answered_comments: Vec::new(),
+            waiting_label_left: false,
+            question_unsaved: false,
+            question_reconciled: None,
+            ci_question_failed: false,
             consecutive_errors: 0,
             review_baseline: Some(initial_baseline),
             monitor_start: tokio::time::Instant::now(),
@@ -1248,10 +1271,9 @@ impl MonitorLoopState {
         }
     }
 
-    /// Records the session ID a backend reported during a successful
-    /// re-invocation. Failed re-invocations end the monitor loop, so a
-    /// replacement ID captured on a failed run (already persisted by the
-    /// stream runner) is picked up from the registry by the next process.
+    /// Records the session ID a backend reported during a re-invocation. For a
+    /// failed one, `pr_question::respond` takes it from the registry, where the
+    /// stream runner persisted it.
     fn record_session_id(&mut self, wt_ctx: &WorktreeContext, captured: Option<Uuid>) {
         if let Some(id) = captured {
             if id != self.active_session(wt_ctx).0 {
@@ -2058,17 +2080,7 @@ async fn handle_new_reviews(
     let session_start = Utc::now() - chrono::Duration::minutes(1);
 
     let pre_run = crate::ci::pre_run_state(&ctx.wt_ctx.checkout_path).await;
-    let (session_id, session_established) = state.active_session(ctx.wt_ctx);
-    let agent_result = invoke_agent_for_reviews(
-        ctx.backend,
-        ctx.wt_ctx,
-        &session_id,
-        session_established,
-        &review_prompt,
-        ctx.timeout_opt,
-        &ctx.issue_ctx.host,
-    )
-    .await;
+    let agent_result = pr_question::respond(state, ctx, review_prompt).await;
     checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
         .await;
     if response_stopped_on_quota(&agent_result) && response_pending(ctx.wt_ctx) {
@@ -2085,20 +2097,7 @@ async fn handle_new_reviews(
     // sweep regardless of whether the invocation succeeded — a timeout or
     // late error does not unpost replies the agent already made, and a
     // partial-session Minion can still have produced duplicates.
-    match pr_monitor::dedup_minion_inline_replies(
-        &ctx.issue_ctx.host,
-        &ctx.issue_ctx.owner,
-        &ctx.issue_ctx.repo,
-        ctx.pr_number,
-        &ctx.wt_ctx.minion_id,
-        session_start,
-    )
-    .await
-    {
-        Ok(0) => {}
-        Ok(n) => println!("🧹 Removed {} duplicate inline reply comment(s)", n),
-        Err(e) => log::warn!("⚠️  Duplicate inline reply sweep failed: {:#}", e),
-    }
+    remove_duplicate_replies(ctx, session_start).await;
 
     // Push even if the agent run failed (e.g. timed out): its commits are
     // complete units it chose to make, and before Gru took over pushing the
@@ -2111,14 +2110,21 @@ async fn handle_new_reviews(
         Ok(captured) if !pushed => {
             state.record_session_id(ctx.wt_ctx, captured);
             // Keep the baseline: the feedback isn't handled until the fix is on the PR.
+            // If the agent asked about it, the answer continues that work instead.
+            if state.question.is_some() {
+                state.review_baseline = Some(check_time);
+                save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
+            }
             println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
             state.terminal_result = Some(MonitorResult::PushRefused);
             LoopAction::Break
         }
         Ok(captured) => {
             state.record_session_id(ctx.wt_ctx, captured);
-            println!("\n✅ Finished addressing review comments");
-            println!("🔄 Continuing to monitor PR...\n");
+            if state.question.is_none() {
+                println!("\n✅ Finished addressing review comments");
+                println!("🔄 Continuing to monitor PR...\n");
+            }
             // Use the check_time returned by monitor_pr, which was
             // advanced past the reviews we just handled. This ensures
             // those reviews aren't re-fetched while still catching
@@ -2149,6 +2155,24 @@ async fn handle_new_reviews(
             }
             LoopAction::Break
         }
+    }
+}
+
+/// Removes duplicate inline replies the agent posted since `session_start`.
+async fn remove_duplicate_replies(ctx: &MonitorContext<'_>, session_start: DateTime<Utc>) {
+    match pr_monitor::dedup_minion_inline_replies(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        &ctx.wt_ctx.minion_id,
+        session_start,
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(n) => println!("🧹 Removed {} duplicate inline reply comment(s)", n),
+        Err(e) => log::warn!("⚠️  Duplicate inline reply sweep failed: {:#}", e),
     }
 }
 
@@ -2420,33 +2444,10 @@ async fn continue_quota_checkpoint(
         &ctx.wt_ctx.branch_name,
     ));
     let session_start = Utc::now() - chrono::Duration::minutes(1);
-    let (session_id, session_established) = state.active_session(ctx.wt_ctx);
     let pre_run = crate::ci::pre_run_state(checkout).await;
-    let agent_result = invoke_agent_for_reviews(
-        ctx.backend,
-        ctx.wt_ctx,
-        &session_id,
-        session_established,
-        &prompt,
-        ctx.timeout_opt,
-        &ctx.issue_ctx.host,
-    )
-    .await;
+    let agent_result = pr_question::respond(state, ctx, prompt).await;
     checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), None).await;
-    match pr_monitor::dedup_minion_inline_replies(
-        &ctx.issue_ctx.host,
-        &ctx.issue_ctx.owner,
-        &ctx.issue_ctx.repo,
-        ctx.pr_number,
-        &ctx.wt_ctx.minion_id,
-        session_start,
-    )
-    .await
-    {
-        Ok(0) => {}
-        Ok(n) => println!("🧹 Removed {} duplicate inline reply comment(s)", n),
-        Err(e) => log::warn!("⚠️  Duplicate inline reply sweep failed: {:#}", e),
-    }
+    remove_duplicate_replies(ctx, session_start).await;
     let pushed = push_agent_commits(ctx).await;
 
     Some(match agent_result {
@@ -2477,7 +2478,9 @@ async fn continue_quota_checkpoint(
                     save_review_check_time(&ctx.wt_ctx.minion_id, through).await;
                 }
             }
-            println!("✅ Finished the interrupted response");
+            if state.question.is_none() {
+                println!("✅ Finished the interrupted response");
+            }
             LoopAction::Continue
         }
         Err(e) => {
@@ -2594,7 +2597,21 @@ async fn push_pending_commits(
     // (which Gru deliberately leaves in place on repos without a merge policy)
     // would take it as soon as checks pass, so cancel it first. Gru's own
     // merge is held separately (see `handle_ready_to_merge`).
-    if response_pending(wt_ctx)
+    // An open question means unfinished work too, also with nothing to push.
+    // If the registry can't be read, there may be one.
+    let question = pr_question::load(&wt_ctx.minion_id).await;
+    if let Err(e) = &question {
+        log::warn!("⚠️  {e:#}");
+    }
+    let question_open = question.as_ref().map_or(true, |q| q.open.is_some());
+    // For the comments about a failure, which ends monitoring for good.
+    let question_note = if question.is_ok_and(|q| q.open.is_some()) {
+        " Its open question is only picked up after `gru resume`; an answer alone doesn't \
+         continue the work."
+    } else {
+        ""
+    };
+    if (response_pending(wt_ctx) || question_open)
         && !merge_judge::cancel_merge_with_retries(
             &issue_ctx.host,
             &issue_ctx.owner,
@@ -2608,7 +2625,10 @@ async fn push_pending_commits(
             issue_ctx,
             wt_ctx,
             pr_number,
-            &format!("The commits for {what} come from a response the agent's quota cut off."),
+            &format!(
+                "The commits for {what} come from a response that isn't finished: the agent's \
+                 quota cut it off, or it stopped to ask a question.{question_note}"
+            ),
         )
         .await;
         return false;
@@ -2618,7 +2638,7 @@ async fn push_pending_commits(
             issue_ctx,
             wt_ctx,
             pr_number,
-            &format!("The commits for {what} change a merge policy file."),
+            &format!("The commits for {what} change a merge policy file.{question_note}"),
         )
         .await;
         return false;
@@ -2671,6 +2691,12 @@ async fn push_pending_commits(
             );
             true
         }
+        Err(e) if question_open && !ci::is_checkout_clean(&wt_ctx.checkout_path).await => {
+            // The agent keeps its uncommitted edits for after the answer, and
+            // commits others pushed can't be integrated underneath them.
+            log::warn!("⚠️  Could not push {what} yet; trying again after the answer: {e:#}");
+            true
+        }
         Err(e) => {
             log::warn!("⚠️  Could not push {}: {:#}", what, e);
             post_escalation_comment(
@@ -2683,8 +2709,8 @@ async fn push_pending_commits(
                      automatically (for example a force-push), the push was rejected, or origin \
                      stayed unreachable for over 10 minutes. The \
                      commits are in the Minion's worktree, and the Minion has stopped monitoring \
-                     this PR. Resolve the branch, then run `gru resume {}` to retry the push.",
-                    what, wt_ctx.branch_name, wt_ctx.minion_id
+                     this PR. Resolve the branch, then run `gru resume {}` to retry the push.{}",
+                    what, wt_ctx.branch_name, wt_ctx.minion_id, question_note
                 ),
                 &wt_ctx.minion_id,
             )
@@ -2724,9 +2750,21 @@ async fn push_agent_commits(ctx: &MonitorContext<'_>) -> bool {
 async fn handle_new_issue_comments(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
-    comments: Vec<pr_monitor::IssueComment>,
+    mut comments: Vec<pr_monitor::IssueComment>,
     check_time: DateTime<Utc>,
 ) -> LoopAction {
+    // The agent already got these as answers to its question.
+    comments.retain(|c| {
+        let id = c.node_id.as_ref();
+        !id.is_some_and(|id| state.answered_comments.contains(id))
+    });
+    if comments.is_empty() {
+        state.review_baseline = Some(check_time);
+        state.poll_backoff.acknowledge();
+        save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
+        return LoopAction::Continue;
+    }
+
     if let Some(action) = defer_for_quota(state, ctx).await {
         return action;
     }
@@ -2771,17 +2809,7 @@ async fn handle_new_issue_comments(
     println!("🔄 Re-invoking to address PR comments...\n");
 
     let pre_run = crate::ci::pre_run_state(&ctx.wt_ctx.checkout_path).await;
-    let (session_id, session_established) = state.active_session(ctx.wt_ctx);
-    let agent_result = invoke_agent_for_reviews(
-        ctx.backend,
-        ctx.wt_ctx,
-        &session_id,
-        session_established,
-        &prompt,
-        ctx.timeout_opt,
-        &ctx.issue_ctx.host,
-    )
-    .await;
+    let agent_result = pr_question::respond(state, ctx, prompt).await;
     checkpoint_quota_interrupted_edits(ctx, &agent_result, pre_run.as_ref(), Some(check_time))
         .await;
     if response_stopped_on_quota(&agent_result) && response_pending(ctx.wt_ctx) {
@@ -2803,14 +2831,21 @@ async fn handle_new_issue_comments(
         Ok(captured) if !pushed => {
             state.record_session_id(ctx.wt_ctx, captured);
             // Keep the baseline: the feedback isn't handled until the fix is on the PR.
+            // If the agent asked about it, the answer continues that work instead.
+            if state.question.is_some() {
+                state.review_baseline = Some(check_time);
+                save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
+            }
             println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
             state.terminal_result = Some(MonitorResult::PushRefused);
             LoopAction::Break
         }
         Ok(captured) => {
             state.record_session_id(ctx.wt_ctx, captured);
-            println!("\n✅ Finished addressing PR comments");
-            println!("🔄 Continuing to monitor PR...\n");
+            if state.question.is_none() {
+                println!("\n✅ Finished addressing PR comments");
+                println!("🔄 Continuing to monitor PR...\n");
+            }
             state.review_baseline = Some(check_time);
             // Handled: keep these deliveries deduplicated even if the cursor
             // could not move past them.
@@ -2873,6 +2908,7 @@ async fn handle_failed_checks(
             return action;
         }
     }
+    let questions_left = pr_question::questions_left_for_ci(state, ctx).await;
     match ci::monitor_and_fix_ci(
         quota_fallback.as_deref().unwrap_or(ctx.backend),
         &ctx.issue_ctx.host,
@@ -2883,6 +2919,7 @@ async fn handle_failed_checks(
         &ctx.wt_ctx.checkout_path,
         &ctx.wt_ctx.minion_dir,
         &ctx.wt_ctx.minion_id,
+        questions_left,
     )
     .await
     {
@@ -2941,6 +2978,19 @@ async fn handle_failed_checks(
         }
         Err(e) if ci::is_ci_quota_paused(&e) => {
             println!("⏸️  CI fix agent quota exhausted; will retry after the reset\n");
+        }
+        Err(e) if ci::ci_question(&e).is_some() => {
+            let text = ci::ci_question(&e).unwrap_or_default();
+            if let Err(e) = pr_question::ask(state, ctx, text).await {
+                // The next cycle runs the fix again, without asking.
+                log::warn!("⚠️  {:#}", e);
+                state.ci_question_failed = true;
+            }
+            if !push_agent_commits(ctx).await {
+                println!("❌ CI fix could not be pushed; stopping monitoring (see PR comment)");
+                state.terminal_result = Some(MonitorResult::PushRefused);
+                return LoopAction::Break;
+            }
         }
         Err(e) => {
             println!("⚠️  CI auto-fix error: {:#}", e);
@@ -3203,6 +3253,42 @@ async fn quiet_reconcile(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>)
         )
         .await;
     }
+}
+
+/// The merge checks for a PR with no event to handle: withdraws a pending merge
+/// that lost its authorization, retries failed steps, and [`quiet_reconcile`].
+async fn merge_upkeep(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
+    pending_merge_upkeep(state, ctx).await;
+    quiet_reconcile(state, ctx).await;
+}
+
+/// The part of [`merge_upkeep`] that has work only while something is pending.
+async fn pending_merge_upkeep(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
+    merge_judge::revoke_pending_merge_if_withdrawn(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        &mut state.judge_state,
+    )
+    .await;
+    merge_judge::retry_pending_escalation(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        Some(&ctx.wt_ctx.minion_id),
+        &mut state.judge_state,
+    )
+    .await;
+    merge_judge::retry_pending_cancel(
+        &ctx.issue_ctx.host,
+        &ctx.issue_ctx.owner,
+        &ctx.issue_ctx.repo,
+        ctx.pr_number,
+        &mut state.judge_state,
+    )
+    .await;
 }
 
 /// True once the monitor's overall time budget is used up.
@@ -3830,9 +3916,19 @@ pub(crate) async fn monitor_pr_lifecycle(
         .zip(pending_sha.as_deref())
         .is_some_and(|(head, pending)| head == pending);
 
-    let already_reviewed = if review_pending {
-        // A review subprocess was already spawned for this SHA in a prior session
-        // that may still be running.  Skip to avoid a duplicate.
+    // The PR's work waits for an answer, so there's nothing to review yet.
+    // Without knowing whether one is open, the Minion mustn't touch the PR.
+    let questions = match pr_question::load(&wt_ctx.minion_id).await {
+        Ok(questions) => questions,
+        Err(e) => {
+            log::error!("❌ Not monitoring PR #{pr_number}: {e:#}");
+            return None;
+        }
+    };
+
+    let already_reviewed = if review_pending || questions.open.is_some() {
+        // For a pending review: its subprocess was already spawned for this SHA in a
+        // prior session that may still be running.  Skip to avoid a duplicate.
         true
     } else if let Some(ref sha) = head_sha {
         github::has_gru_review_for_sha(
@@ -3848,7 +3944,9 @@ pub(crate) async fn monitor_pr_lifecycle(
     };
 
     if already_reviewed {
-        if review_pending {
+        if questions.open.is_some() {
+            println!("\n⏭️  Skipping self-review: a question is open on the PR");
+        } else if review_pending {
             println!(
                 "\n⏭️  Skipping self-review: review already spawned for current HEAD ({})",
                 head_sha.as_deref().unwrap_or("unknown")
@@ -3996,6 +4094,7 @@ pub(crate) async fn monitor_pr_lifecycle(
     };
 
     let mut state = MonitorLoopState::new(initial_baseline, confidence_threshold, policy_mode);
+    questions.put_into(&mut state);
     // A failed startup reconcile stays pending, so it's retried on the
     // bounded periodic check even if the PR stays quiet.
     if !reconciled {
@@ -4033,6 +4132,14 @@ pub(crate) async fn monitor_pr_lifecycle(
                 ctx.issue_ctx.host, ctx.issue_ctx.owner, ctx.issue_ctx.repo, ctx.pr_number
             );
             break;
+        }
+
+        // An open question pauses everything else.
+        if let Some(action) = pr_question::wait_for_answer(&mut state, &ctx).await {
+            match action {
+                LoopAction::Continue => continue,
+                LoopAction::Break => break,
+            }
         }
 
         // Finish a review response a quota cut off. Its threads may all
@@ -4093,32 +4200,7 @@ pub(crate) async fn monitor_pr_lifecycle(
             Ok(event) => event,
             Err(_) if crate::shutdown::global().is_triggered() => continue,
             Err(_) => {
-                merge_judge::revoke_pending_merge_if_withdrawn(
-                    &ctx.issue_ctx.host,
-                    &ctx.issue_ctx.owner,
-                    &ctx.issue_ctx.repo,
-                    ctx.pr_number,
-                    &mut state.judge_state,
-                )
-                .await;
-                merge_judge::retry_pending_escalation(
-                    &ctx.issue_ctx.host,
-                    &ctx.issue_ctx.owner,
-                    &ctx.issue_ctx.repo,
-                    ctx.pr_number,
-                    Some(&ctx.wt_ctx.minion_id),
-                    &mut state.judge_state,
-                )
-                .await;
-                merge_judge::retry_pending_cancel(
-                    &ctx.issue_ctx.host,
-                    &ctx.issue_ctx.owner,
-                    &ctx.issue_ctx.repo,
-                    ctx.pr_number,
-                    &mut state.judge_state,
-                )
-                .await;
-                quiet_reconcile(&mut state, &ctx).await;
+                merge_upkeep(&mut state, &ctx).await;
                 continue;
             }
         };
@@ -4130,6 +4212,8 @@ pub(crate) async fn monitor_pr_lifecycle(
             LoopAction::Break => break,
         }
     }
+
+    pr_question::save_leftovers(&mut state, &ctx).await;
 
     // Monitoring ended (timeout, interrupt) while the agent is paused on
     // quota, so held feedback may still be waiting. Record the pause on the
@@ -4250,6 +4334,8 @@ pub(crate) async fn monitor_ci_after_fix(
         worktree_path,
         events_dir,
         minion_id,
+        // Nothing here waits for an answer.
+        0,
     )
     .await
 }

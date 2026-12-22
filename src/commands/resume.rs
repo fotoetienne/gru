@@ -212,6 +212,7 @@ async fn check_resumption_preconditions(
             )
         })?;
 
+    let waiting = info.waits_for_answer();
     let session_id = info.session_id;
     let issue_num = info.issue;
     let branch_name = info.branch;
@@ -226,7 +227,6 @@ async fn check_resumption_preconditions(
     let recorded_phase = info.orchestration_phase;
     let failed_phase = info.failed_phase;
     let wake_reason = info.wake_reason.clone();
-    let waiting = recorded_phase == OrchestrationPhase::Waiting;
 
     // Check if timeout_deadline has passed — fail instead of resuming, unless
     // the user granted more time with an explicit `--timeout`.
@@ -277,6 +277,9 @@ async fn check_resumption_preconditions(
         reg.update(&mid, |info| {
             info.record_resume_attempt();
             info.timeout_deadline = extend_deadline(info.timeout_deadline, extended_deadline);
+            if extended_deadline.is_some() {
+                info.retry_pr_answer();
+            }
         })
     })
     .await
@@ -413,6 +416,12 @@ async fn check_resumption_preconditions(
 /// that time isn't its fault, and a failed Minion's worktree can be cleaned up.
 async fn expire(minion_id: &str, deadline: DateTime<Utc>, waiting: bool) -> anyhow::Error {
     let outcome = if waiting {
+        // With a question on its PR it may just have been woken for the answer.
+        // The Lab looks for answers to `Completed` Minions' questions only.
+        let mid = minion_id.to_string();
+        if let Err(e) = with_registry(move |reg| reg.revert_wake_if_monitoring(&mid)).await {
+            log::warn!("Failed to restore {minion_id} to Completed: {e:#}");
+        }
         revert_to_stopped(minion_id).await;
         "It is still waiting for an answer."
     } else {
@@ -2266,6 +2275,45 @@ esac"#
             let code = handle_resume("M001".to_string(), None, timeout, true).await;
             assert_eq!(code.unwrap(), 0);
             assert!(fx.claude_calls().contains("You stopped to ask a question"));
+        }
+
+        /// The same for a question on its PR, which the Lab just woke it for.
+        #[tokio::test]
+        async fn test_pr_question_survives_expired_deadline() {
+            if ran_in_child("test_pr_question_survives_expired_deadline") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::MonitoringPr, "").await;
+            with_registry(|reg| {
+                reg.update("M001", |info| {
+                    info.pr = Some("7".to_string());
+                    info.set_phase(OrchestrationPhase::MonitoringPr);
+                    info.timeout_deadline = Some(Utc::now() - chrono::Duration::hours(1));
+                    info.pr_question = Some(crate::minion_registry::PrQuestion {
+                        n: 1,
+                        text: "A or B?".to_string(),
+                        comment_id: Some(1),
+                        failed_answer: Some(2),
+                        asked_at: None,
+                    });
+                })
+            })
+            .await
+            .unwrap();
+
+            let err = fx.resume(None).await.unwrap_err();
+            assert!(err.to_string().contains("still waiting"), "{err}");
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+            assert_eq!((info.mode, info.pid), (MinionMode::Stopped, None));
+            assert_eq!(info.pr_question.unwrap().failed_answer, Some(2));
+
+            let timeout = Some("10m".to_string());
+            let code = handle_resume("M001".to_string(), None, timeout, true).await;
+            assert_eq!(code.unwrap(), 0);
+            let info = fx.info().await;
+            assert!(info.timeout_deadline.unwrap() > Utc::now());
+            assert_eq!(info.pr_question.unwrap().failed_answer, None, "tried again");
         }
 
         /// Options of the `gru do` worker process for M001.

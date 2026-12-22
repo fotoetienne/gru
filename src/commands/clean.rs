@@ -370,6 +370,8 @@ struct ScanResult {
     orphaned_minions: Vec<(String, PathBuf)>,
     /// Bare repos with stale worktree references that need pruning.
     stale_bare_repos: HashSet<PathBuf>,
+    /// Checkouts of minions that asked a question on their PR, which is over now.
+    ended_pr_questions: HashSet<PathBuf>,
     /// Number of stale worktree references found.
     stale_count: usize,
     /// IDs of minions that looked alive at scan time. Entries in `cleanable` may
@@ -386,6 +388,9 @@ struct RegistryPartition {
     active: HashSet<PathBuf>,
     /// Subset of `active` whose liveness is confirmed by a held lockfile.
     locked: HashSet<PathBuf>,
+    /// Checkout → (repo, PR number) of minions with an open question on their PR.
+    /// Subset of `active` too: only the end of the PR makes them cleanable.
+    pr_questions: HashMap<PathBuf, (String, String)>,
     /// Checkouts of minions that are not running.
     stopped: HashSet<PathBuf>,
     /// Stopped minions by ID, for orphan cleanup (registry entries with no git worktree).
@@ -394,6 +399,8 @@ struct RegistryPartition {
     adopted: HashMap<PathBuf, (String, Option<u64>)>,
     /// IDs of minions that looked alive at scan time.
     alive_ids: HashSet<String>,
+    /// Their checkouts: `active` without the waiting ones.
+    alive: HashSet<PathBuf>,
 }
 
 /// Whether a registry entry's process looks alive based on its PID and mode.
@@ -457,13 +464,19 @@ fn partition_registry(
             }
         }
 
+        if let (Some(_), Some(pr)) = (&info.pr_question, &info.pr) {
+            let pr = (info.repo.clone(), pr.clone());
+            part.pr_questions.insert(canonical.clone(), pr);
+        }
+
         if lock_held {
             part.locked.insert(canonical.clone());
         }
         if lock_held || pid_alive {
             part.alive_ids.insert(minion_id);
+            part.alive.insert(canonical.clone());
             part.active.insert(canonical);
-        } else if info.orchestration_phase == crate::minion_registry::OrchestrationPhase::Waiting {
+        } else if info.waits_for_answer() {
             // Its uncommitted work is needed once the question is answered.
             part.active.insert(canonical);
         } else {
@@ -519,6 +532,8 @@ async fn scan_worktrees(
         stopped_ids: stopped_minion_ids,
         adopted: adopted_prs,
         alive_ids,
+        pr_questions,
+        alive: registry_alive,
     } = with_registry(|registry| {
         Ok(partition_registry(
             registry.list(),
@@ -610,6 +625,7 @@ async fn scan_worktrees(
     let mut cleanable = Vec::new();
     let mut skipped_active_minions = Vec::new();
     let mut skipped_open_prs = Vec::new();
+    let mut ended_pr_questions = HashSet::new();
     for wt in worktrees {
         // Skip if this worktree has an active minion
         // Canonicalize the worktree path for reliable comparison
@@ -636,7 +652,17 @@ async fn scan_worktrees(
             continue;
         }
 
-        let is_active_minion = active_minion_worktrees.contains(&canonical_wt_path);
+        let mut is_active_minion = active_minion_worktrees.contains(&canonical_wt_path);
+        if let Some((repo, pr)) = pr_questions.get(&canonical_wt_path) {
+            // The work goes on after the answer as long as the PR is open, even
+            // if the issue is closed.
+            if pr_is_open(&wt.host, repo, pr).await {
+                skipped_active_minions.push(wt);
+                continue;
+            }
+            is_active_minion &= registry_alive.contains(&canonical_wt_path);
+            ended_pr_questions.insert(canonical_wt_path.clone());
+        }
 
         if is_active_minion {
             // Active minion worktree by PID only — PID detection is unreliable (PID
@@ -669,7 +695,9 @@ async fn scan_worktrees(
 
         if status != worktree_scanner::WorktreeStatus::Active {
             cleanable.push((wt, status));
-        } else if stopped_minion_worktrees.contains(&canonical_wt_path) {
+        } else if stopped_minion_worktrees.contains(&canonical_wt_path)
+            || ended_pr_questions.contains(&canonical_wt_path)
+        {
             // Git status says "active" but the minion process is stopped.
             // Before marking as cleanable, check if there's an open PR under review.
             let has_open_pr = wt.check_has_open_pr().await.unwrap_or_else(|e| {
@@ -702,9 +730,23 @@ async fn scan_worktrees(
         skipped_open_prs,
         orphaned_minions,
         stale_bare_repos,
+        ended_pr_questions,
         stale_count,
         alive_ids,
     }))
+}
+
+/// Whether a PR is open. If GitHub can't tell, it may be.
+async fn pr_is_open(host: &str, repo: &str, pr: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return true;
+    };
+    crate::pr_monitor::get_pr_info_for_exit_notification(host, owner, name, pr)
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!("Failed to check PR #{pr} of {repo}: {e:#}");
+            true
+        })
 }
 
 /// Display the scan results: skipped worktrees, cleanable worktrees, and orphaned entries.
@@ -1253,6 +1295,9 @@ struct RegistryOwner {
     /// Whether the Minion waits for an answer to a question. It has no process,
     /// but its session and uncommitted work are needed later.
     waiting: bool,
+    /// Whether that question is on its PR, so it matters as long as the PR is
+    /// open, whatever becomes of the issue.
+    pr_question: bool,
 }
 
 /// Snapshot registry entries for deletion-time ownership checks.
@@ -1269,8 +1314,8 @@ fn registry_owners(
                 paths,
                 run_dir: info.run_dir.clone().map(canon),
                 pid_alive: registry_pid_alive(&info),
-                waiting: info.orchestration_phase
-                    == crate::minion_registry::OrchestrationPhase::Waiting,
+                waiting: info.waits_for_answer(),
+                pr_question: info.pr_question.is_some(),
             }
         })
         .collect()
@@ -1342,6 +1387,8 @@ struct JudgedCheckout {
     /// GitHub says the work is over (PR merged / issue closed), so nobody will
     /// answer a question asked here any more. Other statuses don't show that.
     finished: bool,
+    /// The PR is merged or closed, so nobody will answer a question there.
+    pr_over: bool,
 }
 
 impl JudgedCheckout {
@@ -1352,6 +1399,7 @@ impl JudgedCheckout {
                 .unwrap_or_else(|_| checkout.to_path_buf()),
             ids: HashSet::new(),
             finished: false,
+            pr_over: false,
         }
     }
 }
@@ -1510,7 +1558,7 @@ impl<'a> Claims<'a> {
                 let exempt = judged.as_deref().is_some_and(|j| {
                     (j.ids.contains(id) || o.paths.contains(&j.path))
                         && (!o.pid_alive || self.scan_alive_ids.contains(id))
-                        && (!o.waiting || j.finished)
+                        && (!o.waiting || if o.pr_question { j.pr_over } else { j.finished })
                 });
                 if !exempt {
                     return Err(blocked(id));
@@ -1711,6 +1759,11 @@ async fn remove_worktrees_with(
                 worktree_scanner::WorktreeStatus::PrMerged
                     | worktree_scanner::WorktreeStatus::IssueClosed
             ),
+            pr_over: matches!(status, worktree_scanner::WorktreeStatus::PrMerged)
+                || wt
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|p| scan.ended_pr_questions.contains(&p)),
             ..JudgedCheckout::new(&wt.path)
         };
         // Also every minion named by an enclosing dir (a checkout at
@@ -3074,6 +3127,7 @@ mod tests {
             skipped_open_prs: Vec::new(),
             orphaned_minions: Vec::new(),
             stale_bare_repos: HashSet::new(),
+            ended_pr_questions: HashSet::new(),
             stale_count: 0,
             alive_ids: HashSet::new(),
         }
@@ -3722,6 +3776,7 @@ mod tests {
             run_dir: None,
             pid_alive: false,
             waiting: false,
+            pr_question: false,
         }];
         let mut scan = scan_of(wt1);
         scan.cleanable
@@ -3775,6 +3830,7 @@ mod tests {
             run_dir: None,
             pid_alive: false,
             waiting: false,
+            pr_question: false,
         }];
         let state = tempfile::tempdir().unwrap();
         let _running =
@@ -3808,6 +3864,7 @@ mod tests {
             run_dir: None,
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         }];
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
@@ -3826,14 +3883,90 @@ mod tests {
         assert!(checkout.join("main.rs").exists());
     }
 
+    fn pr_question() -> crate::minion_registry::PrQuestion {
+        crate::minion_registry::PrQuestion {
+            n: 1,
+            text: "A or B?".to_string(),
+            comment_id: Some(1),
+            failed_answer: None,
+            asked_at: None,
+        }
+    }
+
+    /// Its monitor's time ran out while a question was open on the PR.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_keeps_pr_question_until_pr_ends() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = "commands::clean::tests::test_scan_keeps_pr_question_until_pr_ends";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        // The issue is closed. `gh pr list` finds no merged and no open PR.
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+case "$*" in
+    *pulls/9*)
+        [ -f "$HOME/offline" ] && { echo "HTTP 403" >&2; exit 1; }
+        echo '{"state":"'$(cat "$HOME/pr")'","merged":false,"mergeable":true,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z","labels":[]}' ;;
+    "pr list"*) echo 0 ;;
+    *) echo CLOSED ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(home.join("gh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (ws, wt, minion_dir) = setup_minion_worktree(&home);
+        // On GitHub by name only: fetches stay local.
+        let (bare, url) = (&wt.bare_repo_path, "https://github.com/owner/repo.git");
+        let local = format!("url.{}.insteadOf", home.join("src").display());
+        run_git(bare, &["config", "remote.origin.url", url]);
+        run_git(bare, &["config", &local, url]);
+        let mut info = crate::minion_registry::test_support::minion_info();
+        info.worktree = minion_dir;
+        info.repo = "owner/repo".to_string();
+        info.pr = Some("9".to_string());
+        info.set_phase(crate::minion_registry::OrchestrationPhase::Completed);
+        info.pr_question = Some(pr_question());
+        with_registry(move |reg| reg.register("M001".to_string(), info))
+            .await
+            .unwrap();
+
+        std::fs::write(home.join("pr"), "open").unwrap();
+        for offline in [true, false] {
+            if offline {
+                std::fs::write(home.join("offline"), "").unwrap();
+            } else {
+                std::fs::remove_file(home.join("offline")).unwrap();
+            }
+            let scan = scan_worktrees(&ws, "main").await.unwrap().unwrap();
+            assert!(scan.cleanable.is_empty(), "offline: {offline}");
+            assert_eq!(scan.skipped_active_minions.len(), 1);
+        }
+
+        std::fs::write(home.join("pr"), "closed").unwrap();
+        let scan = scan_worktrees(&ws, "main").await.unwrap().unwrap();
+        assert_eq!(scan.cleanable.len(), 1);
+        let path = wt.path.canonicalize().unwrap();
+        assert!(scan.ended_pr_questions.contains(&path));
+    }
+
     #[tokio::test]
     async fn test_remove_worktrees_keeps_minion_that_asked_since_scan() {
         use worktree_scanner::WorktreeStatus;
-        for (status, kept) in [
-            (WorktreeStatus::MinionStopped, true),
-            (WorktreeStatus::RemoteDeleted, true),
-            (WorktreeStatus::IssueClosed, false),
-            (WorktreeStatus::PrMerged, false),
+        for (status, on_pr, pr_ended, kept) in [
+            (WorktreeStatus::MinionStopped, false, false, true),
+            (WorktreeStatus::RemoteDeleted, false, false, true),
+            (WorktreeStatus::IssueClosed, false, false, false),
+            (WorktreeStatus::PrMerged, false, false, false),
+            // The PR may still be open.
+            (WorktreeStatus::IssueClosed, true, false, true),
+            (WorktreeStatus::IssueClosed, true, true, false),
+            (WorktreeStatus::MinionStopped, true, true, false),
+            (WorktreeStatus::PrMerged, true, false, false),
         ] {
             let root = tempfile::tempdir().unwrap();
             let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
@@ -3841,15 +3974,26 @@ mod tests {
             let mut info = crate::minion_registry::test_support::minion_info();
             info.worktree = minion_dir;
             // The scan saw a stopped Minion; the re-read registry a waiting one.
-            info.set_phase(crate::minion_registry::OrchestrationPhase::Waiting);
+            if on_pr {
+                info.pr = Some("9".to_string());
+                info.set_phase(crate::minion_registry::OrchestrationPhase::Completed);
+                info.pr_question = Some(pr_question());
+            } else {
+                info.set_phase(crate::minion_registry::OrchestrationPhase::Waiting);
+            }
             let refresh: RefreshFn<'_> =
                 Box::new(move || Some(registry_owners(vec![("M001".to_string(), info.clone())])));
             let state = tempfile::tempdir().unwrap();
             let acquire = locker(state.path());
-            let label = format!("{status:?}");
+            let label = format!("{status:?} {on_pr} {pr_ended}");
+            let mut scan = scan_with(vec![(wt, status)]);
+            if pr_ended {
+                let path = checkout.canonicalize().unwrap();
+                scan.ended_pr_questions.insert(path);
+            }
             let code = remove_worktrees(
                 &ws,
-                &scan_with(vec![(wt, status)]),
+                &scan,
                 true,
                 Vec::new(),
                 &acquire,
@@ -3908,6 +4052,7 @@ mod tests {
             run_dir: Some(home.clone()),
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         }];
         let mut claims = Claims::new(owners, HashSet::new(), &acquire);
         assert_eq!(claims.claim(&target, None).unwrap(), Vec::<String>::new());
@@ -3929,6 +4074,7 @@ mod tests {
             run_dir: None,
             pid_alive: false,
             waiting: false,
+            pr_question: false,
         }];
         let mut claims = Claims::new(owners, HashSet::new(), &acquire);
         claims.claim(dir.path(), Some("M001")).unwrap();
@@ -3954,6 +4100,7 @@ mod tests {
             run_dir: None,
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         }];
         let scan_alive: HashSet<String> = ["M001".to_string()].into_iter().collect();
         let mut claims = Claims::new(owners.clone(), scan_alive.clone(), &acquire);
@@ -4131,6 +4278,7 @@ mod tests {
             run_dir: None,
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         }];
         let scan_alive: HashSet<String> = ["M0pr".to_string()].into_iter().collect();
         let mut claims = Claims::new(owners, scan_alive, &acquire);
@@ -4238,6 +4386,7 @@ mod tests {
             run_dir: None,
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         }];
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
@@ -4273,6 +4422,7 @@ mod tests {
             run_dir: None,
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         }];
         let mut scan = scan_of(wt);
         scan.alive_ids.insert("M0pr".to_string());
@@ -4332,6 +4482,7 @@ mod tests {
             run_dir: None,
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         }];
         let scan_alive: HashSet<String> = ["M0pr".to_string()].into_iter().collect();
         let state = tempfile::tempdir().unwrap();
@@ -4401,6 +4552,7 @@ mod tests {
             run_dir: None,
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         };
         let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire)
             .with_refresh(Box::new(move || Some(vec![late.clone()])));
@@ -4437,6 +4589,7 @@ mod tests {
             run_dir: None,
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         }];
         let acquire = locker(state.path());
         let mut claims = Claims::new(owners, HashSet::new(), &acquire);
@@ -4795,6 +4948,7 @@ mod tests {
             run_dir: None,
             pid_alive: true,
             waiting: false,
+            pr_question: false,
         }];
         let state = tempfile::tempdir().unwrap();
         let _child_running =

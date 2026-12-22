@@ -1,5 +1,6 @@
 use crate::agent::{AgentBackend, AgentEvent};
 use crate::agent_runner;
+use crate::commands::fix::question;
 use crate::github;
 use crate::labels;
 use anyhow::{Context, Result};
@@ -1169,6 +1170,10 @@ pub(crate) async fn get_pr_number(
 /// inside `events_dir` so CI fix attempts are diagnosable after the fact.
 /// On failure, the last few significant events are also printed to stderr
 /// for immediate context without requiring the file to be opened.
+///
+/// If the agent may still ask questions and ends its turn with one, the error is
+/// a [`CiQuestion`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_ci_fix(
     backend: &dyn AgentBackend,
     worktree_path: &Path,
@@ -1177,9 +1182,14 @@ pub(crate) async fn invoke_ci_fix(
     branch: &str,
     failed_checks: &[CheckRun],
     attempt: u32,
+    questions_left: u32,
 ) -> Result<i32> {
     let mut prompt = build_ci_fix_prompt(failed_checks, attempt, worktree_path);
     prompt.push_str(&crate::pr_monitor::format_push_safety_note(branch));
+    if questions_left > 0 {
+        prompt.push_str(&question::pr_prompt_section(questions_left));
+    }
+    let events_start = question::events_end(events_dir).await;
     let cmd = backend.build_ci_fix_command(worktree_path, &prompt, github_host);
     let timeout_str = format!("{}s", CI_FIX_TIMEOUT_SECS);
     // Only clean up after a quota stop if the edits left behind are the run's own.
@@ -1244,6 +1254,10 @@ pub(crate) async fn invoke_ci_fix(
                     events_dir.join("events.jsonl").display()
                 );
                 print_recent("    ");
+            } else if questions_left > 0 {
+                if let Some(text) = question::asked_since(events_dir, events_start).await {
+                    return Err(CiQuestion(text).into());
+                }
             }
             Ok(code)
         }
@@ -1570,6 +1584,9 @@ async fn post_escalation_comment_body(
 ///
 /// `events_dir` is the minion metadata directory where `events.jsonl` lives.
 /// Stream events from CI fix attempts are appended there alongside the main session events.
+///
+/// `questions_left` is how many questions the agent may ask; if it asks one, the error is a
+/// [`CiQuestion`] and its commits aren't pushed yet.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn monitor_and_fix_ci(
     backend: &dyn AgentBackend,
@@ -1581,6 +1598,7 @@ pub(crate) async fn monitor_and_fix_ci(
     worktree_path: &Path,
     events_dir: &Path,
     minion_id: &str,
+    questions_left: u32,
 ) -> Result<bool> {
     // Tracks whether a fix commit has already been pushed. When true, a
     // subsequent NoChecks result means CI did not trigger after the push
@@ -1739,6 +1757,7 @@ pub(crate) async fn monitor_and_fix_ci(
                     &head_sha,
                     failed_checks,
                     attempt,
+                    questions_left,
                 )
                 .await?;
                 match fix_result {
@@ -1822,6 +1841,25 @@ impl std::error::Error for CiQuotaPaused {}
 pub(crate) fn is_ci_quota_paused(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|e| e.downcast_ref::<CiQuotaPaused>().is_some())
+}
+
+/// The CI fix agent ended its turn with this question instead of a fix.
+#[derive(Debug)]
+pub(crate) struct CiQuestion(String);
+
+impl fmt::Display for CiQuestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CI fix agent asked a question")
+    }
+}
+
+impl std::error::Error for CiQuestion {}
+
+/// The question, if `err` (anywhere in its chain) is a [`CiQuestion`].
+pub(crate) fn ci_question(err: &anyhow::Error) -> Option<&str> {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<CiQuestion>())
+        .map(|q| q.0.as_str())
 }
 
 /// Whether `err` (anywhere in its chain) is a [`CiPushRefused`].
@@ -2088,6 +2126,7 @@ async fn run_ci_fix_attempt(
     head_sha: &str,
     mut failed_checks: Vec<CheckRun>,
     attempt: u32,
+    questions_left: u32,
 ) -> Result<CiFixLoopAction> {
     let check_names: Vec<&str> = failed_checks.iter().map(|c| c.name.as_str()).collect();
     eprintln!("❌ CI checks failed: {}", check_names.join(", "));
@@ -2109,6 +2148,7 @@ async fn run_ci_fix_attempt(
         branch,
         &failed_checks,
         attempt,
+        questions_left,
     )
     .await;
 
@@ -2121,7 +2161,7 @@ async fn run_ci_fix_attempt(
                 );
             }
         }
-        Err(e) if is_ci_quota_paused(&e) => return Err(e),
+        Err(e) if is_ci_quota_paused(&e) || ci_question(&e).is_some() => return Err(e),
         Err(e) => {
             eprintln!("⚠️  Agent CI fix failed: {}", e);
             match decide_after_no_commits(attempt, MAX_CI_FIX_ATTEMPTS) {
@@ -3345,11 +3385,38 @@ mod tests {
             "minion/issue-1-M001",
             &[],
             1,
+            0,
         )
         .await
         .unwrap_err();
         assert!(is_ci_quota_paused(&err), "{err:#}");
         assert!(crate::agent_quota::backend_paused_until(&backend).is_some());
+    }
+
+    /// A question the agent may ask ends the fix; one it may not ask is ignored.
+    #[tokio::test]
+    async fn test_ci_fix_question_is_reported() {
+        let backend = crate::agent::test_support::ScriptBackend::new(
+            r"printf '%s\n' 'say:Hm.\n<gru-question>\nA or B?\n</gru-question>'",
+            false,
+        );
+        let events = tempfile::tempdir().unwrap();
+        let run = |left| {
+            invoke_ci_fix(
+                &backend,
+                events.path(),
+                events.path(),
+                "github.com",
+                "minion/issue-1-M001",
+                &[],
+                1,
+                left,
+            )
+        };
+        let err = run(1).await.unwrap_err().context("CI fix");
+        assert_eq!(ci_question(&err), Some("A or B?"));
+        assert!(!is_ci_quota_paused(&err));
+        assert_eq!(run(0).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -3400,6 +3467,7 @@ mod tests {
             "minion/issue-1-M001",
             &[],
             1,
+            0,
         )
         .await
         .unwrap_err();
@@ -3426,6 +3494,7 @@ mod tests {
             "minion/issue-1-M001",
             &[],
             1,
+            0,
         )
         .await
         .unwrap_err();

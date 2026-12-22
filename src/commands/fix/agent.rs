@@ -349,10 +349,7 @@ async fn run_agent_session_inner(
     let on_session_id = session_id_persister(wt_ctx.minion_id.clone());
 
     // `events.jsonl` may already hold earlier runs, with their own questions.
-    let events_path = wt_ctx.minion_dir.join("events.jsonl");
-    let events_start = tokio::fs::metadata(&events_path)
-        .await
-        .map_or(0, |m| m.len());
+    let events_start = super::question::events_end(&wt_ctx.minion_dir).await;
 
     let run_result = run_agent_with_stream_monitoring(
         cmd,
@@ -475,9 +472,7 @@ async fn run_agent_session_inner(
 
     let agent_run = run_result?;
     let question = if agent_run.status.success() {
-        super::pr::final_assistant_message_since(&events_path, events_start)
-            .await
-            .and_then(|message| super::question::parse_question(&message))
+        super::question::asked_since(&wt_ctx.minion_dir, events_start).await
     } else {
         None
     };
@@ -664,10 +659,9 @@ fn is_test_command(summary: &str) -> bool {
 /// (the stored ID is still Gru's placeholder for a backend that assigns its
 /// own), since resuming it would silently start an unrelated conversation.
 ///
-/// Returns `Ok(Some(id))` when the backend reported a session ID during the
-/// run; it has already been persisted to the registry, and callers should
-/// use it for subsequent rounds (a pruned conversation may come back with a
-/// replacement ID). Returns `Ok(None)` for backends that don't report one.
+/// A session ID the backend reported during the run has already been persisted to
+/// the registry, and callers should use it for subsequent rounds (a pruned
+/// conversation may come back with a replacement ID).
 pub(super) async fn invoke_agent_for_reviews(
     backend: &dyn AgentBackend,
     wt_ctx: &WorktreeContext,
@@ -676,7 +670,7 @@ pub(super) async fn invoke_agent_for_reviews(
     prompt: &str,
     timeout_opt: Option<&str>,
     github_host: &str,
-) -> Result<Option<Uuid>> {
+) -> Result<ReviewRun> {
     invoke_agent_for_reviews_with(
         backend,
         wt_ctx,
@@ -702,7 +696,7 @@ async fn invoke_agent_for_reviews_with(
     timeout_opt: Option<&str>,
     github_host: &str,
     on_session_id: SessionIdCallback,
-) -> Result<Option<Uuid>> {
+) -> Result<ReviewRun> {
     if !is_session_established(backend, session_established) {
         anyhow::bail!(
             "Minion {} has no established {} session to resume (the agent never reported \
@@ -716,6 +710,7 @@ async fn invoke_agent_for_reviews_with(
         .build_resume_command(&wt_ctx.checkout_path, session_id, prompt, github_host)
         .context("Agent backend does not support resume")?;
 
+    let events_start = super::question::events_end(&wt_ctx.minion_dir).await;
     let result = run_agent_with_stream_monitoring(
         cmd,
         backend,
@@ -746,7 +741,19 @@ async fn invoke_agent_for_reviews_with(
         let exit_code = result.status.code().unwrap_or(EXIT_CODE_SIGNAL_TERMINATED);
         anyhow::bail!("Review response process exited with code {}", exit_code);
     }
-    Ok(captured)
+    Ok(ReviewRun {
+        captured,
+        question: super::question::asked_since(&wt_ctx.minion_dir, events_start).await,
+    })
+}
+
+/// A successful run of [`invoke_agent_for_reviews`].
+#[derive(Debug)]
+pub(super) struct ReviewRun {
+    /// The session ID, for backends that report one.
+    pub(super) captured: Option<Uuid>,
+    /// The question the agent ended its turn with, if any.
+    pub(super) question: Option<String>,
 }
 
 /// A review or comment response stopped because the agent's usage quota ran
@@ -1189,7 +1196,8 @@ mod tests {
             recording_persister(&calls),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .captured;
 
         assert_eq!(captured, Some(replacement));
         assert_eq!(*calls.lock().unwrap(), vec![replacement.to_string()]);
@@ -1239,7 +1247,8 @@ mod tests {
             recording_persister(&calls),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .captured;
 
         assert_eq!(captured, None);
         assert!(calls.lock().unwrap().is_empty());
