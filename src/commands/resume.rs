@@ -6,8 +6,8 @@ use crate::agent_runner::{
 };
 use crate::commands::fix::{
     agent_exit_code, continuation_prompt, create_pr_phase, effective_start_phase,
-    fetch_issue_details, monitor_pr_phase, run_agent_phase, update_orchestration_phase,
-    AgentPhasePrompts, IssueContext, WorktreeContext,
+    fetch_issue_details, monitor_pr_phase, run_agent_phase, stopped_before_push,
+    update_orchestration_phase, AgentPhasePrompts, IssueContext, WorktreeContext,
 };
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{
@@ -36,6 +36,8 @@ struct ResumeContext {
     resume_prompt: Option<String>,
     /// Phase to continue from, already mapped by `effective_start_phase`.
     start_phase: OrchestrationPhase,
+    /// See `AgentPhasePrompts::unpushed`.
+    unpushed: bool,
     effective_timeout: Option<String>,
     no_watch: bool,
     /// The command that originally created this minion (e.g., "do", "prompt", "review").
@@ -121,6 +123,10 @@ async fn check_resumption_preconditions(
         );
     }
 
+    // Whether the agent runs although its phase is over, to push its commits.
+    // Decided once, so a prompt accepted because of it always reaches the agent.
+    let mut unpushed = false;
+
     // Validate the checkout under the lock, before claiming the session, so a
     // `gru clean` that removed it (but kept the metadata dir) can't leave us
     // running from the wrong directory.
@@ -142,21 +148,26 @@ async fn check_resumption_preconditions(
             );
         }
 
-        // Refuse a prompt the agent would never see here, since the claim
-        // below already changes the entry (e.g. it un-archives it). A backend
-        // that can't be resolved is reported after the claim.
-        if additional_prompt.is_some() {
-            if let Ok(agent) = agent_registry::resolve_recorded_agent(
-                &entry.agent_name,
-                entry.agent_profile.as_deref(),
-            ) {
-                let start_phase = effective_start_phase(
-                    &*agent.backend,
-                    &entry.orchestration_phase,
-                    entry.failed_phase.as_ref(),
-                    entry.session_established,
-                    entry.pr.is_some(),
-                );
+        // A backend that can't be resolved is reported after the claim.
+        if let Ok(agent) = agent_registry::resolve_recorded_agent(
+            &entry.agent_name,
+            entry.agent_profile.as_deref(),
+        ) {
+            let start_phase = effective_start_phase(
+                &*agent.backend,
+                &entry.orchestration_phase,
+                entry.failed_phase.as_ref(),
+                entry.session_established,
+                entry.pr.is_some(),
+            );
+            if start_phase == OrchestrationPhase::CreatingPr {
+                let owner = entry.repo.split('/').next().unwrap_or_default();
+                let host = resolve_host_from_worktree(&entry.checkout_path(), owner).await;
+                unpushed = stopped_before_push(&*agent.backend, &start_phase, &entry, &host).await;
+            }
+            // Refuse a prompt the agent would never see here, since the claim
+            // below already changes the entry (e.g. it un-archives it).
+            if additional_prompt.is_some() && !unpushed {
                 check_prompt_reaches_agent(&entry.command, &start_phase, &minion.minion_id)?;
             }
         }
@@ -241,10 +252,13 @@ async fn check_resumption_preconditions(
         });
 
     // Check again in case Lab finished the Minion since the check above.
+    unpushed &= matches!(&backend, Ok((_, OrchestrationPhase::CreatingPr)));
     if let (Some(_), Ok((_, start_phase))) = (&additional_prompt, &backend) {
-        if let Err(e) = check_prompt_reaches_agent(&command, start_phase, &minion.minion_id) {
-            revert_to_stopped(&minion.minion_id).await;
-            return Err(e);
+        if !unpushed {
+            if let Err(e) = check_prompt_reaches_agent(&command, start_phase, &minion.minion_id) {
+                revert_to_stopped(&minion.minion_id).await;
+                return Err(e);
+            }
         }
     }
 
@@ -385,6 +399,7 @@ async fn check_resumption_preconditions(
         backend,
         resume_prompt,
         start_phase,
+        unpushed,
         effective_timeout,
         no_watch,
         command,
@@ -499,6 +514,7 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
         backend,
         resume_prompt,
         start_phase,
+        unpushed,
         effective_timeout,
         no_watch,
         command,
@@ -552,6 +568,7 @@ async fn run_resume_pipeline(ctx: ResumeContext, quiet: bool) -> Result<i32> {
             command: &command,
             resume_prompt: resume_prompt.as_deref(),
             stored_prompt: Some(&stored_prompt),
+            unpushed,
         },
     )
     .await
@@ -1241,12 +1258,345 @@ case "$*" in "pr create"*) echo https://github.com/o/r/pull/7 ;; esac"#,
             let before = serde_json::to_value(fx.info().await).unwrap();
             let err = fx.resume(Some("rerun the tests")).await.unwrap_err();
             assert!(err.to_string().contains("--prompt"), "{err}");
-            assert_eq!(fx.gh_calls(), "");
+            let gh = fx.gh_calls();
+            assert_eq!(gh.lines().count(), 1, "only looks for the branch: {gh}");
+            assert!(gh.contains("git/ref/heads/"), "{gh}");
             assert_eq!(serde_json::to_value(fx.info().await).unwrap(), before);
 
             assert_eq!(fx.resume(None).await.unwrap(), 0);
             assert_eq!(fx.claude_runs(), 0);
             assert!(fx.gh_calls().contains("pr create"));
+        }
+
+        /// Puts the checkout on a branch with a commit that isn't on `main`, and
+        /// makes `gh` report the branch as missing until `$HOME/pushed` exists.
+        async fn unpushed(failed_phase: OrchestrationPhase, agent_script: &str) -> Fixture {
+            let fx = Fixture::new(failed_phase, agent_script).await;
+            let checkout = fx.home.join(".gru/work/o/r/minion/issue-42-M001/checkout");
+            for args in [
+                &["branch", "-M", "main"][..],
+                &["checkout", "-qb", "minion/issue-42-M001"],
+            ] {
+                let out = crate::git::git_output(&checkout, args).await.unwrap();
+                assert!(out.status.success(), "{args:?}: {out:?}");
+            }
+            Fixture::script(
+                &fx.home.join("gh"),
+                r#"printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    *git/ref/heads/minion/issue-42-M001*)
+        [ -f "$HOME/pushed" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; } ;;
+    "pr create"*) echo https://github.com/o/r/pull/7 ;;
+esac"#,
+            );
+            fx
+        }
+
+        /// Pushes the branch and describes the PR.
+        const FINISH: &str = ": > \"$HOME/pushed\"; echo 'All done' > ../PR_DESCRIPTION.md";
+        const NOT_PUSHED: &str = "the branch hasn't been pushed";
+
+        fn assert_ready_pr(fx: &Fixture) {
+            let gh = fx.gh_calls();
+            assert!(gh.contains("pr create"), "{gh}");
+            assert!(gh.contains("All done"), "{gh}");
+            assert!(gh.contains("pr ready 7"), "{gh}");
+        }
+
+        #[tokio::test]
+        async fn test_agent_is_told_once_to_push() {
+            if ran_in_child("test_agent_is_told_once_to_push") {
+                return;
+            }
+            let script = format!(
+                "if [ -f \"$HOME/ran\" ]; then {FINISH}; else {COMMIT}; : > \"$HOME/ran\"; fi"
+            );
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let session = fx.info().await.session_id;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+
+            let claude = fx.claude_calls();
+            assert_eq!(fx.claude_runs(), 2, "{claude}");
+            assert_eq!(claude.matches(NOT_PUSHED).count(), 1, "{claude}");
+            assert_eq!(claude.matches(&session).count(), 2, "{claude}");
+            assert_ready_pr(&fx);
+        }
+
+        /// Uncommitted changes are handed back first; the push is separate.
+        #[tokio::test]
+        async fn test_agent_is_told_to_push_after_handback() {
+            if ran_in_child("test_agent_is_told_to_push_after_handback") {
+                return;
+            }
+            let script = format!(
+                "if [ -f \"$HOME/two\" ]; then {FINISH}; \
+                 elif [ -f \"$HOME/one\" ]; then {COMMIT}; : > \"$HOME/two\"; \
+                 else : > \"$HOME/one\"; fi"
+            );
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 3);
+            assert_ready_pr(&fx);
+        }
+
+        #[tokio::test]
+        async fn test_unpushed_branch_fails_and_resume_reruns_agent() {
+            if ran_in_child("test_unpushed_branch_fails_and_resume_reruns_agent") {
+                return;
+            }
+            let script = format!("[ -f \"$HOME/finish\" ] && {{ {FINISH}; }}; {COMMIT}; exit 0");
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let err = fx.resume(None).await.unwrap_err();
+            assert!(err.to_string().contains("was not pushed"), "{err}");
+            assert_eq!(fx.claude_runs(), 2, "told once, then given up");
+            let gh = fx.gh_calls();
+            assert!(!gh.contains("pr create"), "{gh}");
+            assert!(!gh.contains("--add-label gru:blocked"), "{gh}");
+            assert_eq!(
+                fx.info().await.orchestration_phase,
+                OrchestrationPhase::Failed
+            );
+
+            // Each resume runs the agent once, told right away what is missing.
+            let err = fx.resume(None).await.unwrap_err();
+            assert!(err.to_string().contains("was not pushed"), "{err}");
+            assert_eq!(fx.claude_runs(), 3);
+            assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), 2);
+
+            // The user's own instructions reach it too.
+            std::fs::write(fx.home.join("finish"), "").unwrap();
+            assert_eq!(fx.resume(Some("skip the review")).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 4);
+            let claude = fx.claude_calls();
+            assert!(claude.contains("skip the review"), "{claude}");
+            assert_eq!(claude.matches(NOT_PUSHED).count(), 3, "{claude}");
+            assert_ready_pr(&fx);
+        }
+
+        #[tokio::test]
+        async fn test_branch_pushed_by_hand_skips_agent() {
+            if ran_in_child("test_branch_pushed_by_hand_skips_agent") {
+                return;
+            }
+            let script = format!("{COMMIT}; exit 0");
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            fx.resume(None).await.unwrap_err();
+            assert_eq!(fx.claude_runs(), 2);
+
+            std::fs::write(fx.home.join("pushed"), "").unwrap();
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 2);
+            assert!(fx.gh_calls().contains("pr create"));
+        }
+
+        /// Gives the checkout a real remote, so a push by Gru would succeed.
+        async fn add_remote(fx: &Fixture) -> PathBuf {
+            let checkout = fx.home.join(".gru/work/o/r/minion/issue-42-M001/checkout");
+            let remote = fx.home.join("remote.git");
+            let remote = remote.to_str().unwrap();
+            for args in [
+                &["init", "-q", "--bare", remote][..],
+                &["remote", "set-url", "origin", remote],
+            ] {
+                let out = crate::git::git_output(&checkout, args).await.unwrap();
+                assert!(out.status.success(), "{args:?}: {out:?}");
+            }
+            checkout
+        }
+
+        async fn remote_refs(checkout: &Path) -> String {
+            let out = crate::git::git_output(checkout, &["ls-remote", "origin"])
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        /// A failed run ends with its process, which is this one here.
+        async fn end_process() {
+            with_registry(|reg| {
+                reg.update("M001", |info| {
+                    info.pid = None;
+                    info.mode = MinionMode::Stopped;
+                })
+            })
+            .await
+            .unwrap();
+        }
+
+        /// Gru never pushes commits that the agent held back, however many runs
+        /// fail, and each resume tells the agent that they aren't pushed.
+        #[tokio::test]
+        async fn test_failed_push_runs_leave_branch_unpushed() {
+            if ran_in_child("test_failed_push_runs_leave_branch_unpushed") {
+                return;
+            }
+            let script = format!(
+                "if [ -f \"$HOME/finish\" ]; then {FINISH}; exit; fi\n\
+                 [ -f \"$HOME/ran\" ] && exit 7; {COMMIT}; : > \"$HOME/ran\""
+            );
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let checkout = add_remote(&fx).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(fx.claude_runs(), 2);
+            let gh = fx.gh_calls();
+            assert!(gh.contains("stopped with 1 commit(s)"), "{gh}");
+            assert!(gh.contains("gru resume M001"), "{gh}");
+
+            for told in 2..4 {
+                end_process().await;
+                let info = fx.info().await;
+                assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+                assert!(info.branch_held_back);
+                assert_eq!(fx.resume(None).await.unwrap(), 7);
+                assert_eq!(fx.claude_runs(), told + 1);
+                assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), told);
+                assert_eq!(remote_refs(&checkout).await, "");
+            }
+
+            end_process().await;
+            std::fs::write(fx.home.join("finish"), "").unwrap();
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 5);
+            assert_ready_pr(&fx);
+            assert!(!fx.info().await.branch_held_back);
+        }
+
+        /// The agent ends its turn with a commit it didn't push, and the next run
+        /// fails, whatever that run was for. Returns the prompts sent so far.
+        async fn assert_held_back(first_run: &str, change: fn(&mut MinionInfo)) -> String {
+            let script =
+                format!("[ -f \"$HOME/ran\" ] && exit 7; : > \"$HOME/ran\"; {COMMIT}\n{first_run}");
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let checkout = add_remote(&fx).await;
+            with_registry(move |reg| reg.update("M001", change))
+                .await
+                .unwrap();
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(fx.claude_runs(), 2);
+            assert_eq!(remote_refs(&checkout).await, "");
+            assert!(fx.info().await.branch_held_back);
+            let gh = fx.gh_calls();
+            assert!(gh.contains("stopped with 1 commit(s)"), "{gh}");
+            let first_calls = fx.claude_calls();
+            assert!(!first_calls.contains(NOT_PUSHED), "{first_calls}");
+
+            end_process().await;
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(remote_refs(&checkout).await, "");
+            assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), 1);
+            first_calls
+        }
+
+        #[tokio::test]
+        async fn test_failed_handback_leaves_branch_unpushed() {
+            if ran_in_child("test_failed_handback_leaves_branch_unpushed") {
+                return;
+            }
+            let claude = assert_held_back("echo three > file.txt", |_| {}).await;
+            assert!(claude.contains("uncommitted changes to tracked files"));
+        }
+
+        #[tokio::test]
+        async fn test_failed_question_refusal_leaves_branch_unpushed() {
+            if ran_in_child("test_failed_question_refusal_leaves_branch_unpushed") {
+                return;
+            }
+            let claude =
+                assert_held_back(&question_script(), |info| info.no_questions = true).await;
+            assert!(claude.contains("Gru didn't post your question"));
+        }
+
+        /// A quota stop isn't a failure, but the branch stays held back too.
+        #[tokio::test]
+        async fn test_quota_stop_leaves_branch_unpushed() {
+            if ran_in_child("test_quota_stop_leaves_branch_unpushed") {
+                return;
+            }
+            let script = format!(
+                "if [ -f \"$HOME/ran\" ]; then echo '{{\"type\":\"result\",\"subtype\":\"success\",\
+                 \"is_error\":true,\"result\":\"Claude AI usage limit reached\"}}'; exit 1; fi\n\
+                 {COMMIT}; : > \"$HOME/ran\""
+            );
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let checkout = add_remote(&fx).await;
+            for told in 1..3 {
+                assert_eq!(fx.resume(None).await.unwrap(), EXIT_QUOTA_EXHAUSTED);
+                assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), told);
+                assert_eq!(remote_refs(&checkout).await, "");
+                let info = fx.info().await;
+                assert_eq!(info.orchestration_phase, OrchestrationPhase::RunningAgent);
+                assert!(info.branch_held_back);
+            }
+        }
+
+        /// Once the branch is on GitHub, a failed run is rescued as usual.
+        #[tokio::test]
+        async fn test_branch_pushed_since_is_no_longer_held_back() {
+            if ran_in_child("test_branch_pushed_since_is_no_longer_held_back") {
+                return;
+            }
+            let script = format!("[ -f \"$HOME/ran\" ] && exit 7; {COMMIT}; : > \"$HOME/ran\"");
+            let fx = unpushed(OrchestrationPhase::RunningAgent, &script).await;
+            let checkout = add_remote(&fx).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(remote_refs(&checkout).await, "");
+
+            end_process().await;
+            std::fs::write(fx.home.join("pushed"), "").unwrap();
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+            assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), 1);
+            assert!(!fx.info().await.branch_held_back);
+            assert!(remote_refs(&checkout).await.contains("issue-42-M001"));
+        }
+
+        #[tokio::test]
+        async fn test_unknown_push_state_refuses_prompt() {
+            if ran_in_child("test_unknown_push_state_refuses_prompt") {
+                return;
+            }
+            let fx = unpushed(OrchestrationPhase::CreatingPr, "").await;
+            fx.commit().await;
+            Fixture::script(&fx.home.join("gh"), "echo 'HTTP 502' >&2; exit 1");
+            let err = fx.resume(Some("skip the review")).await.unwrap_err();
+            assert!(err.to_string().contains("--prompt"), "{err}");
+            let err = fx.resume(None).await.unwrap_err();
+            assert!(format!("{err:#}").contains("502"), "{err:#}");
+            assert_eq!(fx.claude_runs(), 0);
+        }
+
+        /// `gru do` workers go back to the agent too.
+        #[tokio::test]
+        async fn test_worker_continues_unpushed_minion() {
+            if ran_in_child("test_worker_continues_unpushed_minion") {
+                return;
+            }
+            let fx = unpushed(OrchestrationPhase::CreatingPr, FINISH).await;
+            fx.commit().await;
+            let code = crate::commands::fix::handle_fix(
+                "https://github.com/o/r/issues/42",
+                worker_options(),
+            )
+            .await;
+            assert_eq!(code.unwrap(), 0);
+            assert_eq!(fx.claude_calls().matches(NOT_PUSHED).count(), 1);
+            assert_ready_pr(&fx);
+        }
+
+        #[tokio::test]
+        async fn test_no_commits_is_not_told_to_push() {
+            if ran_in_child("test_no_commits_is_not_told_to_push") {
+                return;
+            }
+            let script = "git checkout -q -- file.txt";
+            let fx = unpushed(OrchestrationPhase::RunningAgent, script).await;
+            let err = fx.resume(None).await.unwrap_err();
+            assert!(err.to_string().contains("no commits"), "{err}");
+            assert_eq!(fx.claude_runs(), 1);
+            let gh = fx.gh_calls();
+            assert!(gh.contains("--add-label gru:blocked"), "{gh}");
+            let info = fx.info().await;
+            assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
         }
 
         const QUESTION: &str = "**Question:** A or B?";
@@ -1627,13 +1977,9 @@ esac"#
             assert!(fx.claude_calls().contains("You stopped to ask a question"));
         }
 
-        #[tokio::test]
-        async fn test_worker_exits_after_question() {
-            if ran_in_child("test_worker_exits_after_question") {
-                return;
-            }
-            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &question_script()).await;
-            let opts = crate::commands::fix::FixOptions {
+        /// Options of the `gru do` worker process for M001.
+        fn worker_options() -> crate::commands::fix::FixOptions {
+            crate::commands::fix::FixOptions {
                 timeout: None,
                 review_timeout: None,
                 monitor_timeout: None,
@@ -1647,9 +1993,17 @@ esac"#
                 ignore_deps: true,
                 no_questions: false,
                 worker: Some("M001".to_string()),
-            };
+            }
+        }
+
+        #[tokio::test]
+        async fn test_worker_exits_after_question() {
+            if ran_in_child("test_worker_exits_after_question") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &question_script()).await;
             let issue = "https://github.com/o/r/issues/42";
-            let code = crate::commands::fix::handle_fix(issue, opts).await;
+            let code = crate::commands::fix::handle_fix(issue, worker_options()).await;
             assert_eq!(code.unwrap(), 0);
             assert!(fx.gh_calls().contains(WAITING_EDIT), "{}", fx.gh_calls());
             let info = fx.info().await;

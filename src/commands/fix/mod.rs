@@ -20,7 +20,7 @@ pub use types::FixOptions;
 pub(crate) use types::{IssueContext, WorktreeContext};
 pub(crate) use worker::{
     agent_exit_code, create_pr_phase, effective_start_phase, monitor_pr_phase, run_agent_phase,
-    AgentPhasePrompts,
+    stopped_before_push, AgentPhasePrompts,
 };
 use worktree::setup_worktree;
 
@@ -371,6 +371,8 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
         .await;
     }
 
+    let unpushed = stopped_before_push(&*backend, &start_phase, &info, &issue_ctx.host).await;
+
     // Phase 3: Run agent
     let agent_result = match worker::run_agent_phase(
         &*backend,
@@ -383,6 +385,7 @@ async fn run_worker(minion_id: &str, issue: &str, opts: FixOptions) -> Result<i3
             command: &info.command,
             resume_prompt: None, // use default resume prompt
             stored_prompt: Some(&info.prompt),
+            unpushed,
         },
     )
     .await

@@ -185,6 +185,8 @@ To retry, fix what the comment describes, remove `gru:blocked`, and add `gru:tod
 
 `gru resume` picks up from the phase the Minion failed in, and `--prompt "..."` adds instructions for the agent. If the agent phase is already finished, `--prompt` is an error, because the agent wouldn't see it.
 
+If the agent finishes with commits it didn't push, Gru continues its session once and asks it to finish its review, push and describe the PR. If the branch still isn't pushed, the Minion fails. `gru resume <id>` then runs the agent again (and accepts `--prompt`), unless you have pushed the branch yourself: in that case it goes on to create the PR. Gru doesn't push such a branch itself, even if a later run fails, because the agent may not have finished reviewing its commits. It comments on the issue that they are only in the Minion's worktree.
+
 The Minion removes `gru:blocked` from the issue when it creates a PR and marks the issue `gru:done`. While monitoring the PR, it removes the label in two cases: its own CI auto-fix succeeds, or the PR has `gru:auto-merge` and passes every merge-readiness check. If you fix CI yourself on a PR without `gru:auto-merge`, the label stays, so remove it by hand. The Minion only remembers that it applied the label for the rest of that run. If it is resumed or woken up later, it won't remove the label in either case.
 
 ### `gru:failed`

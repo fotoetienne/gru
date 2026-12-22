@@ -1,4 +1,4 @@
-use super::helpers::commits_ahead_of_base;
+use super::helpers::{commits_ahead_of_base, try_post_issue_comment};
 use super::types::{IssueContext, WorktreeContext};
 use crate::agent::{AgentEvent, TimestampedEvent};
 use crate::minion_registry::with_registry;
@@ -309,7 +309,7 @@ pub(super) async fn ensure_changes_committed(
             )),
             message = final_message_block(wt_ctx).await,
         );
-        super::helpers::try_post_issue_comment(
+        try_post_issue_comment(
             &issue_ctx.host,
             &issue_ctx.owner,
             &issue_ctx.repo,
@@ -357,6 +357,67 @@ pub(crate) async fn is_branch_pushed(
         branch_name,
         stderr.trim()
     ))
+}
+
+/// Whether the checkout has commits ahead of the base on a branch that isn't on
+/// GitHub. False if either can't be determined.
+pub(super) async fn has_unpushed_branch(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    checkout_path: &Path,
+    branch_name: &str,
+) -> bool {
+    match is_branch_pushed(owner, repo, host, branch_name).await {
+        Ok(true) => false,
+        Ok(false) => commits_ahead_of_base(checkout_path, host, owner, repo)
+            .await
+            .is_some_and(|n| n > 0),
+        Err(e) => {
+            log::warn!("⚠️  Failed to check if the branch was pushed: {e:#}");
+            false
+        }
+    }
+}
+
+/// Comments on the issue that the agent's commits are only in its worktree,
+/// because a run that was told to push them failed.
+pub(super) async fn report_held_back_branch(issue_ctx: &IssueContext, wt_ctx: &WorktreeContext) {
+    log::warn!(
+        "⚠️  Not pushing branch '{}' for the agent; its commits are in {}",
+        wt_ctx.branch_name,
+        wt_ctx.checkout_path.display()
+    );
+    let Some(issue_num) = issue_ctx.issue_num else {
+        return;
+    };
+    let commits = commits_ahead_of_base(
+        &wt_ctx.checkout_path,
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+    )
+    .await;
+    let commits = match commits {
+        Some(0) => return,
+        Some(n) => format!("{n} commit(s)"),
+        None => "commits".to_string(),
+    };
+    let comment = format!(
+        "⚠️  Minion `{id}` stopped with {commits} that it hasn't pushed. They are only in its \
+         local worktree: Gru didn't push them, because the agent may not have finished \
+         reviewing them.\n\n\
+         Use `gru resume {id}` to continue.",
+        id = wt_ctx.minion_id,
+    );
+    try_post_issue_comment(
+        &issue_ctx.host,
+        &issue_ctx.owner,
+        &issue_ctx.repo,
+        issue_num,
+        &comment,
+    )
+    .await;
 }
 
 /// Creates a WIP PR title and body template
@@ -565,6 +626,7 @@ async fn finalize_pr(
     if let Err(e) = with_registry(move |registry| {
         registry.update(&minion_id_clone, |info| {
             info.pr = Some(pr_number_clone);
+            info.branch_held_back = false;
             info.status = "idle".to_string();
         })
     })

@@ -6902,6 +6902,7 @@ esac
             questions_asked: 0,
             last_question_number: 0,
             answer_pending: false,
+            branch_held_back: false,
             no_questions: false,
         }
     }
@@ -7357,6 +7358,7 @@ esac
                 questions_asked: 0,
                 last_question_number: 0,
                 answer_pending: false,
+                branch_held_back: false,
                 no_questions: false,
             },
         }
