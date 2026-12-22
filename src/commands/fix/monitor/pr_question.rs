@@ -27,6 +27,22 @@ pub(super) async fn questions_left(ctx: &MonitorContext<'_>) -> u32 {
     }
 }
 
+/// [`questions_left`] for a CI fix. It runs in a session of its own, but the
+/// answer goes to the Minion's, so without that one it may not ask. Nor may it
+/// after a question couldn't be posted: the fix would be repeated without end.
+pub(super) async fn questions_left_for_ci(
+    state: &MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+) -> u32 {
+    let (_, established) = state.active_session(ctx.wt_ctx);
+    if state.ci_question_failed
+        || !minion_registry::is_session_established(ctx.backend, established)
+    {
+        return 0;
+    }
+    questions_left(ctx).await
+}
+
 /// The Minion's open question on its PR, and the comments it got as answers.
 pub(super) async fn load(minion_id: &str) -> (Option<PrQuestion>, Vec<String>) {
     match question::load_info(minion_id).await {
@@ -43,8 +59,8 @@ pub(super) async fn is_open(minion_id: &str) -> bool {
 }
 
 /// Runs the agent on `prompt` about the PR. If it ends its turn with a question,
-/// posts that on the PR and sets `state.question`. If it may not ask (any more),
-/// tells it once to go on without.
+/// posts that on the PR and sets `state.question`. If it may not ask (any more)
+/// or posting fails, tells it once to go on without.
 ///
 /// Returns the session ID the backend reported, if any.
 pub(super) async fn respond(
@@ -58,24 +74,26 @@ pub(super) async fn respond(
     let Some(text) = question else {
         return Ok(captured);
     };
-    if left > 0 {
-        state.record_session_id(ctx.wt_ctx, captured);
-        ask(state, ctx, &text).await?;
-        return Ok(captured);
-    }
-    println!("❓ Ignoring the agent's question: it may not ask (any more)");
     state.record_session_id(ctx.wt_ctx, captured);
+    if left > 0 {
+        match ask(state, ctx, &text).await {
+            Ok(()) => return Ok(captured),
+            Err(e) => log::warn!("⚠️  Continuing without an answer: {e:#}"),
+        }
+    } else {
+        println!("❓ Ignoring the agent's question: it may not ask (any more)");
+    }
     let again = run_agent(state, ctx, question::PR_REFUSAL_PROMPT).await?;
     Ok(again.captured.or(captured))
 }
 
 async fn run_agent(
-    state: &MonitorLoopState,
+    state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
     prompt: &str,
 ) -> Result<ReviewRun> {
     let (session_id, session_established) = state.active_session(ctx.wt_ctx);
-    invoke_agent_for_reviews(
+    let result = invoke_agent_for_reviews(
         ctx.backend,
         ctx.wt_ctx,
         &session_id,
@@ -84,7 +102,19 @@ async fn run_agent(
         ctx.timeout_opt,
         &ctx.issue_ctx.host,
     )
-    .await
+    .await;
+    if result.is_err() {
+        // The loop may go on, and the backend may have replaced the session
+        // before it failed. The registry has the new ID.
+        match question::load_info(&ctx.wt_ctx.minion_id).await {
+            Ok(info) => {
+                let id = Uuid::parse_str(&info.session_id).ok();
+                state.record_session_id(ctx.wt_ctx, id.filter(|id| *id != session_id));
+            }
+            Err(e) => log::warn!("⚠️  Failed to read the Minion's session ID: {e:#}"),
+        }
+    }
+    result
 }
 
 /// Posts the agent's question on the PR; the monitor then waits for the answer.
@@ -150,11 +180,7 @@ async fn look_for_answer(
     let (pr_state, labelled) =
         pr_monitor::get_waiting_state(repo.0, repo.1, repo.2, ctx.pr_number).await?;
     if !pr_state.is_open() {
-        state.question = None;
-        save(ctx, |info| info.pr_question = None).await;
-        if let Err(e) = set_label(ctx, false).await {
-            log::warn!("⚠️  {e:#}");
-        }
+        drop_question(state, ctx).await;
         return Ok(match pr_state {
             PrWakeState::Merged => handle_merged(state, ctx),
             _ => handle_closed(state, ctx),
@@ -165,17 +191,50 @@ async fn look_for_answer(
     }
     merge_upkeep(state, ctx).await;
 
-    let replies =
-        Replies::fetch_on_pr(repo, pr_num(ctx)?, &ctx.wt_ctx.minion_id, &question).await?;
-    state.consecutive_errors = 0;
+    let minion_id = &ctx.wt_ctx.minion_id;
+    let Some(replies) = Replies::fetch_on_pr(repo, pr_num(ctx)?, minion_id, &question).await?
+    else {
+        log::warn!("⚠️  The question on PR #{} is gone", ctx.pr_number);
+        drop_question(state, ctx).await;
+        post_comment(ctx, &question::missing_on_pr_comment(minion_id, question.n)).await;
+        return Ok(LoopAction::Continue);
+    };
     let answered = replies.latest_answer(question.failed_answer).is_some();
     // An answer waits for the agent's quota too.
     if !answered || crate::agent_quota::backend_paused_until(ctx.backend).is_some() {
+        state.consecutive_errors = 0;
         return Ok(sleep_until_next_look(state, ctx).await);
     }
     // First, so the label never stays on a PR nobody waits for.
     set_label(ctx, false).await?;
+    state.consecutive_errors = 0;
     Ok(pass_on_answer(state, ctx, question, &replies).await)
+}
+
+/// Stops waiting for an answer.
+async fn drop_question(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
+    state.question = None;
+    save(ctx, |info| info.pr_question = None).await;
+    if let Err(e) = set_label(ctx, false).await {
+        log::warn!("⚠️  {e:#}");
+    }
+}
+
+/// Runs `fut` to its end. Also returns whether Ctrl-C was pressed meanwhile,
+/// which reaches the agent too and makes its run fail.
+async fn watch_interrupt<T>(fut: impl std::future::Future<Output = T>) -> (T, bool) {
+    // The signal may arrive just after the agent's exit was noticed.
+    const GRACE: Duration = Duration::from_millis(200);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(fut, ctrl_c);
+    tokio::select! {
+        biased;
+        signal = &mut ctrl_c => (fut.await, signal.is_ok()),
+        output = &mut fut => {
+            let signal = tokio::time::timeout(GRACE, ctrl_c).await;
+            (output, matches!(signal, Ok(Ok(()))))
+        }
+    }
 }
 
 async fn sleep_until_next_look(state: &MonitorLoopState, ctx: &MonitorContext<'_>) -> LoopAction {
@@ -186,7 +245,8 @@ async fn sleep_until_next_look(state: &MonitorLoopState, ctx: &MonitorContext<'_
 
 /// Continues the agent's work with the replies to its question. If that run
 /// fails, the question stays open, and the agent gets another try once there is
-/// a newer reply (or, if its quota ran out, after the reset).
+/// a newer reply (or, if its quota ran out, after the reset; or, if it was
+/// interrupted, when monitoring starts again).
 async fn pass_on_answer(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
@@ -206,7 +266,7 @@ async fn pass_on_answer(
     let session_start = Utc::now() - chrono::Duration::minutes(1);
     // The run may ask another question.
     state.question = None;
-    let result = respond(state, ctx, prompt).await;
+    let (result, interrupted) = watch_interrupt(respond(state, ctx, prompt)).await;
     remove_duplicate_replies(ctx, session_start).await;
 
     let result = match result {
@@ -224,7 +284,7 @@ async fn pass_on_answer(
             Ok(())
         }
         Err(e) => {
-            if e.downcast_ref::<ResponseQuotaPaused>().is_none() {
+            if !interrupted && e.downcast_ref::<ResponseQuotaPaused>().is_none() {
                 log::warn!("⚠️  The agent couldn't continue with the answer: {e:#}");
                 question.failed_answer = Some(replies.latest_id());
                 let comment = question::failed_pr_answer_comment(minion_id, &format!("{e:#}"));
@@ -239,6 +299,7 @@ async fn pass_on_answer(
     let pushed = push_agent_commits(ctx).await;
 
     match result {
+        _ if interrupted && pushed => handle_interrupted(ctx),
         Err(e) if e.downcast_ref::<ResponseQuotaPaused>().is_some() => {
             handle_response_quota(state, ctx, &e, pushed, "the answer to its question").await
         }
@@ -312,16 +373,22 @@ mod tests {
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/gh.calls"
 case "$*" in
-    "issue comment"*) echo "https://github.com/o/r/pull/9#issuecomment-10" ;;
+    "issue comment"*)
+        if [ -f "$HOME/offline" ]; then echo "HTTP 403" >&2; exit 1; fi
+        echo "https://github.com/o/r/pull/9#issuecomment-10" ;;
     *issues/9/labels*DELETE*) rm -f "$HOME/waiting" ;;
     *issues/9/labels*) : > "$HOME/waiting" ;;
+    *check-runs*)
+        echo '{"name":"test","status":"completed","conclusion":"failure","output_text":"boom"}' ;;
+    *statusCheckRollup*) echo "{}" ;;
     *issues/9/comments*) cat "$HOME/comments" ;;
     *autoMergeRequest*)
         echo '{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"},"mergeQueueEntry":null,"labels":{"nodes":[]},"timelineItems":{"nodes":[]}}}}}' ;;
     *pulls/9" "*)
         labels=; [ -f "$HOME/waiting" ] && labels='{"name":"gru:waiting"}'
         merged=false; [ -f "$HOME/merged" ] && merged=true
-        echo '{"state":"open","merged":'$merged',"mergeable":true,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z","labels":['"$labels"']}' ;;
+        state=open; [ -f "$HOME/closed" ] && state=closed
+        echo '{"state":"'$state'","merged":'$merged',"mergeable":true,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z","labels":['"$labels"']}' ;;
 esac
 "#,
             )
@@ -599,6 +666,217 @@ esac
         assert_eq!(prompts.matches("Gru didn't post your question").count(), 1);
         assert_eq!(state.question, None);
         assert!(!fx.gh_calls().contains("gru:question"));
+        assert!(!fx.labelled());
+    }
+
+    fn goes_on(action: Option<LoopAction>) -> bool {
+        matches!(action, Some(LoopAction::Continue))
+    }
+
+    /// Commits something to the remote branch that the checkout doesn't have.
+    async fn push_from_elsewhere(fx: &Fixture, amend: bool) {
+        let other = fx.home.join("other");
+        let (dir, branch) = (other.to_str().unwrap(), &*fx.wt_ctx.branch_name);
+        let remote = fx.home.join("remote.git");
+        let clone = ["clone", "-q", "-b", branch, remote.to_str().unwrap(), dir];
+        let out = crate::git::git_output(&fx.home, &clone).await.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        std::fs::write(other.join("other.txt"), "x").unwrap();
+        let commit: &[&str] = match amend {
+            true => &["commit", "-q", "--amend", "-m", "rewritten"],
+            false => &["commit", "-qm", "other"],
+        };
+        for args in [&["add", "other.txt"][..], commit, &["push", "-qf"]] {
+            let out = crate::git::git_output(&other, args).await.unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ci_fix_question_waits_for_answer() {
+        if ran_in_child("test_ci_fix_question_waits_for_answer") {
+            return;
+        }
+        let mut fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        fx.agent(&format!("{COMMIT}; {ASK}"));
+        let action = handle_failed_checks(&mut state, &fx.ctx(), 1).await;
+        assert!(matches!(action, LoopAction::Continue));
+        assert_eq!(state.question.as_ref().unwrap().text, "A or B?");
+        assert!(fx.labelled());
+        assert!(fx.pushed().await);
+
+        // The answer goes to the Minion's own session.
+        fx.prompts();
+        fx.agent(COMMIT);
+        fx.add_comment(11, "OWNER", "Take B");
+        assert!(goes_on(fx.look(&mut state).await));
+        assert!(fx.prompts().contains("> Take B"));
+        assert_eq!(state.question, None);
+
+        // Without that session nobody could use an answer.
+        assert_eq!(questions_left_for_ci(&state, &fx.ctx()).await, 2);
+        fx.wt_ctx.session_established = Some(false);
+        assert_eq!(questions_left_for_ci(&state, &fx.ctx()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_unposted_question_is_not_asked_forever() {
+        if ran_in_child("test_unposted_question_is_not_asked_forever") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        std::fs::write(fx.home.join("offline"), "").unwrap();
+        fx.agent(ASK);
+
+        // A response goes on without an answer.
+        let mut state = new_state();
+        fx.handle_comment(&mut state, "IC_1").await;
+        let prompts = fx.prompts();
+        assert_eq!(prompts.matches("Gru didn't post your question").count(), 1);
+        assert_eq!(state.question, None);
+        assert!(!fx.labelled());
+
+        // The next CI fix may not ask, so its attempts are limited as usual.
+        handle_failed_checks(&mut state, &fx.ctx(), 1).await;
+        assert!(state.ci_question_failed && !state.ci_escalated);
+        handle_failed_checks(&mut state, &fx.ctx(), 1).await;
+        assert!(state.ci_escalated);
+        assert_eq!(state.question, None);
+        assert_eq!(fx.info().await.questions_asked, 0);
+    }
+
+    /// Neither is the answer's fault, so the same one is passed on again.
+    #[tokio::test]
+    async fn test_interrupted_answer_is_kept() {
+        if ran_in_child("test_interrupted_answer_is_kept") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap();
+        fx.add_comment(11, "OWNER", "The first");
+
+        let test_pid = std::process::id();
+        fx.agent(&format!("kill -INT {test_pid}; exit 130"));
+        let action = fx.look(&mut state).await;
+        assert!(matches!(action, Some(LoopAction::Break)));
+        let info = fx.info().await;
+        assert_eq!(info.pr_question.as_ref().unwrap().failed_answer, None);
+        assert_eq!(info.pr_question, state.question);
+        assert!(info.answered_comments.is_empty());
+        assert!(fx.labelled());
+        assert!(!fx.gh_calls().contains("gru:resume-failed"));
+        fx.prompts();
+
+        let target = crate::agent_quota::QuotaTarget::of(&fx.backend);
+        let until = Utc::now() + chrono::Duration::hours(1);
+        crate::agent_quota::record_pause(&target, until, "limit");
+        fx.agent("");
+        assert!(goes_on(fx.look(&mut state).await));
+        assert_eq!(fx.prompts(), "", "the answer waits for the quota");
+        assert!(state.question.is_some() && fx.labelled());
+        let pauses = fx.home.join(".gru/state/agent_quota");
+        std::fs::remove_dir_all(pauses).unwrap();
+        assert!(goes_on(fx.look(&mut state).await));
+        assert!(fx.prompts().contains("> The first"));
+        assert_eq!(state.question, None);
+    }
+
+    #[tokio::test]
+    async fn test_failed_answer_run_keeps_replaced_session() {
+        if ran_in_child("test_failed_answer_run_keeps_replaced_session") {
+            return;
+        }
+        let mut fx = Fixture::new(|_| {}).await;
+        fx.backend.assigns_session_id = true;
+        fx.wt_ctx.session_established = Some(true);
+        let mut state = new_state();
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap();
+        fx.add_comment(11, "OWNER", "The first");
+        let id = Uuid::new_v4();
+        fx.agent(&format!("echo init:{id}; exit 7"));
+        assert!(goes_on(fx.look(&mut state).await));
+        assert!(state.question.is_some());
+        assert_eq!(state.active_session(&fx.wt_ctx), (id, Some(true)));
+    }
+
+    #[tokio::test]
+    async fn test_push_with_uncommitted_changes_and_open_question() {
+        if ran_in_child("test_push_with_uncommitted_changes_and_open_question") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        fx.agent(&format!("{COMMIT}; echo draft >> file.txt; {ASK}"));
+        fx.handle_comment(&mut state, "IC_1").await;
+        assert!(state.question.is_some());
+        assert!(fx.pushed().await, "drafts don't hold back commits");
+
+        // Others' commits can't be integrated underneath the draft.
+        push_from_elsewhere(&fx, false).await;
+        fx.agent(&format!(
+            "git commit -qam work; echo draft >> file.txt; {ASK}"
+        ));
+        fx.add_comment(11, "OWNER", "The first");
+        assert!(goes_on(fx.look(&mut state).await));
+        assert!(state.question.is_some());
+        assert!(!fx.pushed().await);
+        assert!(state.terminal_result.is_none());
+
+        fx.agent("git commit -qam rest");
+        fx.add_comment(12, "OWNER", "Yes");
+        assert!(goes_on(fx.look(&mut state).await));
+        assert!(fx.pushed().await);
+    }
+
+    /// The answer continues the work, so the comment isn't delivered again.
+    #[tokio::test]
+    async fn test_refused_push_with_question_keeps_comment_handled() {
+        if ran_in_child("test_refused_push_with_question_keeps_comment_handled") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        push_from_elsewhere(&fx, true).await;
+        fx.agent(&format!("{COMMIT}; {ASK}"));
+        let comment = serde_json::json!({
+            "id": 0, "node_id": "IC_1", "body": "Please rename it",
+            "user": {"login": "alice"}, "created_at": Utc::now(),
+        });
+        let comments = vec![serde_json::from_value(comment).unwrap()];
+        let now = Utc::now();
+        let action = handle_new_issue_comments(&mut state, &fx.ctx(), comments, now).await;
+        assert!(matches!(action, LoopAction::Break));
+        let result = &state.terminal_result;
+        assert!(matches!(result, Some(MonitorResult::PushRefused)));
+        let info = fx.info().await;
+        assert!(info.pr_question.is_some());
+        assert_eq!(info.last_review_check_time, Some(now));
+    }
+
+    #[tokio::test]
+    async fn test_waiting_ends_without_question_or_pr() {
+        if ran_in_child("test_waiting_ends_without_question_or_pr") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap();
+        // Its ID isn't known, and its comment was deleted.
+        state.question.as_mut().unwrap().comment_id = None;
+        assert!(goes_on(fx.look(&mut state).await));
+        assert_eq!(state.question, None);
+        assert_eq!(fx.info().await.pr_question, None);
+        assert!(!fx.labelled());
+        assert!(fx.gh_calls().contains("gru:question-missing"));
+
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap();
+        std::fs::write(fx.home.join("closed"), "").unwrap();
+        let action = fx.look(&mut state).await;
+        assert!(matches!(action, Some(LoopAction::Break)));
+        assert!(matches!(state.terminal_result, Some(MonitorResult::Closed)));
+        assert_eq!(fx.info().await.pr_question, None);
         assert!(!fx.labelled());
     }
 }

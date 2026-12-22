@@ -408,17 +408,17 @@ impl Replies {
             .collect()
     }
 
-    /// Reads the replies to a question on a PR. An error means that they aren't
-    /// known.
+    /// Reads the replies to a question on a PR. `None` if the question is gone, so
+    /// nothing tells which comments answer it. An error means that the comments
+    /// couldn't be read.
     pub(crate) async fn fetch_on_pr(
         (host, owner, repo): (&str, &str, &str),
         pr_num: u64,
         minion_id: &str,
         q: &PrQuestion,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let comments = crate::github::list_issue_comments(host, owner, repo, pr_num).await?;
-        Self::find_on_pr(&comments, minion_id, q)
-            .with_context(|| format!("Question {} isn't on PR #{pr_num}", q.n))
+        Ok(Self::find_on_pr(&comments, minion_id, q))
     }
 
     /// The node IDs of all replies.
@@ -895,6 +895,21 @@ pub(super) fn failed_pr_answer_comment(minion_id: &str, reason: &str) -> String 
          This PR is still paused, with the Minion's work and session kept. To try again, post \
          another comment.{signature}",
         reason = truncate_message(reason.trim(), MAX_REASON_CHARS).replace("```", "'''"),
+        signature = minion_signature(minion_id),
+    )
+}
+
+/// The PR comment that says that question `n` is gone and the Minion no longer
+/// waits for an answer.
+pub(super) fn missing_on_pr_comment(minion_id: &str, n: u32) -> String {
+    format!(
+        "{marker}\n\
+         ⚠️ **The question of Minion `{minion_id}` is gone from this PR**\n\n\
+         Its comment was deleted or changed, so Gru can't tell which comments answer it. The \
+         Minion no longer waits for an answer and handles this PR as usual again. The work it \
+         asked about may be unfinished: to have it continue, say in a new comment what to do.\
+         {signature}",
+        marker = missing_marker(minion_id, n),
         signature = minion_signature(minion_id),
     )
 }

@@ -1017,6 +1017,9 @@ struct MonitorLoopState {
     question: Option<minion_registry::PrQuestion>,
     /// Node IDs of comments the agent got as answers.
     answered_comments: Vec<String>,
+    /// A CI fix asked a question that couldn't be posted, so further ones may
+    /// not ask.
+    ci_question_failed: bool,
     consecutive_errors: u32,
     review_baseline: Option<DateTime<Utc>>,
     monitor_start: tokio::time::Instant,
@@ -1225,6 +1228,7 @@ impl MonitorLoopState {
             terminal_result: None,
             question: None,
             answered_comments: Vec::new(),
+            ci_question_failed: false,
             consecutive_errors: 0,
             review_baseline: Some(initial_baseline),
             monitor_start: tokio::time::Instant::now(),
@@ -1258,10 +1262,9 @@ impl MonitorLoopState {
         }
     }
 
-    /// Records the session ID a backend reported during a successful
-    /// re-invocation. Failed re-invocations end the monitor loop, so a
-    /// replacement ID captured on a failed run (already persisted by the
-    /// stream runner) is picked up from the registry by the next process.
+    /// Records the session ID a backend reported during a re-invocation. For a
+    /// failed one, `pr_question::respond` takes it from the registry, where the
+    /// stream runner persisted it.
     fn record_session_id(&mut self, wt_ctx: &WorktreeContext, captured: Option<Uuid>) {
         if let Some(id) = captured {
             if id != self.active_session(wt_ctx).0 {
@@ -2098,6 +2101,10 @@ async fn handle_new_reviews(
         Ok(captured) if !pushed => {
             state.record_session_id(ctx.wt_ctx, captured);
             // Keep the baseline: the feedback isn't handled until the fix is on the PR.
+            // If the agent asked about it, the answer continues that work instead.
+            if state.question.is_some() {
+                save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
+            }
             println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
             state.terminal_result = Some(MonitorResult::PushRefused);
             LoopAction::Break
@@ -2614,12 +2621,6 @@ async fn push_pending_commits(
         .await;
         return false;
     }
-    if question_open && !ci::is_checkout_clean(&wt_ctx.checkout_path).await {
-        // The agent keeps these edits for after the answer. Syncing refuses a
-        // checkout with uncommitted changes.
-        println!("⏸️  The Minion's checkout has uncommitted changes; pushing after the answer");
-        return true;
-    }
     let mut outage_waited = Duration::ZERO;
     let result = loop {
         let result = crate::git::sync_and_push(&wt_ctx.checkout_path, &wt_ctx.branch_name).await;
@@ -2666,6 +2667,12 @@ async fn push_pending_commits(
                 wt_ctx.branch_name,
                 what
             );
+            true
+        }
+        Err(e) if question_open && !ci::is_checkout_clean(&wt_ctx.checkout_path).await => {
+            // The agent keeps its uncommitted edits for after the answer, and
+            // commits others pushed can't be integrated underneath them.
+            log::warn!("⚠️  Could not push {what} yet; trying again after the answer: {e:#}");
             true
         }
         Err(e) => {
@@ -2802,6 +2809,10 @@ async fn handle_new_issue_comments(
         Ok(captured) if !pushed => {
             state.record_session_id(ctx.wt_ctx, captured);
             // Keep the baseline: the feedback isn't handled until the fix is on the PR.
+            // If the agent asked about it, the answer continues that work instead.
+            if state.question.is_some() {
+                save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
+            }
             println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
             state.terminal_result = Some(MonitorResult::PushRefused);
             LoopAction::Break
@@ -2874,7 +2885,7 @@ async fn handle_failed_checks(
             return action;
         }
     }
-    let questions_left = pr_question::questions_left(ctx).await;
+    let questions_left = pr_question::questions_left_for_ci(state, ctx).await;
     match ci::monitor_and_fix_ci(
         quota_fallback.as_deref().unwrap_or(ctx.backend),
         &ctx.issue_ctx.host,
@@ -2948,8 +2959,9 @@ async fn handle_failed_checks(
         Err(e) if ci::ci_question(&e).is_some() => {
             let text = ci::ci_question(&e).unwrap_or_default();
             if let Err(e) = pr_question::ask(state, ctx, text).await {
-                // The next cycle runs the fix again, and it can ask again.
+                // The next cycle runs the fix again, without asking.
                 log::warn!("⚠️  {:#}", e);
+                state.ci_question_failed = true;
             }
             if !push_agent_commits(ctx).await {
                 println!("❌ CI fix could not be pushed; stopping monitoring (see PR comment)");

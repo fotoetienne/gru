@@ -1617,8 +1617,9 @@ async fn hold_unwakeable_pr(
     }
 }
 
-/// Whether a maintainer has replied to a Minion's question on its PR. `false` if
-/// the comments can't be read; the next scan tries again.
+/// Whether a maintainer has replied to a Minion's question on its PR. Also
+/// `true` if the question is gone, which the monitor then deals with. `false`
+/// if the comments can't be read; the next scan tries again.
 async fn pr_question_answered(
     repo: (&str, &str, &str),
     pr_number: &str,
@@ -1629,11 +1630,23 @@ async fn pr_question_answered(
         return false;
     };
     match crate::commands::fix::Replies::fetch_on_pr(repo, pr, minion_id, question).await {
-        Ok(replies) => replies.latest_answer(question.failed_answer).is_some(),
+        Ok(replies) => replies.map_or(true, |r| r.latest_answer(question.failed_answer).is_some()),
         Err(e) => {
             log::warn!("⚠️  Failed to check for an answer to {minion_id}: {e:#}");
             false
         }
+    }
+}
+
+/// Drops a Minion's question on its PR, which was merged or closed while no
+/// monitor was running.
+async fn drop_pr_question(repo: (&str, &str, &str), pr_number: &str, minion_id: &str) {
+    let mid = minion_id.to_string();
+    let dropped = with_registry(move |reg| reg.update(&mid, |info| info.pr_question = None)).await;
+    let (host, owner, name) = repo;
+    let unlabelled = pr_monitor::set_waiting_label(host, owner, name, pr_number, false).await;
+    if let Err(e) = dropped.and(unlabelled) {
+        log::warn!("⚠️  Failed to drop the question of {minion_id} on PR #{pr_number}: {e:#}");
     }
 }
 
@@ -1754,6 +1767,9 @@ async fn find_minions_needing_wake(
                 }
             };
 
+        if info.pr_question.is_some() && !wake_state.is_open() {
+            drop_pr_question((&host, &owner, &repo_name), &pr_number, &minion_id).await;
+        }
         let mergeable = match wake_state {
             pr_monitor::PrWakeState::Open { mergeable } => mergeable,
             pr_monitor::PrWakeState::Merged => {
@@ -6773,7 +6789,10 @@ case "$*" in
     *graphql*) exit 1 ;;
     *issues/9/comments*) cat "$HOME/comments" ;;
     *pulls/9/reviews*) ;;
-    *pulls/9*) echo '{"state":"open","merged":false,"mergeable":false,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z"}' ;;
+    *issues/9/labels*DELETE*) : > "$HOME/unlabelled" ;;
+    *pulls/9*)
+        state=open; [ -f "$HOME/closed" ] && state=closed
+        echo '{"state":"'$state'","merged":false,"mergeable":false,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z","labels":[{"name":"gru:waiting"}]}' ;;
 esac
 "#,
         )
@@ -6824,6 +6843,20 @@ esac
             minion_has_pr_entry_with(&minions, "o/r", "9", |_| false),
             "the sweep leaves the PR to the Minion"
         );
+
+        // Closed while no monitor was running.
+        std::fs::write(home.join("closed"), "").unwrap();
+        let (mut times, mut session) = (HashMap::new(), HashSet::new());
+        let stop = AtomicBool::new(false);
+        find_minions_needing_wake(&config, 3, &mut times, &mut session, &stop)
+            .await
+            .unwrap();
+        let info = with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(info.pr_question, None);
+        assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+        assert!(home.join("unlabelled").exists());
     }
 
     #[cfg(unix)]
