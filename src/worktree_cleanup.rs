@@ -5,7 +5,7 @@
 //! `gru lab` runs this in the background, together with [`crate::build_output`].
 //! The checks that decide whether a worktree may go are those of `gru clean`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -31,8 +31,10 @@ const EVENTS_FILE: &str = "events.jsonl";
 /// it exits.
 pub(crate) type Removing = Arc<Mutex<()>>;
 
+/// Longest time to wait for the commits of one PR.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// What the scans remember about worktrees, by checkout.
-#[derive(Default)]
 pub(crate) struct State {
     /// The merges of their PRs, with repo and number of the PR.
     merges: HashMap<PathBuf, (String, String, Merge)>,
@@ -40,13 +42,17 @@ pub(crate) struct State {
     /// Why they were kept, as last logged.
     kept: HashMap<PathBuf, String>,
     removing: Removing,
+    fetch_timeout: Duration,
 }
 
 impl State {
     pub(crate) fn new(removing: Removing) -> Self {
         Self {
+            merges: HashMap::new(),
+            holds: Holds::new(),
+            kept: HashMap::new(),
             removing,
-            ..Self::default()
+            fetch_timeout: FETCH_TIMEOUT,
         }
     }
 
@@ -105,6 +111,9 @@ pub(crate) async fn scan(config: &LabConfig, state: &mut State) -> Result<HashMa
     state.merges.retain(|path, _| known(path));
     state.holds.retain(|(path, _), _| known(path));
     state.kept.retain(|path, _| path.exists());
+    // Repos whose remote didn't answer in time. Their other worktrees have to
+    // wait for the next scan, so they don't hold up everything else.
+    let mut hanging = HashSet::new();
 
     for candidate in &found {
         let checkout = &candidate.checkout;
@@ -140,10 +149,18 @@ pub(crate) async fn scan(config: &LabConfig, state: &mut State) -> Result<HashMa
         if state.is_held(checkout, true) || !is_due(config, merge.at, Utc::now()) {
             continue;
         }
-        let kept = match remove(config, candidate, &merge.branch, &state.removing).await {
+        if hanging.contains(&candidate.repo) {
+            continue;
+        }
+        let kept = match remove(config, candidate, &merge.branch, state).await {
             Ok(None) => continue,
             Ok(Some(reason)) => reason,
-            Err(e) => format!("{e:#}"),
+            Err(e) => {
+                if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+                    hanging.insert(&candidate.repo);
+                }
+                format!("{e:#}")
+            }
         };
         state.note_kept(candidate, "Can't fully clean up the worktree of", kept);
         let key = (checkout.clone(), true);
@@ -158,7 +175,7 @@ async fn remove(
     config: &LabConfig,
     candidate: &Candidate,
     branch: &str,
-    removing: &Removing,
+    state: &State,
 ) -> Result<Option<String>> {
     let (host, _, _, number) = build_output::pr_location(config, candidate).await?;
     let repos = Workspace::global()?.repos().canonicalize()?;
@@ -183,11 +200,11 @@ async fn remove(
     // same branch name.
     worktree.pr_number = Some(candidate.pr.clone());
     // The PR may have commits made on GitHub on top of the Minion's.
-    crate::git::fetch_pr_head(&worktree.bare_repo_path, number).await?;
+    crate::git::fetch_pr_head(&worktree.bare_repo_path, number, state.fetch_timeout).await?;
 
     // A thread of its own: the removal holds locks that can't move between
     // threads, and has to go on if the scan is aborted.
-    let guard = removing.clone().lock_owned().await;
+    let guard = state.removing.clone().lock_owned().await;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let candidate = candidate.clone();
     std::thread::spawn(move || {
@@ -391,6 +408,10 @@ mod tests {
         assert!(is_due(&config, merged(0), now), "disk space is short");
     }
 
+    fn new_state() -> State {
+        State::new(Removing::default())
+    }
+
     /// A workspace in `$HOME/.gru` with a bare repo of `o/r`, and scripts that
     /// stand in for GitHub.
     struct Fixture {
@@ -424,7 +445,12 @@ mod tests {
             script(
                 "git",
                 format!(
-                    "#!/bin/sh\ncase \"$*\" in\n*fetch*) exec /usr/bin/git \
+                    "#!/bin/sh\ncase \"$*\" in\n\
+                     *'worktree remove'*|*'update-ref -d'*)\n\
+                     echo $(ps -o pgid= -p $$) >> \"$HOME/deletions\" ;;\n\
+                     *refs/pull/*) if [ -e \"$HOME/hang\" ]; then\n\
+                     echo >> \"$HOME/hang\"; exec sleep 60; fi ;;\nesac\n\
+                     case \"$*\" in\n*fetch*) exec /usr/bin/git \
                      -c url.{}/.insteadOf=https://github.com/ \"$@\" ;;\nesac\n\
                      exec /usr/bin/git \"$@\"\n",
                     home.join("remote").display()
@@ -503,7 +529,7 @@ mod tests {
         }
 
         async fn scan(&self) -> State {
-            let mut state = State::default();
+            let mut state = new_state();
             scan(&self.config, &mut state).await.unwrap();
             state
         }
@@ -538,7 +564,7 @@ mod tests {
         f.config.daemon.clean_worktrees = true;
 
         f.set_merge("null", "M001");
-        let mut state = State::default();
+        let mut state = new_state();
         let answers = scan(&f.config, &mut state).await.unwrap();
         assert!(!answers[&dir.join("checkout")]);
         scan(&f.config, &mut state).await.unwrap();
@@ -547,7 +573,7 @@ mod tests {
 
         // Merged, but in the grace period, which is over at some point.
         f.merged(5);
-        let mut state = State::default();
+        let mut state = new_state();
         let answers = scan(&f.config, &mut state).await.unwrap();
         assert!(answers[&dir.join("checkout")]);
         assert!(there() && state.kept.is_empty());
@@ -581,6 +607,12 @@ mod tests {
             fs::read_to_string(path).unwrap_or_default()
         };
         assert_eq!(archived("M001"), "M001");
+        // Ctrl-C in the Lab's terminal doesn't reach what deletes.
+        let groups = fs::read_to_string(f.home.join("deletions")).unwrap();
+        let own = unsafe { libc::getpgrp() };
+        let groups: Vec<i32> = groups.lines().map(|l| l.parse().unwrap()).collect();
+        assert_eq!(groups.len(), 2, "worktree and branch");
+        assert!(!groups.contains(&own), "{groups:?}, own {own}");
         assert_eq!(refs(), before, "other Minions' pushes rely on these");
 
         // Without the grace period if space is short.
@@ -634,7 +666,7 @@ mod tests {
             .await
             .unwrap();
         let branch = "minion/issue-1-M001";
-        let reason = remove(&f.config, &candidate, branch, &Removing::default())
+        let reason = remove(&f.config, &candidate, branch, &new_state())
             .await
             .unwrap();
         assert!(reason.unwrap().contains("Could not lock minion M001"));
@@ -646,7 +678,7 @@ mod tests {
         fs::write(checkout.join("work.rs"), "changed").unwrap();
         assert_eq!(kept().await, "uncommitted changes (1 modified)");
         // The reason is logged once, and the next try comes later.
-        let mut state = State::default();
+        let mut state = new_state();
         scan(&f.config, &mut state).await.unwrap();
         let calls = f.calls();
         let before = state.kept.clone();
@@ -691,5 +723,40 @@ mod tests {
 
         assert!(f.scan().await.kept.is_empty());
         assert!(!dir.exists() && !f.has_branch("M001") && !f.registered("M001").await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_scan_waits_for_a_hanging_remote_once() {
+        let test = "worktree_cleanup::tests::test_scan_waits_for_a_hanging_remote_once";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let f = Fixture::new();
+        let mut state = new_state();
+        state.fetch_timeout = Duration::from_secs(1);
+        for id in ["M001", "M002"] {
+            let merge = Merge {
+                at: Utc::now() - chrono::Duration::hours(2),
+                branch: format!("minion/issue-1-{id}"),
+            };
+            let known = ("o/r".to_string(), "7".to_string(), merge);
+            let checkout = f.minion(id).await.join("checkout");
+            state.merges.insert(checkout, known);
+        }
+        f.set("hang", "");
+        let fetches = || fs::read_to_string(f.home.join("hang")).unwrap().len();
+
+        let answers = scan(&f.config, &mut state).await.unwrap();
+        assert_eq!(fetches(), 1);
+        let reasons: Vec<_> = state.kept.values().collect();
+        assert!(reasons[0].starts_with("git fetch timed out"), "{reasons:?}");
+        assert_eq!(state.kept.len(), 1);
+        // The build output of both can be deleted right away.
+        assert_eq!(answers.len(), 2);
+        assert!(answers.iter().all(|(dir, merged)| *merged && dir.exists()));
+
+        // The other one has its turn in the next scan.
+        scan(&f.config, &mut state).await.unwrap();
+        assert_eq!((fetches(), state.kept.len()), (2, 2));
     }
 }

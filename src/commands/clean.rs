@@ -977,6 +977,8 @@ async fn resolve_branch_tip(bare_repo: &Path, branch: &str) -> Result<Option<Str
     }
 }
 
+/// A git command in its own process group, so that Ctrl-C in the terminal doesn't
+/// stop it between two steps that belong together.
 fn bare_git(bare_repo: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_remove("GIT_DIR")
@@ -985,6 +987,8 @@ fn bare_git(bare_repo: &Path, args: &[&str]) -> Command {
         .arg("-C")
         .arg(bare_repo)
         .args(args);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd
 }
 
@@ -1948,6 +1952,13 @@ async fn remove_worktree(
         .arg("worktree")
         .arg("remove");
 
+    // Ctrl-C stops the Lab, but mustn't stop git halfway: without its `.git`,
+    // neither the Lab nor `gru clean` would touch what is left of the checkout.
+    #[cfg(unix)]
+    if unattended {
+        cmd.process_group(0);
+    }
+
     if force_needed {
         cmd.arg("--force");
     }
@@ -2138,8 +2149,8 @@ async fn remove_registry_entries(
 
 /// Removes the worktree of a Minion whose PR has merged, with its branch and
 /// registry entry, for `gru lab`. The checks are those of `gru clean` without
-/// `--force`, but stricter (see [`RemoveOptions::unattended`]). `before_removal` runs right before anything is deleted; if it
-/// fails, everything stays.
+/// `--force`, but stricter (see [`RemoveOptions::unattended`]). `before_removal`
+/// runs right before anything is deleted; if it fails, everything stays.
 ///
 /// Returns why something was kept, or `None` if all of it is gone.
 pub(crate) async fn remove_merged_worktree(

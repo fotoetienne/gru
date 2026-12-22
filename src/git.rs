@@ -1547,13 +1547,16 @@ async fn is_ancestor(worktree_path: &Path, ancestor: &str, descendant: &str) -> 
     }
 }
 
-/// Longest time [`fetch_pr_head`] may take.
-const FETCH_PR_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
 /// Gets the commits of a PR into the repo without updating any ref. In
 /// particular not `origin/*`: every worktree shares those, and an agent's
 /// `git push --force-with-lease` relies on them.
-pub(crate) async fn fetch_pr_head(bare_repo: &Path, number: u64) -> Result<()> {
+///
+/// After `timeout`, fails with a [`tokio::time::error::Elapsed`].
+pub(crate) async fn fetch_pr_head(
+    bare_repo: &Path,
+    number: u64,
+    timeout: std::time::Duration,
+) -> Result<()> {
     let head = format!("refs/pull/{number}/head");
     let args = [
         "fetch",
@@ -1564,7 +1567,7 @@ pub(crate) async fn fetch_pr_head(bare_repo: &Path, number: u64) -> Result<()> {
         &head,
     ];
     let fetch = run_git_remote_in(bare_repo, &args);
-    let output = tokio::time::timeout(FETCH_PR_HEAD_TIMEOUT, fetch)
+    let output = tokio::time::timeout(timeout, fetch)
         .await
         .context("git fetch timed out")??;
     if !output.status.success() {

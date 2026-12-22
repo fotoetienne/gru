@@ -271,7 +271,7 @@ The Minion's event log, `events.jsonl`, moves to `~/.gru/archive/<minion-id>/`. 
 
 After the removal, `gru resume`, `gru attach` and `gru logs` no longer find the Minion.
 
-The cleanup runs in the background and doesn't delay polling. If you stop the Lab while it removes a worktree, it waits up to 10 seconds for that to finish.
+The cleanup runs in the background and doesn't delay polling. If you stop the Lab while it removes a worktree, it waits up to 10 seconds for that to finish. If that isn't enough, or you force the exit with a second Ctrl-C, git still deletes the checkout. `gru clean` then removes the rest, except for the local branch.
 
 ### Build output
 

@@ -503,7 +503,6 @@ async fn prune_archive(days: u64) -> Result<()> {
 }
 
 /// What the scans remember.
-#[derive(Default)]
 struct Memory {
     worktrees: worktree_cleanup::State,
     build_output: Holds,
@@ -527,7 +526,7 @@ impl Cleaner {
         let removing = worktree_cleanup::Removing::default();
         let memory = Memory {
             worktrees: worktree_cleanup::State::new(removing.clone()),
-            ..Memory::default()
+            build_output: Holds::new(),
         };
         Self {
             config: config.clone(),
@@ -572,7 +571,7 @@ impl Cleaner {
         }
         let removal = tokio::time::timeout(STOP_TIMEOUT, self.removing.lock()).await;
         if removal.is_err() {
-            log::warn!("⚠️  Still removing a worktree; `gru clean` removes what is left of it");
+            log::warn!("⚠️  Still removing a worktree; `gru clean` removes what is left, except for its branch");
         }
     }
 }
