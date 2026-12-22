@@ -787,12 +787,7 @@ impl GitRepo {
             // Clone as bare repository
             // `self.host` is a portless identity; clone from the reachable
             // endpoint so a GHES instance off 443 is actually reachable.
-            let url = format!(
-                "https://{}/{}/{}.git",
-                crate::github::gh_endpoint(&self.host),
-                self.owner,
-                self.repo
-            );
+            let url = repo_url(&self.host, &self.owner, &self.repo);
 
             // Create parent directory if it doesn't exist
             if let Some(parent) = self.bare_path.parent() {
@@ -1547,13 +1542,21 @@ async fn is_ancestor(worktree_path: &Path, ancestor: &str, descendant: &str) -> 
     }
 }
 
+/// Where to clone or fetch a repo from.
+pub(crate) fn repo_url(host: &str, owner: &str, repo: &str) -> String {
+    let endpoint = crate::github::gh_endpoint(host);
+    format!("https://{endpoint}/{owner}/{repo}.git")
+}
+
 /// Gets the commits of a PR into the repo without updating any ref. In
 /// particular not `origin/*`: every worktree shares those, and an agent's
 /// `git push --force-with-lease` relies on them.
 ///
-/// After `timeout`, fails with a [`tokio::time::error::Elapsed`].
+/// `remote` is a remote or URL of the repo that has the PR, which isn't `origin`
+/// in a clone of a fork. After `timeout`, fails with a [`tokio::time::error::Elapsed`].
 pub(crate) async fn fetch_pr_head(
     bare_repo: &Path,
+    remote: &str,
     number: u64,
     timeout: std::time::Duration,
 ) -> Result<()> {
@@ -1563,7 +1566,7 @@ pub(crate) async fn fetch_pr_head(
         "--no-tags",
         "--no-write-fetch-head",
         "--refmap=",
-        "origin",
+        remote,
         &head,
     ];
     let fetch = run_git_remote_in(bare_repo, &args);

@@ -88,7 +88,7 @@ fn minion_dir_name(path: &Path) -> Option<&std::ffi::OsStr> {
 /// [`parse_minion_id`], e.g. `issue-42-M0pf` or `M0pf`). Non-standard dirs (e.g. a
 /// prompt's PR-branch dir) have no directory-derived owner; their owners come
 /// from the registry, and no lockfile is created for a non-minion name.
-pub(crate) fn worktree_minion_id(wt: &worktree_scanner::Worktree) -> Option<String> {
+fn worktree_minion_id(wt: &worktree_scanner::Worktree) -> Option<String> {
     minion_id_from_path(&wt.path)
 }
 
@@ -150,7 +150,7 @@ fn enclosing_minion_ids(path: &Path, work_dir: &Path) -> Vec<String> {
 
 /// The minion dir (parent) of a new-style `minion_dir/checkout/` worktree, or
 /// `None` for legacy layouts where the worktree is the minion dir itself.
-pub(crate) fn minion_dir_of(wt: &worktree_scanner::Worktree) -> Option<&Path> {
+fn minion_dir_of(wt: &worktree_scanner::Worktree) -> Option<&Path> {
     if wt
         .path
         .file_name()
@@ -163,15 +163,12 @@ pub(crate) fn minion_dir_of(wt: &worktree_scanner::Worktree) -> Option<&Path> {
     }
 }
 
-/// [`minion_dir_of`], but only if `gru clean` may delete that dir: it must be
+/// A Minion directory, but only if `gru clean` may delete that dir: it must be
 /// strictly inside the workspace `work_dir`. A `checkout/` worktree elsewhere
 /// (e.g. `/tmp/project/checkout`) has its parent left alone, so that parent's
 /// other contents neither block cleanup nor get claimed.
-fn deletable_minion_dir<'w>(
-    wt: &'w worktree_scanner::Worktree,
-    work_dir: &Path,
-) -> Option<&'w Path> {
-    minion_dir_of(wt).filter(|d| {
+fn deletable_minion_dir<'w>(minion_dir: Option<&'w Path>, work_dir: &Path) -> Option<&'w Path> {
+    minion_dir.filter(|d| {
         d.canonicalize()
             .is_ok_and(|c| c.starts_with(work_dir) && c != work_dir)
     })
@@ -1693,7 +1690,13 @@ struct RemoveOptions<'a> {
     /// Stricter checks, for a removal that nobody asked for: a Minion that waits
     /// for an answer keeps its worktree even if its work is over, and only the
     /// merged PR proves that commits aren't lost. Other refs may be out of date.
+    /// Changes to tracked files always count, even to ones like `Cargo.lock`.
+    ///
+    /// Also finishes a removal that ended after the checkout was deleted.
     unattended: bool,
+    /// The worktree as in the registry: the Minion directory, or in the legacy
+    /// layout the checkout. If not given, the checkout's name decides.
+    registry_dir: Option<&'a Path>,
     pr_heads: PrHeadsFn<'a>,
     /// Runs after all checks, right before anything is deleted. If it fails,
     /// the worktree is kept.
@@ -1715,9 +1718,23 @@ async fn remove_worktree(
         force,
         pr_question_ended,
         unattended,
+        registry_dir,
         pr_heads,
         before_removal,
     } = options;
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let around_checkout = match registry_dir {
+        Some(dir) if canonical(dir) == canonical(&wt.path) => None,
+        // Spelled like the checkout's path, which it is compared with below:
+        // git resolves symlinks, and the registry doesn't.
+        Some(dir) => {
+            let parent = wt.path.parent();
+            parent
+                .filter(|parent| canonical(parent) == canonical(dir))
+                .or(Some(dir))
+        }
+        None => minion_dir_of(wt),
+    };
 
     // Capture paths before removal for fallback registry matching.
     // Include both the worktree path and its parent (minion_dir) since
@@ -1727,9 +1744,9 @@ async fn remove_worktree(
         if let Ok(canonical) = wt.path.canonicalize() {
             paths.push(canonical);
         }
-        if let Some(parent) = minion_dir_of(wt) {
-            paths.push(parent.to_path_buf());
-            if let Ok(canonical) = parent.canonicalize() {
+        for dir in around_checkout.into_iter().chain(registry_dir) {
+            paths.push(dir.to_path_buf());
+            if let Ok(canonical) = dir.canonicalize() {
                 paths.push(canonical);
             }
         }
@@ -1743,7 +1760,7 @@ async fn remove_worktree(
     //
     // Claim the whole directory that may be deleted: for checkout/ layouts that
     // is the minion dir, so owners of sibling paths inside it are checked too.
-    let minion_dir = deletable_minion_dir(wt, work_dir);
+    let minion_dir = deletable_minion_dir(around_checkout, work_dir);
     let deletion_root = minion_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| wt.path.clone());
@@ -1770,8 +1787,26 @@ async fn remove_worktree(
         Err(e) => return Ok(Removal::InUse(e.to_string())),
     };
 
+    let gone = unattended
+        && matches!(wt.path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let check_files = || async {
+        if gone {
+            return Ok(WorktreeFileStatus {
+                has_modified: false,
+                only_ephemeral: true,
+                porcelain: String::new(),
+            });
+        }
+        check_worktree_files(&wt.path).await
+    };
+    // Whether there is work that mustn't be deleted without --force.
+    let is_dirty = |status: &WorktreeFileStatus| {
+        let tracked = unattended && status.summary().modified > 0;
+        status.has_modified && (!status.only_ephemeral || tracked)
+    };
+
     // Check if worktree has modified/untracked files
-    let file_status = match check_worktree_files(&wt.path).await {
+    let file_status = match check_files().await {
         Ok(result) => result,
         Err(e) => {
             claims.release(&newly_claimed);
@@ -1780,13 +1815,11 @@ async fn remove_worktree(
             )));
         }
     };
-    let has_modified = file_status.has_modified;
-    let only_ephemeral = file_status.only_ephemeral;
 
     // Without --force, never touch a worktree holding real uncommitted work.
     // Checked here rather than relying on `git worktree remove` refusing, so
     // the minion dir cleanup below can never run for a dirty checkout.
-    if !force && has_modified && !only_ephemeral {
+    if !force && is_dirty(&file_status) {
         claims.release(&newly_claimed);
         return Ok(Removal::Dirty(Some(file_status.summary())));
     }
@@ -1889,9 +1922,9 @@ async fn remove_worktree(
     // status so auto-force never applies to edits made since the first check.
     // This must precede the final owner re-check, which is the last await
     // before removal.
-    let (has_modified, only_ephemeral) = match check_worktree_files(&wt.path).await {
+    let (has_modified, only_ephemeral) = match check_files().await {
         Ok(fresh) => {
-            if !force && fresh.has_modified && !fresh.only_ephemeral {
+            if !force && is_dirty(&fresh) {
                 claims.release(&newly_claimed);
                 return Ok(Removal::Dirty(Some(fresh.summary())));
             }
@@ -1938,6 +1971,19 @@ async fn remove_worktree(
         return Ok(Removal::Kept(format!("{e:#}")));
     }
 
+    // The directory's name may be that of another Minion, whose worktree is
+    // elsewhere.
+    let dirs = [canonical(&wt.path), canonical(&deletion_root)];
+    let is_elsewhere = |id: &String| {
+        claims.owners.iter().any(|owner| {
+            owner.id == *id
+                && !owner.paths.iter().any(|path| dirs.contains(path))
+                && owner.paths.iter().any(|path| path.exists())
+        })
+    };
+    // Unattended, only the paths decide.
+    let entry_id = own_id.clone().filter(|id| !unattended && !is_elsewhere(id));
+
     // Decide whether to use --force flag
     // If user specified --force, use it; otherwise auto-force if only ephemeral files
     let force_needed = force || (has_modified && only_ephemeral);
@@ -1975,7 +2021,8 @@ async fn remove_worktree(
         )
     })?;
 
-    if status.status.success() {
+    // If the checkout is gone, this only drops git's record of it, if any.
+    if gone || status.status.success() {
         // Also remove the branch from the bare repository
         let mut branch_kept = false;
         if let Some((tip, needs_ref_proof)) = &checked {
@@ -2076,7 +2123,7 @@ async fn remove_worktree(
             branch_kept,
             dir_kept,
             entry: (!entry_kept).then_some(RemovedEntry {
-                id: own_id,
+                id: entry_id,
                 paths: paths_for_fallback,
             }),
         })
@@ -2156,6 +2203,7 @@ async fn remove_registry_entries(
 pub(crate) async fn remove_merged_worktree(
     ws: &workspace::Workspace,
     wt: &worktree_scanner::Worktree,
+    registry_dir: &Path,
     before_removal: &dyn Fn() -> Result<()>,
 ) -> Result<Option<String>> {
     // With no Minion known to have been alive before, any that is alive blocks.
@@ -2165,6 +2213,7 @@ pub(crate) async fn remove_merged_worktree(
         force: false,
         pr_question_ended: false,
         unattended: true,
+        registry_dir: Some(registry_dir),
         pr_heads: &github_pr_heads,
         before_removal: Some(before_removal),
     };
@@ -2310,6 +2359,7 @@ async fn remove_worktrees_with(
                 .canonicalize()
                 .is_ok_and(|p| scan.ended_pr_questions.contains(&p)),
             unattended: false,
+            registry_dir: None,
             pr_heads,
             before_removal: None,
         };
@@ -3391,6 +3441,32 @@ mod tests {
 
     /// Commit in `checkout`, then make the commit reachable from `via`:
     /// "branch" (another local branch) or "remote" (a remote-tracking ref).
+    #[tokio::test]
+    async fn test_remove_worktrees_keeps_entry_of_minion_elsewhere() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+        let elsewhere = ws.work().join("owner/repo/minion/issue-2-M009");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let load = || crate::minion_registry::MinionRegistry::load(Some(state.path())).unwrap();
+        // The directory is named after M001, but is M002's.
+        for (id, dir) in [("M001", &elsewhere), ("M002", &minion_dir)] {
+            let mut info = crate::minion_registry::test_support::minion_info();
+            info.worktree = dir.clone();
+            info.mode = crate::minion_registry::MinionMode::Stopped;
+            load().register(id.to_string(), info).unwrap();
+        }
+        let acquire = locker(state.path());
+        let owners = registry_owners(load().list());
+        let dir = Some(state.path());
+        remove_worktrees(&ws, &scan_of(wt), false, owners, &acquire, None, dir)
+            .await
+            .unwrap();
+        assert!(!minion_dir.exists());
+        let ids: Vec<_> = load().list().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["M001"]);
+    }
+
     #[tokio::test]
     async fn test_remove_worktrees_cleans_branch_preserved_elsewhere() {
         for via in ["branch", "remote"] {

@@ -259,7 +259,8 @@ This is only for merged PRs. Run `gru clean` for worktrees whose PR or issue was
 The checks are those of `gru clean` without `--force`, a little stricter. The worktree stays if:
 
 - its Minion, or another one that uses it, is running or waiting for an answer
-- it has uncommitted changes
+- it has uncommitted changes, including changes to tracked files such as `Cargo.lock` that `gru clean` ignores
+- the Lab still has to remove `gru:blocked` or `gru:waiting` from its PR or issue
 - its branch has commits that aren't in the merged PR, even if they are on another branch
 - another branch than the PR's is checked out
 - the Minion's directory has files that Gru didn't create
@@ -271,7 +272,7 @@ The Minion's event log, `events.jsonl`, moves to `~/.gru/archive/<minion-id>/`. 
 
 After the removal, `gru resume`, `gru attach` and `gru logs` no longer find the Minion.
 
-The cleanup runs in the background and doesn't delay polling. If you stop the Lab while it removes a worktree, it waits up to 10 seconds for that to finish. If that isn't enough, or you force the exit with a second Ctrl-C, git still deletes the checkout. `gru clean` then removes the rest, except for the local branch.
+The cleanup runs in the background and doesn't delay polling. If you stop the Lab while it removes a worktree, it waits up to 10 seconds for that to finish. If that isn't enough, or you force the exit with a second Ctrl-C, git still deletes the checkout, and the next Lab removes the rest.
 
 ### Build output
 
