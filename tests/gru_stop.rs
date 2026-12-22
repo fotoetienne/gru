@@ -145,8 +145,8 @@ impl Running {
         fs::write(&agent, agent_script(agent_setup)).unwrap();
 
         // `sh` runs the file named `do`, and `ps` shows a `gru do` worker.
-        let dir = self.fixture.root.path().join("worker");
-        fs::create_dir(&dir).unwrap();
+        // It runs in the Minion's directory, since its entry has no start time.
+        let dir = self.checkout().parent().unwrap().to_path_buf();
         let script = format!(
             "(cd '{}' && exec '{}' --print --output-format stream-json rebase) &\nwait\n",
             self.checkout().display(),
@@ -208,6 +208,11 @@ fn stops_worker_and_agent_of_a_first_run() {
     own_session.kill().unwrap();
     own_session.wait().unwrap();
     minion.assert_stopped(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("`gru lab` for this repo resumes"),
+        "{stdout}"
+    );
     assert!(session_running, "an unrelated process was stopped");
 }
 
@@ -260,6 +265,41 @@ fn reports_agent_that_ignores_sigterm_and_force_kills_it() {
     assert_eq!(entry["pid"], minion.agent);
 
     minion.assert_stopped(&minion.stop(&["--force"]));
+}
+
+/// Linux reads working directories from `/proc`, without `lsof`.
+#[cfg(target_os = "macos")]
+#[test]
+fn fails_if_an_agents_directory_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut minion = Running::start("");
+    let mut worker = minion.switch_to_rebase("");
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    let lsof = minion.fixture.root.path().join("bin/lsof");
+    fs::write(&lsof, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&lsof, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = minion.stop(&[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stderr.contains(&format!("PID {}:", minion.agent)),
+        "{stderr}"
+    );
+    assert!(is_running(minion.agent), "signalled without knowing whose");
+    assert_eq!(minion.fixture.minion().1["status"], "active");
+
+    // Fails once, then works: the failure isn't remembered.
+    fs::write(
+        &lsof,
+        "#!/bin/sh\n[ -e \"$HOME/failed\" ] || { touch \"$HOME/failed\"; exit 1; }\n\
+         exec /usr/sbin/lsof \"$@\"\n",
+    )
+    .unwrap();
+    minion.assert_stopped(&minion.stop(&[]));
+    assert!(minion.fixture.home.join("failed").exists());
 }
 
 /// Nothing but the first `gru stop` ties this process to the Minion.

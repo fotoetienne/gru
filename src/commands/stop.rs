@@ -93,13 +93,16 @@ pub(crate) async fn handle_stop(id: String, force: bool) -> Result<i32> {
 
     // Update registry to mark minion as stopped
     let minion_id = minion.minion_id.clone();
-    with_registry(move |registry| {
+    let interrupted = with_registry(move |registry| {
         registry.update(&minion_id, |info| {
             info.status = "stopped".to_string();
             info.clear_pid();
             info.stop_survivors.clear();
             info.mode = MinionMode::Stopped;
-        })
+        })?;
+        Ok(registry
+            .get(&minion_id)
+            .is_some_and(|info| info.orchestration_phase.is_active()))
     })
     .await
     .context("The Minion's processes have ended, but it couldn't be recorded as stopped")?;
@@ -109,12 +112,31 @@ pub(crate) async fn handle_stop(id: String, force: bool) -> Result<i32> {
     println!("\n✅ Minion {} stopped", minion.minion_id);
     println!("💡 Worktree preserved at: {}", checkout_path.display());
     println!("   To clean up, run: gru clean");
+    if interrupted {
+        println!(
+            "⚠️  It was stopped mid-work, so a running `gru lab` for this repo resumes it on a \
+             later poll (unless started with --no-resume)."
+        );
+    }
 
     Ok(0)
 }
 
 /// Says what is still running after `gru stop` gave up waiting.
 fn report_incomplete(minion_id: &str, stopped: &Stopped, force: bool) {
+    if !stopped.unplaced.is_empty() {
+        eprintln!(
+            "❌ Can't tell whether Minion {minion_id} is stopped. These may belong to it, but \
+             their working directory couldn't be read:"
+        );
+        for process in &stopped.unplaced {
+            eprintln!("   {}", process.describe());
+        }
+        eprintln!("   Try again, or stop them by hand if they are the Minion's.");
+        if stopped.remaining.is_empty() {
+            return;
+        }
+    }
     if stopped.remaining.is_empty() {
         eprintln!(
             "❌ Minion {minion_id} is not stopped: another gru process holds its lock. \
@@ -135,7 +157,7 @@ fn report_incomplete(minion_id: &str, stopped: &Stopped, force: bool) {
 /// another takes its place, so that the Minion still counts as running: `gru
 /// lab` doesn't resume it next to that process, and `gru clean` keeps its
 /// checkout.
-async fn record_survivors(minion_id: &str, remaining: &[Process]) {
+pub(super) async fn record_survivors(minion_id: &str, remaining: &[Process]) {
     let names = agent_process_match_names();
     let Some(survivor) = remaining
         .iter()
@@ -206,6 +228,9 @@ pub(crate) struct Stopped {
     pub(crate) signalled: usize,
     /// Processes that didn't end in time.
     pub(crate) remaining: Vec<Process>,
+    /// Processes that may be the Minion's, but whose working directory couldn't
+    /// be read until the end. They weren't signalled.
+    pub(crate) unplaced: Vec<Process>,
     /// Another process held the lock until the end.
     lock_missing: bool,
     _lock: Option<MinionLock>,
@@ -214,7 +239,7 @@ pub(crate) struct Stopped {
 impl Stopped {
     /// Whether nothing of the Minion is running any more.
     pub(crate) fn is_complete(&self) -> bool {
-        self.remaining.is_empty() && !self.lock_missing
+        self.remaining.is_empty() && self.unplaced.is_empty() && !self.lock_missing
     }
 }
 
@@ -241,12 +266,14 @@ pub(crate) async fn stop_processes(
     let mut started = Instant::now();
     loop {
         let live = processes.refresh().await?;
+        let nothing_left = live.is_empty() && processes.unplaced().is_empty();
 
-        if live.is_empty() {
+        if nothing_left {
             if lock == Lock::Ignore || held_lock.is_some() {
                 return Ok(Stopped {
                     signalled: stopped.len(),
                     remaining: live,
+                    unplaced: Vec::new(),
                     lock_missing: false,
                     _lock: held_lock,
                 });
@@ -266,7 +293,8 @@ pub(crate) async fn stop_processes(
             if kill || how != How::TerminateThenKill || live.is_empty() {
                 return Ok(Stopped {
                     signalled: stopped.len(),
-                    lock_missing: live.is_empty(),
+                    lock_missing: nothing_left,
+                    unplaced: processes.unplaced().to_vec(),
                     remaining: live,
                     _lock: held_lock,
                 });
