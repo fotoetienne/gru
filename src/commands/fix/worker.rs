@@ -433,7 +433,11 @@ pub(crate) async fn run_agent_phase(
     // continues it.
     if let (Some(reason), Some(issue_num)) = (failed_with_question, issue_ctx.issue_num) {
         log::error!("🚨 Minion {} is waiting again: {reason}", wt_ctx.minion_id);
-        let latest = replies.as_ref().and_then(question::Replies::latest_id);
+        // Replies the agent wasn't given are still to be tried.
+        let latest = replies
+            .as_ref()
+            .filter(|_| told_of_answer)
+            .and_then(question::Replies::latest_id);
         question::wait_again(issue_ctx, issue_num, &wt_ctx.minion_id, latest, &reason).await;
         return result.map(Some);
     }

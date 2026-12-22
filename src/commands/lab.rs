@@ -2357,10 +2357,12 @@ async fn restore_waiting_label(host: &str, owner: &str, repo: &str, issue: u64, 
 }
 
 /// Picks the issue's latest Minion if it asked a question and can still be
-/// resumed. An older one doesn't count: `--force-new` replaced it.
+/// resumed. An older one doesn't count: `--force-new` replaced it. One-shot
+/// Minions (`prompt`, `review`) don't replace it.
 fn find_waiting_owner(minions: &[(String, MinionInfo)]) -> Option<String> {
     minions
         .iter()
+        .filter(|(_, info)| crate::minion_registry::is_pr_monitoring_command(&info.command))
         .max_by_key(|(_, info)| info.last_activity)
         .filter(|(_, info)| {
             info.orchestration_phase == OrchestrationPhase::Waiting && info.has_resumable_dir()
@@ -6674,6 +6676,9 @@ esac
         newer.set_phase(OrchestrationPhase::RunningAgent);
         newer.last_activity += chrono::Duration::seconds(1);
         assert_eq!(owner(&[&waiting, &newer]), None);
+        // A one-shot Minion doesn't.
+        newer.command = "prompt".to_string();
+        assert_eq!(owner(&[&waiting, &newer]), Some("M000".to_string()));
     }
 
     #[test]

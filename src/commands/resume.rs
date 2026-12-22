@@ -1873,6 +1873,10 @@ esac"#,
             assert_eq!(fx.resume(None).await.unwrap(), 0);
             gh_with_replies(&fx);
             std::fs::remove_file(fx.home.join("gh.calls")).unwrap();
+            assert_eq!(fx.resume(Some("Use C")).await.unwrap(), 7);
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+            assert_eq!(info.failed_answer, None, "the agent never got the replies");
             assert_eq!(fx.resume(None).await.unwrap(), 7);
 
             let gh = fx.gh_calls();
