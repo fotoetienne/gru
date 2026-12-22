@@ -1250,6 +1250,9 @@ struct RegistryOwner {
     run_dir: Option<PathBuf>,
     /// Whether the entry's PID/mode says the process is alive.
     pid_alive: bool,
+    /// Whether the Minion waits for an answer to a question. It has no process,
+    /// but its session and uncommitted work are needed later.
+    waiting: bool,
 }
 
 /// Snapshot registry entries for deletion-time ownership checks.
@@ -1266,6 +1269,8 @@ fn registry_owners(
                 paths,
                 run_dir: info.run_dir.clone().map(canon),
                 pid_alive: registry_pid_alive(&info),
+                waiting: info.orchestration_phase
+                    == crate::minion_registry::OrchestrationPhase::Waiting,
             }
         })
         .collect()
@@ -1283,7 +1288,8 @@ fn acquire_minion_lock(id: &str) -> Option<crate::minion_lock::MinionLock> {
 /// Why [`Claims`] refused a path.
 #[derive(Debug, PartialEq)]
 enum ClaimError {
-    /// An owner is running (live PID or held lock) or its lock couldn't be taken.
+    /// An owner is running (live PID or held lock), waits for an answer, or its
+    /// lock couldn't be taken.
     Owner {
         id: String,
         /// Set when the blocker owns a directory enclosing the target rather than
@@ -1310,7 +1316,7 @@ impl std::fmt::Display for ClaimError {
             Self::Owner { id, enclosing } => {
                 write!(
                     f,
-                    "Could not lock minion {} (running or lock unavailable)",
+                    "Could not lock minion {} (running, waiting for an answer, or lock unavailable)",
                     id
                 )?;
                 if let Some(p) = enclosing {
@@ -1333,6 +1339,9 @@ impl std::fmt::Display for ClaimError {
 struct JudgedCheckout {
     path: PathBuf,
     ids: HashSet<String>,
+    /// GitHub says the work is over (PR merged / issue closed), so nobody will
+    /// answer a question asked here any more. Other statuses don't show that.
+    finished: bool,
 }
 
 impl JudgedCheckout {
@@ -1342,6 +1351,7 @@ impl JudgedCheckout {
                 .canonicalize()
                 .unwrap_or_else(|_| checkout.to_path_buf()),
             ids: HashSet::new(),
+            finished: false,
         }
     }
 }
@@ -1491,12 +1501,17 @@ impl<'a> Claims<'a> {
         // time: the scan judged it terminal (PR merged / issue closed) for this
         // checkout. A live owner of an overlapping path (e.g. a prompt on
         // `<checkout>/src`) was never judged and always blocks.
+        //
+        // An owner waiting for an answer blocks too, even if it asked after the
+        // scan, unless the scan found the work on this checkout finished.
         for id in &ids {
-            for o in self.owners.iter().filter(|o| &o.id == id && o.pid_alive) {
-                let exempt = self.scan_alive_ids.contains(id)
-                    && judged
-                        .as_deref()
-                        .is_some_and(|j| j.ids.contains(id) || o.paths.contains(&j.path));
+            let blocking = |o: &&RegistryOwner| &o.id == id && (o.pid_alive || o.waiting);
+            for o in self.owners.iter().filter(blocking) {
+                let exempt = judged.as_deref().is_some_and(|j| {
+                    (j.ids.contains(id) || o.paths.contains(&j.path))
+                        && (!o.pid_alive || self.scan_alive_ids.contains(id))
+                        && (!o.waiting || j.finished)
+                });
                 if !exempt {
                     return Err(blocked(id));
                 }
@@ -1532,7 +1547,11 @@ impl<'a> Claims<'a> {
             id: id.to_string(),
             enclosing: None,
         };
-        if self.owners.iter().any(|o| o.id == id && o.pid_alive) {
+        if self
+            .owners
+            .iter()
+            .any(|o| o.id == id && (o.pid_alive || o.waiting))
+        {
             return Err(blocked());
         }
         if self.held.contains_key(id) {
@@ -1686,7 +1705,14 @@ async fn remove_worktrees_with(
         let deletion_root = minion_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| wt.path.clone());
-        let mut judged = JudgedCheckout::new(&wt.path);
+        let mut judged = JudgedCheckout {
+            finished: matches!(
+                status,
+                worktree_scanner::WorktreeStatus::PrMerged
+                    | worktree_scanner::WorktreeStatus::IssueClosed
+            ),
+            ..JudgedCheckout::new(&wt.path)
+        };
         // Also every minion named by an enclosing dir (a checkout at
         // `issue-1-M001/notes/checkout` sits inside M001's dir): it may hold its
         // lock without a registry entry.
@@ -3695,6 +3721,7 @@ mod tests {
             ],
             run_dir: None,
             pid_alive: false,
+            waiting: false,
         }];
         let mut scan = scan_of(wt1);
         scan.cleanable
@@ -3747,6 +3774,7 @@ mod tests {
             paths: vec![checkout.canonicalize().unwrap().join("src")],
             run_dir: None,
             pid_alive: false,
+            waiting: false,
         }];
         let state = tempfile::tempdir().unwrap();
         let _running =
@@ -3779,6 +3807,7 @@ mod tests {
             paths: vec![checkout.canonicalize().unwrap()],
             run_dir: None,
             pid_alive: true,
+            waiting: false,
         }];
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
@@ -3795,6 +3824,43 @@ mod tests {
         .unwrap();
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn test_remove_worktrees_keeps_minion_that_asked_since_scan() {
+        use worktree_scanner::WorktreeStatus;
+        for (status, kept) in [
+            (WorktreeStatus::MinionStopped, true),
+            (WorktreeStatus::RemoteDeleted, true),
+            (WorktreeStatus::IssueClosed, false),
+            (WorktreeStatus::PrMerged, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (ws, wt, minion_dir) = setup_minion_worktree(root.path());
+            let checkout = wt.path.clone();
+            let mut info = crate::minion_registry::test_support::minion_info();
+            info.worktree = minion_dir;
+            // The scan saw a stopped Minion; the re-read registry a waiting one.
+            info.set_phase(crate::minion_registry::OrchestrationPhase::Waiting);
+            let refresh: RefreshFn<'_> =
+                Box::new(move || Some(registry_owners(vec![("M001".to_string(), info.clone())])));
+            let state = tempfile::tempdir().unwrap();
+            let acquire = locker(state.path());
+            let label = format!("{status:?}");
+            let code = remove_worktrees(
+                &ws,
+                &scan_with(vec![(wt, status)]),
+                true,
+                Vec::new(),
+                &acquire,
+                Some(refresh),
+                Some(state.path()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0, "{label}");
+            assert_eq!(checkout.join("main.rs").exists(), kept, "{label}");
+        }
     }
 
     #[tokio::test]
@@ -3841,6 +3907,7 @@ mod tests {
             paths: vec![home.join("ad-hoc/M0pr")],
             run_dir: Some(home.clone()),
             pid_alive: true,
+            waiting: false,
         }];
         let mut claims = Claims::new(owners, HashSet::new(), &acquire);
         assert_eq!(claims.claim(&target, None).unwrap(), Vec::<String>::new());
@@ -3861,6 +3928,7 @@ mod tests {
             paths: vec![dir.path().canonicalize().unwrap()],
             run_dir: None,
             pid_alive: false,
+            waiting: false,
         }];
         let mut claims = Claims::new(owners, HashSet::new(), &acquire);
         claims.claim(dir.path(), Some("M001")).unwrap();
@@ -3885,6 +3953,7 @@ mod tests {
             paths: vec![dir.path().canonicalize().unwrap()],
             run_dir: None,
             pid_alive: true,
+            waiting: false,
         }];
         let scan_alive: HashSet<String> = ["M001".to_string()].into_iter().collect();
         let mut claims = Claims::new(owners.clone(), scan_alive.clone(), &acquire);
@@ -4061,6 +4130,7 @@ mod tests {
             paths: vec![checkout_path.join("src")],
             run_dir: None,
             pid_alive: true,
+            waiting: false,
         }];
         let scan_alive: HashSet<String> = ["M0pr".to_string()].into_iter().collect();
         let mut claims = Claims::new(owners, scan_alive, &acquire);
@@ -4167,6 +4237,7 @@ mod tests {
             paths: vec![notes.canonicalize().unwrap()],
             run_dir: None,
             pid_alive: true,
+            waiting: false,
         }];
         let state = tempfile::tempdir().unwrap();
         let acquire = locker(state.path());
@@ -4201,6 +4272,7 @@ mod tests {
             paths: vec![canonical.clone(), canonical],
             run_dir: None,
             pid_alive: true,
+            waiting: false,
         }];
         let mut scan = scan_of(wt);
         scan.alive_ids.insert("M0pr".to_string());
@@ -4259,6 +4331,7 @@ mod tests {
             paths: vec![dir.clone()],
             run_dir: None,
             pid_alive: true,
+            waiting: false,
         }];
         let scan_alive: HashSet<String> = ["M0pr".to_string()].into_iter().collect();
         let state = tempfile::tempdir().unwrap();
@@ -4327,6 +4400,7 @@ mod tests {
             paths: vec![path.join("src")],
             run_dir: None,
             pid_alive: true,
+            waiting: false,
         };
         let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire)
             .with_refresh(Box::new(move || Some(vec![late.clone()])));
@@ -4362,6 +4436,7 @@ mod tests {
             paths: vec![repo_dir.clone()],
             run_dir: None,
             pid_alive: true,
+            waiting: false,
         }];
         let acquire = locker(state.path());
         let mut claims = Claims::new(owners, HashSet::new(), &acquire);
@@ -4719,6 +4794,7 @@ mod tests {
             paths: vec![child.canonicalize().unwrap()],
             run_dir: None,
             pid_alive: true,
+            waiting: false,
         }];
         let state = tempfile::tempdir().unwrap();
         let _child_running =

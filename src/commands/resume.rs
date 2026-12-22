@@ -345,12 +345,10 @@ async fn check_resumption_preconditions(
     let effective_timeout: Option<String> = if timeout_opt.is_some() {
         timeout_opt
     } else if let Some(deadline) = timeout_deadline {
-        let remaining = deadline - Utc::now();
-        if remaining.num_seconds() > 0 {
-            Some(format!("{}s", remaining.num_seconds()))
-        } else {
+        match remaining_timeout(deadline) {
+            Some(remaining) => Some(remaining),
             // Deadline just passed between the check above and here — treat as expired
-            return Err(expire(&minion.minion_id, deadline, waiting).await);
+            None => return Err(expire(&minion.minion_id, deadline, waiting).await),
         }
     } else {
         None
@@ -406,14 +404,30 @@ async fn expire(minion_id: &str, deadline: DateTime<Utc>, waiting: bool) -> anyh
         mark_minion_failed(minion_id).await;
         "Marking as failed."
     };
+    deadline_error(minion_id, deadline, outcome)
+}
+
+/// The error for a resume after `deadline`; `outcome` says what becomes of the
+/// Minion.
+pub(crate) fn deadline_error(
+    minion_id: &str,
+    deadline: DateTime<Utc>,
+    outcome: &str,
+) -> anyhow::Error {
     anyhow::anyhow!(
         "Minion {minion_id} has passed its timeout deadline ({deadline}). {outcome}\n\
          To continue it anyway, run `gru resume {minion_id} --timeout <duration>`."
     )
 }
 
+/// The `--timeout` value for the time left until `deadline`, if any is left.
+pub(crate) fn remaining_timeout(deadline: DateTime<Utc>) -> Option<String> {
+    let seconds = (deadline - Utc::now()).num_seconds();
+    (seconds > 0).then(|| format!("{seconds}s"))
+}
+
 /// The time `timeout` (a `--timeout` value) from now.
-fn deadline_after(timeout: &str) -> Result<DateTime<Utc>> {
+pub(crate) fn deadline_after(timeout: &str) -> Result<DateTime<Utc>> {
     chrono::TimeDelta::from_std(parse_timeout(timeout)?)
         .ok()
         .and_then(|delta| Utc::now().checked_add_signed(delta))
@@ -423,7 +437,7 @@ fn deadline_after(timeout: &str) -> Result<DateTime<Utc>> {
 /// The deadline to store after a resume with `--timeout`. A Minion without a
 /// deadline doesn't gain one, and an existing one never moves earlier: a short
 /// `--timeout` limits only this run, not when the Minion expires.
-fn extend_deadline(
+pub(crate) fn extend_deadline(
     current: Option<DateTime<Utc>>,
     extended: Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
@@ -1415,26 +1429,175 @@ esac"#,
             assert!(!fx.info().await.answer_pending);
         }
 
+        /// A `gh` whose issue #42 has `labels`, and that fails on `failing` calls.
+        fn gh_with_labels(fx: &Fixture, labels: &[&str], failing: &str) {
+            let labels: Vec<_> = labels
+                .iter()
+                .map(|l| serde_json::json!({"name": l}))
+                .collect();
+            let issue = serde_json::json!({"title": "t", "body": "", "labels": labels});
+            Fixture::script(
+                &fx.home.join("gh"),
+                &format!(
+                    r#"printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    {failing}) echo "failed" >&2; exit 1 ;;
+    "pr create"*) echo https://github.com/o/r/pull/7 ;;
+    "issue view"*) echo '{issue}' ;;
+esac"#
+                ),
+            );
+        }
+
         #[tokio::test]
         async fn test_leftover_waiting_label_is_removed_with_pr() {
             if ran_in_child("test_leftover_waiting_label_is_removed_with_pr") {
                 return;
             }
             let fx = Fixture::new(OrchestrationPhase::RunningAgent, COMMIT).await;
-            Fixture::script(
-                &fx.home.join("gh"),
-                r#"printf '%s\n' "$*" >> "$HOME/gh.calls"
-case "$*" in
-    "pr create"*) echo https://github.com/o/r/pull/7 ;;
-    "issue view"*) echo '{"title":"t","body":"","labels":[{"name":"gru:waiting"}]}' ;;
-esac"#,
-            );
+            gh_with_labels(&fx, &["gru:waiting", "bug"], "none");
             assert_eq!(fx.resume(None).await.unwrap(), 0);
             let gh = fx.gh_calls();
             assert!(
-                gh.contains("issue edit 42 --repo o/r --remove-label gru:waiting"),
+                gh.contains(
+                    "issue edit 42 --repo o/r --add-label gru:done --remove-label gru:waiting\n"
+                ),
                 "{gh}"
             );
+        }
+
+        /// The repo may not have `gru:blocked` or `gru:failed` at all.
+        #[tokio::test]
+        async fn test_question_removes_only_present_labels() {
+            if ran_in_child("test_question_removes_only_present_labels") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &question_script()).await;
+            gh_with_labels(&fx, &["gru:in-progress"], "none");
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            let gh = fx.gh_calls();
+            assert!(
+                gh.contains("--add-label gru:waiting --remove-label gru:in-progress\n"),
+                "{gh}"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_minion_keeps_waiting_if_label_stays() {
+            if ran_in_child("test_minion_keeps_waiting_if_label_stays") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &ask_then_commit()).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            gh_with_labels(&fx, &["gru:waiting"], r#"*"--remove-label gru:waiting"*"#);
+            let err = fx.resume(None).await.unwrap_err();
+            assert!(format!("{err:#}").contains("gru:waiting"), "{err:#}");
+            assert_eq!(fx.claude_runs(), 1, "the agent isn't started");
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+            assert_eq!((info.mode, info.pid), (MinionMode::Stopped, None));
+            assert!(info.answer_pending);
+
+            gh_with_labels(&fx, &["gru:waiting"], "none");
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 2);
+        }
+
+        #[tokio::test]
+        async fn test_question_of_review_is_ignored() {
+            if ran_in_child("test_question_of_review_is_ignored") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &question_script()).await;
+            with_registry(|reg| reg.update("M001", |info| info.command = "review".to_string()))
+                .await
+                .unwrap();
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 1);
+            let gh = fx.gh_calls();
+            assert!(!gh.contains("gru:question"), "{gh}");
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+        }
+
+        #[tokio::test]
+        async fn test_fresh_session_is_told_about_question() {
+            if ran_in_child("test_fresh_session_is_told_about_question") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, COMMIT).await;
+            // Asked, but the backend never reported a session to resume.
+            with_registry(|reg| {
+                reg.update("M001", |info| {
+                    info.set_phase(OrchestrationPhase::Waiting);
+                    info.answer_pending = true;
+                    info.session_established = Some(false);
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            let claude = fx.claude_calls();
+            assert_eq!(fx.claude_runs(), 0, "{claude}");
+            assert!(
+                claude.contains("contains `<!-- gru:question minion_id=M001 `"),
+                "{claude}"
+            );
+            assert!(!fx.info().await.answer_pending);
+        }
+
+        /// `gru do 42` on a Minion waiting for an answer. The spawned worker is
+        /// this test binary, which rejects the arguments.
+        #[tokio::test]
+        async fn test_do_continues_waiting_minion_like_resume() {
+            if ran_in_child("test_do_continues_waiting_minion_like_resume") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, "").await;
+            std::fs::write(
+                fx.home.join(".gru/config.toml"),
+                "[agent]\nquestions = false\n",
+            )
+            .unwrap();
+            assert!(!crate::config::questions_enabled(("github.com", "o", "r")));
+            with_registry(|reg| {
+                reg.update("M001", |info| {
+                    info.set_phase(OrchestrationPhase::Waiting);
+                    info.timeout_deadline = Some(Utc::now() - chrono::Duration::hours(1));
+                })
+            })
+            .await
+            .unwrap();
+            let run = |timeout: Option<&str>, no_questions: bool| {
+                let opts = crate::commands::fix::FixOptions {
+                    timeout: timeout.map(str::to_string),
+                    review_timeout: None,
+                    monitor_timeout: None,
+                    quiet: true,
+                    force_new: false,
+                    agent: None,
+                    no_watch: true,
+                    auto_merge: false,
+                    detach: true,
+                    discuss: false,
+                    ignore_deps: true,
+                    no_questions,
+                    worker: None,
+                };
+                crate::commands::fix::handle_fix("https://github.com/o/r/issues/42", opts)
+            };
+
+            let err = run(None, false).await.unwrap_err();
+            assert!(err.to_string().contains("--timeout"), "{err}");
+            let log = fx.home.join(".gru/work/o/r/minion/issue-42-M001/gru.log");
+            assert!(!log.exists(), "no worker was started");
+
+            assert_eq!(run(Some("10m"), false).await.unwrap(), 0);
+            assert!(log.exists());
+            let info = fx.info().await;
+            assert!(info.timeout_deadline.unwrap() > Utc::now());
+            assert_eq!(info.attempt_count, 0);
+            assert!(!info.no_questions, "the config is for new Minions");
         }
 
         #[tokio::test]

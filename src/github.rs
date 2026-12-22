@@ -1966,7 +1966,8 @@ pub(crate) async fn claim_issue_via_cli(
     .await
 }
 
-/// Mark an issue as done: add gru:done, remove in-progress/blocked/failed.
+/// Mark an issue as done: add gru:done, remove in-progress/blocked/failed and
+/// a leftover gru:waiting.
 ///
 /// A resumed Minion can finish an issue that an earlier run blocked or failed.
 ///
@@ -1981,13 +1982,17 @@ pub(crate) async fn mark_issue_done_via_cli(
     repo: &str,
     number: u64,
 ) -> Result<()> {
-    edit_labels_via_cli(
+    let remove = [labels::IN_PROGRESS, labels::BLOCKED, labels::FAILED];
+    let leftover = [labels::WAITING];
+    transition_labels(
         host,
         owner,
         repo,
         number,
-        &[labels::DONE],
-        &[labels::IN_PROGRESS, labels::BLOCKED, labels::FAILED],
+        labels::DONE,
+        &remove,
+        &leftover,
+        None,
     )
     .await
 }
@@ -2005,13 +2010,17 @@ pub(crate) async fn mark_issue_failed_via_cli(
     repo: &str,
     number: u64,
 ) -> Result<()> {
-    edit_labels_via_cli(
+    let remove = [labels::IN_PROGRESS, labels::BLOCKED];
+    let leftover = [labels::WAITING];
+    transition_labels(
         host,
         owner,
         repo,
         number,
-        &[labels::FAILED],
-        &[labels::IN_PROGRESS, labels::BLOCKED],
+        labels::FAILED,
+        &remove,
+        &leftover,
+        None,
     )
     .await
 }
@@ -2085,65 +2094,104 @@ pub(crate) async fn mark_issue_blocked_via_cli(
     repo: &str,
     number: u64,
 ) -> Result<()> {
-    edit_labels_via_cli(
+    let remove = [labels::IN_PROGRESS, labels::DONE, labels::FAILED];
+    let leftover = [labels::WAITING];
+    transition_labels(
         host,
         owner,
         repo,
         number,
-        &[labels::BLOCKED],
-        &[labels::IN_PROGRESS, labels::DONE, labels::FAILED],
+        labels::BLOCKED,
+        &remove,
+        &leftover,
+        None,
     )
     .await
 }
 
+/// Adds the state label `add` to an issue and removes those of `remove` and
+/// `leftover` that it has.
+///
+/// Looks first, because `gh` fails on removing a label the repo doesn't have.
+/// If the labels can't be read, tries to remove all of `remove`, but not
+/// `leftover`: labels an earlier transition should already have removed.
+#[allow(clippy::too_many_arguments)]
+async fn transition_labels(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    add: &str,
+    remove: &[&str],
+    leftover: &[&str],
+    max_retries: Option<u32>,
+) -> Result<()> {
+    let present = match get_issue_via_cli(owner, repo, host, number).await {
+        Ok(issue) => remove
+            .iter()
+            .chain(leftover)
+            .copied()
+            .filter(|label| {
+                issue
+                    .labels
+                    .iter()
+                    .any(|l| l.name.eq_ignore_ascii_case(label))
+            })
+            .collect(),
+        Err(e) => {
+            log::debug!("Failed to read the labels of issue #{number}: {e:#}");
+            remove.to_vec()
+        }
+    };
+    edit_labels_with_retries(host, owner, repo, number, &[add], &present, max_retries).await
+}
+
+/// [`transition_labels`] with retries, creating the label `add` if the repo
+/// doesn't have it (e.g. because it was set up by an older Gru version).
+async fn transition_creating_label(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    add: &str,
+    remove: &[&str],
+) -> Result<()> {
+    let retries = Some(DEFAULT_MAX_RETRIES);
+    let Err(e) = transition_labels(host, owner, repo, number, add, remove, &[], retries).await
+    else {
+        return Ok(());
+    };
+    if !format!("{e:#}").contains(&format!("'{add}' not found")) {
+        return Err(e);
+    }
+    let (color, description) =
+        labels::get_label_info(add).with_context(|| format!("{add} is not in ALL_LABELS"))?;
+    create_label_via_cli(host, owner, repo, add, color, description).await?;
+    transition_labels(host, owner, repo, number, add, remove, &[], retries).await
+}
+
 /// Mark an issue as waiting for an answer: add gru:waiting, remove
 /// in-progress/blocked/failed.
-///
-/// Repos set up by a Gru version without `gru:waiting` don't have the label
-/// yet, so it is created if GitHub doesn't know it.
 pub(crate) async fn mark_issue_waiting_via_cli(
     host: &str,
     owner: &str,
     repo: &str,
     number: u64,
 ) -> Result<()> {
-    let add = [labels::WAITING];
     let remove = [labels::IN_PROGRESS, labels::BLOCKED, labels::FAILED];
-    let retries = Some(DEFAULT_MAX_RETRIES);
-    let Err(e) = edit_labels_with_retries(host, owner, repo, number, &add, &remove, retries).await
-    else {
-        return Ok(());
-    };
-    if !format!("{e:#}").contains(&format!("'{}' not found", labels::WAITING)) {
-        return Err(e);
-    }
-    let (color, description) =
-        labels::get_label_info(labels::WAITING).context("gru:waiting is not in ALL_LABELS")?;
-    create_label_via_cli(host, owner, repo, labels::WAITING, color, description).await?;
-    edit_labels_with_retries(host, owner, repo, number, &add, &remove, retries).await
+    transition_creating_label(host, owner, repo, number, labels::WAITING, &remove).await
 }
 
 /// Mark a waiting issue as being worked on again: add gru:in-progress, remove
 /// gru:waiting.
-///
-/// Only for issues that had `gru:waiting`: `gh` rejects removing a label the
-/// repo doesn't have, which is why the other transitions don't remove it.
 pub(crate) async fn mark_issue_resumed_via_cli(
     host: &str,
     owner: &str,
     repo: &str,
     number: u64,
 ) -> Result<()> {
-    edit_labels_with_retries(
-        host,
-        owner,
-        repo,
-        number,
-        &[labels::IN_PROGRESS],
-        &[labels::WAITING],
-        Some(DEFAULT_MAX_RETRIES),
-    )
-    .await
+    let remove = [labels::WAITING];
+    transition_creating_label(host, owner, repo, number, labels::IN_PROGRESS, &remove).await
 }
 
 // ============================================================================

@@ -135,6 +135,26 @@ pub(crate) async fn run_agent_phase(
         _ => 0,
     };
 
+    // Before anything else changes: with `gru:waiting` left on it, the Lab would
+    // never retry the issue. Stopping here leaves the Minion as it was.
+    if let Some(issue_num) = issue_ctx.issue_num.filter(|_| answer_pending) {
+        if let Err(e) = crate::github::mark_issue_resumed_via_cli(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            issue_num,
+        )
+        .await
+        {
+            crate::minion_registry::revert_to_stopped(&wt_ctx.minion_id).await;
+            return Err(e.context(format!(
+                "Failed to replace '{}' on issue #{issue_num}, so Minion {} was not continued",
+                crate::labels::WAITING,
+                wt_ctx.minion_id
+            )));
+        }
+    }
+
     update_orchestration_phase(&wt_ctx.minion_id, OrchestrationPhase::RunningAgent).await;
     set_quota_paused_until(&wt_ctx.minion_id, None).await;
 
@@ -152,22 +172,6 @@ pub(crate) async fn run_agent_phase(
         };
         &detached_ctx
     };
-
-    if let Some(issue_num) = issue_ctx.issue_num.filter(|_| answer_pending) {
-        if let Err(e) = crate::github::mark_issue_resumed_via_cli(
-            &issue_ctx.host,
-            &issue_ctx.owner,
-            &issue_ctx.repo,
-            issue_num,
-        )
-        .await
-        {
-            log::warn!(
-                "⚠️  Failed to replace '{}' on issue #{issue_num}: {e:#}",
-                crate::labels::WAITING
-            );
-        }
-    }
 
     let started = Instant::now();
 
@@ -187,7 +191,7 @@ pub(crate) async fn run_agent_phase(
         }
         resume_agent_session(backend, issue_ctx, wt_ctx, quiet, timeout_opt, &prompt).await
     } else {
-        let prompt = build_fresh_start_prompt(
+        let mut prompt = build_fresh_start_prompt(
             prompts.command,
             issue_ctx,
             wt_ctx,
@@ -195,14 +199,26 @@ pub(crate) async fn run_agent_phase(
             prompts.resume_prompt,
             questions_left,
         );
+        if let Some(issue_num) = issue_ctx.issue_num.filter(|_| answer_pending) {
+            prompt.push_str(&question::fresh_start_note(&wt_ctx.minion_id, issue_num));
+        }
         run_agent_session(backend, issue_ctx, wt_ctx, &prompt, quiet, timeout_opt).await
     };
 
     adopt_session_of(wt_ctx, &result);
 
-    // A run with the user's own prompt wasn't told to look for the answer.
+    // Only commands that own an issue can ask. Otherwise the caller would stop
+    // as if the Minion were waiting, without marking it completed.
+    if !implements {
+        if let Ok(result) = &mut result {
+            result.question = None;
+        }
+    }
+
+    // A session continued with the user's own prompt wasn't told to look for
+    // the answer.
     if answer_pending
-        && prompts.resume_prompt.is_none()
+        && (!use_resume || prompts.resume_prompt.is_none())
         && matches!(&result, Ok(r) if r.status.success())
     {
         question::clear_answer_pending(&wt_ctx.minion_id).await;

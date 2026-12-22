@@ -109,6 +109,20 @@ pub(super) fn waiting_continuation_prompt(issue_num: u64) -> String {
     )
 }
 
+/// Tells a new session about the question an earlier one asked: some backends
+/// can finish a run without a session that can be resumed.
+pub(super) fn fresh_start_note(minion_id: &str, issue_num: u64) -> String {
+    format!(
+        "\n\n## Your earlier question\n\n\
+         An earlier session of yours worked on this issue and stopped to ask a question. The \
+         worktree may already contain some of its work. The question is the latest comment on \
+         issue #{issue_num} that contains `<!-- gru:question minion_id={minion_id} `. Before you \
+         do anything else, read it and the comments posted after it. If a maintainer answered it \
+         (someone whose `author_association` in the GitHub API is OWNER, MEMBER or \
+         COLLABORATOR), follow the answer; otherwise go with the default named in the question."
+    )
+}
+
 /// Reads the Minion's registry entry.
 pub(super) async fn load_info(minion_id: &str) -> Result<MinionInfo> {
     let mid = minion_id.to_string();
@@ -171,7 +185,7 @@ pub(super) async fn ask(
         reg.update(&mid, |info| {
             info.questions_asked = count;
             info.answer_pending = true;
-            // Asking is progress, so resuming with the answer must not use up
+            // Asking is progress, so earlier attempts no longer count towards
             // the Lab's `max_resume_attempts`.
             info.attempt_count = 0;
             info.set_phase(OrchestrationPhase::Waiting);

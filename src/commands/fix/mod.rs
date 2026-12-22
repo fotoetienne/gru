@@ -29,6 +29,7 @@ use crate::agent_runner::{
     is_stuck_or_timeout_error, parse_timeout, EXIT_ALREADY_RUNNING, EXIT_CODE_SIGNAL_TERMINATED,
     EXIT_QUOTA_EXHAUSTED,
 };
+use crate::commands::resume::{deadline_after, deadline_error, extend_deadline, remaining_timeout};
 use crate::minion_lock::MinionLock;
 use crate::minion_registry::{with_registry, MinionMode, OrchestrationPhase};
 use crate::session_claim::SessionClaimError;
@@ -615,9 +616,11 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     // The worker receives the resolved name via `--agent`.
     opts.agent = Some(agent_name.clone());
     let agent_name = &agent_name;
-    // Stored on the Minion below, so the worker doesn't need the flag.
-    opts.no_questions = opts.no_questions || !crate::config::questions_enabled(repo_target);
-    let no_questions = opts.no_questions;
+    // Stored on the Minion below, so the worker doesn't need the flag. The
+    // config only applies to new Minions: one that is resumed keeps its setting
+    // unless `--no-questions` was passed.
+    let explicit_no_questions = opts.no_questions;
+    opts.no_questions |= !crate::config::questions_enabled(repo_target);
 
     // Check for unresolved blockers (unless --ignore-deps)
     if !ignore_deps {
@@ -784,6 +787,26 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
                             info.agent_display_name()
                         )
                         })?;
+                        // As in `gru resume`: the time a Minion was started with
+                        // keeps running while it waits for an answer.
+                        let extended_deadline = opts
+                            .timeout
+                            .as_deref()
+                            .map(deadline_after)
+                            .transpose()
+                            .context("Invalid --timeout value")?;
+                        if opts.timeout.is_none() && info.has_open_question() {
+                            if let Some(deadline) = info.timeout_deadline {
+                                opts.timeout =
+                                    Some(remaining_timeout(deadline).ok_or_else(|| {
+                                        deadline_error(
+                                            &minion_id,
+                                            deadline,
+                                            "Its question is still open.",
+                                        )
+                                    })?);
+                            }
+                        }
                         // Count this auto-resume (refunded if it stops on quota) and
                         // drop the pause from the previous run. Otherwise a worker
                         // that fails before its agent phase clears it would leave
@@ -794,7 +817,9 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
                             reg.update(&mid, |info| {
                                 info.record_resume_attempt();
                                 info.quota_paused_until = None;
-                                info.no_questions |= no_questions;
+                                info.no_questions |= explicit_no_questions;
+                                info.timeout_deadline =
+                                    extend_deadline(info.timeout_deadline, extended_deadline);
                             })
                         })
                         .await

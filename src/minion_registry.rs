@@ -959,6 +959,12 @@ impl MinionInfo {
         }
     }
 
+    /// Whether this Minion asked a question and no agent run has dealt with the
+    /// answer yet, whether it is still waiting or its resume was interrupted.
+    pub(crate) fn has_open_question(&self) -> bool {
+        self.answer_pending || self.orchestration_phase == OrchestrationPhase::Waiting
+    }
+
     /// The agent name to show users: the profile name when one was used,
     /// otherwise the canonical backend name.
     pub(crate) fn agent_display_name(&self) -> &str {
@@ -1045,7 +1051,14 @@ impl MinionInfo {
     /// Counts a resume toward `attempt_count` (which `gru lab` caps with
     /// `max_resume_attempts`). If the run then stops on a usage quota,
     /// [`record_quota_exit`](Self::record_quota_exit) gives the attempt back.
+    ///
+    /// Continuing after a question isn't counted: the Minion stopped on purpose.
+    /// If that run is interrupted, its phase is no longer `Waiting`, so further
+    /// attempts count as usual.
     pub(crate) fn record_resume_attempt(&mut self) {
+        if self.orchestration_phase == OrchestrationPhase::Waiting {
+            return;
+        }
         self.attempt_count = self.attempt_count.saturating_add(1);
     }
 
@@ -3028,6 +3041,17 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         let reloaded: MinionInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(reloaded.quota_targets, vec![agent, judge]);
+    }
+
+    #[test]
+    fn test_resume_from_waiting_is_not_an_attempt() {
+        let mut info = test_minion_info();
+        info.set_phase(OrchestrationPhase::Waiting);
+        info.record_resume_attempt();
+        assert_eq!(info.attempt_count, 0);
+        info.set_phase(OrchestrationPhase::RunningAgent);
+        info.record_resume_attempt();
+        assert_eq!(info.attempt_count, 1);
     }
 
     #[test]
