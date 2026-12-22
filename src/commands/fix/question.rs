@@ -452,7 +452,10 @@ impl Replies {
             None => "proceeding with the default named in the question, or a best guess if there is none.".to_string(),
         };
         format!(
-            "{marker}\n⏱️ No answer{after}; {assumption}{signature}",
+            "{marker}\n⏱️ No answer{after}; {assumption}\n\n\
+             The Minion may not see replies here any more. To change the decision, comment on \
+             the PR once it is open. Before that, run `gru stop {minion_id}`, then \
+             `gru resume {minion_id} --prompt \"<your answer>\"`.{signature}",
             marker = no_answer_marker(minion_id, self.n),
             signature = minion_signature(minion_id),
         )
@@ -534,7 +537,8 @@ pub(super) fn waiting_continuation_prompt(issue_num: u64, replies: Option<&Repli
         "You stopped to ask a question on issue #{issue_num}. Unless you already have the \
          answer, read the comments posted after your question. If a maintainer answered it \
          (someone whose `author_association` in the GitHub API is OWNER, MEMBER or \
-         COLLABORATOR), follow the answer; otherwise go with the default you named. Then \
+         COLLABORATOR), follow the answer; otherwise go with the default you named and \
+         mention the decision in the PR description. Then \
          continue working on the issue where you left off: commit your work, push, and write \
          PR_DESCRIPTION.md when it is complete."
     )
@@ -572,7 +576,8 @@ pub(super) fn fresh_start_note(
          worktree may already contain some of its work. The question is {question}. Before you \
          do anything else, read it and the comments posted after it. If a maintainer answered it \
          (someone whose `author_association` in the GitHub API is OWNER, MEMBER or \
-         COLLABORATOR), follow the answer; otherwise go with the default named in the question."
+         COLLABORATOR), follow the answer; otherwise go with the default named in the question \
+         and mention the decision in the PR description."
     )
 }
 
@@ -1143,6 +1148,8 @@ mod tests {
             text.contains("No answer after 31 min; proceeding with the default:\n\n> A\n"),
             "{text}"
         );
+        assert!(text.contains("comment on the PR once it is open"), "{text}");
+        assert!(text.contains("`gru resume M001 --prompt "), "{text}");
         // It is no answer itself, and is found again.
         let found = find(&[question.clone(), comment(2, "me", "OWNER", &text)]);
         assert!(found.no_answer_reported && found.replies.is_empty());
@@ -1176,7 +1183,14 @@ mod tests {
         for text in [&prompt, &note] {
             assert!(text.contains("> **Default:** A\n\nNobody answered it. Go ahead"));
         }
-        assert!(!waiting_continuation_prompt(42, None).contains("Nobody answered"));
+        // The replies couldn't be read, so Gru can't say on the issue that the
+        // default was used. The PR description has to.
+        let prompt = waiting_continuation_prompt(42, None);
+        assert!(!prompt.contains("Nobody answered"));
+        let note = fresh_start_note("M001", 42, None, None, 0);
+        for text in [&prompt, &note] {
+            assert!(text.contains("mention the decision in the PR description"));
+        }
 
         let long = "🦀".repeat(60_000);
         comments.push(comment(2, "me", "OWNER", &long));
