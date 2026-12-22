@@ -275,6 +275,11 @@ impl ProgressDisplay {
                 // The text was already shown as the agent's last message.
                 self.print_event(&format!("[{timestamp}] ❓ Asked question {n} on the issue"));
             }
+            AgentEvent::Answer { n, author, .. } => {
+                self.print_event(&format!(
+                    "[{timestamp}] 💬 Got a reply to question {n} from {author}"
+                ));
+            }
             AgentEvent::Ping => {
                 // Keepalive ping - no action needed, spinner ticks below
             }

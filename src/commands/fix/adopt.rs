@@ -539,6 +539,8 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         last_question_number: 0,
         answer_pending: false,
         branch_held_back: false,
+        failed_answer: None,
+        question_comment_id: None,
         no_questions: false,
     };
     let mid = minion_id.clone();
@@ -1021,6 +1023,8 @@ mod tests {
             last_question_number: 0,
             answer_pending: false,
             branch_held_back: false,
+            failed_answer: None,
+            question_comment_id: None,
             no_questions: false,
         }
     }

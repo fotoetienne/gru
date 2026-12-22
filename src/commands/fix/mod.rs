@@ -13,6 +13,9 @@ mod worktree;
 pub(crate) use adopt::{handle_adopt, run_adopted_pipeline, AdoptOptions, ADOPT_COMMAND};
 pub(crate) use agent::{continuation_prompt, EXTRA_CONTEXT_FILENAME, PROMPT_FILENAME};
 pub(crate) use helpers::update_orchestration_phase;
+pub(crate) use question::{
+    report_missing_question, report_unstarted_resume, QuestionThread, Replies,
+};
 pub(crate) use resolve::fetch_issue_details;
 use resolve::{check_existing_minions, claim_issue, resolve_issue};
 use types::ExistingMinionCheck;
@@ -989,7 +992,7 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
         WorkerOutcome::Failed => Ok(1),
         WorkerOutcome::StillWaiting => {
             println!(
-                "❌ Minion {minion_id} failed before its agent could continue; see {}. It is still \
+                "❌ Minion {minion_id} couldn't continue; see {}. It is still \
                  waiting; try again with `gru resume {minion_id}`.",
                 wt_ctx.minion_dir.join("gru.log").display()
             );
@@ -998,7 +1001,8 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
         WorkerOutcome::Waiting => {
             println!(
                 "❓ Minion {minion_id} asked a question on issue #{issue_str} and is waiting for \
-                 an answer. Answer it there, then run `gru resume {minion_id}`."
+                 an answer. Answer it there; the Lab then continues the Minion. Without the Lab, \
+                 run `gru resume {minion_id}`."
             );
             Ok(0)
         }
@@ -1022,8 +1026,8 @@ enum WorkerOutcome {
     Failed,
     /// The agent asked a question; resumable once it is answered.
     Waiting,
-    /// The run failed before its agent phase, leaving the Minion waiting on a
-    /// question it asked earlier.
+    /// The run failed, leaving the Minion waiting on a question it asked
+    /// earlier.
     StillWaiting,
     /// Agent stopped on an exhausted quota; resumable after the given time.
     QuotaPaused(chrono::DateTime<Utc>),

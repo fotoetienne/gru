@@ -129,6 +129,33 @@ pub(crate) fn minion_signature(id: &str) -> String {
     format!("\n\n<sub>🤖 {}</sub>", id)
 }
 
+/// Hidden tag at the end of comments Gru posts without a Minion signature.
+const GRU_COMMENT_TAG: &str = "<!-- gru -->";
+
+/// Whether Gru posted this comment. The author doesn't tell: Gru uses the
+/// account of whoever runs it, who may also comment by hand.
+///
+/// Only looks at the comment's first and last line, unquoted, so a person's
+/// comment that quotes one of Gru's doesn't count.
+pub(crate) fn is_gru_comment(body: &str) -> bool {
+    let body = body.trim();
+    let last_line = body.lines().last().unwrap_or_default().trim_start();
+    body.starts_with("<!-- gru:")
+        || last_line == GRU_COMMENT_TAG
+        || (last_line.starts_with("<sub>🤖 ")
+            && extract_minion_id_from_signature(last_line).is_some())
+}
+
+/// `body` with [`GRU_COMMENT_TAG`] added, unless [`is_gru_comment`] recognizes
+/// it already.
+pub(crate) fn tag_gru_comment(body: &str) -> std::borrow::Cow<'_, str> {
+    if is_gru_comment(body) {
+        body.into()
+    } else {
+        format!("{body}\n\n{GRU_COMMENT_TAG}").into()
+    }
+}
+
 /// Format an escalation comment with a consistent structure.
 ///
 /// All escalation paths (CI failures, rebase conflicts, etc.) share this

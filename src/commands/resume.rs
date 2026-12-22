@@ -1755,14 +1755,14 @@ esac"#,
             let fx = Fixture::new(OrchestrationPhase::RunningAgent, &script).await;
             assert_eq!(fx.resume(None).await.unwrap(), 0);
             assert_eq!(fx.resume(None).await.unwrap(), 1);
+            // A failed run leaves it waiting; one that is killed doesn't.
             let info = fx.info().await;
-            assert_eq!(info.failed_phase, Some(OrchestrationPhase::RunningAgent));
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+            assert_eq!((info.mode, info.pid), (MinionMode::Stopped, None));
             assert!(info.answer_pending);
-            // The failed run ends with its process, which is this one here.
             with_registry(|reg| {
                 reg.update("M001", |info| {
-                    info.pid = None;
-                    info.mode = MinionMode::Stopped;
+                    info.set_phase(OrchestrationPhase::RunningAgent)
                 })
             })
             .await
@@ -1777,6 +1777,127 @@ esac"#,
                 "{claude}"
             );
             assert!(!fx.info().await.answer_pending);
+        }
+
+        /// A `gh` that lists question 1 of M001 on issue #42, then replies by a
+        /// maintainer, a bot, and Gru, and another by the maintainer.
+        fn gh_with_replies(fx: &Fixture) {
+            let comment = |id: u64, author: &str, body: &str| {
+                let author_type = if author == "ci" { "Bot" } else { "User" };
+                serde_json::json!({
+                    "id": id, "body": body, "author": author,
+                    "author_type": author_type, "association": "OWNER",
+                })
+                .to_string()
+            };
+            let comments = [
+                comment(
+                    1,
+                    "me",
+                    "<!-- gru:question minion_id=M001 n=1 -->\nM001 asks\n\nA or B?",
+                ),
+                comment(2, "me", "Take B"),
+                comment(3, "ci", "Build is green"),
+                comment(4, "me", "Hello from Gru\n\n<sub>🤖 M002</sub>"),
+                comment(5, "me", "and add tests"),
+            ];
+            std::fs::write(fx.home.join("comments"), comments.join("\n")).unwrap();
+            Fixture::script(
+                &fx.home.join("gh"),
+                r#"printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    *issues/42/comments*) cat "$HOME/comments" ;;
+    "pr create"*) echo https://github.com/o/r/pull/7 ;;
+esac"#,
+            );
+        }
+
+        fn answers(fx: &Fixture) -> Vec<(u64, String, String)> {
+            let events = fx
+                .home
+                .join(".gru/work/o/r/minion/issue-42-M001/events.jsonl");
+            std::fs::read_to_string(events)
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    let event = serde_json::from_str::<crate::agent::TimestampedEvent>(line);
+                    match event.ok()?.event {
+                        crate::agent::AgentEvent::Answer {
+                            n: 1,
+                            comment_id,
+                            author,
+                            text,
+                        } => Some((comment_id, author, text)),
+                        _ => None,
+                    }
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn test_replies_reach_the_agent() {
+            if ran_in_child("test_replies_reach_the_agent") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &ask_then_commit()).await;
+            let session = fx.info().await.session_id;
+            Fixture::script(
+                &fx.home.join("gh"),
+                r#"case "$*" in *gru:question*) echo "https://github.com/o/r/issues/42#issuecomment-1" ;; esac"#,
+            );
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.info().await.question_comment_id, Some(1));
+            gh_with_replies(&fx);
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+
+            let claude = fx.claude_calls();
+            assert_eq!(claude.matches(&session).count(), 2, "{claude}");
+            for part in [
+                "Your question was:\n\n> A or B?",
+                "me (OWNER) wrote:\n\n> Take B",
+                "> and add tests",
+            ] {
+                assert!(claude.contains(part), "{part}: {claude}");
+            }
+            assert!(!claude.contains("Build is green"), "{claude}");
+            assert!(!claude.contains("Hello from Gru"), "{claude}");
+            let expected = [(2, "Take B"), (5, "and add tests")]
+                .map(|(id, t)| (id, "me".to_string(), t.to_string()));
+            assert_eq!(answers(&fx), expected);
+            let gh = fx.gh_calls();
+            assert!(gh.contains("--add-label gru:in-progress"), "{gh}");
+            assert!(!fx.info().await.answer_pending);
+        }
+
+        #[tokio::test]
+        async fn test_failed_answer_run_keeps_waiting() {
+            if ran_in_child("test_failed_answer_run_keeps_waiting") {
+                return;
+            }
+            let script = format!(
+                "[ -f \"$HOME/ran\" ] && exit 7; : > \"$HOME/ran\"\n{}",
+                question_script()
+            );
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &script).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            gh_with_replies(&fx);
+            std::fs::remove_file(fx.home.join("gh.calls")).unwrap();
+            assert_eq!(fx.resume(Some("Use C")).await.unwrap(), 7);
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+            assert_eq!(info.failed_answer, None, "the agent never got the replies");
+            assert_eq!(fx.resume(None).await.unwrap(), 7);
+
+            let gh = fx.gh_calls();
+            assert!(gh.contains("The agent stopped with exit status: 7"), "{gh}");
+            let back = gh.rfind("--add-label gru:waiting").unwrap();
+            assert!(back > gh.find("--add-label gru:in-progress").unwrap());
+            assert!(!gh.contains("--add-label gru:failed"), "{gh}");
+            let info = fx.info().await;
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+            assert_eq!((info.mode, info.pid), (MinionMode::Stopped, None));
+            assert!(info.answer_pending);
+            assert_eq!(info.failed_answer, Some(5), "the Lab waits for a newer one");
         }
 
         /// A `gh` whose issue #42 has `labels`, and that fails on `failing` calls.

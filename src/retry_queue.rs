@@ -112,6 +112,9 @@ impl RetryEntry {
     }
 }
 
+/// Longest time to leave a waiting Minion alone after failed reports.
+const MAX_REPORT_HOLD_MINS: i64 = 30;
+
 /// In-memory retry queue for the lab poll loop.
 ///
 /// Tracks failed or incomplete Minion runs and schedules them for re-dispatch
@@ -127,6 +130,9 @@ pub struct RetryQueue {
     /// Quota waits for Minions Lab resumes directly (`gru resume`), which
     /// have no retry entry. Keyed by Minion ID.
     resume_quota_holds: HashMap<String, ResumeQuotaHold>,
+    /// Waiting Minions Gru couldn't comment about, by ID: how often in a row,
+    /// and when to deal with them again.
+    report_holds: HashMap<String, (u32, DateTime<Utc>)>,
 }
 
 /// Quota bookkeeping for a directly resumed Minion: how many resumes in a row
@@ -148,6 +154,7 @@ impl RetryQueue {
             max_attempts,
             max_backoff_secs,
             resume_quota_holds: HashMap::new(),
+            report_holds: HashMap::new(),
         }
     }
 
@@ -387,6 +394,31 @@ impl RetryQueue {
             .get(minion_id)
             .map(|hold| hold.until)
             .filter(|until| *until > now)
+    }
+
+    /// Records that Gru couldn't say on the issue what is wrong with a waiting
+    /// Minion. It is left alone for a minute, then twice as long each time, up
+    /// to [`MAX_REPORT_HOLD_MINS`].
+    pub fn record_report_failure(&mut self, minion_id: &str, now: DateTime<Utc>) {
+        let (failures, until) = self
+            .report_holds
+            .entry(minion_id.to_string())
+            .or_insert((0, now));
+        let mins = 2i64.saturating_pow(*failures).min(MAX_REPORT_HOLD_MINS);
+        *failures = failures.saturating_add(1);
+        *until = now + chrono::Duration::minutes(mins);
+    }
+
+    /// Ends the hold and its backoff.
+    pub fn clear_report_hold(&mut self, minion_id: &str) {
+        self.report_holds.remove(minion_id);
+    }
+
+    /// Whether to leave a waiting Minion alone for now.
+    pub fn is_report_held(&self, minion_id: &str, now: DateTime<Utc>) -> bool {
+        self.report_holds
+            .get(minion_id)
+            .is_some_and(|(_, until)| *until > now)
     }
 
     /// Get all pending retry entries (for status display).
@@ -885,6 +917,22 @@ mod tests {
         let entries = queue.pending_entries();
         assert_eq!(entries[0].due_at, original_due);
         assert_eq!(entries[0].attempt, 2);
+    }
+
+    #[test]
+    fn report_holds_back_off_up_to_a_limit() {
+        let mut queue = RetryQueue::new(3, 300);
+        let now = Utc::now();
+        assert!(!queue.is_report_held("M1", now));
+        for mins in [1, 2, 4, 8, 16, 30, 30] {
+            queue.record_report_failure("M1", now);
+            let end = now + chrono::Duration::minutes(mins);
+            assert!(queue.is_report_held("M1", end - chrono::Duration::seconds(1)));
+            assert!(!queue.is_report_held("M1", end));
+        }
+        assert!(!queue.is_report_held("M2", now));
+        queue.clear_report_hold("M1");
+        assert!(!queue.is_report_held("M1", now));
     }
 
     #[test]

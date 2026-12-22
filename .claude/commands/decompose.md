@@ -85,6 +85,7 @@ Also set native dependencies between sub-issues and the parent issue's same-repo
   - A checklist of the sub-issues created
   - Links to each sub-issue
 - Use `gh issue comment $ARGUMENTS --body "..."`
+- End the comment with the line `<!-- gru -->`. It is invisible, and keeps Gru from taking the comment for an answer to a Minion's question
 - Example format:
   ```
   This issue has been broken down into smaller tasks:
@@ -94,6 +95,8 @@ Also set native dependencies between sub-issues and the parent issue's same-repo
   - [ ] #103 - [Third sub-issue title]
 
   Each sub-issue can be worked on independently.
+
+  <!-- gru -->
   ```
 
 ## 9. Summarize

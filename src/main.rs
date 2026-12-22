@@ -514,7 +514,10 @@ be authored by you unless --any-author is given."
         #[arg(long, help = "Maximum concurrent Minion slots (overrides config)")]
         slots: Option<usize>,
 
-        #[arg(long, help = "Disable auto-resuming interrupted Minions")]
+        #[arg(
+            long,
+            help = "Don't resume interrupted Minions or ones whose question was answered"
+        )]
         no_resume: bool,
 
         #[arg(

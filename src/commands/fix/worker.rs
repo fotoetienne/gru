@@ -133,6 +133,9 @@ pub(crate) async fn stopped_before_push(
 /// stop there. If the Minion may not ask (any more), the agent is told once to
 /// go on without an answer.
 ///
+/// A Minion with an open question gets the replies in its prompt. If that run
+/// fails, the Minion goes back to waiting instead of being marked failed.
+///
 /// One-shot commands (`review`, `prompt`) don't own the issue or the branch, so
 /// for them the issue is never commented on or relabeled and the branch is
 /// never pushed.
@@ -201,6 +204,27 @@ pub(crate) async fn run_agent_phase(
         &detached_ctx
     };
 
+    // If they can't be read, the agent is told to read them itself.
+    let mut replies = None;
+    if let (true, Ok(info), Some(issue_num)) = (answer_pending, &info, issue_ctx.issue_num) {
+        match question::Replies::fetch(
+            &issue_ctx.host,
+            &issue_ctx.owner,
+            &issue_ctx.repo,
+            issue_num,
+            &wt_ctx.minion_id,
+            info,
+        )
+        .await
+        {
+            Ok(question::QuestionThread::Found(found)) => replies = Some(found),
+            Ok(question::QuestionThread::Missing { .. }) => {
+                log::warn!("⚠️  The question is gone from issue #{issue_num}")
+            }
+            Err(e) => log::warn!("⚠️  Failed to read the replies to the question: {e:#}"),
+        }
+    }
+
     let started = Instant::now();
 
     // The agent held its branch back in this or an earlier `gru` process.
@@ -216,10 +240,18 @@ pub(crate) async fn run_agent_phase(
     // Resume only if the agent has already run and its session is real.
     // Interrupted during Setup, or never established: start fresh.
     let use_resume = should_resume_session(backend, start_phase, wt_ctx.session_established);
+    // A session continued with the user's own prompt isn't told to look for the
+    // answer.
+    let told_of_answer = answer_pending && (!use_resume || prompts.resume_prompt.is_none());
+    if let Some(replies) = replies.as_ref().filter(|_| told_of_answer) {
+        replies.log(&wt_ctx.minion_dir).await;
+    }
     let mut result = if use_resume {
         let mut prompt = match (prompts.resume_prompt, issue_ctx.issue_num) {
             (Some(prompt), _) => prompt.to_string(),
-            (None, Some(n)) if answer_pending => question::waiting_continuation_prompt(n),
+            (None, Some(n)) if answer_pending => {
+                question::waiting_continuation_prompt(n, replies.as_ref())
+            }
             (None, issue_num) => continuation_prompt(prompts.command, issue_num),
         };
         if held_back {
@@ -243,7 +275,14 @@ pub(crate) async fn run_agent_phase(
             questions_left,
         );
         if let Some(issue_num) = issue_ctx.issue_num.filter(|_| answer_pending) {
-            prompt.push_str(&question::fresh_start_note(&wt_ctx.minion_id, issue_num));
+            let note = question::fresh_start_note(
+                &wt_ctx.minion_id,
+                issue_num,
+                replies.as_ref(),
+                info.as_ref().ok().and_then(|i| i.question_comment_id),
+                prompt.len(),
+            );
+            prompt.push_str(&note);
         }
         run_agent_session(backend, issue_ctx, wt_ctx, &prompt, quiet, timeout_opt).await
     };
@@ -258,14 +297,17 @@ pub(crate) async fn run_agent_phase(
         }
     }
 
-    // A session continued with the user's own prompt wasn't told to look for
-    // the answer.
-    if answer_pending
-        && (!use_resume || prompts.resume_prompt.is_none())
-        && matches!(&result, Ok(r) if r.status.success())
-    {
+    if told_of_answer && matches!(&result, Ok(r) if r.status.success()) {
         question::clear_answer_pending(&wt_ctx.minion_id).await;
     }
+
+    // The question is still open if this run failed.
+    let failed_with_question = match &result {
+        _ if !answer_pending => None,
+        Ok(r) if r.status.success() || r.quota.is_some() => None,
+        Ok(r) => Some(format!("The agent stopped with {}", r.status)),
+        Err(e) => Some(format!("{e:#}")),
+    };
 
     // Before the PR phase, a successful run may need follow-up runs: the agent
     // asked a question it isn't allowed to ask, left uncommitted changes (which
@@ -391,6 +433,19 @@ pub(crate) async fn run_agent_phase(
             &wt_ctx.minion_id,
         )
         .await;
+    }
+
+    // Not a failed Minion: it goes back to waiting, and another reply or resume
+    // continues it.
+    if let (Some(reason), Some(issue_num)) = (failed_with_question, issue_ctx.issue_num) {
+        log::error!("🚨 Minion {} is waiting again: {reason}", wt_ctx.minion_id);
+        // Replies the agent wasn't given are still to be tried.
+        let latest = replies
+            .as_ref()
+            .filter(|_| told_of_answer)
+            .and_then(question::Replies::latest_id);
+        question::wait_again(issue_ctx, issue_num, &wt_ctx.minion_id, latest, &reason).await;
+        return result.map(Some);
     }
 
     // A failed hand-back that left changes behind gets the uncommitted-changes
