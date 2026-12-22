@@ -339,7 +339,7 @@ async fn run_agent_session_inner(
             MinionRegistry::pid_callback(wt_ctx.minion_id.clone(), Some(MinionMode::Autonomous));
         Box::new(move |pid| {
             spawned.store(true, Ordering::Relaxed);
-            record_pid(pid);
+            record_pid(pid)
         })
     };
 
@@ -717,7 +717,7 @@ async fn invoke_agent_for_reviews_with(
         &wt_ctx.minion_dir,
         timeout_opt,
         None::<fn(&AgentEvent)>,
-        None::<Box<dyn FnOnce(u32) + Send>>,
+        None,
         Some(on_session_id),
     )
     .await?;
