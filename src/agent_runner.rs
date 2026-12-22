@@ -23,8 +23,10 @@ pub(crate) const EXIT_CODE_SIGNAL_TERMINATED: i32 = 128;
 
 /// Awaited callback invoked once with the agent's PID, right after it spawns.
 ///
-/// Awaited before Gru reads events or returns, so the write that records the PID
-/// can't land after the caller's cleanup, even if the agent exits immediately.
+/// Runs alongside the agent, so a slow write doesn't hold up reading its output or
+/// its timeout, but is awaited before the runner returns. That way the write that
+/// records the PID can't land after the caller's cleanup, even if the agent exits
+/// immediately.
 pub(crate) type SpawnCallback =
     Box<dyn FnOnce(u32) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
@@ -228,9 +230,8 @@ pub(crate) async fn log_event(dir: &Path, event: &AgentEvent) -> Result<()> {
 /// This is typically the minion directory, separate from the git checkout
 /// where the agent runs (which is set via `cmd.current_dir()` by the caller).
 ///
-/// `on_spawn` is awaited with the child PID immediately after the process is
-/// spawned, before stream processing begins. This ensures the PID is recorded
-/// before this function returns.
+/// `on_spawn` is started with the child PID immediately after the process is
+/// spawned, and has finished when this function returns.
 ///
 /// `on_session_id` is awaited at most once, as soon as
 /// `backend.captured_session_id()` first returns `Some` after parsing a line.
@@ -273,6 +274,43 @@ fn make_non_interactive(cmd: &mut TokioCommand) {
 /// [`run_agent_with_stream_monitoring`] with explicit silence limits.
 #[allow(clippy::too_many_arguments)]
 async fn run_agent_with_limits<F>(
+    cmd: TokioCommand,
+    backend: &dyn AgentBackend,
+    events_dir: &Path,
+    timeout_opt: Option<&str>,
+    output_callback: Option<F>,
+    on_spawn: Option<SpawnCallback>,
+    on_session_id: Option<SessionIdCallback>,
+    limits: SilenceLimits,
+) -> Result<AgentRunResult>
+where
+    F: FnMut(&AgentEvent),
+{
+    let mut spawn_task = None;
+    let result = run_agent(
+        cmd,
+        backend,
+        events_dir,
+        timeout_opt,
+        output_callback,
+        on_spawn,
+        on_session_id,
+        limits,
+        &mut spawn_task,
+    )
+    .await;
+    if let Some(task) = spawn_task {
+        if let Err(e) = task.await {
+            log::warn!("on_spawn callback failed: {e}");
+        }
+    }
+    result
+}
+
+/// The run itself. Leaves the task running `on_spawn` in `spawn_task`, for the
+/// caller to await however the run ends.
+#[allow(clippy::too_many_arguments)]
+async fn run_agent<F>(
     mut cmd: TokioCommand,
     backend: &dyn AgentBackend,
     events_dir: &Path,
@@ -281,6 +319,7 @@ async fn run_agent_with_limits<F>(
     on_spawn: Option<SpawnCallback>,
     mut on_session_id: Option<SessionIdCallback>,
     limits: SilenceLimits,
+    spawn_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<AgentRunResult>
 where
     F: FnMut(&AgentEvent),
@@ -320,7 +359,7 @@ where
     // Report the child PID to the caller if a callback was provided.
     if let Some(callback) = on_spawn {
         if let Some(pid) = child.id() {
-            callback(pid).await;
+            *spawn_task = Some(tokio::spawn(callback(pid)));
         }
     }
 
@@ -1310,6 +1349,29 @@ mod tests {
         .unwrap();
         assert_eq!(result.status.code(), Some(7));
         assert!(recorded.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_slow_on_spawn_does_not_delay_reading_output() {
+        let read = Arc::new(tokio::sync::Notify::new());
+        let on_spawn: SpawnCallback = {
+            let read = read.clone();
+            // Only finishes once an event has been read.
+            Box::new(move |_| Box::pin(async move { read.notified().await }))
+        };
+        let events_dir = tempfile::tempdir().unwrap();
+        let backend = ScriptBackend::new("", false);
+        let run = run_agent_with_stream_monitoring(
+            sh("echo tool:Bash"),
+            &backend,
+            events_dir.path(),
+            None,
+            Some(move |_: &AgentEvent| read.notify_one()),
+            Some(on_spawn),
+            None,
+        );
+        let result = timeout(Duration::from_secs(30), run).await;
+        assert!(result.expect("deadlock").unwrap().status.success());
     }
 
     #[tokio::test]

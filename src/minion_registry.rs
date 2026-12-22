@@ -1668,9 +1668,9 @@ impl MinionRegistry {
     /// `Autonomous`). All callbacks unconditionally set `pid` and
     /// `last_activity`.
     ///
-    /// The agent runner awaits the update, so it can't land after the cleanup of
-    /// an agent that exits immediately and mark the Minion as running again.
-    /// Failures are only logged.
+    /// The agent runner awaits the update before it returns, so it can't land
+    /// after the cleanup of an agent that exits immediately and mark the Minion
+    /// as running again. Failures are only logged.
     pub(crate) fn pid_callback(minion_id: String, mode: Option<MinionMode>) -> SpawnCallback {
         Box::new(move |pid: u32| {
             // Capture the process start time immediately so we can detect PID reuse later.
