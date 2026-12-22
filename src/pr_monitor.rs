@@ -5120,10 +5120,14 @@ mod tests {
     #[test]
     fn poll_judges_only_the_newest_run_of_a_check() {
         for (case, nodes, passed) in crate::check_source::test_cases() {
+            // GitHub's rollup state counts superseded runs too.
+            let all_passed = nodes
+                .iter()
+                .all(|n| n["conclusion"] == "SUCCESS" || n["conclusion"] == "SKIPPED");
+            let state = if all_passed { "SUCCESS" } else { "FAILURE" };
             let d = snapshot(|p| {
-                // GitHub's rollup state counts superseded runs too.
                 p["commits"]["nodes"] = serde_json::json!([{"commit":{"statusCheckRollup":{
-                    "state":"FAILURE","contexts":{"nodes":nodes,"pageInfo":{"hasNextPage":false}}}}}]);
+                    "state":state,"contexts":{"nodes":nodes,"pageInfo":{"hasNextPage":false}}}}}]);
             });
             let failures = count_completed_failures(&check_runs_from_poll(&d));
             assert_eq!(failures.is_none(), passed, "{case}");

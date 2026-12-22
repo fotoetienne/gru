@@ -867,7 +867,7 @@ async fn fetch_check_runs_rest(
         "repos/{}/commits/{}/check-runs?per_page=100",
         repo_full, git_ref
     );
-    let jq_filter = ".check_runs[] | {id: .id, app: {id: .app.id, slug: .app.slug}, check_suite: {id: .check_suite.id}, name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, output_title: .output.title, output_summary: .output.summary, output_text: .output.text}";
+    let jq_filter = ".check_runs[] | {app: {id: .app.id, slug: .app.slug}, check_suite: {id: .check_suite.id}, name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, output_title: .output.title, output_summary: .output.summary, output_text: .output.text}";
     let stdout = github::run_gh_with_retry(
         host,
         &[

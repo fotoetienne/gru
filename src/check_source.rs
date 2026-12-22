@@ -8,7 +8,7 @@
 use crate::github;
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const ACTIONS_APP_SLUG: &str = "github-actions";
 
@@ -20,10 +20,6 @@ const ACTIONS_APP_SLUG: &str = "github-actions";
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct CheckSource {
-    /// Grows with every run GitHub creates, so the highest is the newest.
-    /// Timestamps don't work: a cancelled run can start after its successor.
-    #[serde(alias = "databaseId")]
-    id: Option<u64>,
     name: Option<String>,
     app: Option<App>,
     #[serde(alias = "checkSuite")]
@@ -46,11 +42,23 @@ struct CheckSuite {
     app: Option<App>,
     #[serde(alias = "workflowRun")]
     workflow_run: Option<WorkflowRun>,
+    /// The open PRs with this head. GitHub reports none for some suites.
+    #[serde(alias = "matchingPullRequests")]
+    matching_pull_requests: Option<Count>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Count {
+    #[serde(alias = "totalCount")]
+    total_count: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct WorkflowRun {
     event: String,
+    /// Counts up with every run of the workflow. A re-run keeps its number.
+    #[serde(alias = "runNumber")]
+    run_number: u64,
     workflow: Workflow,
 }
 
@@ -63,8 +71,9 @@ struct Workflow {
 /// The GraphQL selection on `CheckRun` that [`CheckSource`] needs besides `name`.
 macro_rules! check_source_fields {
     () => {
-        "databaseId checkSuite { databaseId app { databaseId slug } \
-         workflowRun { event workflow { databaseId } } }"
+        "checkSuite { databaseId app { databaseId slug } \
+         matchingPullRequests(first: 1) { totalCount } \
+         workflowRun { event runNumber workflow { databaseId } } }"
     };
 }
 pub(crate) use check_source_fields;
@@ -73,8 +82,7 @@ pub(crate) use check_source_fields;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Origin {
     /// The event counts too: a `push` run tests another tree than a
-    /// `pull_request` run, so it can't stand in for it. (Two PRs with the
-    /// same head but different bases aren't told apart.)
+    /// `pull_request` run, so it can't stand in for it.
     Workflow { id: u64, event: String },
     /// An app other than GitHub Actions.
     App(u64),
@@ -84,9 +92,6 @@ enum Origin {
 }
 
 type CheckKey = (Option<String>, Origin);
-
-/// A run's priority, then its ID.
-type Rank = (u8, Option<u64>);
 
 impl CheckSource {
     fn suite_id(&self) -> Option<u64> {
@@ -122,6 +127,29 @@ impl CheckSource {
         };
         (self.name.clone(), origin)
     }
+
+    /// Orders the times a check was started: the higher, the newer. `None` if
+    /// GitHub didn't say.
+    ///
+    /// Job IDs and timestamps don't work. An older workflow run can create a
+    /// job that waits for others after a newer run created the same job.
+    fn invocation(&self) -> Option<u64> {
+        self.workflow_run()
+            .map(|r| r.run_number)
+            .or_else(|| self.suite_id())
+    }
+
+    /// Several open PRs have this head. Their `pull_request` runs test
+    /// different merges, but don't say which one.
+    fn is_shared_by_prs(&self) -> bool {
+        self.workflow_run()
+            .is_some_and(|r| r.event.starts_with("pull_request"))
+            && self
+                .check_suite
+                .as_ref()
+                .and_then(|s| s.matching_pull_requests.as_ref())
+                .is_some_and(|prs| prs.total_count > 1)
+    }
 }
 
 /// What [`latest`] needs to know about a run's result.
@@ -131,54 +159,87 @@ pub(crate) trait CheckResult {
     fn is_cancelled(&self) -> bool;
 }
 
-/// Drops check runs that a newer run of the same check superseded.
-///
-/// The newest run counts, unless it was skipped: then it says nothing about
-/// the commit, and an event that skips the job, such as adding a label, must
-/// not hide an earlier failure. In that case the newest run that was neither
-/// skipped nor cancelled counts. If there is none, a cancelled run counts
-/// before a skipped one, so "cancelled, then skipped" doesn't pass: the check
-/// never ran to its end on this commit.
-///
-/// Runs in the same check suite as the one that counts are all kept: GitHub
-/// already leaves out earlier attempts within a suite, so several runs with
-/// one name there are different jobs (e.g. a matrix whose jobs share a name).
-pub(crate) fn latest<T: CheckResult>(runs: Vec<(CheckSource, T)>) -> Vec<T> {
-    let newest = best_suites(&runs, |_, _| 0);
-    let counting = best_suites(&runs, |source, run| {
-        if run.is_skipped() {
-            0
-        } else if newest[&source.key()] == source.suite_id() {
-            3
-        } else if run.is_cancelled() {
-            1
-        } else {
-            2
-        }
-    });
-    runs.into_iter()
-        .filter(|(source, _)| counting[&source.key()] == source.suite_id())
-        .map(|(_, run)| run)
-        .collect()
+/// The results that one invocation of a check has.
+#[derive(Default)]
+struct Results {
+    /// Neither skipped nor cancelled, maybe still in progress.
+    ran: bool,
+    skipped: bool,
+    cancelled: bool,
 }
 
-/// The suite of each check's run with the highest priority, the newest one if
-/// several have it.
-fn best_suites<T>(
-    runs: &[(CheckSource, T)],
-    priority: impl Fn(&CheckSource, &T) -> u8,
-) -> HashMap<CheckKey, Option<u64>> {
-    let mut best: HashMap<CheckKey, (Rank, Option<u64>)> = HashMap::new();
-    for (source, run) in runs {
-        let rank = (priority(source, run), source.id);
-        let entry = best
-            .entry(source.key())
-            .or_insert((rank, source.suite_id()));
-        if rank > entry.0 {
-            *entry = (rank, source.suite_id());
+/// All runs of a check on the commit.
+#[derive(Default)]
+struct Check {
+    invocations: BTreeMap<u64, Results>,
+    /// It isn't known which runs are superseded, so all of them count.
+    keep_all: bool,
+}
+
+impl Check {
+    /// The invocations that count; see [`latest`].
+    fn counting(&self) -> HashSet<u64> {
+        let mut counting = HashSet::new();
+        for (i, (&invocation, results)) in self.invocations.iter().rev().enumerate() {
+            if i == 0 || results.ran {
+                counting.insert(invocation);
+                if !results.skipped {
+                    return counting;
+                }
+            }
         }
+        // Every run that counts so far may be a skipped one.
+        let only_skipped = |r: &Results| !r.ran && !r.cancelled;
+        if counting.iter().all(|i| only_skipped(&self.invocations[i])) {
+            let cancelled = self.invocations.iter().rev().find(|(_, r)| r.cancelled);
+            counting.extend(cancelled.map(|(&i, _)| i));
+        }
+        counting
     }
-    best.into_iter().map(|(k, (_, suite))| (k, suite)).collect()
+}
+
+/// Drops check runs that a newer run of the same check superseded.
+///
+/// The newest run counts. If it was skipped, it says nothing about the commit,
+/// and an event that skips the job, such as adding a label, must not hide an
+/// earlier failure. So the newest run that was neither skipped nor cancelled
+/// counts too. If there is none, a cancelled one does, so "cancelled, then
+/// skipped" doesn't pass: the check never ran to its end on this commit.
+///
+/// A workflow run can have several runs with one name. GitHub already leaves
+/// out earlier attempts, so they are different jobs (e.g. a matrix whose jobs
+/// share a name), and they count or are dropped together. If only some were
+/// skipped, it isn't known which older jobs those match, so older runs count
+/// as if all had been skipped.
+///
+/// Nothing is dropped when GitHub doesn't say which run is newer, or when
+/// several open PRs share the commit, whose runs can't be told apart.
+pub(crate) fn latest<T: CheckResult>(runs: Vec<(CheckSource, T)>) -> Vec<T> {
+    let mut checks: HashMap<CheckKey, Check> = HashMap::new();
+    for (source, run) in &runs {
+        let check = checks.entry(source.key()).or_default();
+        check.keep_all |= source.is_shared_by_prs();
+        let Some(invocation) = source.invocation() else {
+            check.keep_all = true;
+            continue;
+        };
+        let results = check.invocations.entry(invocation).or_default();
+        results.skipped |= run.is_skipped();
+        results.cancelled |= run.is_cancelled();
+        results.ran |= !run.is_skipped() && !run.is_cancelled();
+    }
+    let counting: HashMap<CheckKey, HashSet<u64>> = checks
+        .into_iter()
+        .filter(|(_, check)| !check.keep_all)
+        .map(|(key, check)| (key, check.counting()))
+        .collect();
+    runs.into_iter()
+        .filter(|(source, _)| match counting.get(&source.key()) {
+            Some(counting) => source.invocation().is_some_and(|i| counting.contains(&i)),
+            None => true,
+        })
+        .map(|(_, run)| run)
+        .collect()
 }
 
 /// [`latest`] for check runs from the REST API.
@@ -202,7 +263,7 @@ pub(crate) async fn latest_rest<T: CheckResult>(
                 &endpoint,
                 "--paginate",
                 "--jq",
-                ".workflow_runs[] | {check_suite_id, event, workflow: {id: .workflow_id}}",
+                ".workflow_runs[] | {check_suite_id, event, run_number, workflow: {id: .workflow_id}, matching_pull_requests: {total_count: (.pull_requests | length)}}",
             ],
             github::DEFAULT_MAX_RETRIES,
         )
@@ -245,6 +306,7 @@ fn add_workflows<T>(runs: &mut [(CheckSource, T)], ndjson: &str) -> Result<()> {
     #[derive(Deserialize)]
     struct Line {
         check_suite_id: u64,
+        matching_pull_requests: Count,
         #[serde(flatten)]
         run: WorkflowRun,
     }
@@ -252,29 +314,34 @@ fn add_workflows<T>(runs: &mut [(CheckSource, T)], ndjson: &str) -> Result<()> {
     for line in ndjson.lines().filter(|l| !l.trim().is_empty()) {
         let line: Line =
             serde_json::from_str(line).context("Failed to parse workflow run JSON line")?;
-        by_suite.insert(line.check_suite_id, line.run);
+        by_suite.insert(line.check_suite_id, line);
     }
     for (source, _) in runs {
         if let Some(suite) = source.check_suite.as_mut() {
-            if let Some(run) = suite.id.and_then(|id| by_suite.get(&id)) {
-                suite.workflow_run = Some(run.clone());
+            if let Some(line) = suite.id.and_then(|id| by_suite.get(&id)) {
+                suite.workflow_run = Some(line.run.clone());
+                suite.matching_pull_requests = Some(line.matching_pull_requests.clone());
             }
         }
     }
     Ok(())
 }
 
-/// A completed `pull_request` run of the job "test" as a GraphQL rollup node,
-/// in a check suite of its own.
+/// The job "test" of a workflow's `pull_request` run with the given number, as
+/// a GraphQL rollup node.
 #[cfg(test)]
-pub(crate) fn test_node(id: u64, workflow: u64, conclusion: &str) -> serde_json::Value {
+pub(crate) fn test_node(run_number: u64, workflow: u64, conclusion: &str) -> serde_json::Value {
     serde_json::json!({
-        "__typename": "CheckRun", "databaseId": id, "name": "test",
+        "__typename": "CheckRun", "name": "test",
         "status": "COMPLETED", "conclusion": conclusion,
         "checkSuite": {
-            "databaseId": 1000 + id,
+            "databaseId": 1000 + run_number,
             "app": {"databaseId": 15368, "slug": ACTIONS_APP_SLUG},
-            "workflowRun": {"event": "pull_request", "workflow": {"databaseId": workflow}}
+            "matchingPullRequests": {"totalCount": 1},
+            "workflowRun": {
+                "event": "pull_request", "runNumber": run_number,
+                "workflow": {"databaseId": workflow}
+            }
         }
     })
 }
@@ -330,6 +397,26 @@ pub(crate) fn test_cases() -> Vec<(&'static str, Vec<serde_json::Value>, bool)> 
             vec![n(1, 7, "CANCELLED"), n(2, 7, "SKIPPED")],
             false,
         ),
+        (
+            "same-named jobs: failed and passed, then skipped and passed",
+            vec![
+                n(1, 7, "FAILURE"),
+                n(1, 7, "SUCCESS"),
+                n(2, 7, "SKIPPED"),
+                n(2, 7, "SUCCESS"),
+            ],
+            false,
+        ),
+        (
+            "same-named jobs: cancelled, then skipped and passed",
+            vec![
+                n(1, 7, "CANCELLED"),
+                n(1, 7, "CANCELLED"),
+                n(2, 7, "SKIPPED"),
+                n(2, 7, "SUCCESS"),
+            ],
+            true,
+        ),
         ("only cancelled", vec![n(1, 7, "CANCELLED")], false),
         (
             "passed, then cancelled",
@@ -361,17 +448,16 @@ mod tests {
         }
     }
 
-    fn actions(id: u64, name: &str, suite: u64, workflow: u64, event: &str) -> CheckSource {
-        let mut node = test_node(id, workflow, "SUCCESS");
+    fn actions(run_number: u64, name: &str, workflow: u64, event: &str) -> CheckSource {
+        let mut node = test_node(run_number, workflow, "SUCCESS");
         node["name"] = name.into();
-        node["checkSuite"]["databaseId"] = suite.into();
         node["checkSuite"]["workflowRun"]["event"] = event.into();
         serde_json::from_value(node).unwrap()
     }
 
-    fn rest(id: u64, name: &str, suite: u64, app: (u64, &str)) -> CheckSource {
+    fn rest(name: &str, suite: Option<u64>, app: (u64, &str)) -> CheckSource {
         serde_json::from_value(serde_json::json!({
-            "id": id, "name": name,
+            "name": name,
             "app": {"id": app.0, "slug": app.1},
             "check_suite": {"id": suite}
         }))
@@ -382,65 +468,102 @@ mod tests {
 
     #[test]
     fn newest_run_wins_in_any_order() {
-        let old = (actions(1, "t", 10, 7, "pull_request"), "old");
-        let new = (actions(2, "t", 11, 7, "pull_request"), "new");
+        let old = (actions(1, "t", 7, "pull_request"), "old");
+        let new = (actions(2, "t", 7, "pull_request"), "new");
         assert_eq!(latest(vec![old.clone(), new.clone()]), ["new"]);
         assert_eq!(latest(vec![new, old]), ["new"]);
     }
 
     #[test]
-    fn a_partly_skipped_newest_suite_counts() {
+    fn a_job_created_late_by_an_older_run_does_not_win() {
+        let node = |run_number, job_id: u64| {
+            let mut node = test_node(run_number, 7, "SUCCESS");
+            node["databaseId"] = job_id.into();
+            serde_json::from_value::<CheckSource>(node).unwrap()
+        };
+        let runs = vec![(node(2, 50), "new"), (node(1, 60), "old")];
+        assert_eq!(latest(runs), ["new"]);
+    }
+
+    #[test]
+    fn a_partly_skipped_newest_run_does_not_hide_older_results() {
+        let run = |number, result| (actions(number, "t", 7, "push"), result);
         let runs = vec![
-            (actions(1, "t", 10, 7, "push"), "passed"),
-            (actions(2, "t", 11, 7, "push"), "cancelled"),
-            (actions(3, "t", 11, 7, "push"), "skipped"),
+            run(1, "old"),
+            run(2, "failed"),
+            run(3, "passed"),
+            run(3, "skipped"),
         ];
-        assert_eq!(latest(runs), ["cancelled", "skipped"]);
+        assert_eq!(latest(runs), ["failed", "passed", "skipped"]);
+        let runs = vec![run(1, "passed"), run(2, "cancelled"), run(2, "skipped")];
+        assert_eq!(latest(runs), ["passed", "cancelled", "skipped"]);
     }
 
     #[test]
     fn a_skipped_run_does_not_hide_one_that_ran() {
-        let run = |id, result| (actions(id, "t", 10 + id, 7, "pull_request"), result);
+        let run = |number, result| (actions(number, "t", 7, "pull_request"), result);
         let runs = vec![run(1, "old"), run(2, "failed"), run(3, "skipped")];
-        assert_eq!(latest(runs), ["failed"]);
+        assert_eq!(latest(runs), ["failed", "skipped"]);
         let runs = vec![run(1, "running"), run(2, "cancelled"), run(3, "skipped")];
-        assert_eq!(latest(runs), ["running"]);
-        assert_eq!(
-            latest(vec![run(1, "skipped"), run(2, "skipped")]),
-            ["skipped"]
-        );
+        assert_eq!(latest(runs), ["running", "skipped"]);
+        let runs = vec![run(1, "skipped"), run(2, "skipped")];
+        assert_eq!(latest(runs), ["skipped"]);
     }
 
     #[test]
     fn workflows_events_and_names_are_separate_checks() {
         let runs = vec![
-            (actions(1, "t", 10, 7, "pull_request"), 1),
-            (actions(2, "t", 11, 8, "pull_request"), 2),
-            (actions(3, "t", 12, 7, "push"), 3),
-            (actions(4, "u", 13, 7, "pull_request"), 4),
+            (actions(1, "t", 7, "pull_request"), 1),
+            (actions(2, "t", 8, "pull_request"), 2),
+            (actions(3, "t", 7, "push"), 3),
+            (actions(4, "u", 7, "pull_request"), 4),
         ];
         assert_eq!(latest(runs), [1, 2, 3, 4]);
     }
 
     #[test]
-    fn same_named_jobs_of_the_newest_suite_are_all_kept() {
+    fn same_named_jobs_of_the_newest_run_are_all_kept() {
         let runs = vec![
-            (actions(1, "t", 10, 7, "push"), 1),
-            (actions(2, "t", 11, 7, "push"), 2),
-            (actions(3, "t", 11, 7, "push"), 3),
+            (actions(1, "t", 7, "push"), 1),
+            (actions(2, "t", 7, "push"), 2),
+            (actions(2, "t", 7, "push"), 3),
         ];
         assert_eq!(latest(runs), [2, 3]);
     }
 
     #[test]
+    fn pull_request_runs_all_count_if_several_prs_share_the_commit() {
+        let shared = |run_number, event| {
+            let mut node = test_node(run_number, 7, "SUCCESS");
+            node["checkSuite"]["matchingPullRequests"]["totalCount"] = 2.into();
+            node["checkSuite"]["workflowRun"]["event"] = event;
+            serde_json::from_value::<CheckSource>(node).unwrap()
+        };
+        let runs = |event: &str| vec![(shared(1, event.into()), 1), (shared(2, event.into()), 2)];
+        assert_eq!(latest(runs("pull_request")), [1, 2]);
+        assert_eq!(latest(runs("push")), [2]);
+    }
+
+    #[test]
     fn other_apps_are_told_apart_by_app() {
         let runs = vec![
-            (rest(1, "t", 10, (5, "x")), 1),
-            (rest(2, "t", 11, (5, "x")), 2),
-            (rest(3, "t", 12, (6, "y")), 3),
+            (rest("t", Some(10), (5, "x")), 1),
+            (rest("t", Some(11), (5, "x")), 2),
+            (rest("t", Some(12), (6, "y")), 3),
         ];
         assert!(!needs_workflows(&runs));
         assert_eq!(latest(runs), [2, 3]);
+    }
+
+    #[test]
+    fn nothing_is_dropped_when_the_order_is_unknown() {
+        for suites in [[None, Some(11)], [Some(10), None], [None, None]] {
+            let runs = vec![
+                (rest("t", suites[0], (5, "x")), 1),
+                (rest("t", suites[1], (5, "x")), 2),
+            ];
+            assert_eq!(latest(runs), [1, 2], "{suites:?}");
+        }
     }
 
     #[test]
@@ -448,8 +571,8 @@ mod tests {
         let unknown = CheckSource::default();
         assert_eq!(latest(vec![(unknown.clone(), 1), (unknown, 2)]), [1, 2]);
         let runs = vec![
-            (rest(1, "t", 10, ACTIONS), 1),
-            (rest(2, "t", 11, ACTIONS), 2),
+            (rest("t", Some(10), ACTIONS), 1),
+            (rest("t", Some(11), ACTIONS), 2),
         ];
         assert_eq!(latest(runs), [1, 2]);
     }
@@ -457,17 +580,17 @@ mod tests {
     #[test]
     fn rest_runs_get_their_workflow() {
         let mut runs = vec![
-            (rest(1, "t", 10, ACTIONS), 1),
-            (rest(2, "t", 11, ACTIONS), 2),
-            (rest(3, "t", 12, ACTIONS), 3),
+            (rest("t", Some(10), ACTIONS), 1),
+            (rest("t", Some(11), ACTIONS), 2),
+            (rest("t", Some(12), ACTIONS), 3),
         ];
         assert!(needs_workflows(&runs));
         assert!(!needs_workflows(&runs[..1]));
         add_workflows(
             &mut runs,
-            r#"{"check_suite_id":10,"event":"push","workflow":{"id":7}}
-{"check_suite_id":11,"event":"push","workflow":{"id":7}}
-{"check_suite_id":12,"event":"push","workflow":{"id":8}}
+            r#"{"check_suite_id":10,"event":"push","run_number":10,"workflow":{"id":7},"matching_pull_requests":{"total_count":1}}
+{"check_suite_id":11,"event":"push","run_number":11,"workflow":{"id":7},"matching_pull_requests":{"total_count":1}}
+{"check_suite_id":12,"event":"push","run_number":12,"workflow":{"id":8},"matching_pull_requests":{"total_count":1}}
 "#,
         )
         .unwrap();
@@ -488,8 +611,8 @@ mod tests {
             return None;
         }
         let runs = vec![
-            (rest(1, "t", 10, ACTIONS), 1),
-            (rest(2, "t", 11, ACTIONS), 2),
+            (rest("t", Some(10), ACTIONS), 1),
+            (rest("t", Some(11), ACTIONS), 2),
         ];
         Some(latest_rest("github.com", "o/r", "abc", runs).await.unwrap())
     }
@@ -497,8 +620,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn latest_rest_looks_up_workflows() {
-        let workflow_runs = r#"{"check_suite_id":10,"event":"push","workflow":{"id":7}}
-{"check_suite_id":11,"event":"push","workflow":{"id":7}}"#;
+        let workflow_runs = r#"{"check_suite_id":10,"event":"push","run_number":10,"workflow":{"id":7},"matching_pull_requests":{"total_count":1}}
+{"check_suite_id":11,"event":"push","run_number":11,"workflow":{"id":7},"matching_pull_requests":{"total_count":1}}"#;
         if let Some(kept) = latest_rest_with("latest_rest_looks_up_workflows", workflow_runs).await
         {
             assert_eq!(kept, [2]);

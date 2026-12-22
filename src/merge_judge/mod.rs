@@ -894,7 +894,7 @@ async fn fetch_ci_conclusion(host: &str, repo_full: &str, head_sha: &str) -> Str
             "20s",
             "--paginate",
             "--jq",
-            ".check_runs[] | {id, name, status, conclusion, app: {id: .app.id, slug: .app.slug}, check_suite: {id: .check_suite.id}}",
+            ".check_runs[] | {name, status, conclusion, app: {id: .app.id, slug: .app.slug}, check_suite: {id: .check_suite.id}}",
         ],
     )
     .await
