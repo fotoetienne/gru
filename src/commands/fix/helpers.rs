@@ -570,23 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn test_blocked_reason_ci_exhausted() {
-        let pr_number = "123";
-        let reason = format!(
-            "CI auto-fix failed after {} attempts. See PR #{} for details. Human intervention required.",
-            crate::ci::MAX_CI_FIX_ATTEMPTS,
-            pr_number
-        );
-        assert_eq!(
-            reason,
-            format!(
-                "CI auto-fix failed after {} attempts. See PR #123 for details. Human intervention required.",
-                crate::ci::MAX_CI_FIX_ATTEMPTS
-            )
-        );
-    }
-
-    #[test]
     fn test_post_agent_failure_comment_format_standalone() {
         let minion_id = "M1gt";
         let reason = "PR creation failed: no PR was created";

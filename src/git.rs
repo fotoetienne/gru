@@ -1503,7 +1503,7 @@ async fn resolve_ref(worktree_path: &Path, refname: &str) -> Result<Option<Strin
 
 /// Returns the git operation in progress in the worktree (rebase, merge,
 /// cherry-pick, revert), if any.
-async fn operation_in_progress(worktree_path: &Path) -> Result<Option<&'static str>> {
+pub(crate) async fn operation_in_progress(worktree_path: &Path) -> Result<Option<&'static str>> {
     for (path, op) in [
         ("rebase-merge", "rebase"),
         ("rebase-apply", "rebase"),

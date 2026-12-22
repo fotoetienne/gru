@@ -173,7 +173,7 @@ Gru stops and asks for help instead of looping. There are four outcomes.
 
 The issue gets `gru:blocked` and a comment when:
 
-- CI still fails after 2 auto-fix attempts.
+- CI still fails after 2 auto-fix attempts. An attempt that runs out of time (20 minutes) gets a 10-minute follow-up run to finish what it left in the worktree. If that fails too, Gru asks for help right away. The comment on the PR says what is left in the worktree and where.
 - The agent gets stuck, or hits the `--timeout` passed to `gru do`. Stuck means no output for 5 minutes (10 while waiting on the model, including through a subagent) with the agent's processes idle too, or no output but blank lines for 20 minutes even if its processes are busy. A long, silent build or test run keeps the agent alive up to that 20-minute cap. Work done by a background daemon the agent didn't start itself (a Docker build, a warm Gradle daemon) isn't visible to Gru, so it doesn't count as activity. This applies to resumed runs too.
 - The agent finishes without making any commits.
 - The agent leaves uncommitted changes to tracked files. Gru hands them back to the agent once; if any are still there, it doesn't create a PR. Commit, stash or discard any edits that aren't the Minion's, then run `gru resume <id>` to continue the agent's session.

@@ -13,6 +13,7 @@ use crate::pr_monitor::{self, MonitorResult};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
@@ -2909,7 +2910,8 @@ async fn handle_failed_checks(
         }
     }
     let questions_left = pr_question::questions_left_for_ci(state, ctx).await;
-    match ci::monitor_and_fix_ci(
+    let interrupted = AtomicBool::new(false);
+    let fix = ci::monitor_and_fix_ci(
         quota_fallback.as_deref().unwrap_or(ctx.backend),
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
@@ -2920,9 +2922,19 @@ async fn handle_failed_checks(
         &ctx.wt_ctx.minion_dir,
         &ctx.wt_ctx.minion_id,
         questions_left,
-    )
-    .await
-    {
+        &interrupted,
+    );
+    tokio::pin!(fix);
+    // Ctrl-C reaches the agent too. Tell the fix loop, so that it doesn't start
+    // the agent again.
+    let result = loop {
+        tokio::select! {
+            biased;
+            Ok(()) = tokio::signal::ctrl_c() => interrupted.store(true, Ordering::Relaxed),
+            result = &mut fix => break result,
+        }
+    };
+    match result {
         Ok(true) => {
             println!("✅ CI checks now pass after auto-fix");
             if state.issue_was_blocked {
@@ -2955,14 +2967,13 @@ async fn handle_failed_checks(
                     &ctx.issue_ctx.repo,
                     issue_num,
                     &format!(
-                        "CI auto-fix failed after {} attempts. See PR #{} for details. Human intervention required.",
-                        ci::MAX_CI_FIX_ATTEMPTS,
+                        "CI checks failed and could not be auto-fixed. See PR #{} for details. Human intervention required.",
                         ctx.pr_number
                     ),
                 )
                 .await;
             }
-            println!("⚠️  CI auto-fix escalated to human after max attempts");
+            println!("⚠️  CI auto-fix escalated to human");
             println!(
                 "   Review the checks at: https://{}/{}/{}/pull/{}/checks",
                 ctx.issue_ctx.host, ctx.issue_ctx.owner, ctx.issue_ctx.repo, ctx.pr_number
@@ -4336,6 +4347,8 @@ pub(crate) async fn monitor_ci_after_fix(
         minion_id,
         // Nothing here waits for an answer.
         0,
+        // No Ctrl-C handler is installed here, so it ends Gru itself.
+        &AtomicBool::new(false),
     )
     .await
 }

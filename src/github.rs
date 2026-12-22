@@ -4556,7 +4556,8 @@ pub(crate) mod fake_gh {
     /// requires to be resolved; `FAKE_RULES=fail` (or `hang`) makes reading that rule fail, and
     /// `FAKE_AUTO_MERGE=off` turns the repo's auto-merge off. No repo has a merge policy.
     /// `FAKE_LABEL` is one more label on the PR, for the PR-gate and snapshot queries.
-    /// `FAKE_ISSUE` is the JSON `gh issue view` prints.
+    /// `FAKE_ISSUE` is the JSON `gh issue view` prints. `FAKE_CI=fail` gives every
+    /// commit a failed check, and `fail_first` only the first one asked about.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s\036' "$*" >> "$GRU_FAKE_GH_LOG"
@@ -4569,6 +4570,14 @@ if [ -n "$FAKE_THREADS_2" ]; then
     esac
 fi
 case "$*" in
+    *CheckRun*' sha='*)
+        all="$*"
+        sha="${all##* sha=}"
+        [ -f "$GRU_FAKE_GH_LOG.sha" ] || echo "$sha" > "$GRU_FAKE_GH_LOG.sha"
+        read -r first < "$GRU_FAKE_GH_LOG.sha"
+        result=SUCCESS
+        if [ "$FAKE_CI" = fail ] || [ "$sha" = "$first" ]; then result=FAILURE; fi
+        printf '%s\n' '{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"'"$result"'","title":"tests ran"}]}}}}}}' ;;
     "pr list"*)
         printf '%s\n' '[{"number":'"$FAKE_PR"',"labels":[{"name":"gru:auto-merge"}],"headRefName":"b","headRefOid":"abc","baseRefName":"main"}]' ;;
     *PrPendingReviews*)

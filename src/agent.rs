@@ -676,8 +676,8 @@ pub(crate) mod test_support {
     /// Scriptable backend: every command it builds runs `sh -c <script>`, and
     /// a stdout line `init:<id>` is treated as the CLI reporting its own
     /// session ID (as Antigravity's `init` event does). `say:<text>` is a
-    /// message, with `\n` for line ends. Resumed runs get their prompt in
-    /// `$PROMPT`.
+    /// message, with `\n` for line ends. Resumed runs and CI fixes get
+    /// their prompt in `$PROMPT`.
     pub(crate) struct ScriptBackend {
         pub(crate) script: String,
         pub(crate) assigns_session_id: bool,
@@ -798,10 +798,12 @@ pub(crate) mod test_support {
         fn build_ci_fix_command(
             &self,
             _worktree_path: &Path,
-            _prompt: &str,
+            prompt: &str,
             _github_host: &str,
         ) -> TokioCommand {
-            self.sh()
+            let mut cmd = self.sh();
+            cmd.env("PROMPT", prompt);
+            cmd
         }
 
         fn captured_session_id(&self) -> Option<String> {
