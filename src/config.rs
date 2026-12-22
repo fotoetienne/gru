@@ -841,8 +841,9 @@ fn question_timeout_in(path: Option<PathBuf>) -> Option<Duration> {
 
 /// `[agent] trusted_bots`, from the config file that `gru lab` started with or the
 /// current one. Read independently of every other setting, so that a mistake
-/// elsewhere doesn't drop a bot's feedback. If the list itself can't be read, no
-/// bots are added to the default ones.
+/// elsewhere doesn't drop a bot's feedback. If the list itself can't be read, for
+/// example because the file is being edited, the last one that could be is used:
+/// feedback skipped in the meantime wouldn't be looked at again.
 pub(crate) fn trusted_bots() -> Vec<String> {
     let lab_config = crate::commands::lab::lab_config_path().cloned();
     let Some(path) = lab_config.or_else(current_config_path) else {
@@ -851,12 +852,22 @@ pub(crate) fn trusted_bots() -> Vec<String> {
     if !path.exists() {
         return Vec::new();
     }
-    LabConfig::load_trusted_bots(&path).unwrap_or_else(|e| {
-        if !config_warning_already_shown() {
-            log::warn!("⚠️  Failed to load [agent] trusted_bots: {e:#}");
+    /// The last list read, and whether reading it has failed since.
+    static LAST: std::sync::Mutex<(Vec<String>, bool)> = std::sync::Mutex::new((Vec::new(), false));
+    let loaded = LabConfig::load_trusted_bots(&path);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match loaded {
+        Ok(bots) => *last = (bots, false),
+        Err(e) => {
+            if !std::mem::replace(&mut last.1, true) {
+                log::warn!(
+                    "⚠️  Failed to load [agent] trusted_bots, using the last known list ({}): {e:#}",
+                    if last.0.is_empty() { "empty".to_string() } else { last.0.join(", ") }
+                );
+            }
         }
-        Vec::new()
-    })
+    }
+    last.0.clone()
 }
 
 /// Loads config for resolving a specific agent name (explicit `--agent` or a
@@ -5244,7 +5255,10 @@ agent = "pi"
         .unwrap();
         let _guard = set_test_config_path(path.clone());
         assert_eq!(trusted_bots(), ["a"]);
+        // Kept while the file can't be read.
         fs::write(&path, "[agent]\ntrusted_bots = 1\n").unwrap();
+        assert_eq!(trusted_bots(), ["a"]);
+        fs::write(&path, "[agent]\n").unwrap();
         assert!(trusted_bots().is_empty());
     }
 

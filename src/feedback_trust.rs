@@ -169,6 +169,7 @@ impl FeedbackFilter {
         Self::new(TrustedAuthors::load(), pr)
     }
 
+    #[cfg(test)]
     pub(crate) fn trusted(&self) -> &TrustedAuthors {
         &self.trusted
     }
@@ -276,7 +277,7 @@ mod tests {
                     kind: Some(kind),
                     association,
                 };
-                assert_eq!(filter.trusted().trusts(author), expected, "{case}");
+                assert_eq!(filter.trusted.trusts(author), expected, "{case}");
             }
         }
     }

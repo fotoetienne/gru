@@ -134,13 +134,13 @@ In a public repo anyone can comment on a PR, so Minions act only on feedback fro
   trusted_bots = ["coderabbitai"]
   ```
 
-  A change takes effect with the next poll. Whatever a listed bot writes reaches your agents, so leave out bots that repeat what other people wrote.
+  A change takes effect with the next poll. Whatever a listed bot writes reaches your agents, so leave out bots that repeat what other people wrote. Its approval counts toward merging, too. Feedback that was skipped before a bot was listed isn't picked up later.
 
 This applies to PR comments, reviews and inline comments. Anything by other authors is skipped, whatever its text says: it starts no agent, uses no review round, doesn't wake a finished Minion, and isn't shown to the merge judge. A change request by such an author doesn't block the merge, and an approval doesn't count as one. Gru logs once who wrote it, and doesn't reply on GitHub. If GitHub doesn't report the author's association, the feedback is skipped too.
 
 To have a Minion act on an outside comment, ask for it in a comment of your own, and say there what you want done.
 
-If Gru itself posts from a GitHub App's account, add that account to `trusted_bots`. Otherwise its Minions' self-reviews are skipped too, and they don't count for merge readiness.
+If Gru itself posts from a GitHub App's account, add that account to `trusted_bots`. Otherwise its Minions' self-reviews are skipped too, they don't count for merge readiness, and the merge judge may overlook a new comment because it takes it for one of Gru's own.
 
 ### Merge readiness
 

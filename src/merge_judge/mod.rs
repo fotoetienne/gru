@@ -397,7 +397,8 @@ struct GqlCommentCounts {
 
 impl GqlCommentCounts {
     /// How much feedback is by trusted authors, or `None` when any of it was
-    /// truncated.
+    /// truncated. The caller then reads all of it over REST, which costs more
+    /// requests, but only on PRs with over 100 comments, reviews or threads.
     fn total(&self, trusted: &TrustedAuthors) -> Option<usize> {
         if self.review_threads.page_info.has_next_page {
             return None;

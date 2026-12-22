@@ -10,7 +10,7 @@
 //! 4. No merge conflicts — `mergeable` field from GitHub API
 
 use crate::check_source::{self, CheckResult, CheckSource};
-use crate::feedback_trust::{Author, TrustedAuthors};
+use crate::feedback_trust::{Author, Feedback, FeedbackFilter};
 use crate::github;
 use crate::github::ReviewUser;
 use crate::github::DEFAULT_MAX_RETRIES;
@@ -172,8 +172,9 @@ async fn readiness_with_head(
 ) -> Result<ReadinessAtHead> {
     match graphql::fetch_pr_merge_data(host, owner, repo, pr_number, cache).await {
         Ok(graphql::FetchOutcome::Available(data)) if !data.has_more_pages => {
+            let filter = FeedbackFilter::load(host, owner, repo, &pr_number.to_string());
             return Ok(ReadinessAtHead {
-                readiness: evaluate_graphql_data(&data, &TrustedAuthors::load()),
+                readiness: evaluate_graphql_data(&data, &filter),
                 head_sha: data.head_sha.clone(),
             });
         }
@@ -439,7 +440,12 @@ async fn get_reviews(
     let stdout =
         std::str::from_utf8(&output.stdout).context("Failed to decode reviews stdout as UTF-8")?;
 
-    let trusted = TrustedAuthors::load();
+    let filter = FeedbackFilter::load(host, owner, repo, pr_number);
+    parse_trusted_reviews(stdout, &filter)
+}
+
+/// Reads one review per line, and leaves out those `filter` turns down.
+fn parse_trusted_reviews(stdout: &str, filter: &FeedbackFilter) -> Result<Vec<ReviewApiResponse>> {
     let mut reviews = Vec::new();
     for line in stdout.lines() {
         let line = line.trim();
@@ -448,7 +454,8 @@ async fn get_reviews(
         }
         let review: serde_json::Value =
             serde_json::from_str(line).context("Failed to parse review JSON line")?;
-        if !trusted.trusts(Author::from_rest(&review)) {
+        let id = review["id"].to_string();
+        if !filter.accepts(Feedback::Review, &id, Author::from_rest(&review)) {
             continue;
         }
         let review = serde_json::from_value(review).context("Failed to parse review")?;
@@ -525,10 +532,10 @@ async fn get_combined_status(
 /// treated like the combined-status API: the gate passes when every context
 /// is in the `success` state, or when there are no contexts at all.
 ///
-/// Reviews by authors `trusted` turns down don't count, neither for nor against.
+/// Reviews by authors `filter` turns down don't count, neither for nor against.
 pub(crate) fn evaluate_graphql_data(
     data: &graphql::MergeReadinessData,
-    trusted: &TrustedAuthors,
+    filter: &FeedbackFilter,
 ) -> MergeReadiness {
     if data.draft {
         return MergeReadiness {
@@ -551,7 +558,10 @@ pub(crate) fn evaluate_graphql_data(
     let reviews: Vec<ReviewApiResponse> = data
         .reviews
         .iter()
-        .filter(|r| trusted.trusts(r.author()))
+        .filter(|r| {
+            let id = r.id.as_deref().unwrap_or("(unknown ID)");
+            filter.accepts(Feedback::Review, id, r.author())
+        })
         .map(|r| ReviewApiResponse {
             state: r.state.clone(),
             user: ReviewUser {
@@ -675,6 +685,7 @@ fn evaluate_reviews(reviews: &[ReviewApiResponse], pr_author: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feedback_trust::test_support::default_filter;
 
     // --- evaluate_ci tests ---
 
@@ -1455,6 +1466,7 @@ mod tests {
             reviews: reviews
                 .into_iter()
                 .map(|(state, login)| graphql::ReviewInfo {
+                    id: None,
                     state: state.into(),
                     author_login: login.into(),
                     author_kind: Some("User".into()),
@@ -1490,14 +1502,58 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec!["success"],
         );
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(mr.is_ready());
+    }
+
+    /// An outsider can neither approve nor block, on either API.
+    #[test]
+    fn test_reviews_by_outsiders_do_not_count() {
+        for (reviews, ready) in [
+            (vec![("APPROVED", "eve", "NONE")], false),
+            (vec![("APPROVED", "eve", "CONTRIBUTOR")], false),
+            (vec![("APPROVED", "alice", "MEMBER")], true),
+            (
+                vec![
+                    ("APPROVED", "alice", "MEMBER"),
+                    ("CHANGES_REQUESTED", "eve", "NONE"),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    ("APPROVED", "alice", "MEMBER"),
+                    ("CHANGES_REQUESTED", "bob", "COLLABORATOR"),
+                ],
+                false,
+            ),
+        ] {
+            let states = reviews.iter().map(|(state, login, _)| (*state, *login));
+            let checks = vec![(Some("completed"), Some("success"))];
+            let mut data = gql_data(false, Some(true), "me", states.collect(), checks, vec![]);
+            for (info, (_, _, association)) in data.reviews.iter_mut().zip(&reviews) {
+                info.author_association = Some(association.to_string());
+            }
+            let readiness = evaluate_graphql_data(&data, &default_filter());
+            assert_eq!(readiness.is_ready(), ready, "GraphQL: {reviews:?}");
+
+            let lines = reviews.iter().map(|(state, login, association)| {
+                serde_json::json!({
+                    "id": 1, "state": state, "author_association": association,
+                    "user": {"login": login, "type": "User"},
+                })
+                .to_string()
+            });
+            let lines = lines.collect::<Vec<_>>().join("\n");
+            let kept = parse_trusted_reviews(&lines, &default_filter()).unwrap();
+            assert_eq!(evaluate_reviews(&kept, "me"), ready, "REST: {reviews:?}");
+        }
     }
 
     #[test]
     fn test_graphql_evaluate_draft_bails_out() {
         let data = gql_data(true, Some(true), "bot", vec![], vec![], vec![]);
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(!mr.not_draft);
         assert!(!mr.is_ready());
     }
@@ -1512,7 +1568,7 @@ mod tests {
             vec![], // no modern check runs
             vec!["success", "pending"],
         );
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(!mr.ci_passing);
     }
 
@@ -1528,7 +1584,7 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec![],
         );
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(mr.is_ready());
     }
 
@@ -1542,7 +1598,7 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec![],
         );
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(!mr.no_conflicts);
     }
 
@@ -1556,7 +1612,7 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec![],
         );
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(mr.is_ready());
     }
 
@@ -1573,7 +1629,7 @@ mod tests {
             vec![], // no per-context statuses visible
         );
         data.rollup_state = Some("success".into());
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(mr.is_ready());
     }
 
@@ -1590,7 +1646,7 @@ mod tests {
             vec!["success"],
         );
         data.rollup_state = Some("failure".into());
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(!mr.ci_passing);
     }
 
@@ -1605,7 +1661,7 @@ mod tests {
             vec![],
         );
         data.rollup_state = Some("pending".into());
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(!mr.ci_passing);
     }
 
@@ -1619,7 +1675,7 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec!["success"],
         );
-        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
+        let mr = evaluate_graphql_data(&data, &default_filter());
         assert!(!mr.review_approved);
     }
 

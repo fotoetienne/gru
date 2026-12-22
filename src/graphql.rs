@@ -42,6 +42,7 @@ const QUERY: &str = concat!(
       # DISMISSED can correctly clear a reviewer's prior state.
       reviews(first: 100) {
         nodes {
+          fullDatabaseId
           state
           "#,
     gql_author_fields!(),
@@ -202,6 +203,8 @@ pub(crate) struct MergeReadinessData {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ReviewInfo {
+    /// The ID that REST reports.
+    pub id: Option<String>,
     pub state: String,
     pub author_login: String,
     /// `User`, `Bot`, ...; `None` if the account was deleted.
@@ -389,6 +392,7 @@ impl PrPollData {
                 .reviews
                 .iter()
                 .map(|r| ReviewInfo {
+                    id: Some(r.id.to_string()),
                     state: r.state.clone(),
                     author_login: r.author_login.clone(),
                     author_kind: r.author_kind.clone(),
@@ -768,6 +772,7 @@ fn parse_response(resp: GqlResponse) -> Result<MergeReadinessData> {
         .into_iter()
         .enumerate()
         .map(|(idx, r)| ReviewInfo {
+            id: r.full_database_id,
             state: r.state,
             author_kind: r.author.as_ref().and_then(|a| a.kind.clone()),
             author_association: r.author_association,
@@ -942,6 +947,8 @@ struct GqlPageInfo {
 
 #[derive(Debug, Deserialize)]
 struct GqlReview {
+    #[serde(rename = "fullDatabaseId", default)]
+    full_database_id: Option<String>,
     state: String,
     author: Option<GqlAuthor>,
     #[serde(rename = "authorAssociation", default)]

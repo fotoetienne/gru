@@ -1352,7 +1352,7 @@ async fn poll_once_graphql(
     }
 
     let mut ready_now = ready_before;
-    let readiness = merge_readiness::evaluate_graphql_data(&data.to_merge_data(), filter.trusted());
+    let readiness = merge_readiness::evaluate_graphql_data(&data.to_merge_data(), &filter);
     let readiness =
         apply_readiness_transition(host, owner, repo, pr_number, &mut ready_now, readiness).await;
     *was_ready = Some(ready_now);
@@ -1538,10 +1538,7 @@ async fn poll_once_rest(
         },
         reviews: all_reviews
             .iter()
-            .filter(|r| {
-                let author = r.user.author(&r.author_association);
-                filter.trusted().trusts(author)
-            })
+            .filter(|r| r.is_trusted(&filter))
             .map(|r| merge_readiness::ReviewApiResponse {
                 state: r.state.clone(),
                 user: github::ReviewUser {
@@ -2057,7 +2054,8 @@ pub(crate) async fn existing_review_comments(
     }
 }
 
-/// Drops the oldest comments if they don't all fit in `max_bytes`.
+/// Drops the oldest comments if they don't all fit in `max_bytes`, and cuts off
+/// long ones, so that the newest always does.
 fn format_existing_comments(
     comments: &[ApiReviewComment],
     filter: &FeedbackFilter,
@@ -2067,9 +2065,14 @@ fn format_existing_comments(
         .iter()
         .filter(|c| c.is_trusted(filter))
         .map(|c| {
+            let mut end = c.body.len().min(max_bytes / 4);
+            while !c.body.is_char_boundary(end) {
+                end -= 1;
+            }
+            let cut = if end < c.body.len() { " [cut off]" } else { "" };
             serde_json::json!({
                 "id": c.id, "in_reply_to": c.in_reply_to_id, "author": c.user.login,
-                "file": c.path, "line": c.line, "body": c.body,
+                "file": c.path, "line": c.line, "body": format!("{}{cut}", &c.body[..end]),
             })
             .to_string()
         })
@@ -5355,10 +5358,8 @@ mod tests {
             });
             let failures = count_completed_failures(&check_runs_from_poll(&d));
             assert_eq!(failures.is_none(), passed, "{case}");
-            let readiness = merge_readiness::evaluate_graphql_data(
-                &d.to_merge_data(),
-                default_filter().trusted(),
-            );
+            let readiness =
+                merge_readiness::evaluate_graphql_data(&d.to_merge_data(), &default_filter());
             assert_eq!(readiness.ci_passing, passed, "{case}");
         }
     }
@@ -5374,7 +5375,7 @@ mod tests {
                 ],"pageInfo":{"hasNextPage":false}}}}}]);
         });
         assert!(
-            !merge_readiness::evaluate_graphql_data(&d.to_merge_data(), default_filter().trusted())
+            !merge_readiness::evaluate_graphql_data(&d.to_merge_data(), &default_filter())
                 .ci_passing
         );
     }
@@ -5938,5 +5939,8 @@ esac
             format_existing_comments(&comments[2..], &default_filter(), 1_000),
             "(none)"
         );
+        let long = [make_api_comment(4, &"é".repeat(2_000), None)];
+        let list = format_existing_comments(&long, &default_filter(), 1_001);
+        assert!(list.contains("é [cut off]") && list.len() < 1_001, "{list}");
     }
 }

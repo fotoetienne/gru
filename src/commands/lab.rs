@@ -7411,7 +7411,9 @@ esac
     }
 
     /// A finished Minion is woken by a maintainer's review, but not by an
-    /// outsider's review or comment, even one that is signed like a Minion's.
+    /// outsider's, even one that is signed like a Minion's. Conversation comments
+    /// alone wake nobody, whoever wrote them; the same text is served as one to
+    /// notice if that changes.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_lab_does_not_wake_minion_for_outside_feedback() {

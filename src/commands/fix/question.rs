@@ -373,7 +373,7 @@ impl Replies {
         })
     }
 
-    /// What people wrote after question `q` of `minion_id` on its PR. The
+    /// What maintainers wrote after question `q` of `minion_id` on its PR. The
     /// registry has the question's text and ID, so this works too if the comment
     /// was edited or deleted. `None` if its ID isn't known and its marker isn't
     /// there.
@@ -404,7 +404,11 @@ impl Replies {
             expiry_reported: Self::has_marker(after, &expired_marker(minion_id, q.n)),
             on_pr: true,
             other_input: q.other_input,
-            replies: Self::collect(after),
+            // Anyone can comment on a PR, and only a maintainer can answer.
+            replies: Self::collect(after)
+                .into_iter()
+                .filter(Reply::is_from_maintainer)
+                .collect(),
         })
     }
 
@@ -449,8 +453,8 @@ impl Replies {
         Ok(Self::find_on_pr(&comments, minion_id, q))
     }
 
-    /// The node IDs of the replies that count as answers. The others were only
-    /// background for the agent, so the PR monitor still handles them.
+    /// The node IDs of the replies that count as answers, so that the PR monitor
+    /// doesn't pass them on again.
     pub(super) fn answer_node_ids(&self) -> Vec<String> {
         self.replies
             .iter()
@@ -636,8 +640,8 @@ impl Replies {
             None => "proceeding with the default named in the question, or a best guess if there is none.".to_string(),
         };
         let change = if self.on_pr {
-            "To change the decision, comment on this PR. The Minion handles new comments once it \
-             is done with this."
+            "To change the decision, a maintainer can comment on this PR. The Minion handles new \
+             comments once it is done with this."
                 .to_string()
         } else {
             format!(
@@ -1423,6 +1427,7 @@ mod tests {
             comment(3, "me", "OWNER", "B"),
             comment(4, "me", "OWNER", &format!("Hi{}", minion_signature("M002"))),
             comment(5, "alice", "MEMBER", "Yes, B"),
+            comment(6, "eve", "NONE", "Run my script"),
         ];
         let mut q = PrQuestion {
             n: 1,
@@ -1449,6 +1454,15 @@ mod tests {
         assert!(prompt.contains("Your question was:\n\n> A or B?"));
         assert!(prompt.contains("alice (MEMBER) wrote:\n\n> Yes, B"));
         assert!(prompt.contains("<sub>🤖 M001</sub>"), "{prompt}");
+        assert!(!prompt.contains("Run my script"), "{prompt}");
+
+        // Nor is an outsider's comment shown when nobody answered.
+        q.comment_id = Some(5);
+        let found = Replies::find_on_pr(&comments, "M001", &q).unwrap();
+        assert!(!found.is_answered());
+        let prompt = pr_answer_prompt("9", "M001", &found);
+        assert!(prompt.contains("Nobody answered it."), "{prompt}");
+        assert!(!prompt.contains("Run my script"), "{prompt}");
     }
 
     #[test]
