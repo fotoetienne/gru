@@ -315,6 +315,7 @@ Issues keep their labels meanwhile, and retries stay queued, so the pause uses u
   - The Minion counts as stopped only once they have all ended. If something is still running, `gru stop` lists it, exits with an error, and leaves the Minion recorded as running.
   - If it can't tell whether a process is the Minion's (its working directory can't be read), it says so and exits with an error too, without signalling that process.
   - Other Minions, and sessions you started yourself in another directory, aren't touched.
+  - Tools that detached from an agent before it ended (a build daemon, for example) aren't looked for, since other Minions may be using them.
   - **A running Lab resumes it.** A Minion stopped mid-work counts as interrupted (see below).
   - **Held PRs.** A Minion stopped mid-work keeps its PR away from the auto-merge sweep until the Lab resumes it or it finishes. If the Lab isn't running or the Minion has used up `max_resume_attempts`, it never finishes and the PR stays held until you resume or archive the Minion. To hold a PR for good, remove `gru:auto-merge` or add `gru:needs-human-review`.
 - **`gru resume` runs in the foreground.** A Minion you resume yourself, or with the auto-resume prompt after `gru attach`, runs in that terminal. Ctrl-C there goes to the whole foreground process group, which includes the agent, so it stops both. Any other way of ending that `gru resume` process, such as `kill <pid>`, can leave the agent running. `gru stop <id>` stops both. What happens next depends on the phase:

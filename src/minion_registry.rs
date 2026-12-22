@@ -1264,11 +1264,27 @@ impl MinionInfo {
     /// 3. The process start time matches what was recorded at spawn (if available)
     ///
     /// If `pid_start_time` is `None` (legacy entries), falls back to the basic kill check.
+    ///
+    /// Also `true` while a process that outlived `gru stop` is alive, so that
+    /// nothing else is started next to it.
     pub(crate) fn is_running(&self) -> bool {
-        match self.pid {
-            Some(pid) => is_process_alive_with_start_time(pid, self.pid_start_time),
-            None => false,
-        }
+        self.live_process().is_some()
+    }
+
+    /// PID and start time of the process that makes the Minion count as
+    /// running: the recorded one, else one that outlived `gru stop`.
+    pub(crate) fn live_process(&self) -> Option<(u32, Option<i64>)> {
+        let recorded = self.pid.map(|pid| (pid, self.pid_start_time));
+        let survivors = self
+            .stop_survivors
+            .iter()
+            // Without a start time, the PID could be anybody's by now.
+            .filter(|s| s.start_time.is_some())
+            .map(|s| (s.pid, s.start_time));
+        recorded
+            .into_iter()
+            .chain(survivors)
+            .find(|(pid, start_time)| is_process_alive_with_start_time(*pid, *start_time))
     }
 
     /// Like [`Self::is_running`], but on macOS/Linux also requires a recorded
@@ -1297,6 +1313,10 @@ pub(crate) fn is_pr_monitoring_command(command: &str) -> bool {
 pub(crate) struct StopSurvivor {
     pub(crate) pid: u32,
     pub(crate) start_time: Option<i64>,
+    /// Start time as the process table shows it, for platforms where
+    /// `get_process_start_time` can't tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started: Option<String>,
 }
 
 /// Checks whether a process with the given PID is still alive.
@@ -2996,6 +3016,30 @@ mod tests {
         // Set a fake start time → PID reuse detected → not running
         info.pid_start_time = Some(1_000_000_000);
         assert!(!info.is_running());
+    }
+
+    #[test]
+    fn test_survivors_of_a_stop_count_as_running() {
+        let own = std::process::id();
+        let start_time = get_process_start_time(own);
+        let mut info = test_minion_info();
+        info.pid = Some(4_194_304);
+        info.pid_start_time = Some(1);
+        assert!(!info.is_running());
+
+        let mut survivor = StopSurvivor {
+            pid: own,
+            start_time,
+            started: None,
+        };
+        info.stop_survivors = vec![survivor.clone()];
+        assert_eq!(info.is_running(), start_time.is_some());
+        // The PID was reused, or nothing shows that it wasn't.
+        for other in [Some(1), None] {
+            survivor.start_time = other;
+            info.stop_survivors = vec![survivor.clone()];
+            assert!(!info.is_running());
+        }
     }
 
     #[test]

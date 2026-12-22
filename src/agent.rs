@@ -311,6 +311,10 @@ pub(crate) struct LineScope {
     pub(crate) background_agents: Option<bool>,
 }
 
+/// Environment variable of an agent with its Minion's directory, by which `gru
+/// stop` recognizes an agent whose worker is gone.
+pub(crate) const MINION_DIR_ENV: &str = "GRU_MINION_DIR";
+
 /// Trait abstracting agent backend interaction.
 ///
 /// Implementations of this trait allow Gru to work with different agent CLIs

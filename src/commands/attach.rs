@@ -118,6 +118,7 @@ pub(crate) async fn handle_attach(
     //
     // If the minion is already running autonomously, auto-stop it first so the
     // user can take over interactively without a separate `gru stop` step.
+    let mut stop_lock = None;
     let registry_data = match session_claim::check_and_claim_session(
         &minion.minion_id,
         MinionMode::Interactive,
@@ -161,7 +162,7 @@ pub(crate) async fn handle_attach(
                 }
 
                 // Auto-stop the running autonomous minion, then retry the claim
-                auto_stop_minion(&minion.minion_id, &minion.worktree_path).await?;
+                stop_lock = auto_stop_minion(&minion.minion_id, &minion.worktree_path).await?;
 
                 // Retry the claim now that the process is stopped
                 session_claim::check_and_claim_session(
@@ -323,10 +324,12 @@ pub(crate) async fn handle_attach(
     // write), the kernel-level lock makes a second live agent structurally
     // impossible. Held until this function returns (normal exit or panic).
     //
-    // Placed after the auto-stop retry path so that, when `check_and_claim_session`
-    // dislodged a running autonomous minion, the child process has had time to
-    // exit and release its own lock fd.
-    let _minion_lock = match MinionLock::try_acquire(&minion.minion_id) {
+    // If a running autonomous minion was stopped above, that took the lock.
+    let acquired = match stop_lock {
+        Some(lock) => Ok(lock),
+        None => MinionLock::try_acquire(&minion.minion_id),
+    };
+    let _minion_lock = match acquired {
         Ok(lock) => lock,
         Err(e) => {
             // Unified error path: if we mutated the registry to Interactive
@@ -496,16 +499,26 @@ fn unsupported_attach_message(agent_name: &str, minion_id: &str) -> Option<Strin
 /// Sends SIGTERM to the worker and everything it started, and kills what is
 /// left after the grace period. Fails if something survives even that: two
 /// agents must not work in the same checkout.
-async fn auto_stop_minion(minion_id: &str, worktree_path: &std::path::Path) -> Result<()> {
-    use super::stop::{record_survivors, stop_processes, How, Lock};
+///
+/// Returns the Minion's lock, so that nothing else can start it before the
+/// interactive agent does.
+async fn auto_stop_minion(
+    minion_id: &str,
+    worktree_path: &std::path::Path,
+) -> Result<Option<MinionLock>> {
+    use super::stop::{record_survivors, stop_processes, How};
 
     println!("Stopping Minion {}... attaching.", minion_id);
 
-    // The lock is taken later, just before the agent starts.
-    let how = How::TerminateThenKill;
-    let stopped = stop_processes(minion_id, worktree_path, how, Lock::Ignore).await?;
+    let stopped = stop_processes(minion_id, worktree_path, How::TerminateThenKill).await?;
     // The Minion still counts as running then, so the Lab doesn't resume it.
     record_survivors(minion_id, &stopped.remaining).await;
+    if let Some(process) = stopped.remaining.first() {
+        anyhow::bail!(
+            "Cannot attach to Minion {minion_id}: {} is still running",
+            process.describe()
+        );
+    }
     if let Some(process) = stopped.unplaced.first() {
         anyhow::bail!(
             "Cannot attach to Minion {minion_id}: {} may still belong to it, but its working \
@@ -513,18 +526,27 @@ async fn auto_stop_minion(minion_id: &str, worktree_path: &std::path::Path) -> R
             process.describe()
         );
     }
-    if let Some(process) = stopped.remaining.first() {
-        anyhow::bail!(
-            "Cannot attach to Minion {minion_id}: {} is still running",
-            process.describe()
-        );
+    if !stopped.is_complete() {
+        anyhow::bail!("Cannot attach to Minion {minion_id}: another gru process holds its lock");
     }
 
-    // Don't update the registry here — check_and_claim_session's retry will
-    // atomically detect the dead PID and reset to Stopped before claiming as
-    // Interactive, avoiding a race window between two separate registry writes.
+    // The claim that follows only looks at the recorded PID, which stays taken
+    // until the worker's parent (such as a Lab) has waited for it.
+    let mid = minion_id.to_string();
+    with_registry(move |reg| {
+        if reg.get(&mid).is_none() {
+            return Ok(());
+        }
+        reg.update(&mid, |info| {
+            info.mode = MinionMode::Stopped;
+            info.clear_pid();
+            info.stop_survivors.clear();
+        })
+    })
+    .await
+    .context("The Minion was stopped, but that couldn't be recorded")?;
 
-    Ok(())
+    Ok(stopped.lock)
 }
 
 /// Prompts the user whether to auto-resume autonomous monitoring.
@@ -683,9 +705,10 @@ mod tests {
         // When no process is running, auto_stop_minion should succeed
         // (the registry won't have this minion, so it gracefully exits)
         let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let _workspace = crate::workspace::set_test_workspace(temp_dir.path().join("gru")).unwrap();
         let minion_id = format!("TEST_{}", Uuid::new_v4().simple());
         let result = auto_stop_minion(&minion_id, temp_dir.path()).await;
-        assert!(result.is_ok());
+        assert!(result.unwrap().is_some(), "the lock is handed on");
     }
 
     #[test]

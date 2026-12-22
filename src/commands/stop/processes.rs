@@ -16,13 +16,17 @@
 //!   directory.
 //!
 //! Other Minions that this one's agent started, and this `gru` process itself,
-//! are left out.
+//! are left out. The exception is a `gru review` or `gru prompt` that runs in
+//! this Minion's directory.
 
 use super::{
     agent_process_match_names, antigravity_match_names, barehand_match_names, cwd_is_within,
     is_agent_command, is_barehand_run, is_cwd_matched_agy, process_cwd,
 };
-use crate::minion_registry::{is_process_alive, is_process_alive_with_start_time, with_registry};
+use crate::minion_registry::{
+    get_process_start_time, is_process_alive, is_process_alive_with_start_time, with_registry,
+    MinionInfo, StopSurvivor,
+};
 use crate::process_activity::{process_table, ProcessRow};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -55,6 +59,23 @@ impl Process {
         gru_args(&self.args).is_some()
     }
 
+    pub(super) fn to_survivor(&self) -> StopSurvivor {
+        StopSurvivor {
+            pid: self.pid,
+            start_time: get_process_start_time(self.pid),
+            started: Some(self.started.clone()),
+        }
+    }
+
+    /// Whether this is still the process that an earlier `gru stop` recorded.
+    fn is_survivor(&self, survivor: &StopSurvivor) -> bool {
+        self.pid == survivor.pid
+            && match survivor.start_time {
+                Some(_) => is_process_alive_with_start_time(self.pid, survivor.start_time),
+                None => survivor.started.as_ref() == Some(&self.started),
+            }
+    }
+
     /// PID and the start of the command line, for messages.
     pub(crate) fn describe(&self) -> String {
         const MAX_CHARS: usize = 100;
@@ -72,9 +93,11 @@ impl Process {
 /// The arguments of a `gru` command line, or `None` if it is another program.
 /// Only the program itself counts, not a mention of `gru` in a prompt.
 fn gru_args(cmdline: &str) -> Option<Vec<&str>> {
-    // Our own path is compared as a whole, since it may contain spaces.
-    let own = std::env::current_exe().ok();
-    let own_args = own
+    // Our own path is compared as a whole, since it may contain spaces. Looked
+    // up once: this runs for every process on the system.
+    static OWN_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let own_args = OWN_PATH
+        .get_or_init(|| std::env::current_exe().ok())
         .as_deref()
         .and_then(Path::to_str)
         .and_then(|exe| cmdline.strip_prefix(exe))
@@ -149,45 +172,61 @@ struct Recorded {
     /// Where `gru prompt` runs its agent, if not in the Minion's directory.
     run_dir: Option<PathBuf>,
     /// What an earlier `gru stop` left running.
-    survivors: HashSet<u32>,
-    /// The PIDs of all other Minions.
+    survivors: Vec<StopSurvivor>,
+    /// The running processes of all other Minions.
     others: HashSet<u32>,
+    /// Those of `others` that `gru prompt` and `gru review` run in this
+    /// Minion's directory. If this Minion started them, they are stopped too.
+    guests: HashSet<u32>,
     other_ids: Vec<String>,
     /// `gru prompt` runs in this directory, but it isn't the Minion's own.
     borrowed_dir: bool,
 }
 
 impl Recorded {
-    async fn load(minion_id: &str) -> Result<Self> {
-        let id = minion_id.to_string();
-        with_registry(move |registry| {
-            let mut recorded = Recorded::default();
-            for (other, info) in registry.list() {
-                if other != id {
-                    recorded.others.extend(info.pid);
-                    recorded.other_ids.push(other);
-                    continue;
+    async fn load(minion_id: &str, dir: &Path) -> Result<Self> {
+        let (id, dir) = (minion_id.to_string(), dir.to_path_buf());
+        with_registry(move |registry| Ok(Self::from_entries(registry.list(), &id, &dir)))
+            .await
+            .context("Failed to read the Minion's PID from the registry")
+    }
+
+    fn from_entries(entries: Vec<(String, MinionInfo)>, minion_id: &str, dir: &Path) -> Self {
+        let mut recorded = Recorded::default();
+        for (id, info) in entries {
+            // Checks the start time, since old entries keep PIDs that were
+            // reused.
+            let running = info
+                .pid
+                .filter(|pid| is_process_alive_with_start_time(*pid, info.pid_start_time));
+            if id != minion_id {
+                recorded.others.extend(running);
+                let run_dir = info.run_dir.as_ref().unwrap_or(&info.worktree);
+                if matches!(info.command.as_str(), "prompt" | "review")
+                    && cwd_is_within(run_dir, dir)
+                {
+                    recorded.guests.extend(running);
                 }
-                recorded.pid = info.pid;
-                recorded.alive = info
-                    .pid
-                    .is_some_and(|pid| is_process_alive_with_start_time(pid, info.pid_start_time));
-                recorded.unverified = recorded.alive && info.pid_start_time.is_none();
-                recorded.run_dir = info.run_dir.clone();
-                recorded.survivors = info
-                    .stop_survivors
-                    .iter()
-                    // Without a start time, the PID could be anybody's by now.
-                    .filter(|s| s.start_time.is_some())
-                    .filter(|s| is_process_alive_with_start_time(s.pid, s.start_time))
-                    .map(|s| s.pid)
-                    .collect();
-                recorded.borrowed_dir = info.managed_checkout == Some(false);
+                recorded.other_ids.push(id);
+                continue;
             }
-            Ok(recorded)
-        })
-        .await
-        .context("Failed to read the Minion's PID from the registry")
+            recorded.pid = info.pid;
+            recorded.alive = running.is_some();
+            recorded.unverified = recorded.alive && info.pid_start_time.is_none();
+            recorded.run_dir = info.run_dir;
+            recorded.survivors = info.stop_survivors;
+            recorded.borrowed_dir = info.managed_checkout == Some(false);
+        }
+        if recorded.borrowed_dir {
+            recorded.guests.clear();
+        }
+        recorded
+    }
+
+    /// Whether `pid` is another Minion's, even if this one's processes lead to
+    /// it.
+    fn is_foreign(&self, pid: u32) -> bool {
+        self.others.contains(&pid) && !self.guests.contains(&pid)
     }
 }
 
@@ -229,7 +268,7 @@ impl MinionProcesses {
     /// Returns the Minion's processes that are running now.
     pub(super) async fn refresh(&mut self) -> Result<Vec<Process>> {
         self.unplaced.clear();
-        let mut recorded = Recorded::load(&self.minion_id).await?;
+        let mut recorded = Recorded::load(&self.minion_id, &self.dir).await?;
         let table = snapshot()
             .await
             .context("Failed to list the running processes")?;
@@ -238,16 +277,16 @@ impl MinionProcesses {
             recorded.alive = self.is_recorded_process(&table, &recorded).await;
         }
         let mut roots = recorded_owners(&table, &self.minion_id, &recorded);
-        roots.extend(&recorded.survivors);
+        roots.extend(
+            table
+                .iter()
+                .filter(|p| recorded.survivors.iter().any(|s| p.is_survivor(s)))
+                .map(|p| p.pid),
+        );
         roots.remove(&std::process::id());
-        for process in named_owners(&table, &self.minion_id) {
-            if process.pid != std::process::id()
-                && !roots.contains(&process.pid)
-                && self.has_lock_open(process).await
-            {
-                roots.insert(process.pid);
-            }
-        }
+        let mut named = named_owners(&table, &self.minion_id);
+        named.retain(|p| p.pid != std::process::id() && !roots.contains(&p.pid));
+        roots.extend(self.with_lock_open(&named).await);
         for process in &table {
             if roots.contains(&process.pid) && process.is_gru() && leads_session(process.pid) {
                 self.groups.insert(process.pid);
@@ -257,7 +296,10 @@ impl MinionProcesses {
             let strays = self.strays_in_dir(&table, &roots, &recorded).await;
             roots.extend(strays);
         }
-        Ok(self.update(&table, &roots))
+        let mut live = self.update(&table, &roots, &recorded);
+        // Listing takes a while, so some have exited since.
+        live.retain(|p| !has_exited(p.pid));
+        Ok(live)
     }
 
     async fn strays_in_dir(
@@ -267,7 +309,9 @@ impl MinionProcesses {
         recorded: &Recorded,
     ) -> Vec<u32> {
         let mut found = Vec::new();
-        for process in stray_agents(table, owners, recorded) {
+        let dir = std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        let is_marked = |p: &Process| has_minion_dir_env(p.pid, &dir);
+        for process in stray_agents(table, owners, recorded, &is_marked) {
             let cwd = self.cwd(process).await;
             if self.is_placed_in(process, cwd, None) {
                 found.push(process.pid);
@@ -294,7 +338,7 @@ impl MinionProcesses {
             return false;
         };
         if self.known.get(&process.pid) == Some(&process.started)
-            || (process.is_gru() && self.has_lock_open(process).await)
+            || (process.is_gru() && !self.with_lock_open(&[process]).await.is_empty())
         {
             return true;
         }
@@ -302,18 +346,22 @@ impl MinionProcesses {
         self.is_placed_in(process, cwd, recorded.run_dir.as_deref())
     }
 
-    async fn has_lock_open(&mut self, process: &Process) -> bool {
-        // Seen before, so it is this Minion's.
-        if self.known.get(&process.pid) == Some(&process.started) {
-            return true;
+    /// The PIDs of those `processes` that have the Minion's lock file open.
+    async fn with_lock_open(&self, processes: &[&Process]) -> Vec<u32> {
+        // Those seen before are this Minion's.
+        let (known, unknown): (Vec<&Process>, Vec<&Process>) = processes
+            .iter()
+            .partition(|p| self.known.get(&p.pid) == Some(&p.started));
+        let mut found: Vec<u32> = known.iter().map(|p| p.pid).collect();
+        if unknown.is_empty() {
+            return found;
         }
+        let pids: Vec<u32> = unknown.iter().map(|p| p.pid).collect();
         match crate::minion_lock::lock_file(&self.minion_id) {
-            Ok(path) => has_file_open(process.pid, &path).await,
-            Err(e) => {
-                log::warn!("Can't tell whose process {} is: {e:#}", process.pid);
-                false
-            }
+            Ok(path) => found.extend(with_file_open(&pids, &path).await),
+            Err(e) => log::warn!("Can't tell whose processes {pids:?} are: {e:#}"),
         }
+        found
     }
 
     /// The working directory of `process`. Only a found one is remembered, so a
@@ -353,14 +401,19 @@ impl MinionProcesses {
 
     /// Returns `roots`, what was seen before, and everything below them or in
     /// their groups, and remembers it for the next call.
-    fn update(&mut self, table: &[Process], roots: &HashSet<u32>) -> Vec<Process> {
+    fn update(
+        &mut self,
+        table: &[Process],
+        roots: &HashSet<u32>,
+        recorded: &Recorded,
+    ) -> Vec<Process> {
         // They stay the Minion's, whoever adopts them.
         let seen: HashSet<u32> = table
             .iter()
             .filter(|p| self.known.get(&p.pid) == Some(&p.started))
             .map(|p| p.pid)
             .collect();
-        let left_out = other_minions(table, roots, &seen);
+        let left_out = other_minions(table, roots, &seen, recorded);
         let mut members: HashSet<u32> = roots.union(&seen).copied().collect();
         members.extend(
             table
@@ -398,14 +451,25 @@ fn add_descendants(table: &[Process], members: &mut HashSet<u32>, left_out: &Has
     }
 }
 
-/// This process, `gru` commands that run other Minions, and everything below
-/// them. Doesn't go below `ours`, which a `gru do` or `gru lab` may have
-/// started or adopted.
-fn other_minions(table: &[Process], roots: &HashSet<u32>, ours: &HashSet<u32>) -> HashSet<u32> {
+/// This process, other Minions' processes, `gru` commands that run them, and
+/// everything below. Doesn't go below `ours`, which a `gru do` or `gru lab` may
+/// have started or adopted.
+fn other_minions(
+    table: &[Process],
+    roots: &HashSet<u32>,
+    ours: &HashSet<u32>,
+    recorded: &Recorded,
+) -> HashSet<u32> {
     let own = std::process::id();
     let commands: Vec<&Process> = table
         .iter()
-        .filter(|p| p.pid == own || (!roots.contains(&p.pid) && runs_minions(p)))
+        .filter(|p| {
+            p.pid == own
+                || (!roots.contains(&p.pid)
+                    && (runs_minions(p)
+                        || recorded.is_foreign(p.pid)
+                        || runs_foreign_agent(p, table, ours, recorded)))
+        })
         .collect();
     // What is directly below a process that adopts orphans says nothing about
     // whose it is. Its own Minions are `gru` commands too.
@@ -419,6 +483,36 @@ fn other_minions(table: &[Process], roots: &HashSet<u32>, ours: &HashSet<u32>) -
     add_descendants(table, &mut others, &stop_at);
     others.extend(commands.iter().map(|p| p.pid));
     others
+}
+
+/// Whether `process` is a `gru prompt` or `gru review` whose Minion isn't this
+/// one's guest. Until its agent is recorded, a review counts as the worker's
+/// review of its own PR, and a prompt as foreign.
+fn runs_foreign_agent(
+    process: &Process,
+    table: &[Process],
+    ours: &HashSet<u32>,
+    recorded: &Recorded,
+) -> bool {
+    let command = gru_command(&process.args);
+    if !matches!(command, Some("prompt" | "review")) {
+        return false;
+    }
+    let mut agents = table
+        .iter()
+        .filter(|p| p.ppid == process.pid && recorded.others.contains(&p.pid))
+        .peekable();
+    if agents.peek().is_none() {
+        return command == Some("prompt") && !ours.contains(&process.pid);
+    }
+    agents.any(|p| recorded.is_foreign(p.pid))
+}
+
+/// The subcommand of a `gru` command line.
+fn gru_command(cmdline: &str) -> Option<&str> {
+    gru_args(cmdline)?
+        .into_iter()
+        .find(|arg| !arg.starts_with('-'))
 }
 
 /// Whether `process` is a `gru` command that runs or starts Minions.
@@ -464,16 +558,22 @@ fn recorded_owners(table: &[Process], minion_id: &str, recorded: &Recorded) -> H
 /// only if they also run in its directory.
 ///
 /// Most have to be orphans, so that a session the user started there is left
-/// alone. Headless `agy` and `barehand` runs are recognized by their flags.
+/// alone, or carry the Minion's mark (`is_marked`), since any process can be
+/// the one that adopts orphans on Linux. Headless `agy` and `barehand` runs are
+/// recognized by their flags.
+///
+/// Tools that detached from an agent before it ended aren't looked for. They
+/// can be daemons that other Minions use by now, such as an `sccache` server.
 fn stray_agents<'a>(
     table: &'a [Process],
     owners: &HashSet<u32>,
     recorded: &Recorded,
+    is_marked: &dyn Fn(&Process) -> bool,
 ) -> Vec<&'a Process> {
     let names = agent_process_match_names();
     let agy_names = antigravity_match_names();
     let barehand_names = barehand_match_names();
-    let others = other_minions(table, owners, &HashSet::new());
+    let others = other_minions(table, owners, &HashSet::new(), recorded);
     let parents: HashMap<u32, &Process> = table.iter().map(|p| (p.pid, p)).collect();
     // What a dead worker left in its process group, such as its review of the
     // PR (which is a Minion of its own). The PID isn't reused while the group
@@ -503,7 +603,7 @@ fn stray_agents<'a>(
                 return false;
             }
             let orphaned = p.ppid == 1 || parent.is_some_and(|parent| adopts_orphans(parent));
-            (orphaned && is_agent_command(&p.args, &names))
+            (is_agent_command(&p.args, &names) && (orphaned || is_marked(p)))
                 || is_barehand_run(&p.args, &barehand_names)
                 || is_cwd_matched_agy(&p.args, &agy_names)
         })
@@ -513,10 +613,10 @@ fn stray_agents<'a>(
 /// Whether `process` is a `gru` command that the user ran in the Minion's
 /// directory. Its agent isn't this Minion's.
 fn runs_own_agent(process: &Process) -> bool {
-    gru_args(&process.args).is_some_and(|args| {
-        let command = args.iter().find(|arg| !arg.starts_with('-'));
-        matches!(command, Some(&("prompt" | "review" | "rebase")))
-    })
+    matches!(
+        gru_command(&process.args),
+        Some("prompt" | "review" | "rebase")
+    )
 }
 
 /// Whether `process` becomes the parent of orphans: PID 1, a per-user
@@ -528,30 +628,69 @@ fn adopts_orphans(process: &Process) -> bool {
         || Path::new(program)
             .file_name()
             .is_some_and(|n| n == "systemd")
-        || gru_args(&process.args)
-            .is_some_and(|args| args.iter().find(|arg| !arg.starts_with('-')) == Some(&"lab"))
+        || gru_command(&process.args) == Some("lab")
 }
 
-/// Whether `pid` has `path` open. `false` if that can't be determined.
+/// Whether `pid` was started with this Minion directory in
+/// [`MINION_DIR_ENV`](crate::agent::MINION_DIR_ENV).
 #[cfg(target_os = "linux")]
-async fn has_file_open(pid: u32, path: &Path) -> bool {
-    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    fds.flatten()
-        .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path))
+fn has_minion_dir_env(pid: u32, dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut expected = format!("{}=", crate::agent::MINION_DIR_ENV).into_bytes();
+    expected.extend(dir.as_os_str().as_bytes());
+    std::fs::read(format!("/proc/{pid}/environ"))
+        .is_ok_and(|environ| environ.split(|b| *b == 0).any(|var| var == expected))
 }
 
-/// Whether `pid` has `path` open. `false` if that can't be determined.
+/// Only Linux has subreapers. Elsewhere orphans are recognized by their parent.
 #[cfg(not(target_os = "linux"))]
-async fn has_file_open(pid: u32, path: &Path) -> bool {
+fn has_minion_dir_env(_pid: u32, _dir: &Path) -> bool {
+    false
+}
+
+/// Those of `pids` that have `path` open, as far as that can be determined.
+#[cfg(target_os = "linux")]
+async fn with_file_open(pids: &[u32], path: &Path) -> Vec<u32> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let has_it_open = |pid: u32| {
+        std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+            fds.flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path))
+        })
+    };
+    pids.iter().copied().filter(|p| has_it_open(*p)).collect()
+}
+
+/// Those of `pids` that have `path` open, as far as that can be determined.
+/// Asks once for all, since many `lsof` at the same time slow each other down.
+#[cfg(not(target_os = "linux"))]
+async fn with_file_open(pids: &[u32], path: &Path) -> Vec<u32> {
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
     let mut lsof = tokio::process::Command::new("lsof");
-    lsof.args(["-a", "-t", "-p", &pid.to_string(), "--"])
+    lsof.args(["-a", "-t", "-p", &list.join(","), "--"])
         .arg(path);
-    super::output_in_time(lsof)
-        .await
-        .is_some_and(|output| !output.stdout.is_empty())
+    let Some(output) = super::output_in_time(lsof).await else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|pid| pid.trim().parse().ok())
+        .collect()
+}
+
+/// Whether no process has this PID. One of another user hasn't exited, although
+/// it can't be signalled.
+#[cfg(unix)]
+fn has_exited(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks whether the process exists.
+    libc::pid_t::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == -1)
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn has_exited(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -640,15 +779,16 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_has_file_open() {
+    async fn test_with_file_open() {
         let dir = tempfile::tempdir().unwrap();
         let (open, closed) = (dir.path().join("open"), dir.path().join("closed"));
         let _file = std::fs::File::create(&open).unwrap();
         std::fs::File::create(&closed).unwrap();
         let own = std::process::id();
-        assert!(has_file_open(own, &open).await);
-        assert!(!has_file_open(own, &closed).await);
-        assert!(!has_file_open(u32::MAX, &open).await);
+        // A process that is gone doesn't spoil the answer for the others.
+        assert_eq!(with_file_open(&[99_999_999, own], &open).await, [own]);
+        assert!(with_file_open(&[own], &closed).await.is_empty());
+        assert!(with_file_open(&[99_999_999], &open).await.is_empty());
     }
 
     fn pids(processes: &[Process]) -> Vec<u32> {
@@ -659,7 +799,7 @@ mod tests {
     fn found(table: &[Process], recorded: &Recorded) -> Vec<u32> {
         let mut owners = recorded_owners(table, "M001", recorded);
         owners.extend(named_owners(table, "M001").iter().map(|p| p.pid));
-        pids(&MinionProcesses::new("M001", PathBuf::new()).update(table, &owners))
+        pids(&MinionProcesses::new("M001", PathBuf::new()).update(table, &owners, recorded))
     }
 
     #[test]
@@ -746,7 +886,7 @@ mod tests {
             process(31, 30, 31, CLAUDE),
         ];
         assert_eq!(
-            pids(&processes.update(&table, &HashSet::from([30]))),
+            pids(&processes.update(&table, &HashSet::from([30]), &Recorded::default())),
             [30, 31]
         );
 
@@ -760,12 +900,17 @@ mod tests {
             process(33, 1, 30, CLAUDE),
             process(34, 1, 34, CLAUDE),
         ];
-        assert_eq!(pids(&processes.update(&after, &none)), [31, 33]);
+        assert_eq!(
+            pids(&processes.update(&after, &none, &Recorded::default())),
+            [31, 33]
+        );
 
         // Another process got the PID.
         let mut reused = process(31, 1, 31, "vim");
         reused.started = "t1".to_string();
-        assert!(processes.update(&[reused], &none).is_empty());
+        assert!(processes
+            .update(&[reused], &none, &Recorded::default())
+            .is_empty());
     }
 
     #[test]
@@ -780,7 +925,7 @@ mod tests {
                 process(31, 30, 31, CLAUDE),
             ];
             assert_eq!(
-                pids(&processes.update(&before, &HashSet::from([30]))),
+                pids(&processes.update(&before, &HashSet::from([30]), &Recorded::default())),
                 [30, 31]
             );
 
@@ -796,10 +941,13 @@ mod tests {
                 process(41, 40, 40, CLAUDE),
             ];
             let none = HashSet::new();
-            assert_eq!(pids(&processes.update(&after, &none)), [31, 32, 33]);
+            assert_eq!(
+                pids(&processes.update(&after, &none, &Recorded::default())),
+                [31, 32, 33]
+            );
 
             // Adopted before the first look.
-            let strays = stray_agents(&after, &none, &recorded(30, false));
+            let strays = stray_agents(&after, &none, &recorded(30, false), &|_| false);
             assert_eq!(
                 strays.iter().map(|p| p.pid).collect::<Vec<_>>(),
                 [31, 33],
@@ -808,19 +956,112 @@ mod tests {
         }
     }
 
+    fn entry(command: &str, dir: &str, pid: u32, start_time: Option<i64>) -> MinionInfo {
+        serde_json::from_value(serde_json::json!({
+            "repo": "o/r", "issue": 1, "command": command, "prompt": "",
+            "started_at": "2026-01-01T00:00:00Z", "branch": "b", "worktree": dir,
+            "status": "active", "session_id": "s", "pid": pid,
+            "pid_start_time": start_time, "mode": "autonomous",
+        }))
+        .unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn test_other_minions_reused_pids_are_ignored() {
+        let own = std::process::id();
+        let start_time = get_process_start_time(own);
+        let load = |command, dir, start_time| {
+            let entries = vec![("M002".to_string(), entry(command, dir, own, start_time))];
+            Recorded::from_entries(entries, "M001", Path::new("/w/M001"))
+        };
+        assert!(load("do", "/w/M002", Some(1)).others.is_empty());
+        assert!(load("do", "/w/M002", start_time).is_foreign(own));
+        assert!(load("prompt", "/w/M002", start_time).is_foreign(own));
+        let review = load("review", "/w/M001", start_time);
+        assert!(review.others.contains(&own) && !review.is_foreign(own));
+    }
+
+    #[test]
+    fn test_other_minion_in_the_workers_group_is_left_out() {
+        let mut processes = MinionProcesses::new("M001", PathBuf::new());
+        processes.groups.insert(30);
+        let table = [
+            process(31, 1, 30, CLAUDE),
+            // The agent of a `gru resume M002` that has ended.
+            process(32, 1, 30, CLAUDE),
+            process(33, 32, 30, "cargo test"),
+        ];
+        let recorded = Recorded {
+            others: HashSet::from([32]),
+            ..Recorded::default()
+        };
+        let live = processes.update(&table, &HashSet::new(), &recorded);
+        assert_eq!(pids(&live), [31]);
+    }
+
+    #[test]
+    fn test_nested_prompt_is_left_out_unless_it_is_a_guest() {
+        let table = [
+            process(30, 1, 30, "gru do 42 --worker M001"),
+            process(31, 30, 30, CLAUDE),
+            process(32, 31, 31, "gru prompt hello"),
+            process(33, 32, 31, CLAUDE),
+        ];
+        let mut recorded = recorded(30, true);
+        // Its agent isn't recorded yet.
+        assert_eq!(found(&table, &recorded), [30, 31]);
+        recorded.others.insert(33);
+        assert_eq!(found(&table, &recorded), [30, 31]);
+        // It runs in the Minion's own directory.
+        recorded.guests.insert(33);
+        assert_eq!(found(&table, &recorded), [30, 31, 32, 33]);
+        // `gru stop` for the prompt itself.
+        let prompt = Recorded {
+            pid: Some(33),
+            alive: true,
+            ..Recorded::default()
+        };
+        let owners = recorded_owners(&table, "M003", &prompt);
+        let live = MinionProcesses::new("M003", PathBuf::new()).update(&table, &owners, &prompt);
+        assert_eq!(pids(&live), [32, 33]);
+    }
+
+    #[test]
+    fn test_survivor_without_start_time_is_recognized_by_the_process_table() {
+        let tool = process(50, 1, 50, "server");
+        let mut survivor = StopSurvivor {
+            pid: 50,
+            start_time: None,
+            started: Some("t0".to_string()),
+        };
+        assert!(tool.is_survivor(&survivor));
+        survivor.started = Some("t1".to_string());
+        assert!(!tool.is_survivor(&survivor));
+        survivor.started = None;
+        assert!(!tool.is_survivor(&survivor));
+    }
+
     #[test]
     fn test_known_process_that_becomes_another_minions_is_left_out() {
         let mut processes = MinionProcesses::new("M001", PathBuf::new());
         let worker = process(30, 1, 30, "gru do 42 --worker M001");
         let roots = HashSet::from([30]);
-        processes.update(&[worker.clone(), process(31, 30, 30, "sh")], &roots);
+        processes.update(
+            &[worker.clone(), process(31, 30, 30, "sh")],
+            &roots,
+            &Recorded::default(),
+        );
         // The shell replaced itself.
         let table = [
             worker,
             process(31, 30, 30, "gru do 7"),
             process(32, 31, 32, CLAUDE),
         ];
-        assert_eq!(pids(&processes.update(&table, &roots)), [30]);
+        assert_eq!(
+            pids(&processes.update(&table, &roots, &Recorded::default())),
+            [30]
+        );
     }
 
     #[cfg(unix)]
@@ -893,18 +1134,23 @@ mod tests {
         ];
         let recorded = Recorded {
             others: HashSet::from([30, 41, 77]),
+            guests: HashSet::from([41]),
             ..recorded(99, false)
         };
-        let strays: Vec<u32> = stray_agents(&table, &HashSet::new(), &recorded)
+        let strays: Vec<u32> = stray_agents(&table, &HashSet::new(), &recorded, &|_| false)
             .iter()
             .map(|p| p.pid)
             .collect();
         assert_eq!(strays, [10, 11, 12, 13, 40, 41]);
 
+        // A subreaper that Gru doesn't know adopted it.
+        let marked = stray_agents(&table, &HashSet::new(), &recorded, &|p| p.pid == 21);
+        assert!(marked.iter().any(|p| p.pid == 21));
+
         // Another process has the worker's PID, so this is another group.
         let mut table = table.to_vec();
         table.push(process(99, 6, 99, "vim"));
-        let strays = stray_agents(&table, &HashSet::new(), &recorded);
+        let strays = stray_agents(&table, &HashSet::new(), &recorded, &|_| false);
         assert!(!strays.iter().any(|p| [12, 40, 41].contains(&p.pid)));
     }
 }

@@ -124,10 +124,14 @@ impl Running {
             .unwrap()
     }
 
-    fn assert_stopped(&self, output: &Output) {
+    fn assert_stopped_processes(&self, output: &Output) {
         assert!(output.status.success(), "{output:?}");
         assert!(!is_running(self.worker), "worker still running: {output:?}");
         assert!(!is_running(self.agent), "agent still running: {output:?}");
+    }
+
+    fn assert_stopped(&self, output: &Output) {
+        self.assert_stopped_processes(output);
         let entry = self.fixture.minion().1;
         assert_eq!(entry["mode"], "stopped");
         assert_eq!(entry["status"], "stopped");
@@ -182,6 +186,27 @@ impl Running {
             entry["orchestration_phase"] = "monitoring_pr".into();
         });
         child
+    }
+
+    /// Puts a script in front of everything else in the `PATH`.
+    fn install(&self, name: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Replaced in one step, since a shell may still be reading the old one.
+        let path = self.fixture.root.path().join("bin").join(name);
+        let new = path.with_extension("new");
+        fs::write(&new, script).unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&new, &path).unwrap();
+    }
+
+    fn lock_is_free(&self) -> bool {
+        let path = self
+            .fixture
+            .home
+            .join(format!(".gru/state/minions/{}.lock", self.minion_id));
+        let file = fs::File::open(path).unwrap();
+        fs2::FileExt::try_lock_shared(&file).is_ok()
     }
 
     fn edit_entry(&self, edit: impl FnOnce(&mut serde_json::Value, u32)) {
@@ -335,4 +360,115 @@ fn force_kills_every_process_that_was_reported() {
     let output = minion.stop(&["--force"]);
     minion.assert_stopped(&output);
     assert!(!is_running(tool), "{output:?}");
+}
+
+/// The worker's lock is free once it has ended, but its agent may take a while.
+#[test]
+fn nothing_can_start_the_minion_while_its_agent_ends() {
+    let mut minion = Running::start("");
+    let mut worker = minion.switch_to_rebase("trap '' TERM");
+    assert!(minion.lock_is_free(), "the stand-in worker takes no lock");
+
+    let mut stop = minion
+        .fixture
+        .gru()
+        .args(["stop", &minion.minion_id])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the worker to end", || {
+        (!is_running(minion.worker)).then_some(())
+    });
+    wait_until("the lock to be taken", || {
+        (!minion.lock_is_free()).then_some(())
+    });
+    let (agent_running, stopping) = (is_running(minion.agent), stop.try_wait().unwrap());
+    stop.wait().unwrap();
+    worker.wait().unwrap();
+    assert!(agent_running);
+    assert!(stopping.is_none());
+}
+
+#[test]
+fn attach_takes_over_from_a_worker_that_was_not_reaped() {
+    let mut minion = Running::start("");
+    let mut worker = minion.switch_to_rebase("");
+    let marker = minion.fixture.home.join("attached");
+    minion.install("claude", "#!/bin/sh\ntouch \"$HOME/attached\"\n");
+
+    let output = minion
+        .fixture
+        .gru()
+        .args(["attach", &minion.minion_id, "--no-auto-resume"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    minion.assert_stopped_processes(&output);
+    assert!(marker.exists(), "{output:?}");
+    worker.wait().unwrap();
+}
+
+#[test]
+fn stops_minion_without_registry_entry() {
+    let minion = Running::start("");
+    // Only Minions in the old layout, `<repo>/<minion ID>`, are found without
+    // their entry.
+    let checkout = minion.checkout();
+    let repo_dir = checkout.ancestors().nth(3).unwrap();
+    let old_layout = repo_dir.join(&minion.minion_id);
+    fs::create_dir(&old_layout).unwrap();
+    let moved = Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["worktree", "move"])
+        .arg(&checkout)
+        .arg(old_layout.join("checkout"))
+        .output()
+        .unwrap();
+    assert!(moved.status.success(), "{moved:?}");
+
+    let path = minion.fixture.home.join(".gru/state/minions.json");
+    let mut registry: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    registry["minions"] = serde_json::json!({});
+    fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+    minion.assert_stopped_processes(&minion.stop(&[]));
+}
+
+/// Linux reads the process table from `/proc`, without `ps`.
+#[cfg(target_os = "macos")]
+#[test]
+fn slow_first_look_does_not_use_up_the_time_to_stop() {
+    let minion = Running::start("");
+    // Longer than `--force` waits.
+    minion.install(
+        "ps",
+        "#!/bin/sh\n[ -e \"$HOME/slow\" ] || { touch \"$HOME/slow\"; sleep 6; }\nexec /bin/ps \"$@\"\n",
+    );
+    minion.assert_stopped(&minion.stop(&["--force"]));
+}
+
+/// The test process adopts the agent, and nothing but the agent's environment
+/// ties it to the Minion.
+#[cfg(target_os = "linux")]
+#[test]
+fn stops_agent_adopted_by_an_unknown_subreaper() {
+    // SAFETY: only sets an attribute of this process.
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+        0
+    );
+    let minion = Running::start("");
+    let killed = Command::new("kill")
+        .args(["-9", &minion.worker.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    wait_until("the agent to be adopted", || {
+        (parent_of(minion.agent) == std::process::id()).then_some(())
+    });
+    minion.edit_entry(|entry, _| entry["pid"] = serde_json::Value::Null);
+    minion.assert_stopped(&minion.stop(&[]));
 }

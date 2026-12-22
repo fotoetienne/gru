@@ -472,6 +472,7 @@ pub(crate) async fn handle_status(
             .into_iter()
             .map(|(minion_id, info)| {
                 let is_stale = !info.worktree.exists();
+                let live = info.live_process();
                 let (agent_name, agent_detail) = agent_columns(&info);
                 // Includes a peer's extension of the shared backend pause,
                 // which this Minion's own record may not have caught up with.
@@ -488,8 +489,8 @@ pub(crate) async fn handle_status(
                     branch: info.branch,
                     started_at: info.started_at,
                     worktree: info.worktree,
-                    pid: info.pid,
-                    pid_start_time: info.pid_start_time,
+                    pid: live.map_or(info.pid, |(pid, _)| Some(pid)),
+                    pid_start_time: live.map_or(info.pid_start_time, |(_, start)| start),
                     mode: info.mode,
                     session_id: info.session_id,
                     token_usage: info.token_usage,

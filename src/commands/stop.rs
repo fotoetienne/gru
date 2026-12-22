@@ -4,7 +4,7 @@ use crate::minion_registry::{with_registry, MinionMode, StopSurvivor};
 use crate::minion_resolver;
 use crate::session_claim::SessionClaimError;
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -36,7 +36,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Returns 0 on success, 1 if something of the Minion is still running.
 ///
 /// The registry says stopped only once the worker and every process it started
-/// have ended. Until it does, `gru stop` holds the Minion's lock, so that
+/// have ended. From the worker's end until then, `gru stop` holds the Minion's
+/// lock, so that
 /// `gru lab` and `gru resume` can't start it again in between and `gru clean`
 /// leaves its checkout alone.
 ///
@@ -54,7 +55,7 @@ pub(crate) async fn handle_stop(id: String, force: bool) -> Result<i32> {
     println!("📂 Workspace: {}", checkout_path.display());
 
     let how = if force { How::Kill } else { How::Terminate };
-    let stopped = stop_processes(&minion.minion_id, &minion.worktree_path, how, Lock::Take).await?;
+    let stopped = stop_processes(&minion.minion_id, &minion.worktree_path, how).await?;
 
     if !stopped.is_complete() {
         report_incomplete(&minion.minion_id, &stopped, force);
@@ -94,6 +95,10 @@ pub(crate) async fn handle_stop(id: String, force: bool) -> Result<i32> {
     // Update registry to mark minion as stopped
     let minion_id = minion.minion_id.clone();
     let interrupted = with_registry(move |registry| {
+        // A Minion that was found by its worktree may have no entry.
+        if registry.get(&minion_id).is_none() {
+            return Ok(None);
+        }
         registry.update(&minion_id, |info| {
             info.status = "stopped".to_string();
             info.clear_pid();
@@ -102,17 +107,19 @@ pub(crate) async fn handle_stop(id: String, force: bool) -> Result<i32> {
         })?;
         Ok(registry
             .get(&minion_id)
-            .is_some_and(|info| info.orchestration_phase.is_active()))
+            .map(|info| info.orchestration_phase.is_active()))
     })
     .await
     .context("The Minion's processes have ended, but it couldn't be recorded as stopped")?;
-    println!("📝 Updated registry: status = stopped");
+    if interrupted.is_some() {
+        println!("📝 Updated registry: status = stopped");
+    }
     drop(stopped);
 
     println!("\n✅ Minion {} stopped", minion.minion_id);
     println!("💡 Worktree preserved at: {}", checkout_path.display());
     println!("   To clean up, run: gru clean");
-    if interrupted {
+    if interrupted == Some(true) {
         println!(
             "⚠️  It was stopped mid-work, so a running `gru lab` for this repo resumes it on a \
              later poll (unless started with --no-resume)."
@@ -166,17 +173,8 @@ pub(super) async fn record_survivors(minion_id: &str, remaining: &[Process]) {
     else {
         return;
     };
-    let survivors: Vec<StopSurvivor> = remaining
-        .iter()
-        .map(|p| StopSurvivor {
-            pid: p.pid,
-            start_time: crate::minion_registry::get_process_start_time(p.pid),
-        })
-        .collect();
-    let main = StopSurvivor {
-        pid: survivor.pid,
-        start_time: crate::minion_registry::get_process_start_time(survivor.pid),
-    };
+    let survivors: Vec<StopSurvivor> = remaining.iter().map(Process::to_survivor).collect();
+    let main = survivor.to_survivor();
     let id = minion_id.to_string();
     let recorded = with_registry(move |registry| {
         if registry.get(&id).is_none() {
@@ -215,14 +213,6 @@ pub(crate) enum How {
     TerminateThenKill,
 }
 
-/// Whether [`stop_processes`] takes the Minion's lock.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Lock {
-    /// Once the processes are gone, and keeps it in the returned [`Stopped`].
-    Take,
-    Ignore,
-}
-
 /// What [`stop_processes`] achieved.
 pub(crate) struct Stopped {
     pub(crate) signalled: usize,
@@ -233,7 +223,8 @@ pub(crate) struct Stopped {
     pub(crate) unplaced: Vec<Process>,
     /// Another process held the lock until the end.
     lock_missing: bool,
-    _lock: Option<MinionLock>,
+    /// The Minion's lock. Keep it until the registry is up to date.
+    pub(crate) lock: Option<MinionLock>,
 }
 
 impl Stopped {
@@ -246,13 +237,15 @@ impl Stopped {
 /// Signals a Minion's worker and all processes it started, and waits for them
 /// to end.
 ///
+/// Takes the Minion's lock as soon as its worker is gone, before the agent is
+/// signalled, so that nothing else can start the Minion meanwhile.
+///
 /// Looks again until nothing is left, so a process that was started while the
 /// worker was ending is stopped too. Fails if the processes can't be listed.
 pub(crate) async fn stop_processes(
     minion_id: &str,
     minion_dir: &Path,
     how: How,
-    lock: Lock,
 ) -> Result<Stopped> {
     if !cfg!(unix) {
         anyhow::bail!("Gru can't stop a Minion's processes on this platform");
@@ -260,60 +253,83 @@ pub(crate) async fn stop_processes(
     let mut kill = how == How::Kill;
     let mut processes = MinionProcesses::new(minion_id, minion_dir.to_path_buf());
     let mut stopped = HashSet::new();
-    // Those that got the current signal.
-    let mut signalled = HashSet::new();
+    // When each process got the current signal.
+    let mut signalled: HashMap<u32, Instant> = HashMap::new();
     let mut held_lock = None;
-    let mut started = Instant::now();
+    // Starts after the first look, which can be slow.
+    let mut clock = None;
     loop {
+        // A look can be slow, and shows the processes as they were at its
+        // start. So time counts only up to here.
+        let looked_at = Instant::now();
         let live = processes.refresh().await?;
+        let started = *clock.get_or_insert_with(Instant::now);
         let nothing_left = live.is_empty() && processes.unplaced().is_empty();
 
-        if nothing_left {
-            if lock == Lock::Ignore || held_lock.is_some() {
-                return Ok(Stopped {
-                    signalled: stopped.len(),
-                    remaining: live,
-                    unplaced: Vec::new(),
-                    lock_missing: false,
-                    _lock: held_lock,
-                });
-            }
+        if nothing_left && held_lock.is_some() {
+            return Ok(Stopped {
+                signalled: stopped.len(),
+                remaining: live,
+                unplaced: Vec::new(),
+                lock_missing: false,
+                lock: held_lock,
+            });
+        }
+        // While the worker runs, it holds the lock.
+        if held_lock.is_none() && !live.iter().any(|p| p.is_gru()) {
             match MinionLock::try_acquire(minion_id) {
-                // Look once more: a new owner may have started and be gone
-                // again, leaving an agent.
                 Ok(taken) => {
                     held_lock = Some(taken);
-                    continue;
+                    // Look once more: a new owner may have started and be gone
+                    // again, leaving an agent.
+                    if nothing_left {
+                        continue;
+                    }
                 }
                 Err(e) if e.downcast_ref::<SessionClaimError>().is_none() => return Err(e),
                 Err(_) => {}
             }
         }
-        if started.elapsed() >= if kill { KILL_GRACE } else { TERM_GRACE } {
+        let grace = if kill { KILL_GRACE } else { TERM_GRACE };
+        let is_overdue = |since: Instant| looked_at.saturating_duration_since(since) >= grace;
+        // Each process has the whole time from its own signal on.
+        let out_of_time = if live.is_empty() {
+            is_overdue(started)
+        } else {
+            live.iter()
+                .any(|p| signalled.get(&p.pid).is_some_and(|at| is_overdue(*at)))
+        };
+        if out_of_time {
             if kill || how != How::TerminateThenKill || live.is_empty() {
                 return Ok(Stopped {
                     signalled: stopped.len(),
-                    lock_missing: nothing_left,
+                    lock_missing: held_lock.is_none(),
                     unplaced: processes.unplaced().to_vec(),
                     remaining: live,
-                    _lock: held_lock,
+                    lock: held_lock,
                 });
             }
             println!("Killing what is left of Minion {minion_id}: it didn't stop in time.");
             kill = true;
             signalled.clear();
-            started = Instant::now();
+            clock = Some(Instant::now());
         }
 
         let worker_ending =
-            live.iter().any(|p| p.is_gru()) && started.elapsed() < WORKER_HEAD_START;
+            live.iter()
+                .filter(|p| p.is_gru())
+                .any(|worker| match signalled.get(&worker.pid) {
+                    Some(at) => looked_at.saturating_duration_since(*at) < WORKER_HEAD_START,
+                    None => true,
+                });
         for process in &live {
-            if (process.is_gru() || !worker_ending)
-                && !signalled.contains(&process.pid)
-                && send_stop_signal(process.pid, kill)
-            {
+            if (!process.is_gru() && worker_ending) || signalled.contains_key(&process.pid) {
+                continue;
+            }
+            // Also if it fails, so that this process can't hold up the stop.
+            signalled.insert(process.pid, Instant::now());
+            if send_stop_signal(process.pid, kill) {
                 log::info!("Signalled {}", process.describe());
-                signalled.insert(process.pid);
                 stopped.insert(process.pid);
             }
         }
