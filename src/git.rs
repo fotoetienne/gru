@@ -1505,6 +1505,23 @@ async fn resolve_ref(worktree_path: &Path, refname: &str) -> Result<Option<Strin
     Ok((!sha.is_empty()).then_some(sha))
 }
 
+/// What [`operation_in_progress`] calls a series of commits of which some are
+/// still to be picked or reverted.
+const UNFINISHED_SERIES: &str = "cherry-pick or revert";
+
+/// How to end operation `op` if it was given up, to be put after "is in
+/// progress". Empty for those that show in `git status` as unfinished work.
+///
+/// `git reset --hard` leaves a series open although the checkout is clean then.
+pub(crate) fn abandoned_operation_hint(op: &str) -> &'static str {
+    if op == UNFINISHED_SERIES {
+        " (if it was given up, `git cherry-pick --quit` or `git revert --quit` ends it and leaves \
+         HEAD and all files as they are)"
+    } else {
+        ""
+    }
+}
+
 /// Returns the git operation in progress in the worktree (rebase, merge,
 /// cherry-pick, revert, bisect), if any.
 pub(crate) async fn operation_in_progress(worktree_path: &Path) -> Result<Option<&'static str>> {
@@ -1515,7 +1532,7 @@ pub(crate) async fn operation_in_progress(worktree_path: &Path) -> Result<Option
         ("CHERRY_PICK_HEAD", "cherry-pick"),
         ("REVERT_HEAD", "revert"),
         // Between two commits of a series, neither of the heads above exists.
-        ("sequencer", "cherry-pick or revert"),
+        ("sequencer", UNFINISHED_SERIES),
         ("BISECT_LOG", "bisect"),
     ] {
         let out = run_git_in(worktree_path, &["rev-parse", "--git-path", path]).await?;
@@ -1949,9 +1966,8 @@ pub(crate) async fn sync_with_remote_branch(
     // below would then throw away that operation and its resolution work.
     if let Some(op) = operation_in_progress(worktree_path).await? {
         anyhow::bail!(
-            "A {} is in progress in the worktree; not syncing with origin/{}",
-            op,
-            branch
+            "A {op} is in progress in the worktree{}; not syncing with origin/{branch}",
+            abandoned_operation_hint(op)
         );
     }
     let remote_ref = format!("refs/remotes/origin/{branch}");
@@ -3687,6 +3703,33 @@ mod tests {
         git_ok(&mine, &["commit", "-am", "resolved"]);
         let op = operation_in_progress(&mine).await.unwrap();
         assert_eq!(op, Some("cherry-pick or revert"));
+    }
+
+    #[tokio::test]
+    async fn test_sync_says_how_to_end_abandoned_cherry_picks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        git_ok(&mine, &["checkout", "-b", "side"]);
+        for text in ["one", "two", "three"] {
+            std::fs::write(mine.join("base.txt"), text).unwrap();
+            git_ok(&mine, &["commit", "-am", text]);
+        }
+        git_ok(&mine, &["checkout", "feature"]);
+        std::fs::write(mine.join("base.txt"), "feature").unwrap();
+        git_ok(&mine, &["commit", "-am", "feature edit"]);
+        let pick = run_git_in(&mine, &["cherry-pick", "side~3..side"])
+            .await
+            .unwrap();
+        assert!(!pick.status.success(), "should stop on a conflict");
+        // Given up, but git still has the series.
+        git_ok(&mine, &["reset", "--hard"]);
+        let err = sync_with_remote_branch(&mine, "feature").await.unwrap_err();
+        assert!(err.to_string().contains("git cherry-pick --quit"), "{err}");
+
+        let head = resolve_ref(&mine, "HEAD").await.unwrap();
+        git_ok(&mine, &["cherry-pick", "--quit"]);
+        assert_eq!(resolve_ref(&mine, "HEAD").await.unwrap(), head);
+        sync_with_remote_branch(&mine, "feature").await.unwrap();
     }
 
     #[tokio::test]

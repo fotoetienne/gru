@@ -522,6 +522,33 @@ pub(crate) async fn discover_worktrees(repos_dir: &Path) -> Result<Vec<Worktree>
     Ok(worktrees)
 }
 
+/// Worktrees of a bare repo whose checkout is missing and whose `HEAD` is
+/// detached. `git worktree prune` would drop their commits.
+pub(crate) async fn missing_detached_worktrees(bare_repo: &Path) -> Result<Vec<PathBuf>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(bare_repo)
+        .args(["worktree", "list", "--porcelain"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .await
+        .context("Failed to run git worktree list")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("git worktree list failed: {}", stderr.trim());
+    }
+    let list = String::from_utf8_lossy(&output.stdout);
+    Ok(git::parse_porcelain_worktrees(&list)
+        .into_iter()
+        .filter(|entry| !entry.bare && entry.branch.is_none())
+        // git goes by the `.git` file.
+        .filter(|entry| !entry.path.join(".git").exists())
+        .map(|entry| entry.path)
+        .collect())
+}
+
 /// The worktree whose checkout is at `checkout`, or `None` if it has no branch
 /// checked out. `repo` and `host` are those of its `origin`.
 pub(crate) async fn worktree_at(

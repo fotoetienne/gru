@@ -1738,7 +1738,8 @@ fn follow_up_prompt(
     prompt.push_str(&failed_checks_sections(failed_checks));
     prompt.push_str("## Unfinished work\nThis is what that agent left in the worktree:\n\n");
     if let Some(op) = &left.operation {
-        prompt.push_str(&format!("- A {op} is in progress.\n"));
+        let hint = crate::git::abandoned_operation_hint(op);
+        prompt.push_str(&format!("- A {op} is in progress{hint}.\n"));
     }
     if left.commits {
         prompt.push_str(&format!(

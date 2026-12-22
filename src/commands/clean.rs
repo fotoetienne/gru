@@ -389,11 +389,10 @@ struct ScanResult {
     /// which the scan didn't find. They are kept.
     unlisted_worktrees: Vec<(String, PathBuf, PathBuf)>,
     /// Bare repos with stale worktree references that need pruning.
-    stale_bare_repos: HashSet<PathBuf>,
+    /// With the number of those references.
+    stale_bare_repos: HashMap<PathBuf, usize>,
     /// Checkouts of minions that asked a question on their PR, which is over now.
     ended_pr_questions: HashSet<PathBuf>,
-    /// Number of stale worktree references found.
-    stale_count: usize,
     /// IDs of minions that looked alive at scan time. Entries in `cleanable` may
     /// belong to these (e.g. PR merged while the PID looked alive); any other
     /// minion found alive at deletion time started after the scan.
@@ -552,6 +551,17 @@ fn registered_branch(
         .unwrap_or_default()
 }
 
+/// Why a worktree with a detached `HEAD` and no directory isn't pruned, and what
+/// to do about it.
+fn missing_detached_reason(bare_repo: &Path, path: &Path) -> String {
+    let (repo, path) = (bare_repo.display(), path.display());
+    format!(
+        "HEAD is detached and the directory is missing, so pruning it may lose commits. If it \
+         was deleted, run 'git -C {repo} worktree remove --force {path}'. If it was moved, run \
+         'git -C {repo} worktree repair <new path>'"
+    )
+}
+
 /// Discover worktrees, check their status, and categorize them for cleanup.
 ///
 /// Detects stale worktree references, fetches bare repos, and uses the registry
@@ -629,27 +639,36 @@ async fn scan_worktrees(
     let (stale_kept, stale): (Vec<_>, Vec<_>) = stale
         .into_iter()
         .partition(|wt| detached_repos.contains(&wt.bare_repo_path));
+    let (stale_kept, held_back): (Vec<_>, Vec<_>) =
+        stale_kept.into_iter().partition(|wt| wt.branch.is_empty());
+    for wt in &held_back {
+        println!(
+            "Stale worktree reference: {} (directory missing; not pruned, because the same \
+             repository has one with a detached HEAD, see below)",
+            wt.path.display()
+        );
+    }
+    if !held_back.is_empty() {
+        println!();
+    }
     let mut kept: Vec<_> = stale_kept
         .into_iter()
-        .filter(|wt| wt.branch.is_empty())
         .map(|wt| {
-            let reason = format!(
-                "HEAD is detached and {} is missing, so pruning it may lose commits",
-                shorten_path(&wt.path)
-            );
+            let reason = missing_detached_reason(&wt.bare_repo_path, &wt.path);
             (wt, reason)
         })
         .collect();
 
-    let mut stale_bare_repos = HashSet::new();
-    let stale_count = stale.len();
+    let mut stale_bare_repos = HashMap::new();
     if !stale.is_empty() {
         for wt in &stale {
             println!(
                 "Stale worktree reference: {} (directory missing)",
                 wt.path.display()
             );
-            stale_bare_repos.insert(wt.bare_repo_path.clone());
+            *stale_bare_repos
+                .entry(wt.bare_repo_path.clone())
+                .or_default() += 1;
         }
         println!(
             "Found {} stale worktree reference(s) to prune.\n",
@@ -838,7 +857,6 @@ async fn scan_worktrees(
         unlisted_worktrees,
         stale_bare_repos,
         ended_pr_questions,
-        stale_count,
         alive_ids,
     }))
 }
@@ -1472,7 +1490,10 @@ async fn read_head(checkout: &Path) -> Result<Head> {
 async fn idle_head(checkout: &Path) -> Result<Head, String> {
     match crate::git::operation_in_progress(checkout).await {
         Ok(None) => {}
-        Ok(Some(op)) => return Err(format!("a {op} is in progress")),
+        Ok(Some(op)) => {
+            let hint = crate::git::abandoned_operation_hint(op);
+            return Err(format!("a {op} is in progress{hint}"));
+        }
         Err(e) => {
             return Err(format!(
                 "could not check whether a rebase or merge is in progress: {e:#}"
@@ -2655,7 +2676,21 @@ async fn remove_worktrees_with(
 
     // Prune stale worktree references from bare repos
     if !scan.stale_bare_repos.is_empty() {
-        for bare_repo in &scan.stale_bare_repos {
+        let mut pruned = 0;
+        for (bare_repo, count) in &scan.stale_bare_repos {
+            // A directory may have been moved during a rebase since the scan.
+            if !force {
+                let reason = match worktree_scanner::missing_detached_worktrees(bare_repo).await {
+                    Ok(missing) => missing
+                        .first()
+                        .map(|path| missing_detached_reason(bare_repo, path)),
+                    Err(e) => Some(format!("could not check its worktrees: {e:#}")),
+                };
+                if let Some(reason) = reason {
+                    println!("Not pruning {}: {reason}\n", shorten_path(bare_repo));
+                    continue;
+                }
+            }
             let output = Command::new("git")
                 .arg("-C")
                 .arg(bare_repo.as_path())
@@ -2665,7 +2700,7 @@ async fn remove_worktrees_with(
                 .await;
 
             match output {
-                Ok(result) if result.status.success() => {}
+                Ok(result) if result.status.success() => pruned += count,
                 Ok(result) => {
                     log::warn!(
                         "Warning: git worktree prune failed for {}: {}",
@@ -2682,7 +2717,7 @@ async fn remove_worktrees_with(
                 }
             }
         }
-        println!("Pruned {} stale worktree reference(s).\n", scan.stale_count);
+        println!("Pruned {} stale worktree reference(s).\n", pruned);
     }
 
     println!("\nRemoving worktrees...");
@@ -3798,9 +3833,8 @@ mod tests {
             minion_prs: HashMap::new(),
             orphaned_minions: Vec::new(),
             unlisted_worktrees: Vec::new(),
-            stale_bare_repos: HashSet::new(),
+            stale_bare_repos: HashMap::new(),
             ended_pr_questions: HashSet::new(),
-            stale_count: 0,
             alive_ids: HashSet::new(),
         }
     }
@@ -6074,12 +6108,39 @@ esac
         assert_eq!(scan.unlisted_worktrees.len(), 1);
         assert_eq!(scan.unlisted_worktrees[0].0, "M001");
 
+        // Two stale references, one of them with its commits on a branch.
+        let third = home.join("third");
+        run_git(
+            &other,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "third",
+                third.to_str().unwrap(),
+            ],
+        );
+        std::fs::remove_dir_all(&third).unwrap();
+        let earlier = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
+        assert_eq!(earlier.stale_bare_repos.values().sum::<usize>(), 1);
         std::fs::rename(&second, home.join("moved")).unwrap();
         let scan = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
         assert!(scan.stale_bare_repos.is_empty());
-        assert_eq!((scan.stale_count, scan.kept.len()), (0, 1));
-        assert!(scan.kept[0].1.contains("is missing"));
+        assert_eq!(scan.kept.len(), 1);
+        let reason = &scan.kept[0].1;
+        assert!(reason.contains("worktree remove --force"), "{reason}");
+        assert!(reason.contains("worktree repair"), "{reason}");
+
+        // Not pruned either if the directory was moved after the scan.
+        let admin = other.join("worktrees");
+        remove_scanned(&ws, &earlier, false).await;
+        assert!(admin.join("second").exists() && admin.join("third").exists());
+
         let scan = scan_worktrees(&ws, "main", true).await.unwrap().unwrap();
-        assert_eq!((scan.stale_count, scan.kept.len()), (1, 0));
+        assert_eq!(scan.stale_bare_repos.values().sum::<usize>(), 2);
+        assert!(scan.kept.is_empty());
+        remove_scanned(&ws, &earlier, true).await;
+        assert!(!admin.join("second").exists() && !admin.join("third").exists());
     }
 }
