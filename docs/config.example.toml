@@ -83,7 +83,7 @@
 
 # Remove a Minion's worktree, local branch and registry entry once its PR has
 # merged, with the same checks as `gru clean`: a worktree with uncommitted
-# changes, unpushed commits or files of yours stays. The Minion's event log moves
+# changes, commits that aren't in the PR, or files of yours stays. The Minion's event log moves
 # to ~/.gru/archive/. Worktrees of closed PRs or issues are left to `gru clean`.
 # clean_worktrees = true
 

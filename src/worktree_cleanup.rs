@@ -5,7 +5,8 @@
 //! `gru lab` runs this in the background, together with [`crate::build_output`].
 //! The checks that decide whether a worktree may go are those of `gru clean`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use crate::build_output::{self, Candidate, Holds};
 use crate::commands::clean;
 use crate::commands::lab::tprintln;
 use crate::config::LabConfig;
+use crate::github::Merge;
 use crate::minion_registry::MinionRegistry;
 use crate::workspace::Workspace;
 use crate::worktree_scanner::{self, Worktree};
@@ -32,8 +34,8 @@ pub(crate) type Removing = Arc<Mutex<()>>;
 /// What the scans remember about worktrees, by checkout.
 #[derive(Default)]
 pub(crate) struct State {
-    /// When their PRs merged.
-    merged_at: HashMap<PathBuf, DateTime<Utc>>,
+    /// The merges of their PRs, with repo and number of the PR.
+    merges: HashMap<PathBuf, (String, String, Merge)>,
     holds: Holds,
     /// Why they were kept, as last logged.
     kept: HashMap<PathBuf, String>,
@@ -48,10 +50,23 @@ impl State {
         }
     }
 
-    fn note_kept(&mut self, candidate: &Candidate, reason: String) {
+    /// The merge of a candidate's PR, if known. The Minion may have another PR
+    /// by now.
+    fn merge(&self, candidate: &Candidate) -> Option<Merge> {
+        let (repo, pr, merge) = self.merges.get(&candidate.checkout)?;
+        ((repo, pr) == (&candidate.repo, &candidate.pr)).then(|| merge.clone())
+    }
+
+    fn is_held(&self, checkout: &Path, merged: bool) -> bool {
+        let hold = self.holds.get(&(checkout.to_path_buf(), merged));
+        hold.is_some_and(|(at, _)| Instant::now() < *at)
+    }
+
+    /// Logs `what` about a candidate, unless it was the last thing logged.
+    fn note_kept(&mut self, candidate: &Candidate, what: &str, reason: String) {
         if self.kept.get(&candidate.checkout) != Some(&reason) {
             tprintln!(
-                "📌 Can't fully clean up the worktree of {} (PR #{} in {}): {reason}",
+                "📌 {what} {} (PR #{} in {}): {reason}",
                 candidate.minion_id,
                 candidate.pr,
                 candidate.repo
@@ -73,9 +88,9 @@ fn is_due(config: &LabConfig, merged_at: DateTime<Utc>, now: DateTime<Utc>) -> b
         )
 }
 
-async fn merge_time(config: &LabConfig, candidate: &Candidate) -> Result<Option<DateTime<Utc>>> {
+async fn ask_merge(config: &LabConfig, candidate: &Candidate) -> Result<Option<Merge>> {
     let (host, owner, repo, number) = build_output::pr_location(config, candidate).await?;
-    crate::github::pr_merged_at(&owner, &repo, &host, number).await
+    crate::github::pr_merge(&owner, &repo, &host, number).await
 }
 
 /// Removes the worktrees that are due. Returns, for each checkout it knows
@@ -87,30 +102,25 @@ pub(crate) async fn scan(config: &LabConfig, state: &mut State) -> Result<HashMa
     }
     let found = build_output::load_candidates().await?;
     let known = |path: &Path| found.iter().any(|c| c.checkout == path);
-    state.merged_at.retain(|path, _| known(path));
+    state.merges.retain(|path, _| known(path));
     state.holds.retain(|(path, _), _| known(path));
     state.kept.retain(|path, _| path.exists());
-    // Bare repos whose remote-tracking branches are current.
-    let mut fetched = HashSet::new();
 
     for candidate in &found {
         let checkout = &candidate.checkout;
-        let held = |state: &State, merged: bool| {
-            let hold = state.holds.get(&(checkout.clone(), merged));
-            hold.is_some_and(|(at, _)| Instant::now() < *at)
-        };
-        let merged_at = match state.merged_at.get(checkout) {
-            Some(at) => *at,
+        let merge = match state.merge(candidate) {
+            Some(merge) => merge,
             None => {
-                let key = (checkout.clone(), candidate.merged);
-                if held(state, candidate.merged) {
+                if state.is_held(checkout, candidate.merged) {
                     continue;
                 }
-                match merge_time(config, candidate).await {
-                    Ok(Some(at)) => {
+                let key = (checkout.clone(), candidate.merged);
+                match ask_merge(config, candidate).await {
+                    Ok(Some(merge)) => {
                         state.holds.remove(&key);
-                        state.merged_at.insert(checkout.clone(), at);
-                        at
+                        let known = (candidate.repo.clone(), candidate.pr.clone(), merge.clone());
+                        state.merges.insert(checkout.clone(), known);
+                        merge
                     }
                     Ok(None) => {
                         answers.insert(checkout.clone(), false);
@@ -118,8 +128,8 @@ pub(crate) async fn scan(config: &LabConfig, state: &mut State) -> Result<HashMa
                         continue;
                     }
                     Err(e) => {
-                        let reason = format!("can't tell whether the PR has merged: {e:#}");
-                        state.note_kept(candidate, reason);
+                        let what = "Can't check the merge of";
+                        state.note_kept(candidate, what, format!("{e:#}"));
                         build_output::hold(&mut state.holds, key, Instant::now());
                         continue;
                     }
@@ -127,60 +137,53 @@ pub(crate) async fn scan(config: &LabConfig, state: &mut State) -> Result<HashMa
             }
         };
         answers.insert(checkout.clone(), true);
-        if held(state, true) || !is_due(config, merged_at, Utc::now()) {
+        if state.is_held(checkout, true) || !is_due(config, merge.at, Utc::now()) {
             continue;
         }
-        let kept = match remove(config, candidate, &mut fetched, &state.removing).await {
-            Ok(None) => {
-                tprintln!(
-                    "🧹 Removed the worktree of {}: PR #{} in {} has merged",
-                    candidate.minion_id,
-                    candidate.pr,
-                    candidate.repo
-                );
-                continue;
-            }
+        let kept = match remove(config, candidate, &merge.branch, &state.removing).await {
+            Ok(None) => continue,
             Ok(Some(reason)) => reason,
             Err(e) => format!("{e:#}"),
         };
-        state.note_kept(candidate, kept);
+        state.note_kept(candidate, "Can't fully clean up the worktree of", kept);
         let key = (checkout.clone(), true);
         build_output::hold(&mut state.holds, key, Instant::now());
     }
     Ok(answers)
 }
 
-/// Removes the worktree of a merged candidate. Returns why it was kept, or
-/// `None` if it is gone.
+/// Removes the worktree of a candidate whose PR was merged from `branch`.
+/// Returns why it was kept, or `None` if it is gone.
 async fn remove(
     config: &LabConfig,
     candidate: &Candidate,
-    fetched: &mut HashSet<PathBuf>,
+    branch: &str,
     removing: &Removing,
 ) -> Result<Option<String>> {
-    let (host, ..) = build_output::pr_location(config, candidate).await?;
+    let (host, _, _, number) = build_output::pr_location(config, candidate).await?;
     let repos = Workspace::global()?.repos().canonicalize()?;
-    let Some(mut worktree) =
-        worktree_scanner::worktree_at(&candidate.checkout, &candidate.repo, &host).await?
-    else {
-        return Ok(Some("it has no branch checked out".to_string()));
+    let found = worktree_scanner::worktree_at(&candidate.checkout, &candidate.repo, &host).await?;
+    let mut worktree = match found {
+        Some(worktree) if worktree.branch == branch => worktree,
+        Some(worktree) => {
+            return Ok(Some(format!(
+                "it has branch {} checked out, not {branch}",
+                worktree.branch
+            )))
+        }
+        None => return Ok(Some("it has no branch checked out".to_string())),
     };
-    let bare_repo = worktree.bare_repo_path.clone();
-    if !bare_repo.starts_with(repos) {
+    if !worktree.bare_repo_path.starts_with(repos) {
         return Ok(Some(format!(
             "its repository {} isn't one of Gru's",
-            bare_repo.display()
+            worktree.bare_repo_path.display()
         )));
     }
     // The commits of this PR count as merged, not those of others that used the
     // same branch name.
     worktree.pr_number = Some(candidate.pr.clone());
-    // A remote-tracking branch vouches for commits, so it has to be one that
-    // still exists on the remote.
-    if !fetched.contains(&bare_repo) {
-        crate::git::fetch_and_prune(&bare_repo).await?;
-        fetched.insert(bare_repo);
-    }
+    // The PR may have commits made on GitHub on top of the Minion's.
+    crate::git::fetch_pr_head(&worktree.bare_repo_path, number).await?;
 
     // A thread of its own: the removal holds locks that can't move between
     // threads, and has to go on if the scan is aborted.
@@ -194,9 +197,26 @@ async fn remove(
             .build()
             .context("Failed to start a runtime for the cleanup")
             .and_then(|runtime| runtime.block_on(remove_now(&candidate, &worktree)));
+        // Here, because the scan may be gone.
+        if matches!(result, Ok(None)) {
+            tprintln!(
+                "🧹 Removed the worktree of {}: PR #{} in {} has merged",
+                candidate.minion_id,
+                candidate.pr,
+                candidate.repo
+            );
+        }
         let _ = tx.send(result);
     });
     rx.await.context("The cleanup thread panicked")?
+}
+
+/// Whether `branch` is checked out in `checkout`.
+fn is_on_branch(checkout: &Path, branch: &str) -> Result<bool> {
+    let args = ["symbolic-ref", "--quiet", "HEAD"].map(OsStr::new);
+    let output = build_output::git(checkout, &args)?;
+    let head = String::from_utf8_lossy(&output.stdout);
+    Ok(head.trim() == format!("refs/heads/{branch}"))
 }
 
 async fn remove_now(candidate: &Candidate, worktree: &Worktree) -> Result<Option<String>> {
@@ -208,6 +228,12 @@ async fn remove_now(candidate: &Candidate, worktree: &Worktree) -> Result<Option
         let entries = MinionRegistry::load(None)?.list();
         if !candidate.is_in(&build_output::candidates(&entries, workspace.work())) {
             anyhow::bail!("another Minion uses it");
+        }
+        if !is_on_branch(&worktree.path, &worktree.branch)? {
+            anyhow::bail!("another branch was checked out");
+        }
+        if crate::shutdown::global().is_triggered() {
+            anyhow::bail!("the Lab is stopping");
         }
         archive_events(&workspace, &id, minion_dir)
             .with_context(|| format!("Failed to archive {EVENTS_FILE}"))
@@ -389,7 +415,7 @@ mod tests {
                 "gh",
                 "#!/bin/sh\necho \"$*\" >> \"$HOME/gh.calls\"\n\
                  case \"$*\" in\n\
-                 *mergedAt*) cat \"$HOME/merged_at\" ;;\n\
+                 *mergedAt*) cat \"$HOME/merge\" ;;\n\
                  *headRefOid*) cat \"$HOME/head\" ;;\n\
                  *) echo OPEN ;;\nesac\n"
                     .to_string(),
@@ -427,9 +453,23 @@ mod tests {
             fs::write(self.home.join(file), text).unwrap();
         }
 
+        fn set_merge(&self, at: &str, id: &str) {
+            let branch = format!("minion/issue-1-{id}");
+            let reply = format!(r#"{{"mergedAt":{at},"headRefName":"{branch}"}}"#);
+            self.set("merge", &reply);
+        }
+
         fn merged(&self, mins_ago: i64) {
             let at = Utc::now() - chrono::Duration::minutes(mins_ago);
-            self.set("merged_at", &at.to_rfc3339());
+            self.set_merge(&format!("\"{}\"", at.to_rfc3339()), "M001");
+        }
+
+        /// Makes `sha` the head of the PR.
+        fn set_head(&self, sha: &str) {
+            self.set("head", sha);
+            let to = self.source.to_str().unwrap();
+            let refspec = format!("+{sha}:refs/pull/7/head");
+            git(&self.bare, &["push", "-q", to, &refspec]);
         }
 
         fn calls(&self) -> usize {
@@ -446,7 +486,7 @@ mod tests {
             let path = checkout.to_str().unwrap();
             let add = ["worktree", "add", "-q", "-b", &branch, path, "origin/main"];
             git(&self.bare, &add);
-            self.set("head", &commit(&checkout, "work.rs"));
+            self.set_head(&commit(&checkout, "work.rs"));
             fs::write(dir.join(EVENTS_FILE), id).unwrap();
             let mut info = test_support::minion_info();
             info.repo = "o/r".to_string();
@@ -497,7 +537,7 @@ mod tests {
         assert!(there() && f.calls() == 0, "turned off");
         f.config.daemon.clean_worktrees = true;
 
-        f.set("merged_at", "none");
+        f.set_merge("null", "M001");
         let mut state = State::default();
         let answers = scan(&f.config, &mut state).await.unwrap();
         assert!(!answers[&dir.join("checkout")]);
@@ -511,9 +551,28 @@ mod tests {
         let answers = scan(&f.config, &mut state).await.unwrap();
         assert!(answers[&dir.join("checkout")]);
         assert!(there() && state.kept.is_empty());
-        for at in state.merged_at.values_mut() {
-            *at -= chrono::Duration::hours(1);
+        for (.., merge) in state.merges.values_mut() {
+            merge.at -= chrono::Duration::hours(1);
         }
+        // Not if that was the merge of an earlier PR, and this one is open.
+        let set_pr = |pr: &'static str| {
+            with_registry(move |reg| reg.update("M001", |info| info.pr = Some(pr.to_string())))
+        };
+        set_pr("8").await.unwrap();
+        f.set_merge("null", "M001");
+        let answers = scan(&f.config, &mut state).await.unwrap();
+        assert!(there() && !answers[&dir.join("checkout")]);
+        set_pr("7").await.unwrap();
+        // The PR also has a commit that someone made on GitHub.
+        let head = fs::read_to_string(f.home.join("head")).unwrap();
+        git(&f.source, &["checkout", "-q", "--detach", &head]);
+        let newer = commit(&f.source, "suggestion.rs");
+        git(&f.source, &["update-ref", "refs/pull/7/head", &newer]);
+        f.set("head", &newer);
+        let refs = || git(&f.bare, &["for-each-ref", "refs/remotes"]);
+        let before = refs();
+        commit(&f.source, "later.rs");
+        git(&f.source, &["branch", "-f", "main"]);
         scan(&f.config, &mut state).await.unwrap();
         assert!(!dir.exists() && !f.has_branch("M001"));
         assert!(!f.registered("M001").await);
@@ -522,10 +581,11 @@ mod tests {
             fs::read_to_string(path).unwrap_or_default()
         };
         assert_eq!(archived("M001"), "M001");
+        assert_eq!(refs(), before, "other Minions' pushes rely on these");
 
         // Without the grace period if space is short.
         let dir = f.minion("M002").await;
-        f.merged(0);
+        f.set_merge(&format!("\"{}\"", Utc::now().to_rfc3339()), "M002");
         f.config.daemon.min_free_disk_gb = u64::MAX;
         f.scan().await;
         assert!(!dir.exists() && !f.has_branch("M002"));
@@ -573,8 +633,8 @@ mod tests {
         update(|info| info.set_phase(OrchestrationPhase::Waiting))
             .await
             .unwrap();
-        let mut fetched = HashSet::new();
-        let reason = remove(&f.config, &candidate, &mut fetched, &Removing::default())
+        let branch = "minion/issue-1-M001";
+        let reason = remove(&f.config, &candidate, branch, &Removing::default())
             .await
             .unwrap();
         assert!(reason.unwrap().contains("Could not lock minion M001"));
@@ -598,14 +658,12 @@ mod tests {
         assert!(kept().await.contains("notes.txt"));
         fs::remove_file(dir.join("notes.txt")).unwrap();
 
-        // A commit after the merged one. It was pushed, but the branch is gone
-        // from the remote, so the tracking branch here is no proof.
+        // A commit after the merged one. It was pushed, but the tracking branch
+        // is no proof that it is still on the remote.
         let newer = commit(&checkout, "newer.rs");
         let tracking = "refs/remotes/origin/minion/issue-1-M001";
         git(&f.bare, &["update-ref", tracking, &newer]);
-        assert!(kept().await.contains("has commits not on any other branch"));
-        let refs = git(&f.bare, &["for-each-ref", tracking]);
-        assert_eq!(refs, "", "fetched");
+        assert!(kept().await.contains("has commits not in the merged PR"));
         // The remote can't be reached.
         let away = f.home.join("away");
         fs::rename(&f.source, &away).unwrap();
@@ -615,7 +673,16 @@ mod tests {
 
         git(&checkout, &["checkout", "-q", "--detach"]);
         assert_eq!(kept().await, "it has no branch checked out");
+        // Another branch, whose commits are all in the PR.
+        git(&checkout, &["checkout", "-q", "-b", "main", "origin/main"]);
+        let reason = "it has branch main checked out, not minion/issue-1-M001";
+        let state = f.scan().await;
+        assert_eq!(state.kept.into_values().next().unwrap(), reason);
+        assert!(checkout.exists() && f.has_branch("M001"));
+        assert!(!git(&f.bare, &["branch", "--list", "main"]).is_empty());
+        assert!(!is_on_branch(&checkout, branch).unwrap());
         git(&checkout, &["checkout", "-q", "minion/issue-1-M001"]);
+        assert!(is_on_branch(&checkout, branch).unwrap());
 
         // The log can't be archived.
         fs::write(f.home.join(".gru/archive/M001"), "in the way").unwrap();

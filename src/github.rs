@@ -1543,26 +1543,44 @@ pub async fn is_pr_merged_via_cli(
     Ok(state == "MERGED")
 }
 
-/// When a PR was merged, or `None` if it hasn't been.
-pub(crate) async fn pr_merged_at(
+/// A PR's merge.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Merge {
+    pub(crate) at: chrono::DateTime<chrono::Utc>,
+    /// The PR's branch.
+    pub(crate) branch: String,
+}
+
+/// When and from which branch a PR was merged, or `None` if it hasn't been.
+pub(crate) async fn pr_merge(
     owner: &str,
     repo: &str,
     host: &str,
     number: u64,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+) -> Result<Option<Merge>> {
     let repo_full = repo_slug(owner, repo);
     let number = number.to_string();
-    // Says "none" itself, so that an empty reply isn't taken for an answer.
-    let jq = ".mergedAt // \"none\"";
     let args = [
-        "pr", "view", &number, "--repo", &repo_full, "--json", "mergedAt", "--jq", jq,
+        "pr",
+        "view",
+        &number,
+        "--repo",
+        &repo_full,
+        "--json",
+        "mergedAt,headRefName",
     ];
-    match run_gh(host, &args).await?.trim() {
-        "none" => Ok(None),
-        at => Ok(Some(at.parse().with_context(|| {
-            format!("Unexpected merge time '{at}' of PR #{number} in {repo_full}")
-        })?)),
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reply {
+        merged_at: Option<chrono::DateTime<chrono::Utc>>,
+        head_ref_name: String,
     }
+    let reply: Reply = serde_json::from_str(&run_gh(host, &args).await?)
+        .with_context(|| format!("Unexpected reply about PR #{number} in {repo_full}"))?;
+    Ok(reply.merged_at.map(|at| Merge {
+        at,
+        branch: reply.head_ref_name,
+    }))
 }
 
 /// An open PR returned by the auto-merge sweep.

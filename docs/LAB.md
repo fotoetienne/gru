@@ -256,11 +256,12 @@ One hour after a Minion's PR has merged, the Lab removes the Minion's worktree, 
 
 This is only for merged PRs. Run `gru clean` for worktrees whose PR or issue was closed, whose remote branch is gone, or whose Minion stopped without a merged PR.
 
-The checks are those of `gru clean` without `--force`. The worktree stays if:
+The checks are those of `gru clean` without `--force`, a little stricter. The worktree stays if:
 
 - its Minion, or another one that uses it, is running or waiting for an answer
 - it has uncommitted changes
-- its branch has commits that are neither in the merged PR nor on another branch or the remote
+- its branch has commits that aren't in the merged PR, even if they are on another branch
+- another branch than the PR's is checked out
 - the Minion's directory has files that Gru didn't create
 - the Lab can't check one of these, for example because the remote can't be reached
 

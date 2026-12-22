@@ -1686,9 +1686,10 @@ struct RemoveOptions<'a> {
     force: bool,
     /// A question was open on the Minion's PR, which has ended.
     pr_question_ended: bool,
-    /// Keep the worktree of a Minion that waits for an answer, even if its work
-    /// is over.
-    keep_waiting: bool,
+    /// Stricter checks, for a removal that nobody asked for: a Minion that waits
+    /// for an answer keeps its worktree even if its work is over, and only the
+    /// merged PR proves that commits aren't lost. Other refs may be out of date.
+    unattended: bool,
     pr_heads: PrHeadsFn<'a>,
     /// Runs after all checks, right before anything is deleted. If it fails,
     /// the worktree is kept.
@@ -1709,7 +1710,7 @@ async fn remove_worktree(
     let RemoveOptions {
         force,
         pr_question_ended,
-        keep_waiting,
+        unattended,
         pr_heads,
         before_removal,
     } = options;
@@ -1743,13 +1744,13 @@ async fn remove_worktree(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| wt.path.clone());
     let mut judged = JudgedCheckout {
-        finished: !keep_waiting
+        finished: !unattended
             && matches!(
                 status,
                 worktree_scanner::WorktreeStatus::PrMerged
                     | worktree_scanner::WorktreeStatus::IssueClosed
             ),
-        pr_over: !keep_waiting
+        pr_over: !unattended
             && (pr_question_ended || matches!(status, worktree_scanner::WorktreeStatus::PrMerged)),
         ..JudgedCheckout::new(&wt.path)
     };
@@ -1810,9 +1811,12 @@ async fn remove_worktree(
         let verdict = match resolve_branch_tip(&wt.bare_repo_path, &wt.branch).await {
             Ok(None) => Ok(false),
             Ok(Some(tip)) => {
-                let by_refs =
+                let by_refs = if unattended {
+                    Ok(true)
+                } else {
                     has_unpreserved_commits(&wt.bare_repo_path, &wt.branch, &tip, stale_remote)
-                        .await;
+                        .await
+                };
                 match by_refs {
                     // A squash-merged PR leaves the tip on no other ref:
                     // accept it only if the merged PR's head covers the tip.
@@ -1840,8 +1844,13 @@ async fn remove_worktree(
             Ok(false) => {}
             Ok(true) => {
                 claims.release(&newly_claimed);
+                let place = if unattended {
+                    "in the merged PR"
+                } else {
+                    "on any other branch or remote"
+                };
                 return Ok(Removal::Unpushed(format!(
-                    "Branch {} has commits not on any other branch or remote",
+                    "Branch {} has commits not {place}",
                     wt.branch
                 )));
             }
@@ -2129,8 +2138,7 @@ async fn remove_registry_entries(
 
 /// Removes the worktree of a Minion whose PR has merged, with its branch and
 /// registry entry, for `gru lab`. The checks are those of `gru clean` without
-/// `--force`, except that a Minion waiting for an answer always keeps its
-/// worktree. `before_removal` runs right before anything is deleted; if it
+/// `--force`, but stricter (see [`RemoveOptions::unattended`]). `before_removal` runs right before anything is deleted; if it
 /// fails, everything stays.
 ///
 /// Returns why something was kept, or `None` if all of it is gone.
@@ -2145,7 +2153,7 @@ pub(crate) async fn remove_merged_worktree(
     let options = RemoveOptions {
         force: false,
         pr_question_ended: false,
-        keep_waiting: true,
+        unattended: true,
         pr_heads: &github_pr_heads,
         before_removal: Some(before_removal),
     };
@@ -2290,7 +2298,7 @@ async fn remove_worktrees_with(
                 .path
                 .canonicalize()
                 .is_ok_and(|p| scan.ended_pr_questions.contains(&p)),
-            keep_waiting: false,
+            unattended: false,
             pr_heads,
             before_removal: None,
         };

@@ -36,7 +36,7 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// otherwise cost a GitHub call per scan for as long as its worktree exists.
 const MAX_HOLD: Duration = Duration::from_secs(30 * 60);
 
-fn git(checkout: &Path, args: &[&OsStr]) -> Result<Output> {
+pub(crate) fn git(checkout: &Path, args: &[&OsStr]) -> Result<Output> {
     let mut command = Command::new("git");
     command
         .arg("-C")

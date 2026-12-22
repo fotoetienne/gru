@@ -1547,22 +1547,24 @@ async fn is_ancestor(worktree_path: &Path, ancestor: &str, descendant: &str) -> 
     }
 }
 
-/// Longest time [`fetch_and_prune`] may take.
-const FETCH_AND_PRUNE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Longest time [`fetch_pr_head`] may take.
+const FETCH_PR_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Makes the `origin/*` branches of a bare repo match the remote, dropping those
-/// that are gone there. Never touches local branches, whatever refspec the repo
-/// has configured.
-pub(crate) async fn fetch_and_prune(bare_repo: &Path) -> Result<()> {
+/// Gets the commits of a PR into the repo without updating any ref. In
+/// particular not `origin/*`: every worktree shares those, and an agent's
+/// `git push --force-with-lease` relies on them.
+pub(crate) async fn fetch_pr_head(bare_repo: &Path, number: u64) -> Result<()> {
+    let head = format!("refs/pull/{number}/head");
     let args = [
         "fetch",
-        "--prune",
+        "--no-tags",
+        "--no-write-fetch-head",
         "--refmap=",
         "origin",
-        "+refs/heads/*:refs/remotes/origin/*",
+        &head,
     ];
     let fetch = run_git_remote_in(bare_repo, &args);
-    let output = tokio::time::timeout(FETCH_AND_PRUNE_TIMEOUT, fetch)
+    let output = tokio::time::timeout(FETCH_PR_HEAD_TIMEOUT, fetch)
         .await
         .context("git fetch timed out")??;
     if !output.status.success() {
