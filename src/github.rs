@@ -1813,6 +1813,8 @@ pub(crate) struct IssueThreadComment {
     pub(crate) author_type: Option<String>,
     /// The author's relation to the repo: `OWNER`, `MEMBER`, `NONE`, ...
     pub(crate) association: Option<String>,
+    #[serde(default)]
+    pub(crate) created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Lists all comments on an issue, oldest first.
@@ -1827,7 +1829,7 @@ pub(crate) async fn list_issue_comments(
         repo_slug(owner, repo)
     );
     let jq = ".[] | {id, body, author: .user.login, author_type: .user.type, \
-              association: .author_association}";
+              association: .author_association, created_at}";
     let stdout = run_gh_with_retry(host, &["api", "--paginate", &endpoint, "--jq", jq])
         .await
         .with_context(|| format!("Failed to list the comments on issue #{number}"))?;

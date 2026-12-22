@@ -280,6 +280,11 @@ impl ProgressDisplay {
                     "[{timestamp}] 💬 Got a reply to question {n} from {author}"
                 ));
             }
+            AgentEvent::NoAnswer { n, .. } => {
+                self.print_event(&format!(
+                    "[{timestamp}] ⏱️  No answer to question {n}, going with the default"
+                ));
+            }
             AgentEvent::Ping => {
                 // Keepalive ping - no action needed, spinner ticks below
             }
