@@ -3666,7 +3666,7 @@ mod tests {
                 .unwrap();
             assert!(out.status.success(), "git {:?} failed: {:?}", args, out);
         };
-        git(&["init", "-q"]);
+        git(&["init", "-q", "-b", "main"]);
         std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
         git(&["add", "main.rs"]);
         git(&[
