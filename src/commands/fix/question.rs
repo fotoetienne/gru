@@ -14,6 +14,7 @@
 use super::pr::truncate_message;
 use super::types::{IssueContext, WorktreeContext};
 use crate::agent::AgentEvent;
+use crate::feedback_trust::{is_maintainer, READING_COMMENTS_NOTE};
 use crate::github::IssueThreadComment;
 use crate::minion_registry::{
     with_registry, MinionInfo, MinionMode, OrchestrationPhase, PrQuestion, MAX_QUESTIONS,
@@ -277,10 +278,6 @@ impl Reply {
     fn is_from_maintainer(&self) -> bool {
         is_maintainer(&self.association)
     }
-}
-
-fn is_maintainer(association: &str) -> bool {
-    matches!(association, "OWNER" | "MEMBER" | "COLLABORATOR")
 }
 
 fn is_bot(comment: &IssueThreadComment) -> bool {
@@ -778,7 +775,7 @@ pub(super) fn waiting_continuation_prompt(issue_num: u64, replies: Option<&Repli
          COLLABORATOR), follow the answer; otherwise go with the default you named and \
          mention the decision in the PR description. Then \
          continue working on the issue where you left off: commit your work, push, and write \
-         PR_DESCRIPTION.md when it is complete."
+         PR_DESCRIPTION.md when it is complete.\n\n{READING_COMMENTS_NOTE}"
     )
 }
 
@@ -794,7 +791,8 @@ pub(super) fn pr_answer_prompt(pr_number: &str, minion_id: &str, replies: &Repli
          is already done, make the remaining changes, run the tests, and commit. If review \
          comments the question was about have no reply from you yet, reply to each once with the \
          outcome. If the answer itself needs a reply, post it as a PR comment. End everything \
-         you post with the signature `\\n\\n<sub>🤖 {minion_id}</sub>`."
+         you post with the signature `\\n\\n<sub>🤖 {minion_id}</sub>`.\n\n\
+         {READING_COMMENTS_NOTE}"
     )
 }
 
@@ -831,7 +829,7 @@ pub(super) fn fresh_start_note(
          do anything else, read it and the comments posted after it. If a maintainer answered it \
          (someone whose `author_association` in the GitHub API is OWNER, MEMBER or \
          COLLABORATOR), follow the answer; otherwise go with the default named in the question \
-         and mention the decision in the PR description."
+         and mention the decision in the PR description.\n\n{READING_COMMENTS_NOTE}"
     )
 }
 

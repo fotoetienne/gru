@@ -9,6 +9,7 @@
 //! [`FetchOutcome::Unavailable`].
 
 use crate::check_source::{self, check_source_fields, CheckResult, CheckSource};
+use crate::feedback_trust::{gql_author_fields, Author};
 use crate::github;
 use crate::github::DEFAULT_MAX_RETRIES;
 use anyhow::{Context, Result};
@@ -42,7 +43,9 @@ const QUERY: &str = concat!(
       reviews(first: 100) {
         nodes {
           state
-          author { login }
+          "#,
+    gql_author_fields!(),
+    r#"
         }
         pageInfo { hasNextPage }
       }
@@ -98,7 +101,9 @@ const POLL_QUERY: &str = concat!(
           state
           submittedAt
           body
-          author { login }
+          "#,
+    gql_author_fields!(),
+    r#"
         }
         pageInfo { hasNextPage }
       }
@@ -107,7 +112,9 @@ const POLL_QUERY: &str = concat!(
           id
           body
           createdAt
+          authorAssociation
           author {
+            __typename
             login
             ... on User { name }
           }
@@ -197,6 +204,19 @@ pub(crate) struct MergeReadinessData {
 pub(crate) struct ReviewInfo {
     pub state: String,
     pub author_login: String,
+    /// `User`, `Bot`, ...; `None` if the account was deleted.
+    pub author_kind: Option<String>,
+    pub author_association: Option<String>,
+}
+
+impl ReviewInfo {
+    pub(crate) fn author(&self) -> Author<'_> {
+        Author {
+            login: &self.author_login,
+            kind: self.author_kind.as_deref(),
+            association: self.author_association.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +309,8 @@ pub(crate) struct PollReview {
     pub submitted_at: DateTime<Utc>,
     pub body: String,
     pub author_login: String,
+    pub author_kind: Option<String>,
+    pub author_association: Option<String>,
 }
 
 /// An issue (conversation) comment from the poll query, oldest first.
@@ -302,6 +324,8 @@ pub(crate) struct PollComment {
     pub body: String,
     pub created_at: DateTime<Utc>,
     pub author_login: String,
+    pub author_kind: Option<String>,
+    pub author_association: Option<String>,
 }
 
 /// Everything a PR poll needs, from one uncached GraphQL query.
@@ -367,6 +391,8 @@ impl PrPollData {
                 .map(|r| ReviewInfo {
                     state: r.state.clone(),
                     author_login: r.author_login.clone(),
+                    author_kind: r.author_kind.clone(),
+                    author_association: r.author_association.clone(),
                 })
                 .collect(),
             check_runs: self.check_runs.clone(),
@@ -598,6 +624,8 @@ fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
             state: r.state,
             submitted_at,
             body: r.body.unwrap_or_default(),
+            author_kind: r.author.as_ref().and_then(|a| a.kind.clone()),
+            author_association: r.author_association,
             author_login: r
                 .author
                 .map(|a| a.login)
@@ -615,6 +643,8 @@ fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
             author_name: c.author.as_ref().and_then(|a| a.name.clone()),
             body: c.body,
             created_at: c.created_at,
+            author_kind: c.author.as_ref().and_then(|a| a.kind.clone()),
+            author_association: c.author_association,
             author_login: c
                 .author
                 .map(|a| a.login)
@@ -739,6 +769,8 @@ fn parse_response(resp: GqlResponse) -> Result<MergeReadinessData> {
         .enumerate()
         .map(|(idx, r)| ReviewInfo {
             state: r.state,
+            author_kind: r.author.as_ref().and_then(|a| a.kind.clone()),
+            author_association: r.author_association,
             author_login: r
                 .author
                 .map(|a| a.login)
@@ -875,6 +907,8 @@ struct GqlPullRequest {
 
 #[derive(Debug, Deserialize)]
 struct GqlAuthor {
+    #[serde(rename = "__typename", default)]
+    kind: Option<String>,
     #[serde(default)]
     login: String,
 }
@@ -910,6 +944,8 @@ struct GqlPageInfo {
 struct GqlReview {
     state: String,
     author: Option<GqlAuthor>,
+    #[serde(rename = "authorAssociation", default)]
+    author_association: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1021,6 +1057,8 @@ struct PollReviewNode {
     #[serde(default)]
     body: Option<String>,
     author: Option<GqlAuthor>,
+    #[serde(rename = "authorAssociation", default)]
+    author_association: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1046,10 +1084,14 @@ struct PollCommentNode {
     #[serde(rename = "createdAt")]
     created_at: DateTime<Utc>,
     author: Option<PollCommentAuthor>,
+    #[serde(rename = "authorAssociation", default)]
+    author_association: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PollCommentAuthor {
+    #[serde(rename = "__typename", default)]
+    kind: Option<String>,
     #[serde(default)]
     login: String,
     #[serde(default)]

@@ -131,6 +131,9 @@ async fn fetch_pr_context(pr_str: &str) -> Result<(PromptContext, String, String
         .context("Failed to fetch PR. Ensure gh is installed and authenticated.")?;
     context.pr_title = Some(info.title);
     context.pr_body = Some(info.body.unwrap_or_default());
+    let number = pr_number.to_string();
+    let comments = crate::pr_monitor::existing_review_comments(&host, &owner, &repo, &number);
+    context.review_comments = Some(comments.await);
     let branch_name = info.head_ref_name;
 
     println!(
@@ -554,6 +557,7 @@ async fn build_prompt_context(
         context.pr_number = pr_ctx.pr_number;
         context.pr_title = pr_ctx.pr_title;
         context.pr_body = pr_ctx.pr_body;
+        context.review_comments = pr_ctx.review_comments;
         pr_owner = Some(o.clone());
         pr_repo = Some(r.clone());
         pr_host = Some(h.clone());

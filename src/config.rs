@@ -163,6 +163,11 @@ pub(crate) struct AgentConfig {
     #[serde(default)]
     pub(crate) question_timeout: QuestionTimeout,
 
+    /// Bots whose PR feedback is passed on to agents, besides Copilot's
+    /// reviewer (see `feedback_trust.rs`), by account name.
+    #[serde(default)]
+    pub(crate) trusted_bots: Vec<String>,
+
     /// Agent (built-in backend or profile) for automated self-reviews and the
     /// merge-readiness judge. Unset means they use the usual agent resolution.
     #[serde(default)]
@@ -312,6 +317,7 @@ impl Default for AgentConfig {
             review_agent: None,
             questions: true,
             question_timeout: QuestionTimeout::default(),
+            trusted_bots: Vec::new(),
         }
     }
 }
@@ -831,6 +837,26 @@ fn question_timeout_in(path: Option<PathBuf>) -> Option<Duration> {
             None
         }
     }
+}
+
+/// `[agent] trusted_bots`, from the config file that `gru lab` started with or the
+/// current one. Read independently of every other setting, so that a mistake
+/// elsewhere doesn't drop a bot's feedback. If the list itself can't be read, no
+/// bots are added to the default ones.
+pub(crate) fn trusted_bots() -> Vec<String> {
+    let lab_config = crate::commands::lab::lab_config_path().cloned();
+    let Some(path) = lab_config.or_else(current_config_path) else {
+        return Vec::new();
+    };
+    if !path.exists() {
+        return Vec::new();
+    }
+    LabConfig::load_trusted_bots(&path).unwrap_or_else(|e| {
+        if !config_warning_already_shown() {
+            log::warn!("⚠️  Failed to load [agent] trusted_bots: {e:#}");
+        }
+        Vec::new()
+    })
 }
 
 /// Loads config for resolving a specific agent name (explicit `--agent` or a
@@ -1561,6 +1587,9 @@ impl LabConfig {
 # # How long to wait for an answer before the Minion goes ahead with
 # # its default; 0 or "none" waits indefinitely (default: "30m")
 # question_timeout = "30m"
+#
+# # Bots whose PR feedback Minions act on, besides Copilot's reviewer
+# trusted_bots = ["coderabbitai"]
 
 # [agent.claude]
 # # Override the Claude Code CLI binary path
@@ -1815,6 +1844,19 @@ impl LabConfig {
         }
     }
 
+    fn load_trusted_bots(path: &Path) -> Result<Vec<String>> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+        let table: toml::Table = toml::from_str(&contents).context("Invalid TOML")?;
+        match table
+            .get("agent")
+            .and_then(|agent| agent.get("trusted_bots"))
+        {
+            None => Ok(Vec::new()),
+            Some(bots) => bots.clone().try_into().context("Expected a list of names"),
+        }
+    }
+
     /// Parse config for host/repo lookups, ignoring the `[agent]` table.
     ///
     /// The `[agent]` table is dropped before typed deserialization, so any
@@ -1993,6 +2035,15 @@ impl LabConfig {
     fn validate_agent_settings(&self) -> Result<()> {
         self.validate_agent_profiles()?;
         self.validate_review_agent()?;
+
+        for bot in &self.agent.trusted_bots {
+            if !crate::feedback_trust::is_valid_bot_name(bot) {
+                anyhow::bail!(
+                    "agent.trusted_bots: '{bot}' isn't an account name. Use the bot's login, \
+                     such as \"coderabbitai\" or \"coderabbitai[bot]\"."
+                );
+            }
+        }
 
         if let Some(fallback) = &self.agent.quota_fallback {
             if !crate::agent_registry::AVAILABLE_AGENTS.contains(&fallback.as_str())
@@ -5168,6 +5219,33 @@ agent = "pi"
                 .unwrap();
         assert!(cfg.questions_for_repo("github.com", "a", "b"));
         assert!(!cfg.questions_for_repo("github.com", "a", "other"));
+    }
+
+    #[test]
+    fn test_trusted_bots() {
+        let parse = |bots: &str| load_partial_str(&format!("[agent]\ntrusted_bots = {bots}\n"));
+        let config = parse(r#"["coderabbitai", "my-app[bot]"]"#).unwrap();
+        assert_eq!(config.agent.trusted_bots, ["coderabbitai", "my-app[bot]"]);
+        assert!(load_partial_str("[agent]\n")
+            .unwrap()
+            .agent
+            .trusted_bots
+            .is_empty());
+        let err = format!("{:#}", parse(r#"["*"]"#).unwrap_err());
+        assert!(err.contains("isn't an account name"), "{err}");
+
+        // Read even if another setting is wrong.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[agent]\ndefault = \"gone\"\ntrusted_bots = [\"a\"]\n",
+        )
+        .unwrap();
+        let _guard = set_test_config_path(path.clone());
+        assert_eq!(trusted_bots(), ["a"]);
+        fs::write(&path, "[agent]\ntrusted_bots = 1\n").unwrap();
+        assert!(trusted_bots().is_empty());
     }
 
     #[test]

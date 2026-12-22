@@ -606,14 +606,20 @@ async fn find_issue_for_pr(
 struct PrDetails {
     title: String,
     body: String,
+    /// See `pr_monitor::existing_review_comments`.
+    review_comments: String,
 }
 
-/// Fetches PR title and body from GitHub for prompt rendering via gh CLI.
+/// Fetches a PR's title, body and review comments from GitHub for prompt rendering
+/// via gh CLI.
 async fn fetch_pr_details(owner: &str, repo: &str, host: &str, pr_num: u64) -> Result<PrDetails> {
     let info = github::get_pr_via_cli(owner, repo, host, pr_num)
         .await
         .context("Failed to fetch PR details via gh CLI")?;
+    let number = pr_num.to_string();
+    let comments = crate::pr_monitor::existing_review_comments(host, owner, repo, &number);
     Ok(PrDetails {
+        review_comments: comments.await,
         title: info.title,
         body: info.body.unwrap_or_default(),
     })
@@ -679,6 +685,7 @@ fn build_review_prompt(
     prompt_ctx.pr_number = pr_num.parse().ok();
     prompt_ctx.pr_title = Some(details.title.clone());
     prompt_ctx.pr_body = Some(details.body.clone());
+    prompt_ctx.review_comments = Some(details.review_comments.clone());
     prompt_ctx.repo_owner = Some(owner.to_string());
     prompt_ctx.repo_name = Some(repo.to_string());
     prompt_ctx.worktree_path = Some(worktree_path.to_path_buf());
@@ -736,6 +743,7 @@ mod tests {
     fn test_build_review_prompt_with_details() {
         let tmp = tempfile::tempdir().unwrap();
         let details = PrDetails {
+            review_comments: "THE EXISTING COMMENTS".to_string(),
             title: "Fix the widget".to_string(),
             body: "This PR fixes the broken widget".to_string(),
         };
@@ -750,6 +758,7 @@ mod tests {
             "M042",
         );
         assert!(prompt.starts_with("# PR #456: Fix the widget"));
+        assert!(prompt.contains("THE EXISTING COMMENTS"));
         assert!(prompt.contains("octocat/hello-world/pull/456"));
         assert!(prompt.contains("This PR fixes the broken widget"));
         assert!(prompt.contains("## 1. Fetch PR Details"));
@@ -815,6 +824,7 @@ mod tests {
     fn test_build_review_prompt_uses_template_variables() {
         let tmp = tempfile::tempdir().unwrap();
         let details = PrDetails {
+            review_comments: "THE EXISTING COMMENTS".to_string(),
             title: "Template test".to_string(),
             body: "Body content here".to_string(),
         };
@@ -862,6 +872,7 @@ CUSTOM: Review PR #{{ pr_number }} - {{ pr_title }}"#,
         .unwrap();
 
         let details = PrDetails {
+            review_comments: "THE EXISTING COMMENTS".to_string(),
             title: "Custom test".to_string(),
             body: "Custom body".to_string(),
         };

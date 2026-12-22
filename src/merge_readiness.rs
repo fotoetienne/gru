@@ -10,6 +10,7 @@
 //! 4. No merge conflicts — `mergeable` field from GitHub API
 
 use crate::check_source::{self, CheckResult, CheckSource};
+use crate::feedback_trust::{Author, TrustedAuthors};
 use crate::github;
 use crate::github::ReviewUser;
 use crate::github::DEFAULT_MAX_RETRIES;
@@ -83,7 +84,7 @@ impl fmt::Display for MergeReadiness {
 pub(crate) struct PreFetchedData {
     /// PR metadata: head SHA, draft status, mergeable, author login.
     pub pr: PreFetchedPr,
-    /// Reviews with state info for merge-readiness evaluation.
+    /// Reviews by trusted authors, with state info for merge-readiness evaluation.
     pub reviews: Vec<ReviewApiResponse>,
     /// Check run results (conclusion + status) from the Check Runs API.
     pub check_runs: Vec<PreFetchedCheckRun>,
@@ -172,7 +173,7 @@ async fn readiness_with_head(
     match graphql::fetch_pr_merge_data(host, owner, repo, pr_number, cache).await {
         Ok(graphql::FetchOutcome::Available(data)) if !data.has_more_pages => {
             return Ok(ReadinessAtHead {
-                readiness: evaluate_graphql_data(&data),
+                readiness: evaluate_graphql_data(&data, &TrustedAuthors::load()),
                 head_sha: data.head_sha.clone(),
             });
         }
@@ -420,6 +421,7 @@ async fn get_pr_details(
     })
 }
 
+/// The reviews by trusted authors.
 async fn get_reviews(
     host: &str,
     owner: &str,
@@ -437,14 +439,19 @@ async fn get_reviews(
     let stdout =
         std::str::from_utf8(&output.stdout).context("Failed to decode reviews stdout as UTF-8")?;
 
+    let trusted = TrustedAuthors::load();
     let mut reviews = Vec::new();
     for line in stdout.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let review: ReviewApiResponse =
+        let review: serde_json::Value =
             serde_json::from_str(line).context("Failed to parse review JSON line")?;
+        if !trusted.trusts(Author::from_rest(&review)) {
+            continue;
+        }
+        let review = serde_json::from_value(review).context("Failed to parse review")?;
         reviews.push(review);
     }
 
@@ -517,7 +524,12 @@ async fn get_combined_status(
 /// underlying GitHub state. Legacy status contexts from the rollup are
 /// treated like the combined-status API: the gate passes when every context
 /// is in the `success` state, or when there are no contexts at all.
-pub(crate) fn evaluate_graphql_data(data: &graphql::MergeReadinessData) -> MergeReadiness {
+///
+/// Reviews by authors `trusted` turns down don't count, neither for nor against.
+pub(crate) fn evaluate_graphql_data(
+    data: &graphql::MergeReadinessData,
+    trusted: &TrustedAuthors,
+) -> MergeReadiness {
     if data.draft {
         return MergeReadiness {
             not_draft: false,
@@ -539,6 +551,7 @@ pub(crate) fn evaluate_graphql_data(data: &graphql::MergeReadinessData) -> Merge
     let reviews: Vec<ReviewApiResponse> = data
         .reviews
         .iter()
+        .filter(|r| trusted.trusts(r.author()))
         .map(|r| ReviewApiResponse {
             state: r.state.clone(),
             user: ReviewUser {
@@ -1444,6 +1457,8 @@ mod tests {
                 .map(|(state, login)| graphql::ReviewInfo {
                     state: state.into(),
                     author_login: login.into(),
+                    author_kind: Some("User".into()),
+                    author_association: Some("OWNER".into()),
                 })
                 .collect(),
             check_runs: check_runs
@@ -1475,14 +1490,14 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec!["success"],
         );
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(mr.is_ready());
     }
 
     #[test]
     fn test_graphql_evaluate_draft_bails_out() {
         let data = gql_data(true, Some(true), "bot", vec![], vec![], vec![]);
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(!mr.not_draft);
         assert!(!mr.is_ready());
     }
@@ -1497,7 +1512,7 @@ mod tests {
             vec![], // no modern check runs
             vec!["success", "pending"],
         );
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(!mr.ci_passing);
     }
 
@@ -1513,7 +1528,7 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec![],
         );
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(mr.is_ready());
     }
 
@@ -1527,7 +1542,7 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec![],
         );
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(!mr.no_conflicts);
     }
 
@@ -1541,7 +1556,7 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec![],
         );
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(mr.is_ready());
     }
 
@@ -1558,7 +1573,7 @@ mod tests {
             vec![], // no per-context statuses visible
         );
         data.rollup_state = Some("success".into());
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(mr.is_ready());
     }
 
@@ -1575,7 +1590,7 @@ mod tests {
             vec!["success"],
         );
         data.rollup_state = Some("failure".into());
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(!mr.ci_passing);
     }
 
@@ -1590,7 +1605,7 @@ mod tests {
             vec![],
         );
         data.rollup_state = Some("pending".into());
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(!mr.ci_passing);
     }
 
@@ -1604,7 +1619,7 @@ mod tests {
             vec![(Some("completed"), Some("success"))],
             vec!["success"],
         );
-        let mr = evaluate_graphql_data(&data);
+        let mr = evaluate_graphql_data(&data, &TrustedAuthors::new(&[]));
         assert!(!mr.review_approved);
     }
 

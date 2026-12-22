@@ -207,6 +207,13 @@
 # or "2h". Set to 0 or "none" to wait indefinitely. For questions on issues,
 # a running `gru lab` picks up a change after it restarts.
 # question_timeout = "30m"
+#
+# Bots whose comments and reviews on a PR Minions act on, by account name (with
+# or without "[bot]"). Copilot's reviewer is always trusted. Feedback by other
+# bots, and by people who aren't an owner, member or collaborator of the repo,
+# is skipped. Anything a listed bot writes reaches your agents, so leave out
+# bots that repeat what other people wrote.
+# trusted_bots = ["coderabbitai", "my-review-app"]
 
 # [agent.claude]
 # Override the Claude Code CLI binary path. Useful if claude is

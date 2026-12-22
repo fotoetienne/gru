@@ -69,6 +69,8 @@ pub(crate) struct PromptContext {
     pub(crate) pr_title: Option<String>,
     /// GitHub PR body/description
     pub(crate) pr_body: Option<String>,
+    /// The PR's inline review comments by trusted authors, ready to show
+    pub(crate) review_comments: Option<String>,
 
     // Git context
     /// Path to the worktree directory (checkout path where git lives)
@@ -137,6 +139,9 @@ impl PromptContext {
         }
         if let Some(ref s) = self.pr_body {
             vars.insert("pr_body".to_string(), s.clone());
+        }
+        if let Some(ref s) = self.review_comments {
+            vars.insert("review_comments".to_string(), s.clone());
         }
 
         // Git context
@@ -419,6 +424,7 @@ feature/add-thing"#;
             pr_number: Some(100),
             pr_title: Some("Test PR".to_string()),
             pr_body: Some("PR description".to_string()),
+            review_comments: Some("(none)".to_string()),
             worktree_path: Some(PathBuf::from("/path/to/worktree")),
             minion_dir: Some(PathBuf::from("/path/to/minion")),
             branch_name: Some("feature/test".to_string()),
