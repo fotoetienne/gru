@@ -22,6 +22,7 @@ use crate::agent::AgentBackend;
 use crate::agent_registry;
 use crate::agent_runner::{parse_timeout, EXIT_CODE_SIGNAL_TERMINATED};
 use crate::config::HostRegistry;
+use crate::feedback_trust::READING_COMMENTS_NOTE;
 use crate::git;
 use crate::github;
 use crate::minion;
@@ -336,7 +337,8 @@ session ends, Gru integrates the author's new commits and pushes yours itself.\n
 ## Right now\n\n\
 Get familiar with the change: read the PR with `gh pr view {pr} --repo {repo_full}` and the \
 commits on this branch (`git log`, `git diff`). Do not edit files, commit or push in this step. \
-Finish with a short summary of what the PR does.\n",
+Finish with a short summary of what the PR does.\n\n\
+{READING_COMMENTS_NOTE}\n",
         minion_id = wt_ctx.minion_id,
     )
 }
@@ -1118,6 +1120,7 @@ mod tests {
         assert!(prompt.contains("Never force-push"));
         assert!(prompt.contains("gh pr view 7 --repo octo/app"));
         assert!(prompt.contains("Do not edit files"));
+        assert!(prompt.contains(READING_COMMENTS_NOTE));
     }
 
     #[cfg(unix)]

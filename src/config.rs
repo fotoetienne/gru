@@ -841,21 +841,26 @@ fn question_timeout_in(path: Option<PathBuf>) -> Option<Duration> {
 
 /// `[agent] trusted_bots`, from the config file that `gru lab` started with or the
 /// current one. Read independently of every other setting, so that a mistake
-/// elsewhere doesn't drop a bot's feedback. If the list itself can't be read, for
-/// example because the file is being edited, the last one that could be is used:
-/// feedback skipped in the meantime wouldn't be looked at again.
+/// elsewhere doesn't drop a bot's feedback. If the list itself can't be read or
+/// the file is gone, for example because it is being edited, the last list that
+/// could be read is used: feedback skipped in the meantime wouldn't be looked at
+/// again.
 pub(crate) fn trusted_bots() -> Vec<String> {
     let lab_config = crate::commands::lab::lab_config_path().cloned();
     let Some(path) = lab_config.or_else(current_config_path) else {
         return Vec::new();
     };
-    if !path.exists() {
-        return Vec::new();
-    }
     /// The last list read, and whether reading it has failed since.
     static LAST: std::sync::Mutex<(Vec<String>, bool)> = std::sync::Mutex::new((Vec::new(), false));
-    let loaded = LabConfig::load_trusted_bots(&path);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let loaded = if path.exists() {
+        LabConfig::load_trusted_bots(&path)
+    } else if last.0.is_empty() {
+        // Most likely there is no config file at all.
+        return Vec::new();
+    } else {
+        Err(anyhow::anyhow!("{} is gone", path.display()))
+    };
     match loaded {
         Ok(bots) => *last = (bots, false),
         Err(e) => {
@@ -5255,10 +5260,14 @@ agent = "pi"
         .unwrap();
         let _guard = set_test_config_path(path.clone());
         assert_eq!(trusted_bots(), ["a"]);
-        // Kept while the file can't be read.
+        // Kept while the file can't be read or is gone.
         fs::write(&path, "[agent]\ntrusted_bots = 1\n").unwrap();
         assert_eq!(trusted_bots(), ["a"]);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(trusted_bots(), ["a"]);
         fs::write(&path, "[agent]\n").unwrap();
+        assert!(trusted_bots().is_empty());
+        fs::remove_file(&path).unwrap();
         assert!(trusted_bots().is_empty());
     }
 

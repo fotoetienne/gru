@@ -2054,6 +2054,26 @@ pub(crate) async fn existing_review_comments(
     }
 }
 
+/// The start of `text` that takes at most `max_bytes` inside a JSON string.
+fn cut_to_json_bytes(text: &str, max_bytes: usize) -> &str {
+    let mut left = max_bytes;
+    let end = text.char_indices().find_map(|(at, c)| {
+        let len = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => c.len_utf8(),
+        };
+        match left.checked_sub(len) {
+            Some(rest) => {
+                left = rest;
+                None
+            }
+            None => Some(at),
+        }
+    });
+    &text[..end.unwrap_or(text.len())]
+}
+
 /// Drops the oldest comments if they don't all fit in `max_bytes`, and cuts off
 /// long ones, so that the newest always does.
 fn format_existing_comments(
@@ -2065,14 +2085,15 @@ fn format_existing_comments(
         .iter()
         .filter(|c| c.is_trusted(filter))
         .map(|c| {
-            let mut end = c.body.len().min(max_bytes / 4);
-            while !c.body.is_char_boundary(end) {
-                end -= 1;
-            }
-            let cut = if end < c.body.len() { " [cut off]" } else { "" };
+            let body = cut_to_json_bytes(&c.body, max_bytes / 4);
+            let cut = if body.len() < c.body.len() {
+                " [cut off]"
+            } else {
+                ""
+            };
             serde_json::json!({
                 "id": c.id, "in_reply_to": c.in_reply_to_id, "author": c.user.login,
-                "file": c.path, "line": c.line, "body": format!("{}{cut}", &c.body[..end]),
+                "file": c.path, "line": c.line, "body": format!("{body}{cut}"),
             })
             .to_string()
         })
@@ -5942,5 +5963,15 @@ esac
         let long = [make_api_comment(4, &"é".repeat(2_000), None)];
         let list = format_existing_comments(&long, &default_filter(), 1_001);
         assert!(list.contains("é [cut off]") && list.len() < 1_001, "{list}");
+        // Control characters grow when they are escaped.
+        for c in [
+            "\u{1b}", "\0", "\"", "\\", "\n", "\r", "\t", "\u{8}", "\u{c}", "\u{7f}",
+        ] {
+            let long = [make_api_comment(4, &c.repeat(2_000), None)];
+            let list = format_existing_comments(&long, &default_filter(), 1_001);
+            assert!(list.contains(" [cut off]") && list.len() < 1_001, "{list}");
+            let kept = serde_json::to_string(cut_to_json_bytes(&long[0].body, 250)).unwrap();
+            assert!((245..=252).contains(&kept.len()), "{c:?}: {}", kept.len());
+        }
     }
 }
