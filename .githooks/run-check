@@ -34,6 +34,8 @@ fi
 
 name=$1
 shift
+# If this run fails, an earlier pass for the same files no longer counts.
+[ -n "$dir" ] && rm -f "$dir/$name"
 before=""
 [ -n "$dir" ] && before=$(worktree_tree 2>/dev/null)
 "$@" || exit
