@@ -37,7 +37,7 @@ just fmt
 # Check formatting without modifying
 just fmt-check
 
-# Run all checks (format + lint + test + build)
+# Run all checks (format + lint + compile check + test)
 just check
 
 # Install locally
@@ -58,6 +58,8 @@ The project uses git hooks from `.githooks/` that automatically run:
 - Tests (`just test`)
 - Branch protection (blocks commits to main)
 - TODO/FIXME warnings (non-blocking)
+
+`just lint` and `just test` remember the files they passed for (`.githooks/run-check`), and the hook skips them if the commit has exactly those files. Running `cargo` directly isn't remembered. So use the `just` commands before committing.
 
 **To enable hooks:**
 ```bash

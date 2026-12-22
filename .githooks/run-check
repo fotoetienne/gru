@@ -1,0 +1,44 @@
+#!/bin/bash
+# Runs a check and remembers which files it passed for, so that the pre-commit
+# hook doesn't repeat it when the commit has exactly those files.
+#
+#   run-check <name> <command...>   Run the command; if it passes, remember that
+#   run-check --passed <name>       Succeed if <name> passed for the staged files
+
+toolchain() { rustc -vV 2>/dev/null | git hash-object --stdin; }
+
+# Tree ID of the files in the working directory: tracked and untracked, but not
+# ignored. Uses a temporary index and object directory, so it changes nothing in
+# the repository.
+worktree_tree() (
+    set -o pipefail
+    objects=$(cd "$(git rev-parse --git-path objects)" && pwd) || exit 1
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -rf "$tmp"' EXIT
+    cd "$(git rev-parse --show-toplevel)" || exit 1
+    git ls-files -z --cached --others --exclude-standard > "$tmp/files" || exit 1
+    mkdir "$tmp/objects"
+    export GIT_INDEX_FILE="$tmp/index" GIT_OBJECT_DIRECTORY="$tmp/objects"
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+    git update-index --add --remove -z --stdin < "$tmp/files" && git write-tree
+)
+
+dir=$(git rev-parse --git-path gru-checks 2>/dev/null)
+
+if [ "$1" = "--passed" ]; then
+    [ -n "$dir" ] && [ -f "$dir/$2" ] || exit 1
+    tree=$(git write-tree 2>/dev/null) || exit 1
+    [ "$(cat "$dir/$2")" = "$tree $(toolchain)" ]
+    exit
+fi
+
+name=$1
+shift
+before=""
+[ -n "$dir" ] && before=$(worktree_tree 2>/dev/null)
+"$@" || exit
+# Files edited while the check ran may not have been checked.
+if [ -n "$before" ] && [ "$before" = "$(worktree_tree 2>/dev/null)" ]; then
+    mkdir -p "$dir" && echo "$before $(toolchain)" > "$dir/$name"
+fi
+exit 0

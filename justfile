@@ -23,7 +23,7 @@ update:
 
 # Run all tests (requires cargo-nextest: cargo install cargo-nextest)
 test:
-    cargo nextest run
+    .githooks/run-check test cargo nextest run
 
 # Run tests with output
 test-verbose:
@@ -31,7 +31,7 @@ test-verbose:
 
 # Run clippy linter with warnings as errors
 lint:
-    cargo clippy --all-targets -- -D warnings
+    .githooks/run-check lint cargo clippy --all-targets -- -D warnings
 
 # Automatically fix clippy lints where possible
 fix-clippy:
@@ -49,8 +49,13 @@ fmt-check:
 audit:
     cargo audit
 
-# Run all checks: format, lint, test, and build
-check: fmt-check lint test build
+# Check that the binary compiles without dev-dependencies, whose features
+# `lint` and `test` turn on
+check-bin:
+    cargo check
+
+# Run all checks: format, lint, compile without dev-dependencies, and test
+check: fmt-check lint check-bin test
     @echo "✓ All checks passed!"
 
 # Clean build artifacts

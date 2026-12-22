@@ -48,7 +48,9 @@ echo -e "${GREEN}✓ Code formatting looks good${NC}"
 
 # 3. Run clippy linter
 echo "🔍 Running clippy linter..."
-if ! just lint; then
+if .githooks/run-check --passed lint; then
+    echo "  Already passed for these files"
+elif ! just lint; then
     echo -e "${RED}✗ Clippy found issues${NC}"
     echo "  Fix the issues above before committing"
     echo ""
@@ -60,7 +62,9 @@ echo -e "${GREEN}✓ Clippy checks passed${NC}"
 
 # 4. Run tests
 echo "🧪 Running tests..."
-if ! just test; then
+if .githooks/run-check --passed test; then
+    echo "  Already passed for these files"
+elif ! just test; then
     echo -e "${RED}✗ Tests failed${NC}"
     echo "  Fix the failing tests before committing"
     echo ""
