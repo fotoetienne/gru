@@ -13,6 +13,8 @@ use crate::progress_comments::{MinionPhase, ProgressCommentTracker};
 use crate::prompt_loader;
 use crate::prompt_renderer::{render_template, PromptContext};
 use anyhow::{Context, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
 
@@ -267,6 +269,17 @@ pub(super) async fn resume_agent_session(
     run_agent_session_inner(backend, issue_ctx, wt_ctx, cmd, quiet, timeout_opt).await
 }
 
+/// Error context of a run whose agent process never started, so it can't have
+/// received its prompt.
+#[derive(Debug)]
+pub(super) struct AgentNotStarted;
+
+impl std::fmt::Display for AgentNotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The agent didn't start")
+    }
+}
+
 /// Shared implementation for running an agent session (new or resumed).
 ///
 /// Handles stream monitoring, progress tracking, PID registration, and cleanup.
@@ -319,8 +332,16 @@ async fn run_agent_session_inner(
         callback_state.progress.handle_event(event);
     };
 
-    let on_spawn =
-        MinionRegistry::pid_callback(wt_ctx.minion_id.clone(), Some(MinionMode::Autonomous));
+    let spawned = Arc::new(AtomicBool::new(false));
+    let on_spawn = {
+        let spawned = spawned.clone();
+        let record_pid =
+            MinionRegistry::pid_callback(wt_ctx.minion_id.clone(), Some(MinionMode::Autonomous));
+        Box::new(move |pid| {
+            spawned.store(true, Ordering::Relaxed);
+            record_pid(pid);
+        })
+    };
 
     // Persist a backend-assigned session ID as soon as the CLI reports it, for
     // both fresh and resumed runs (a resumed conversation that was pruned may
@@ -342,7 +363,14 @@ async fn run_agent_session_inner(
         Some(on_spawn),
         Some(on_session_id),
     )
-    .await;
+    .await
+    .map_err(|e| {
+        if spawned.load(Ordering::Relaxed) {
+            e
+        } else {
+            e.context(AgentNotStarted)
+        }
+    });
 
     // The agent child process has exited, but the parent worker process
     // continues into PR creation and monitoring. Transfer ownership back to

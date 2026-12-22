@@ -17,14 +17,16 @@ use crate::minion_registry::{
 use crate::progress_comments::{is_gru_comment, minion_signature};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use std::future::Future;
 use tokio::time::Duration;
 
 const OPEN_TAG: &str = "<gru-question>";
 const CLOSE_TAG: &str = "</gru-question>";
 
-/// How often to try posting a question, and the wait after each failure.
-const POST_ATTEMPTS: u32 = 3;
-const POST_RETRY_DELAY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
+/// How often to try a GitHub call that the Minion can't go on without, and the
+/// wait after each failure.
+const ATTEMPTS: u32 = 3;
+const RETRY_DELAY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
 
 /// Longest question to post. GitHub rejects comments over 65536 characters.
 const MAX_QUESTION_CHARS: usize = 60_000;
@@ -333,6 +335,20 @@ impl Replies {
         )
     }
 
+    /// Like [`Self::fetch`], with a few attempts, for a run about to start.
+    pub(super) async fn fetch_for_run(
+        issue_ctx: &IssueContext,
+        issue_num: u64,
+        minion_id: &str,
+        info: &MinionInfo,
+    ) -> Result<QuestionThread> {
+        let (host, owner, repo) = (&issue_ctx.host, &issue_ctx.owner, &issue_ctx.repo);
+        with_attempts("Failed to read the replies to the question", || {
+            Self::fetch(host, owner, repo, issue_num, minion_id, info)
+        })
+        .await
+    }
+
     /// The comment ID of the latest reply, whoever wrote it, or of the question
     /// if there is none.
     pub(super) fn latest_id(&self) -> u64 {
@@ -390,7 +406,15 @@ impl Replies {
         if room < MIN_PROMPT_ROOM_BYTES {
             return None;
         }
-        let question = quote(&self.question, MAX_PROMPT_QUESTION_BYTES.min(room / 4));
+        let mut question = quote(&self.question, MAX_PROMPT_QUESTION_BYTES.min(room / 4));
+        // The default comes last, so it is what gets lost.
+        if question.ends_with(CUT) {
+            question.push_str(&format!(
+                "\n\nThe question is cut off here. Before you go on, read all of it, including \
+                 the default you named, in the comment with ID {} on the issue.",
+                self.question_id
+            ));
+        }
         if self.replies.is_empty() {
             return Some(format!(
                 "Your question was:\n\n{question}\n\n{}",
@@ -463,16 +487,22 @@ impl Replies {
 
     /// Records what the agent is about to be told: logs the replies to
     /// `events.jsonl`. If nobody answered, logs that too, and says on the issue,
-    /// once, that the Minion goes ahead with its default.
+    /// once, that the Minion goes ahead with its default. An error means that the
+    /// issue doesn't say so.
     pub(super) async fn record(
         &self,
         issue_ctx: &IssueContext,
         issue_num: u64,
         wt_ctx: &WorktreeContext,
-    ) {
+    ) -> Result<()> {
         self.log(&wt_ctx.minion_dir).await;
         if self.is_answered() || self.other_input {
-            return;
+            return Ok(());
+        }
+        if !self.no_answer_reported {
+            let comment = self.no_answer_comment(&wt_ctx.minion_id, Utc::now());
+            post(issue_ctx, issue_num, &comment).await?;
+            println!("⏱️  No answer on issue #{issue_num}, going with the default");
         }
         let event = AgentEvent::NoAnswer {
             n: self.n,
@@ -481,14 +511,7 @@ impl Replies {
         if let Err(e) = crate::agent_runner::log_event(&wt_ctx.minion_dir, &event).await {
             log::warn!("⚠️  Failed to log the missing answer to events.jsonl: {e:#}");
         }
-        if self.no_answer_reported {
-            return;
-        }
-        let comment = self.no_answer_comment(&wt_ctx.minion_id, Utc::now());
-        match post(issue_ctx, issue_num, &comment).await {
-            Ok(_) => println!("⏱️  No answer on issue #{issue_num}, going with the default"),
-            Err(e) => log::warn!("⚠️  Failed to say that the Minion goes with its default: {e:#}"),
-        }
+        Ok(())
     }
 
     /// Logs the replies to `events.jsonl` in `minion_dir`.
@@ -507,9 +530,11 @@ impl Replies {
     }
 }
 
+/// How a quote ends that was too long.
+const CUT: &str = "\n> _[message truncated]_";
+
 /// `text` as a Markdown quote of at most `max` bytes.
 fn quote(text: &str, max: usize) -> String {
-    const CUT: &str = "\n> _[message truncated]_";
     let lines: Vec<_> = text.lines().map(|l| format!("> {l}")).collect();
     let mut quoted = lines.join("\n");
     if quoted.len() > max {
@@ -586,12 +611,12 @@ fn in_time(timeout: Duration, deadline: DateTime<Utc>, now: DateTime<Utc>) -> bo
     (deadline - now).to_std().is_ok_and(|left| timeout < left)
 }
 
-/// Records that someone talks to the agent of a Minion with an open question.
-pub(super) async fn note_input(minion_id: &str) {
+/// Records whether someone talked to the agent of a Minion with an open question.
+pub(super) async fn note_input(minion_id: &str, given: bool) {
     let mid = minion_id.to_string();
     let result = with_registry(move |reg| {
         reg.update(&mid, |info| {
-            info.input_since_question |= info.has_open_question();
+            info.input_since_question = given && info.has_open_question();
         })
     })
     .await;
@@ -815,26 +840,30 @@ fn failed_resume_comment(minion_id: &str, reason: &str) -> String {
 }
 
 /// Posts a comment with a few attempts: a question, or the assumption made
-/// without an answer. The issue is where people see them. Returns the comment's ID, if known.
+/// without an answer. The issue is where people see them. Returns the comment's
+/// ID, if known.
 async fn post(issue_ctx: &IssueContext, issue_num: u64, comment: &str) -> Result<Option<u64>> {
+    let (host, owner, repo) = (&issue_ctx.host, &issue_ctx.owner, &issue_ctx.repo);
+    with_attempts(&format!("Failed to comment on issue #{issue_num}"), || {
+        crate::github::post_comment_for_id(host, owner, repo, issue_num, comment)
+    })
+    .await
+}
+
+/// Calls GitHub up to [`ATTEMPTS`] times. `failure` says what went wrong.
+async fn with_attempts<T, F: Future<Output = Result<T>>>(
+    failure: &str,
+    call: impl Fn() -> F,
+) -> Result<T> {
     let mut attempt = 1;
     loop {
-        let result = crate::github::post_comment_for_id(
-            &issue_ctx.host,
-            &issue_ctx.owner,
-            &issue_ctx.repo,
-            issue_num,
-            comment,
-        )
-        .await;
-        match result {
-            Ok(id) => return Ok(id),
-            Err(e) if attempt < POST_ATTEMPTS => {
-                log::warn!("⚠️  Failed to comment on issue #{issue_num}, trying again: {e:#}");
+        match call().await {
+            Err(e) if attempt < ATTEMPTS => {
+                log::warn!("⚠️  {failure}, trying again: {e:#}");
                 attempt += 1;
-                tokio::time::sleep(POST_RETRY_DELAY).await;
+                tokio::time::sleep(RETRY_DELAY).await;
             }
-            Err(e) => return Err(e.context(format!("Failed to comment on issue #{issue_num}"))),
+            result => return result.with_context(|| failure.to_string()),
         }
     }
 }
@@ -1053,6 +1082,25 @@ mod tests {
                 fresh_start_note("M001", 42, None, None, 0)
             );
         }
+    }
+
+    #[test]
+    fn test_cut_question_points_to_the_comment() {
+        let mut question = asked(7, "M001", 1);
+        let text = format!("{}\n\n**Default:** A", "why ".repeat(5_000));
+        question.body = Some(question_comment("M001", 1, 1, &text, None));
+        for later in [vec![], vec![comment(8, "eve", "NONE", "B")]] {
+            let comments = [vec![question.clone()], later].concat();
+            let found = Replies::find(&comments, "M001", 1, None);
+            let prompt = waiting_continuation_prompt(42, found.as_ref());
+            let note = fresh_start_note("M001", 42, found.as_ref(), None, 0);
+            for text in [&prompt, &note] {
+                assert!(!text.contains("**Default:** A"));
+                assert!(text.contains("in the comment with ID 7 on the issue"));
+            }
+        }
+        let short = Replies::find(&[asked(7, "M001", 1)], "M001", 1, None);
+        assert!(!waiting_continuation_prompt(42, short.as_ref()).contains("cut off"));
     }
 
     #[test]

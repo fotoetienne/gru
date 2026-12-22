@@ -1966,6 +1966,76 @@ esac"#,
             assert!(!fx.gh_calls().contains("gru:no-answer"));
         }
 
+        /// Without GitHub the assumption can't be recorded, so the agent must not
+        /// start.
+        #[tokio::test]
+        async fn test_unrecorded_assumption_keeps_minion_waiting() {
+            if ran_in_child("test_unrecorded_assumption_keeps_minion_waiting") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &ask_then_commit()).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            let question = serde_json::json!({
+                "id": 1, "author": "me", "author_type": "User", "association": "OWNER",
+                "body": "<!-- gru:question minion_id=M001 n=1 -->\nM001 asks\n\nA or B?",
+            });
+            std::fs::write(fx.home.join("comments"), question.to_string()).unwrap();
+            let gh = |failing: &str| {
+                Fixture::script(
+                    &fx.home.join("gh"),
+                    &format!(
+                        r#"printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    {failing}) echo "HTTP 404" >&2; exit 1 ;;
+    *issues/42/comments*) cat "$HOME/comments" ;;
+    "pr create"*) echo https://github.com/o/r/pull/7 ;;
+esac"#
+                    ),
+                );
+            };
+            std::fs::remove_file(fx.home.join("gh.calls")).unwrap();
+            for (failing, error) in [
+                ("*issues/42/comments*", "Failed to read the replies"),
+                ("*gru:no-answer*", "Failed to say on issue #42"),
+            ] {
+                gh(failing);
+                let err = format!("{:#}", fx.resume(None).await.unwrap_err());
+                assert!(err.contains(error), "{err}");
+                assert_eq!(fx.claude_runs(), 1, "the agent isn't started");
+                let info = fx.info().await;
+                assert_eq!(info.orchestration_phase, OrchestrationPhase::Waiting);
+                assert_eq!((info.mode, info.pid), (MinionMode::Stopped, None));
+                assert!(info.answer_pending);
+                assert!(!fx.gh_calls().contains("--add-label"), "{}", fx.gh_calls());
+            }
+
+            gh("none");
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            assert_eq!(fx.claude_runs(), 2);
+            assert!(!fx.info().await.answer_pending);
+        }
+
+        #[tokio::test]
+        async fn test_prompt_of_unstarted_agent_is_no_input() {
+            if ran_in_child("test_prompt_of_unstarted_agent_is_no_input") {
+                return;
+            }
+            let fx = Fixture::new(OrchestrationPhase::RunningAgent, &question_script()).await;
+            assert_eq!(fx.resume(None).await.unwrap(), 0);
+            let claude = fx.home.join("claude");
+            std::fs::rename(&claude, fx.home.join("claude.off")).unwrap();
+            let err = fx.resume(Some("Use C")).await.unwrap_err();
+            assert!(format!("{err:#}").contains("didn't start"), "{err:#}");
+            assert!(!fx.info().await.input_since_question);
+
+            // Input the agent did get before still counts.
+            with_registry(|reg| reg.update("M001", |info| info.input_since_question = true))
+                .await
+                .unwrap();
+            assert!(fx.resume(Some("Use C")).await.is_err());
+            assert!(fx.info().await.input_since_question);
+        }
+
         #[tokio::test]
         async fn test_failed_answer_run_keeps_waiting() {
             if ran_in_child("test_failed_answer_run_keeps_waiting") {
