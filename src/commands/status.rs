@@ -191,13 +191,18 @@ fn quota_pause_display(
 
 /// Says that the Lab starts no Minions for lack of disk space, if so.
 fn low_disk_notice(min_gb: u64) -> Option<String> {
-    let shortage = crate::disk_space::shortage(min_gb).unwrap_or_else(|e| {
-        log::warn!("Failed to check free disk space: {e:#}");
-        None
-    })?;
-    Some(format!(
-        "⏸️  Low disk space: {shortage}. gru lab is paused, starting no Minions until there is more."
-    ))
+    match crate::disk_space::shortage(min_gb) {
+        Ok(shortage) => shortage.map(|shortage| {
+            format!(
+                "⏸️  Low disk space: {shortage}. gru lab is paused, starting no Minions until \
+                 there is more."
+            )
+        }),
+        Err(e) => Some(format!(
+            "⏸️  Can't check free disk space: {e:#}. gru lab is paused, starting no Minions \
+             until it can."
+        )),
+    }
 }
 
 /// Lists agents whose usage quota is exhausted, if any.

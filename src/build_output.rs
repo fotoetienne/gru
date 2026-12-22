@@ -5,19 +5,22 @@
 //! only if git ignores it, it has no tracked files, it isn't a symlink, and it
 //! has a valid `CACHEDIR.TAG` (<https://bford.info/cachedir/>).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use tokio::sync::Mutex;
 
-use crate::commands::lab::{host_for_repo, tprintln};
-use crate::config::LabConfig;
+use crate::commands::lab::tprintln;
+use crate::config::{HostRegistry, LabConfig};
+use crate::minion_lock::CleanBarrier;
 use crate::minion_registry::{with_registry, MinionInfo, MinionRegistry};
 use crate::workspace::Workspace;
 
@@ -39,7 +42,8 @@ fn git(checkout: &Path, args: &[&OsStr]) -> Result<Output> {
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR");
     // With a broken `.git`, don't use a repository further up instead.
     if let Some(parent) = checkout.parent() {
         command.env("GIT_CEILING_DIRECTORIES", parent);
@@ -87,67 +91,163 @@ fn is_ignored(checkout: &Path, relative: &Path) -> Result<bool> {
     }
 }
 
-/// Whether `path` is a real directory (not a symlink) with a valid
-/// `CACHEDIR.TAG` file.
-fn is_marked_dir(path: &Path) -> bool {
-    let is = |path: &Path, check: fn(&std::fs::Metadata) -> bool| {
-        std::fs::symlink_metadata(path).is_ok_and(|m| check(&m))
-    };
-    let tag = path.join(TAG_FILE);
-    if !is(path, |m| m.is_dir()) || !is(&tag, |m| m.is_file()) {
-        return false;
-    }
-    let mut start = [0; TAG_SIGNATURE.len()];
-    std::fs::File::open(tag)
-        .and_then(|mut file| file.read_exact(&mut start))
-        .is_ok_and(|()| start == TAG_SIGNATURE)
+const OPEN_DIR: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// A directory held open, so that replacing its path (with a symlink, for
+/// example) doesn't change what is checked and deleted.
+#[derive(Debug)]
+struct BuildDir {
+    /// Relative to the checkout.
+    path: PathBuf,
+    parent: OwnedFd,
+    dir: OwnedFd,
 }
 
-/// The build output directories in `checkout`.
-fn find_build_output(checkout: &Path) -> Result<Vec<PathBuf>> {
-    // Canonical, because git compares GIT_CEILING_DIRECTORIES with real paths.
-    let checkout = &checkout
-        .canonicalize()
-        .with_context(|| format!("Failed to resolve {}", checkout.display()))?;
+impl BuildDir {
+    /// Opens `path` in `checkout`, one component at a time. Fails if one of them
+    /// is a symlink.
+    fn open(checkout: &Path, path: &Path) -> std::io::Result<Self> {
+        let mut parent = None;
+        let mut dir = rustix::fs::open(checkout, OPEN_DIR, Mode::empty())?;
+        for component in path.components() {
+            let Component::Normal(name) = component else {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            };
+            let child = rustix::fs::openat(&dir, name, OPEN_DIR, Mode::empty())?;
+            parent = Some(std::mem::replace(&mut dir, child));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            parent: parent.ok_or(std::io::ErrorKind::InvalidInput)?,
+            dir,
+        })
+    }
+
+    /// Whether it has a valid `CACHEDIR.TAG` that is a regular file.
+    fn is_marked(&self) -> bool {
+        // Non-blocking, in case it is a pipe.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let Ok(tag) = rustix::fs::openat(&self.dir, TAG_FILE, flags, Mode::empty()) else {
+            return false;
+        };
+        let mut tag = std::fs::File::from(tag);
+        let mut start = [0; TAG_SIGNATURE.len()];
+        tag.metadata().is_ok_and(|m| m.is_file())
+            && tag.read_exact(&mut start).is_ok()
+            && start == TAG_SIGNATURE
+    }
+
+    /// Whether its path in `checkout` still leads to this directory.
+    fn is_in_place(&self, checkout: &Path) -> bool {
+        let id = |dir: &OwnedFd| rustix::fs::fstat(dir).map(|s| (s.st_dev, s.st_ino));
+        Self::open(checkout, &self.path)
+            .is_ok_and(|now| matches!((id(&now.dir), id(&self.dir)), (Ok(a), Ok(b)) if a == b))
+    }
+
+    /// Deletes the directory. Its tag goes last, so if this is interrupted, the
+    /// next scan still recognizes what is left.
+    fn delete(&self) -> std::io::Result<()> {
+        delete_contents(&self.dir, Some(TAG_FILE))?;
+        rustix::fs::unlinkat(&self.dir, TAG_FILE, AtFlags::empty())?;
+        // Only succeeds for an empty directory.
+        let name = self.path.file_name().unwrap_or_default();
+        Ok(rustix::fs::unlinkat(
+            &self.parent,
+            name,
+            AtFlags::REMOVEDIR,
+        )?)
+    }
+}
+
+/// Deletes everything in `dir` except `keep`, without following symlinks.
+fn delete_contents(dir: &OwnedFd, keep: Option<&str>) -> std::io::Result<()> {
+    let entries = rustix::fs::Dir::read_from(dir)?.collect::<Result<Vec<_>, _>>()?;
+    for entry in entries {
+        let name = entry.file_name();
+        if [".", ".."]
+            .iter()
+            .chain(&keep)
+            .any(|n| name.to_bytes() == n.as_bytes())
+        {
+            continue;
+        }
+        let mut kind = entry.file_type();
+        if kind == FileType::Unknown {
+            let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            kind = FileType::from_raw_mode(stat.st_mode);
+        }
+        if kind == FileType::Directory {
+            let child = rustix::fs::openat(dir, name, OPEN_DIR, Mode::empty())?;
+            delete_contents(&child, None)?;
+            rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+        } else {
+            rustix::fs::unlinkat(dir, name, AtFlags::empty())?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds `path` to `found` if it is marked, or else the topmost marked
+/// directories below it. Leaves out symlinks and other repositories.
+fn find_marked(checkout: &Path, path: PathBuf, found: &mut BTreeSet<PathBuf>) {
+    let mut pending = vec![path];
+    while let Some(path) = pending.pop() {
+        let full = checkout.join(&path);
+        let exists = |name| full.join(name).symlink_metadata().is_ok();
+        if exists(".git") {
+            continue;
+        }
+        if exists(TAG_FILE) && BuildDir::open(checkout, &path).is_ok_and(|dir| dir.is_marked()) {
+            found.insert(path);
+            continue;
+        }
+        // One that can't be read is left alone.
+        for entry in std::fs::read_dir(&full).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                pending.push(path.join(entry.file_name()));
+            }
+        }
+    }
+}
+
+/// The build output directories in `checkout`, which must be a canonical path.
+fn find_build_output(checkout: &Path) -> Result<Vec<BuildDir>> {
     let list = ["--others", "--ignored", "--exclude-standard", "--directory"].map(OsStr::new);
-    let mut found = Vec::new();
+    // Git lists only the topmost ignored directories.
+    let mut marked = BTreeSet::new();
     for listed in ls_files(checkout, &list)? {
         // Without git's trailing slash, which would follow a symlink, and make
         // `check-ignore` apply a `.gitignore` in the directory to itself.
-        let relative: PathBuf = listed.components().collect();
-        let inside = relative
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)));
-        let dir = checkout.join(&relative);
-        if !inside || relative.as_os_str().is_empty() || !is_marked_dir(&dir) {
-            continue;
+        let path: PathBuf = listed.components().collect();
+        let is_dir = checkout
+            .join(&path)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir());
+        if is_dir && path.components().all(|c| matches!(c, Component::Normal(_))) {
+            find_marked(checkout, path, &mut marked);
         }
+    }
+    let mut found = Vec::new();
+    for path in marked {
+        // Opened before the checks below, which go by its path.
+        let Ok(dir) = BuildDir::open(checkout, &path) else {
+            continue;
+        };
         // The list also has directories that git doesn't ignore as such, but
         // whose files are all ignored.
-        let tracked = [OsStr::new("--"), relative.as_os_str()];
-        if is_ignored(checkout, &relative)? && ls_files(checkout, &tracked)?.is_empty() {
+        let tracked = [OsStr::new("--"), path.as_os_str()];
+        if dir.is_marked()
+            && is_ignored(checkout, &path)?
+            && ls_files(checkout, &tracked)?.is_empty()
+            && dir.is_in_place(checkout)
+        {
             found.push(dir);
         }
     }
     Ok(found)
-}
-
-/// Deletes a directory from [`find_build_output`]. Its tag goes last, so if this
-/// is interrupted, the next scan still recognizes what is left.
-fn delete(dir: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_name() == TAG_FILE {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    std::fs::remove_file(dir.join(TAG_FILE))?;
-    std::fs::remove_dir(dir)
 }
 
 /// A Minion's worktree that nobody uses, whose PR may have merged.
@@ -209,6 +309,11 @@ fn candidates(entries: &[(String, MinionInfo)], work_dir: &Path) -> Vec<Candidat
 /// the locks of its Minions so that none can start. Returns what was deleted,
 /// relative to the checkout. A directory that can't be deleted is logged.
 fn clean(candidate: &Candidate) -> Result<Vec<PathBuf>> {
+    // Keeps `gru prompt` and `gru review`, which use a new Minion ID, from
+    // starting in this checkout until this is done, and waits for any that are
+    // about to register.
+    let workspace = Workspace::global()?;
+    let _barrier = CleanBarrier::enter_clean_in_dir(workspace.state())?;
     let _locks = match crate::commands::clean::lock_idle_owners(&candidate.worktree) {
         Ok(locks) => locks,
         Err(e) => {
@@ -218,27 +323,28 @@ fn clean(candidate: &Candidate) -> Result<Vec<PathBuf>> {
     };
     // Things may have changed since the scan.
     let entries = MinionRegistry::load(None)?.list();
-    let unchanged = candidates(&entries, Workspace::global()?.work())
-        .iter()
-        .any(|c| {
-            (&c.checkout, &c.repo, &c.pr) == (&candidate.checkout, &candidate.repo, &candidate.pr)
-        });
+    let unchanged = candidates(&entries, workspace.work()).iter().any(|c| {
+        (&c.checkout, &c.repo, &c.pr) == (&candidate.checkout, &candidate.repo, &candidate.pr)
+    });
     if !unchanged {
         return Ok(Vec::new());
     }
     let root = candidate.checkout.canonicalize()?;
     let mut deleted = Vec::new();
     for dir in find_build_output(&root)? {
-        match delete(&dir) {
-            Ok(()) => deleted.push(dir.strip_prefix(&root).unwrap_or(&dir).to_path_buf()),
-            Err(e) => log::warn!("⚠️  Failed to delete {}: {e}", dir.display()),
+        match dir.delete() {
+            Ok(()) => deleted.push(dir.path),
+            Err(e) => {
+                let path = root.join(&dir.path);
+                log::warn!("⚠️  Failed to delete {}: {e}", path.display());
+            }
         }
     }
     Ok(deleted)
 }
 
 /// Worktrees not to look at again before a certain time, because their PR
-/// wasn't merged or something failed. The key includes [`Candidate::merged`], so
+/// wasn't merged, they had no build output, or something failed. The key includes [`Candidate::merged`], so
 /// a worktree is looked at right away once the registry says the PR merged.
 type Holds = HashMap<(PathBuf, bool), (Instant, Duration)>;
 
@@ -250,6 +356,16 @@ fn hold(holds: &mut Holds, key: (PathBuf, bool), now: Instant) {
     holds.insert(key, (now + delay, delay));
 }
 
+/// The GitHub host of a candidate's PR, from its checkout's `origin`. The same
+/// `owner/repo` may exist on another host, so this doesn't guess.
+async fn pr_host(config: &LabConfig, candidate: &Candidate) -> Result<String> {
+    let url = crate::git::origin_url_in(&candidate.checkout).await?;
+    let hosts = HostRegistry::from_config(config);
+    let (host, _, _) = crate::git::parse_github_remote(&url, &hosts)?;
+    crate::github::record_gh_endpoint_from_remote(&url, &hosts);
+    Ok(host)
+}
+
 async fn is_merged(config: &LabConfig, candidate: &Candidate) -> Result<bool> {
     if candidate.merged {
         return Ok(true);
@@ -258,8 +374,7 @@ async fn is_merged(config: &LabConfig, candidate: &Candidate) -> Result<bool> {
         .repo
         .split_once('/')
         .with_context(|| format!("Malformed repo '{}'", candidate.repo))?;
-    let host = host_for_repo(config, &candidate.repo)
-        .unwrap_or_else(|| crate::github::infer_github_host(owner, Some(config)));
+    let host = pr_host(config, candidate).await?;
     let number = candidate
         .pr
         .parse()
@@ -296,11 +411,12 @@ async fn process(config: &LabConfig, candidate: &Candidate) -> Result<bool> {
 }
 
 async fn scan(config: &LabConfig, holds: &mut Holds) -> Result<()> {
-    let found = with_registry(|registry| {
-        let entries = registry.list();
-        Ok(candidates(&entries, Workspace::global()?.work()))
-    })
-    .await?;
+    let entries = with_registry(|registry| Ok(registry.list())).await?;
+    // Looks at every worktree, so not while holding the registry's lock.
+    let work_dir = Workspace::global()?.work().to_path_buf();
+    let mut found = tokio::task::spawn_blocking(move || candidates(&entries, &work_dir)).await?;
+    // Those that need no call to GitHub first.
+    found.sort_by_key(|c| !c.merged);
     holds.retain(|(checkout, _), _| found.iter().any(|c| c.checkout == *checkout));
 
     for candidate in &found {
@@ -309,10 +425,14 @@ async fn scan(config: &LabConfig, holds: &mut Holds) -> Result<()> {
             continue;
         }
         let checkout = candidate.checkout.clone();
-        let output = tokio::task::spawn_blocking(move || find_build_output(&checkout)).await?;
+        let output = tokio::task::spawn_blocking(move || {
+            Ok(!find_build_output(&checkout.canonicalize()?)?.is_empty())
+        })
+        .await?;
         let done = match output {
-            Ok(dirs) if dirs.is_empty() => Ok(true),
-            Ok(_) => process(config, candidate).await,
+            // Held too: looking through large ignored directories takes a while.
+            Ok(false) => Ok(false),
+            Ok(true) => process(config, candidate).await,
             Err(e) => Err(e),
         };
         match done {
@@ -402,6 +522,8 @@ mod tests {
     fn checkout(dir: &Path) {
         fs::create_dir_all(dir).unwrap();
         run_git(dir, &["init", "-q"]);
+        let origin = "https://github.com/o/r.git";
+        run_git(dir, &["remote", "add", "origin", origin]);
         write(&dir.join(".gitignore"), b"target\n/out\n/linked\n/.env\n");
         write(&dir.join("src/main.rs"), b"fn main() {}");
         run_git(dir, &["add", ".gitignore", "src/main.rs"]);
@@ -419,9 +541,8 @@ mod tests {
         checkout(&dir);
         let all = vec![dir.join("sub/target"), dir.join("target")];
         let find = || {
-            let mut found = find_build_output(&dir).unwrap();
-            found.sort();
-            found
+            let found = find_build_output(&dir).unwrap();
+            found.iter().map(|d| dir.join(&d.path)).collect::<Vec<_>>()
         };
         assert_eq!(find(), all);
 
@@ -440,6 +561,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find(), all, "the tag is a symlink");
+
+        // Below an ignored directory, but not in another repository there.
+        mark(&dir.join("out/a/rust"));
+        mark(&dir.join("out/other/target"));
+        fs::create_dir(dir.join("out/other/.git")).unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), dir.join("out/link")).unwrap();
+        assert_eq!(find(), [&[dir.join("out/a/rust")], &all[..]].concat());
+        run_git(&dir, &["add", "-f", "out/a/rust/debug/deps/lib.o"]);
+        assert_eq!(find(), all, "tracked");
+        run_git(
+            &dir,
+            &["rm", "-q", "--cached", "out/a/rust/debug/deps/lib.o"],
+        );
+        fs::remove_dir_all(dir.join("out/a")).unwrap();
 
         // Names that would be special in a pathspec.
         for name in [":(top)x/target", "a*[b]/target"] {
@@ -474,7 +609,7 @@ mod tests {
         let inner = tmp.path().join("inner");
         mark(&inner.join("target"));
         fs::create_dir(inner.join(".git")).unwrap();
-        assert!(find_build_output(&inner).is_err());
+        assert!(find_build_output(&inner.canonicalize().unwrap()).is_err());
     }
 
     #[test]
@@ -484,9 +619,32 @@ mod tests {
         mark(&target);
         mark(&other);
         std::os::unix::fs::symlink(&other, target.join("link")).unwrap();
-        delete(&target).unwrap();
+        let open = |path: &str| BuildDir::open(tmp.path(), Path::new(path));
+        open("target").unwrap().delete().unwrap();
         assert!(!target.exists());
         assert!(other.join("debug/deps/lib.o").exists());
+
+        // Replaced after it was found, itself or its parent.
+        for path in ["sub", "sub/target"] {
+            mark(&tmp.path().join("sub/target"));
+            let found = open("sub/target").unwrap();
+            assert!(found.is_marked() && found.is_in_place(tmp.path()));
+            fs::rename(tmp.path().join(path), tmp.path().join("moved")).unwrap();
+            fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+            mark(&tmp.path().join("elsewhere/target"));
+            let link = if path == "sub" {
+                "elsewhere"
+            } else {
+                "elsewhere/target"
+            };
+            std::os::unix::fs::symlink(tmp.path().join(link), tmp.path().join(path)).unwrap();
+            assert!(!found.is_in_place(tmp.path()) && open("sub/target").is_err());
+            let _ = found.delete();
+            let kept = tmp.path().join("elsewhere/target/debug/deps/lib.o");
+            assert!(kept.exists(), "{path}");
+            fs::remove_file(tmp.path().join(path)).unwrap();
+            fs::remove_dir_all(tmp.path().join("moved")).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -584,14 +742,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_scan_cleans_up_after_merge() {
         let test = "build_output::tests::test_scan_cleans_up_after_merge";
-        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+        // Would make git read another repository's configuration.
+        let env = [("GIT_COMMON_DIR", "/nonexistent")];
+        if crate::github::fake_gh::run_in_child(test, &env).is_some() {
             return;
         }
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
         fs::write(
             home.join("gh"),
-            "#!/bin/sh\necho \"$*\" >> \"$HOME/gh.calls\"\ncat \"$HOME/state\"\n",
+            "#!/bin/sh\necho \"$GH_HOST $*\" >> \"$HOME/gh.calls\"\ncat \"$HOME/state\"\n",
         )
         .unwrap();
         let calls = || {
@@ -629,6 +789,50 @@ mod tests {
         assert!(repo.join("target").exists(), "locked");
         drop(lock);
 
+        // On another host, whatever the Lab's repos say; an unknown one is skipped.
+        let mut other = LabConfig::default();
+        other.daemon.repos = vec!["ghe.example.com/x/y".to_string(), "o/r".to_string()];
+        let origin = |url| run_git(&repo, &["remote", "set-url", "origin", url]);
+        fs::write(home.join("state"), "OPEN").unwrap();
+        origin("https://ghe.example.com/o/r.git");
+        scan(&other, &mut Holds::new()).await.unwrap();
+        let log = fs::read_to_string(home.join("gh.calls")).unwrap();
+        let last = log.lines().last().unwrap();
+        assert!(last.starts_with("ghe.example.com pr view 7"), "{log}");
+        fs::write(home.join("state"), "MERGED").unwrap();
+        let before = calls();
+        origin("https://unknown.example.com/o/r.git");
+        scan(&other, &mut Holds::new()).await.unwrap();
+        assert_eq!(calls(), before);
+        assert!(repo.join("target").exists(), "unknown host");
+        origin("https://github.com/o/r.git");
+
+        // A `gru prompt` that is starting in the checkout is waited for.
+        let state_dir = home.join(".gru/state");
+        let startup = CleanBarrier::enter_startup_in_dir(&state_dir).unwrap();
+        let task = {
+            let config = config.clone();
+            tokio::spawn(async move { scan(&config, &mut Holds::new()).await })
+        };
+        while calls() == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(repo.join("target").exists() && !task.is_finished());
+        let mut prompt = test_support::minion_info();
+        prompt.command = "prompt".to_string();
+        prompt.managed_checkout = Some(false);
+        prompt.worktree = repo.clone();
+        prompt.pid = Some(std::process::id());
+        prompt.pid_start_time = crate::minion_registry::get_process_start_time(std::process::id());
+        with_registry(move |reg| reg.register("M002".to_string(), prompt))
+            .await
+            .unwrap();
+        drop(startup);
+        task.await.unwrap().unwrap();
+        assert!(repo.join("target").exists(), "in use");
+        with_registry(|reg| reg.remove("M002")).await.unwrap();
+
         scan(&config, &mut Holds::new()).await.unwrap();
         assert!(!repo.join("target").exists());
         assert!(!repo.join("sub/target").exists());
@@ -662,7 +866,10 @@ mod tests {
         scan(&config, &mut Holds::new()).await.unwrap();
         fs::set_permissions(&stuck, mode(0o700)).unwrap();
         assert!(!repo.join("target").exists());
-        assert!(is_marked_dir(&repo.join("sub/target")), "can be retried");
+        assert!(
+            repo.join("sub/target").join(TAG_FILE).exists(),
+            "can be retried"
+        );
         scan(&config, &mut Holds::new()).await.unwrap();
         assert!(!repo.join("sub/target").exists());
     }

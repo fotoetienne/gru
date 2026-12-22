@@ -253,7 +253,7 @@ The PR then waits for you. If the Lab is running, a later review or merge confli
 
 Each Minion builds in its own worktree, which for a Rust repo can take 4 to 15 GB. When a Minion's PR has merged and its process has ended, the Lab deletes the build output from its worktree. The rest of the worktree, the logs and the branch stay until you run `gru clean`.
 
-The Lab looks for merged PRs at startup and then about every 5 minutes. It asks GitHub about a PR that hasn't merged less and less often, down to every 30 minutes, so the deletion can come that much later. It covers every Minion in the local registry, including those started with `gru do`. Without a running Lab, build output stays until `gru clean`.
+The Lab looks for merged PRs at startup and then about every 5 minutes. It checks a worktree whose PR hasn't merged, or that has no build output, less and less often, down to every 30 minutes, so the deletion can come that much later. It covers every Minion in the local registry, including those started with `gru do`. Without a running Lab, build output stays until `gru clean`.
 
 A directory is deleted only if all of these hold:
 
@@ -262,13 +262,15 @@ A directory is deleted only if all of these hold:
 - It isn't a symlink.
 - It contains a valid [`CACHEDIR.TAG`](https://bford.info/cachedir/) file. Cargo writes one in `target/`; some other tools mark their caches the same way. `node_modules/`, for example, has none and stays.
 
-If git ignores a parent directory as a whole, only that parent is checked. With `/build` ignored, a marked `build/target` stays unless `build` itself is marked.
+Build output below an ignored directory counts too: with `/build` ignored, a marked `build/target` is deleted and the rest of `build` stays. Other git repositories inside an ignored directory are left alone.
+
+The Lab asks the GitHub host that the checkout's `origin` points to. If that isn't github.com or a host in your config, the build output stays, and the Lab logs a warning.
 
 The worktree of a Minion that is running, waiting for an answer, or whose PR isn't merged is never touched. To turn this off, set `clean_build_output = false` under `[daemon]`.
 
 ### Low disk space
 
-Before the Lab starts or resumes a Minion, it checks the free space on the disk that holds `~/.gru`. Below `min_free_disk_gb` (under `[daemon]`, default 10; 0 turns the check off), it starts, resumes and wakes up nothing. It says so once in its log and continues by itself on the first poll that finds enough space. Meanwhile it keeps polling every `poll_interval_secs`.
+Before the Lab starts or resumes a Minion, it checks the free space on the disk that holds `~/.gru`. Below `min_free_disk_gb` (under `[daemon]`, default 10; 0 turns the check off), it starts, resumes and wakes up nothing. It says so once in its log and continues by itself on the first poll that finds enough space. Meanwhile it keeps polling every `poll_interval_secs`. If the free space can't be measured, the Lab waits too.
 
 The check only looks at the space that is free right now, not at what running Minions are still going to use. Set the minimum to about `max_slots` times the size of one build: with 2 slots and builds of 15 GB, that is 30. The default of 10 is too low for large Rust repos.
 

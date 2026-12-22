@@ -670,25 +670,26 @@ pub(crate) async fn handle_lab(
 }
 
 /// Logs when the Lab stops starting Minions for lack of disk space, and when it
-/// goes on.
+/// goes on. Only a successful check ends the pause.
 fn note_disk_space(config: &LabConfig, paused: &mut bool) {
-    let shortage =
-        crate::disk_space::shortage(config.daemon.min_free_disk_gb).unwrap_or_else(|e| {
-            log::warn!("⚠️  Failed to check free disk space: {e:#}");
-            None
-        });
-    match &shortage {
-        Some(shortage) if !*paused => tprintln!(
+    let shortage = crate::disk_space::shortage(config.daemon.min_free_disk_gb);
+    let low = !matches!(shortage, Ok(None));
+    match shortage {
+        Ok(Some(shortage)) if !*paused => tprintln!(
             "⏸️  Paused for disk space: {shortage}. Starting no Minions until there is more; \
              `gru clean` removes the worktrees of finished Minions"
         ),
-        None if *paused => tprintln!("▶️  Enough disk space again; starting Minions"),
+        Err(e) if !*paused => tprintln!(
+            "⏸️  Paused: can't check free disk space ({e:#}). Starting no Minions until that works"
+        ),
+        Ok(None) if *paused => tprintln!("▶️  Enough disk space again; starting Minions"),
         _ => {}
     }
-    *paused = shortage.is_some();
+    *paused = low;
 }
 
-/// Whether the Lab may start no Minion for lack of disk space.
+/// Whether the Lab may start no Minion for lack of disk space. Checked again
+/// right before each start, since calls to GitHub come in between.
 fn low_disk(config: &LabConfig) -> bool {
     crate::disk_space::is_low(config.daemon.min_free_disk_gb)
 }
@@ -1455,7 +1456,7 @@ fn configured_repos(config: &LabConfig) -> HashSet<String> {
 
 /// Resolve the host for a given `owner/repo` from the Lab config.
 /// Returns `None` if the repo is not in the config.
-pub(crate) fn host_for_repo(config: &LabConfig, owner_repo: &str) -> Option<String> {
+fn host_for_repo(config: &LabConfig, owner_repo: &str) -> Option<String> {
     for spec in &config.daemon.repos {
         if let Some((host, owner, repo)) = parse_repo_entry_with_hosts(spec, &config.github_hosts) {
             if github::repo_slug(&owner, &repo) == owner_repo {
@@ -2739,7 +2740,7 @@ async fn resume_interrupted_minions(
 
         // should_resume_candidate may have made GitHub calls whose retries
         // were cancelled; don't launch a resume once shutdown has begun.
-        if shutting_down() {
+        if shutting_down() || low_disk(config) {
             break;
         }
 
@@ -2795,6 +2796,10 @@ async fn resume_interrupted_minions(
                 );
                 continue;
             }
+            if low_disk(config) {
+                release_claim(&host, owner, repo, issue, &config.daemon.label).await;
+                break;
+            }
         }
 
         // Record this minion as attempted regardless of outcome
@@ -2804,18 +2809,7 @@ async fn resume_interrupted_minions(
             resumed += 1;
             *available -= 1;
         } else if let Some((owner, repo, issue)) = reclaim {
-            if let Err(e) = github::edit_labels_via_cli(
-                &host,
-                owner,
-                repo,
-                issue,
-                &[config.daemon.label.as_str()],
-                &[labels::IN_PROGRESS],
-            )
-            .await
-            {
-                log::warn!("⚠️  Failed to restore labels on issue #{}: {}", issue, e);
-            }
+            release_claim(&host, owner, repo, issue, &config.daemon.label).await;
         }
     }
 
@@ -2824,6 +2818,16 @@ async fn resume_interrupted_minions(
     }
 
     Ok(resumed)
+}
+
+/// Puts the ready label back on an issue whose claim led to no start.
+async fn release_claim(host: &str, owner: &str, repo: &str, issue: u64, label: &str) {
+    if let Err(e) =
+        github::edit_labels_via_cli(host, owner, repo, issue, &[label], &[labels::IN_PROGRESS])
+            .await
+    {
+        log::warn!("⚠️  Failed to restore labels on issue #{}: {}", issue, e);
+    }
 }
 
 /// Finds the stopped Minions that wait for an answer to a question.
@@ -2932,7 +2936,10 @@ async fn resume_answered_minions(
                 continue;
             }
         };
-        if !should_resume_candidate(&candidate, &host, max_attempts).await || shutting_down() {
+        if !should_resume_candidate(&candidate, &host, max_attempts).await
+            || shutting_down()
+            || low_disk(config)
+        {
             continue;
         }
 
@@ -3005,6 +3012,7 @@ struct RepoContext<'a> {
 /// issue is not already claimed. Returns `Ok(true)` if a minion was successfully
 /// spawned, `Ok(false)` if the claim or spawn failed.
 async fn try_spawn_for_issue(
+    config: &LabConfig,
     ctx: &RepoContext<'_>,
     issue_number: u64,
     label: &str,
@@ -3030,7 +3038,7 @@ async fn try_spawn_for_issue(
     }
 
     // Successfully claimed, spawn Minion
-    match spawn_minion(&ctx.full, &ctx.host, issue_number, agent_name).await {
+    match spawn_minion(config, &ctx.full, &ctx.host, issue_number, agent_name).await {
         Ok(child) => {
             // Write PID to registry immediately (if the subprocess has
             // already created the entry) to prevent duplicate spawns.
@@ -3338,11 +3346,12 @@ async fn spawn_for_candidate_issues(
             // Re-check shutdown: the blocker and eligibility calls above fail
             // open, and a Ctrl-C that cancels their retries must not lead to a
             // claim and spawn during teardown.
-            if shutdown_flag.load(Ordering::Acquire) {
+            if shutdown_flag.load(Ordering::Acquire) || low_disk(config) {
                 break;
             }
 
             if try_spawn_for_issue(
+                config,
                 &ctx,
                 candidate.number,
                 label,
@@ -3709,7 +3718,7 @@ async fn dispatch_due_retries(
         }
 
         // The eligibility check fails open; don't spawn during shutdown.
-        if shutting_down() {
+        if shutting_down() || low_disk(config) {
             retry_queue.reinsert(entry);
             continue;
         }
@@ -3763,7 +3772,15 @@ async fn dispatch_due_retries(
             entry.reason
         );
 
-        match spawn_minion(&full_repo, &entry.host, entry.issue_number, agent_name).await {
+        match spawn_minion(
+            config,
+            &full_repo,
+            &entry.host,
+            entry.issue_number,
+            agent_name,
+        )
+        .await
+        {
             Ok(child) => {
                 children.push(SpawnedChild {
                     child,
@@ -4168,11 +4185,17 @@ fn build_do_command(
 ///
 /// Returns the child process handle for lifecycle tracking.
 async fn spawn_minion(
+    config: &LabConfig,
     repo: &str,
     host: &str,
     issue_number: u64,
     agent_name: &str,
 ) -> Result<Child> {
+    // The callers release their claim and keep a retry queued.
+    if low_disk(config) {
+        anyhow::bail!("not enough disk space");
+    }
+
     // Build from the reachable endpoint (as adopt does) so the worker, which
     // re-parses this URL, keeps any port this process has learned.
     let issue_ref = crate::github::build_issue_url_with_host(
@@ -6893,6 +6916,110 @@ esac
         }
     }
 
+    /// The disk fills up while the Lab claims an issue.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_lab_gives_back_claims_when_disk_space_runs_out() {
+        let test = "commands::lab::tests::test_lab_gives_back_claims_when_disk_space_runs_out";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    "issue list"*) echo '[{"number":44,"title":"t","body":"","labels":[{"name":"gru:todo"}]}]' ;;
+    "issue view"*) echo '{"title":"t","body":"","state":"OPEN","labels":[{"name":"gru:todo"}]}' ;;
+    *"--add-label gru:in-progress"*) echo 0 > "$HOME/free" ;;
+    *"--jq .state") echo open ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::env::set_var("GRU_TEST_EXE", home.join("no-gru"));
+        std::env::set_var("GRU_TEST_FREE_BYTES", home.join("free"));
+        let calls = || std::fs::read_to_string(home.join("gh.calls")).unwrap_or_default();
+        let reset = || {
+            std::fs::write(home.join("free"), u64::MAX.to_string()).unwrap();
+            let _ = std::fs::remove_file(home.join("gh.calls"));
+        };
+        let claimed_and_released = || {
+            let calls = calls();
+            let claim = calls.find("--add-label gru:in-progress");
+            let release = calls.rfind("--add-label gru:todo");
+            claim.is_some() && claim < release
+        };
+        // Its resume, or the retry of its issue, claims the issue again.
+        let mut info = make_resumable("M001", "o/r", Some(43)).info;
+        info.worktree = home.join("work");
+        std::fs::create_dir_all(info.worktree.join("checkout/.git")).unwrap();
+        info.mode = MinionMode::Stopped;
+        info.pid = None;
+        info.pr = None;
+        info.set_phase(OrchestrationPhase::RunningAgent);
+        info.attempt_count = 1;
+        info.quota_paused_until = Some(Utc::now() - chrono::Duration::hours(1));
+        with_registry(move |reg| reg.register("M001".to_string(), info))
+            .await
+            .unwrap();
+        let mut config = LabConfig::default();
+        config.daemon.repos = vec!["o/r".to_string()];
+        config.daemon.min_free_disk_gb = 1;
+        let (mut children, mut free) = (Vec::new(), 5);
+        let (mut retries, running) = (RetryQueue::new(3, 0), AtomicBool::new(false));
+
+        reset();
+        let started = spawn_for_candidate_issues(
+            &config,
+            &mut children,
+            &mut free,
+            labels::TODO,
+            &running,
+            &mut retries,
+        );
+        assert_eq!(started.await.unwrap(), 0);
+        assert!(claimed_and_released(), "{}", calls());
+
+        reset();
+        let mut resumed = HashSet::new();
+        let started = resume_interrupted_minions(
+            &config,
+            &mut children,
+            &mut free,
+            3,
+            &mut resumed,
+            &retries,
+        );
+        assert_eq!(started.await.unwrap(), 0);
+        assert!(claimed_and_released(), "{}", calls());
+        assert!(resumed.is_empty(), "may be resumed later");
+
+        reset();
+        let label = labels::TODO;
+        assert!(retries.enqueue_failure("github.com", "o", "r", 43, 1, "x", None, None, label));
+        let attempt = retries.pending_entries()[0].attempt;
+        let started = dispatch_due_retries(&config, &mut retries, &mut children, &mut free).await;
+        assert_eq!(started.unwrap(), 0);
+        assert!(claimed_and_released(), "{}", calls());
+        assert_eq!(retries.pending_entries()[0].attempt, attempt);
+        assert!(children.is_empty() && free == 5);
+
+        // A failed check starts nothing, and doesn't end a pause.
+        std::fs::write(home.join("free"), "unknown").unwrap();
+        assert!(low_disk(&config));
+        for mut paused in [false, true] {
+            note_disk_space(&config, &mut paused);
+            assert!(paused);
+        }
+        reset();
+        let mut paused = true;
+        note_disk_space(&config, &mut paused);
+        assert!(!paused && !low_disk(&config));
+    }
+
     #[test]
     fn test_last_logged_error() {
         let log = "[ERROR gru] old\n🔄 Resuming\n[ERROR gru] Minion M001 is late.\nRun it again\n";
@@ -6917,7 +7044,9 @@ esac
 printf '%s\n' "$*" >> "$HOME/gh.calls"
 case "$*" in
     *issues/42/comments*) cat "$HOME/comments" ;;
-    *issues/42" --cache"*) cat "$HOME/state" ;;
+    *issues/42" --cache"*)
+        [ -f "$HOME/fill" ] && echo 0 > "$HOME/free"
+        cat "$HOME/state" ;;
     "issue comment"*) [ ! -f "$HOME/offline" ] ;;
     "issue view"*) echo '{"title":"t","body":"","state":"OPEN","labels":[]}' ;;
 esac
@@ -7035,6 +7164,26 @@ esac
         .await;
         assert_eq!(resumed.unwrap(), 0, "not enough disk space");
         assert!(!log.exists());
+
+        // The disk fills up while the Lab asks GitHub about the issue.
+        std::env::set_var("GRU_TEST_FREE_BYTES", home.join("free"));
+        std::fs::write(home.join("free"), u64::MAX.to_string()).unwrap();
+        std::fs::write(home.join("fill"), "").unwrap();
+        low.daemon.min_free_disk_gb = 1;
+        let resumed = resume_answered_minions(
+            &low,
+            &mut Vec::new(),
+            &mut 1,
+            3,
+            &mut HashSet::new(),
+            &mut *retries.lock().await,
+        )
+        .await;
+        assert_eq!(resumed.unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(home.join("free")).unwrap(), "0\n");
+        assert!(!log.exists());
+        assert_eq!(reports(), 0, "no failure to report");
+        std::fs::remove_file(home.join("fill")).unwrap();
 
         // GitHub is unreachable for the report: tried again, but not right away.
         std::fs::write(home.join("offline"), "").unwrap();

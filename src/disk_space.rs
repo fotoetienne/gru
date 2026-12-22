@@ -42,14 +42,28 @@ pub(crate) fn shortage(min_gb: u64) -> Result<Option<Shortage>> {
     }
     let workspace = Workspace::global().context("Failed to open the Gru workspace")?;
     let root = workspace.root();
-    let free_bytes = fs2::available_space(root)
+    let free_bytes = available_space(root)
         .with_context(|| format!("Failed to read the free space of {}", root.display()))?;
     Ok(compare(free_bytes, min_gb))
 }
 
-/// Whether space is known to be short. If it can't be measured, it isn't.
+fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
+    // Lets a test change the free space while the Lab works.
+    #[cfg(test)]
+    if let Some(file) = std::env::var_os("GRU_TEST_FREE_BYTES") {
+        let bytes = std::fs::read_to_string(file)?;
+        return bytes
+            .trim()
+            .parse()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+    }
+    fs2::available_space(path)
+}
+
+/// Whether space is short, or can't be measured: that isn't a reason to start
+/// something on a disk that may be full.
 pub(crate) fn is_low(min_gb: u64) -> bool {
-    matches!(shortage(min_gb), Ok(Some(_)))
+    !matches!(shortage(min_gb), Ok(None))
 }
 
 #[cfg(test)]
