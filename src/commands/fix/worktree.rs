@@ -143,7 +143,7 @@ pub(super) async fn setup_worktree(
         input_since_question: false,
         pr_question: None,
         waiting_label_left: false,
-        ci_refused: false,
+        ci_refusal: None,
         answered_comments: Vec::new(),
         no_questions: opts.no_questions,
     };

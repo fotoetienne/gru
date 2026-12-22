@@ -4572,7 +4572,8 @@ pub(crate) mod fake_gh {
     /// `FAKE_ISSUE` is the JSON `gh issue view` prints. `FAKE_CI=fail` gives every
     /// commit a failed check, `fail_first` only the first one asked about, and with
     /// `pending` checks never finish. With `refused`, one check failed and GitHub
-    /// refused to start another over billing. `FAKE_ANNOTATIONS=fail` makes reading
+    /// refused to start another over billing; with `refused_early`, a third one
+    /// never finishes. `FAKE_ANNOTATIONS=fail` makes reading
     /// the reason fail.
     /// `FAKE_WORKFLOW_RUNS` is the output of listing a commit's workflow runs (or `fail`).
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
@@ -4600,6 +4601,10 @@ case "$*" in
             result=FAILURE
             more='{"__typename":"CheckRun","databaseId":4,"name":"lint","status":"COMPLETED","conclusion":"FAILURE","title":"lint ran"},'
         fi
+        if [ "$FAKE_CI" = refused_early ]; then
+            result=FAILURE
+            more='{"__typename":"CheckRun","databaseId":4,"name":"lint","status":"IN_PROGRESS"},'
+        fi
         if [ "$FAKE_CI" = fail ] || [ "$sha" = "$first" ]; then result=FAILURE; fi
         printf '%s\n' '{"data":{"repository":{"object":{"__typename":"Commit","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":['"$more"'{"__typename":"CheckRun","databaseId":5,"name":"test","status":"'"$status"'","conclusion":"'"$result"'","title":"tests ran"}]}}}}}}' ;;
     *check-runs/*/annotations*)
@@ -4608,6 +4613,7 @@ case "$*" in
             refused*check-runs/5/*) printf '%s\n' '[{"path":".github","annotation_level":"failure","message":"The job was not started because recent account payments have failed or your spending limit needs to be increased."}]' ;;
             *) printf '%s\n' '[{"path":"a.rs","annotation_level":"failure","message":"Process completed with exit code 1."}]' ;;
         esac ;;
+    "pr view"*headRefOid,state,updatedAt*) echo 'abc OPEN 2026-01-01T00:00:00Z' ;;
     "pr list"*)
         printf '%s\n' '[{"number":'"$FAKE_PR"',"labels":[{"name":"gru:auto-merge"}],"headRefName":"b","headRefOid":"abc","baseRefName":"main"}]' ;;
     *PrPendingReviews*)
