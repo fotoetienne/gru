@@ -285,7 +285,7 @@ async fn look_for_answer(
     }
     let failed = question.failed_answer;
     if replies.latest_answer(failed).is_some() {
-        return Ok(Look::GoOn(replies));
+        return Ok(go_on(ctx, pr_num, replies).await);
     }
     let timeout = crate::config::question_timeout();
     let Some(question_id) = replies.timed_out(failed, timeout, Utc::now()) else {
@@ -293,7 +293,7 @@ async fn look_for_answer(
     };
     // Read now, because `gru resume --timeout` may have moved the deadline.
     if question::load_info(minion_id).await?.deadline_passed() {
-        report_expired(state, ctx, question_id).await;
+        report_expired(state, ctx, question_id, &replies).await;
         return Ok(Look::Nothing);
     }
     match replies
@@ -302,7 +302,14 @@ async fn look_for_answer(
     {
         Ok(false) => Ok(Look::GoOn(replies)),
         // An answer may have come in just before.
-        Ok(true) => Ok(fetch().await?.map_or(Look::QuestionGone, Look::GoOn)),
+        Ok(true) => Ok(match fetch().await? {
+            Some(mut replies) => {
+                // Its own comment may not be listed yet.
+                replies.no_answer_reported = true;
+                go_on(ctx, pr_num, replies).await
+            }
+            None => Look::QuestionGone,
+        }),
         Err(e) => {
             log::warn!(
                 "⚠️  Not going on without an answer yet, because PR #{pr_num} doesn't say so: {e:#}"
@@ -312,13 +319,37 @@ async fn look_for_answer(
     }
 }
 
+/// [`Look::GoOn`], after correcting the PR if it wrongly says that nobody
+/// answered. The answer doesn't wait for that, so a failure is only a warning.
+async fn go_on(ctx: &MonitorContext<'_>, pr_num: u64, replies: Replies) -> Look {
+    let issue = ctx.issue_ctx;
+    let repo = (&*issue.host, &*issue.owner, &*issue.repo);
+    let minion_id = &ctx.wt_ctx.minion_id;
+    if let Err(e) = replies
+        .report_late_answer_on_pr(repo, pr_num, minion_id)
+        .await
+    {
+        log::warn!("⚠️  Failed to say on PR #{pr_num} that there is an answer: {e:#}");
+    }
+    Look::GoOn(replies)
+}
+
 /// Says on the PR that the Minion doesn't go ahead with its default, because its
 /// `--timeout` deadline has passed. If that can't be posted, the next look tries
-/// again. The monitor still waits for an answer.
-async fn report_expired(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>, question_id: u64) {
-    let comment = question::expired_on_pr_comment(&ctx.wt_ctx.minion_id, true);
-    if !post_comment(ctx, &comment).await {
-        return;
+/// again, unless the comment is there anyway. The monitor still waits for an
+/// answer.
+async fn report_expired(
+    state: &mut MonitorLoopState,
+    ctx: &MonitorContext<'_>,
+    question_id: u64,
+    replies: &Replies,
+) {
+    if !replies.expiry_reported {
+        let n = state.question.as_ref().map(|q| q.n);
+        let comment = question::expired_on_pr_comment(&ctx.wt_ctx.minion_id, n);
+        if !post_comment(ctx, &comment).await {
+            return;
+        }
     }
     if let Some(question) = &mut state.question {
         question.failed_answer = Some(question_id);
@@ -1344,6 +1375,25 @@ esac
         assert!(goes_on(fx.look(&mut state).await));
         assert!(fx.prompts().contains("> Take B"));
         assert_eq!(state.question, None);
+        assert_eq!(fx.gh_calls().matches("gru:late-answer").count(), 1);
+    }
+
+    /// The PR says so only once, also if the agent needs a second answer.
+    #[tokio::test]
+    async fn test_late_answer_is_reported_once() {
+        if ran_in_child("test_late_answer_is_reported_once") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        fx.asked(&mut state, 31).await;
+        fx.add_comment(11, "OWNER", "<!-- gru:no-answer minion_id=M001 n=1 -->\n");
+        fx.add_comment(12, "OWNER", "Take B");
+        fx.add_comment(13, "OWNER", "<!-- gru:late-answer minion_id=M001 n=1 -->\n");
+        fx.agent("");
+        assert!(goes_on(fx.look(&mut state).await));
+        assert!(fx.prompts().contains("> Take B"));
+        assert!(!fx.gh_calls().contains("gru:late-answer"));
     }
 
     #[tokio::test]
@@ -1370,7 +1420,10 @@ esac
             assert_eq!(state.question, None);
             assert_eq!(state.answered_comments, ["IC_11"], "{n}");
             assert!(!fx.events().contains("no_answer"));
-            assert_eq!(fx.gh_calls().matches("gru:no-answer").count(), 1);
+            // The first round's comments: the assumption, and its correction.
+            let gh = fx.gh_calls();
+            assert_eq!(gh.matches("gru:no-answer").count(), 1, "{gh}");
+            assert_eq!(gh.matches("gru:late-answer").count(), 1, "{gh}");
         }
     }
 
@@ -1400,5 +1453,33 @@ esac
         fx.add_comment(11, "OWNER", "Take B");
         assert!(goes_on(fx.look(&mut state).await));
         assert!(fx.prompts().contains("> Take B"));
+    }
+
+    /// GitHub may accept a comment although posting it seems to fail.
+    #[tokio::test]
+    async fn test_deadline_notice_is_not_repeated_after_an_error() {
+        if ran_in_child("test_deadline_notice_is_not_repeated_after_an_error") {
+            return;
+        }
+        let fx = Fixture::new(|info| {
+            info.timeout_deadline = Some(Utc::now() - chrono::Duration::minutes(1));
+        })
+        .await;
+        let mut state = new_state();
+        fx.asked(&mut state, 31).await;
+        let attempts = || fx.gh_calls().matches("gru:question-expired").count();
+        std::fs::write(fx.home.join("offline"), "").unwrap();
+        assert!(goes_on(fx.look(&mut state).await));
+        assert_eq!(attempts(), 1);
+        assert_eq!(state.question.as_ref().unwrap().failed_answer, None);
+        std::fs::remove_file(fx.home.join("offline")).unwrap();
+
+        let notice = question::expired_on_pr_comment("M001", Some(1));
+        fx.add_comment(11, "OWNER", &notice);
+        assert!(goes_on(fx.look(&mut state).await));
+        assert_eq!(attempts(), 1, "it is there");
+        let info = fx.info().await;
+        assert_eq!(info.pr_question.unwrap().failed_answer, Some(10));
+        assert_eq!(fx.prompts(), "");
     }
 }
