@@ -1017,6 +1017,8 @@ struct MonitorLoopState {
     question: Option<minion_registry::PrQuestion>,
     /// Node IDs of comments the agent got as answers.
     answered_comments: Vec<String>,
+    /// When [`quiet_reconcile`] last ran while a question was open.
+    question_reconciled: Option<tokio::time::Instant>,
     /// A CI fix asked a question that couldn't be posted, so further ones may
     /// not ask.
     ci_question_failed: bool,
@@ -1228,6 +1230,7 @@ impl MonitorLoopState {
             terminal_result: None,
             question: None,
             answered_comments: Vec::new(),
+            question_reconciled: None,
             ci_question_failed: false,
             consecutive_errors: 0,
             review_baseline: Some(initial_baseline),
@@ -2589,6 +2592,13 @@ async fn push_pending_commits(
     // merge is held separately (see `handle_ready_to_merge`).
     // An open question means unfinished work too, also with nothing to push.
     let question_open = pr_question::is_open(&wt_ctx.minion_id).await;
+    // For the comments about a failure, which ends monitoring for good.
+    let question_note = if question_open {
+        " Its open question is only picked up after `gru resume`; an answer alone doesn't \
+         continue the work."
+    } else {
+        ""
+    };
     if (response_pending(wt_ctx) || question_open)
         && !merge_judge::cancel_merge_with_retries(
             &issue_ctx.host,
@@ -2605,7 +2615,7 @@ async fn push_pending_commits(
             pr_number,
             &format!(
                 "The commits for {what} come from a response that isn't finished: the agent's \
-                 quota cut it off, or it stopped to ask a question."
+                 quota cut it off, or it stopped to ask a question.{question_note}"
             ),
         )
         .await;
@@ -2616,7 +2626,7 @@ async fn push_pending_commits(
             issue_ctx,
             wt_ctx,
             pr_number,
-            &format!("The commits for {what} change a merge policy file."),
+            &format!("The commits for {what} change a merge policy file.{question_note}"),
         )
         .await;
         return false;
@@ -2687,8 +2697,8 @@ async fn push_pending_commits(
                      automatically (for example a force-push), the push was rejected, or origin \
                      stayed unreachable for over 10 minutes. The \
                      commits are in the Minion's worktree, and the Minion has stopped monitoring \
-                     this PR. Resolve the branch, then run `gru resume {}` to retry the push.",
-                    what, wt_ctx.branch_name, wt_ctx.minion_id
+                     this PR. Resolve the branch, then run `gru resume {}` to retry the push.{}",
+                    what, wt_ctx.branch_name, wt_ctx.minion_id, question_note
                 ),
                 &wt_ctx.minion_id,
             )
@@ -3235,6 +3245,12 @@ async fn quiet_reconcile(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>)
 /// The merge checks for a PR with no event to handle: withdraws a pending merge
 /// that lost its authorization, retries failed steps, and [`quiet_reconcile`].
 async fn merge_upkeep(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
+    pending_merge_upkeep(state, ctx).await;
+    quiet_reconcile(state, ctx).await;
+}
+
+/// The part of [`merge_upkeep`] that has work only while something is pending.
+async fn pending_merge_upkeep(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
     merge_judge::revoke_pending_merge_if_withdrawn(
         &ctx.issue_ctx.host,
         &ctx.issue_ctx.owner,
@@ -3260,7 +3276,6 @@ async fn merge_upkeep(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
         &mut state.judge_state,
     )
     .await;
-    quiet_reconcile(state, ctx).await;
 }
 
 /// True once the monitor's overall time budget is used up.

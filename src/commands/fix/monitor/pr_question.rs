@@ -189,7 +189,12 @@ async fn look_for_answer(
     if !labelled {
         label_waiting(ctx).await;
     }
-    merge_upkeep(state, ctx).await;
+    pending_merge_upkeep(state, ctx).await;
+    let reconciled = state.question_reconciled;
+    if !reconciled.is_some_and(|at| at.elapsed() < QUIET_RECONCILE_INTERVAL) {
+        quiet_reconcile(state, ctx).await;
+        state.question_reconciled = Some(tokio::time::Instant::now());
+    }
 
     let minion_id = &ctx.wt_ctx.minion_id;
     let Some(replies) = Replies::fetch_on_pr(repo, pr_num(ctx)?, minion_id, &question).await?
@@ -374,6 +379,7 @@ mod tests {
 printf '%s\n' "$*" >> "$HOME/gh.calls"
 case "$*" in
     "issue comment"*)
+        [ -f "$HOME/break_registry" ] && echo broken > "$HOME/.gru/state/minions.json"
         if [ -f "$HOME/offline" ]; then echo "HTTP 403" >&2; exit 1; fi
         echo "https://github.com/o/r/pull/9#issuecomment-10" ;;
     *issues/9/labels*DELETE*) rm -f "$HOME/waiting" ;;
@@ -663,7 +669,12 @@ esac
         fx.handle_comment(&mut state, "IC_1").await;
         let prompts = fx.prompts();
         assert!(prompts.contains("Don't end your turn with a question"));
-        assert_eq!(prompts.matches("Gru didn't post your question").count(), 1);
+        assert_eq!(
+            prompts
+                .matches("You won't get an answer to your question")
+                .count(),
+            1
+        );
         assert_eq!(state.question, None);
         assert!(!fx.gh_calls().contains("gru:question"));
         assert!(!fx.labelled());
@@ -733,7 +744,12 @@ esac
         let mut state = new_state();
         fx.handle_comment(&mut state, "IC_1").await;
         let prompts = fx.prompts();
-        assert_eq!(prompts.matches("Gru didn't post your question").count(), 1);
+        assert_eq!(
+            prompts
+                .matches("You won't get an answer to your question")
+                .count(),
+            1
+        );
         assert_eq!(state.question, None);
         assert!(!fx.labelled());
 
@@ -853,6 +869,54 @@ esac
         let info = fx.info().await;
         assert!(info.pr_question.is_some());
         assert_eq!(info.last_review_check_time, Some(now));
+        let gh = fx.gh_calls();
+        assert!(
+            gh.contains("an answer alone doesn't continue the work"),
+            "{gh}"
+        );
+    }
+
+    /// The comment says that work is paused, so it has to be taken back.
+    #[tokio::test]
+    async fn test_unsaved_question_is_taken_back() {
+        if ran_in_child("test_unsaved_question_is_taken_back") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        std::fs::write(fx.home.join("break_registry"), "").unwrap();
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap_err();
+        assert_eq!(state.question, None);
+        assert!(!fx.labelled());
+        let gh = fx.gh_calls();
+        let (_, after) = gh.split_once("gru:question minion_id=M001").unwrap();
+        assert!(after.contains("goes on without an answer"), "{gh}");
+    }
+
+    /// Looking for the answer every minute must not cost much.
+    #[tokio::test]
+    async fn test_waiting_polls_sparingly() {
+        if ran_in_child("test_waiting_polls_sparingly") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap();
+        let mut calls = Vec::new();
+        for _ in 0..3 {
+            let _ = std::fs::remove_file(fx.home.join("gh.calls"));
+            assert!(goes_on(fx.look(&mut state).await));
+            calls.push(fx.gh_calls());
+        }
+        assert!(calls[0].lines().count() > 2, "{calls:?}");
+        for later in &calls[1..] {
+            let later: Vec<_> = later.lines().collect();
+            assert_eq!(later.len(), 2, "the PR and the comments: {later:?}");
+            assert!(
+                later[1].contains("/comments?per_page=100&since=20"),
+                "{later:?}"
+            );
+        }
     }
 
     #[tokio::test]

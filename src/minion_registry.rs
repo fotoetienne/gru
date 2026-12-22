@@ -688,6 +688,9 @@ pub(crate) struct PrQuestion {
     /// try needs a newer one.
     #[serde(default)]
     pub(crate) failed_answer: Option<u64>,
+    /// Just before it was posted, so older comments needn't be fetched.
+    #[serde(default)]
+    pub(crate) asked_at: Option<DateTime<Utc>>,
 }
 
 /// Generates a default session ID for backwards compatibility
@@ -1012,6 +1015,21 @@ impl MinionInfo {
     /// answer yet, whether it is still waiting or its resume was interrupted.
     pub(crate) fn has_open_question(&self) -> bool {
         self.answer_pending || self.orchestration_phase == OrchestrationPhase::Waiting
+    }
+
+    /// Whether this Minion can't go on before someone answers its question, on
+    /// its issue or its PR. Its `--timeout` deadline may pass meanwhile; that
+    /// isn't its fault, so it doesn't fail for it.
+    pub(crate) fn waits_for_answer(&self) -> bool {
+        self.orchestration_phase == OrchestrationPhase::Waiting || self.pr_question.is_some()
+    }
+
+    /// Lets the next monitor pass on an answer again that failed before: someone
+    /// gave the Minion more time.
+    pub(crate) fn retry_pr_answer(&mut self) {
+        if let Some(question) = &mut self.pr_question {
+            question.failed_answer = None;
+        }
     }
 
     /// The agent name to show users: the profile name when one was used,

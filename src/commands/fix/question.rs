@@ -69,7 +69,7 @@ pub(super) const REFUSAL_PROMPT: &str =
 
 /// [`REFUSAL_PROMPT`] for a question asked while handling the PR.
 pub(super) const PR_REFUSAL_PROMPT: &str =
-    "Gru didn't post your question: you can't ask questions (any more). Go with the default you \
+    "You won't get an answer to your question: you can't ask any (more). Go with the default you \
      named, or your best guess, and finish the work. Mention the decision in a reply on the PR. \
      Don't end your turn with another question.";
 
@@ -417,7 +417,9 @@ impl Replies {
         minion_id: &str,
         q: &PrQuestion,
     ) -> Result<Option<Self>> {
-        let comments = crate::github::list_issue_comments(host, owner, repo, pr_num).await?;
+        // GitHub's clock may differ from ours.
+        let since = q.asked_at.map(|t| t - chrono::Duration::minutes(10));
+        let comments = crate::github::list_issue_comments(host, owner, repo, pr_num, since).await?;
         Ok(Self::find_on_pr(&comments, minion_id, q))
     }
 
@@ -440,7 +442,8 @@ impl Replies {
         info: &MinionInfo,
     ) -> Result<QuestionThread> {
         let n = info.last_question_number;
-        let comments = crate::github::list_issue_comments(host, owner, repo, issue_num).await?;
+        let comments =
+            crate::github::list_issue_comments(host, owner, repo, issue_num, None).await?;
         Ok(
             match Self::find(&comments, minion_id, n, info.question_comment_id) {
                 Some(replies) => QuestionThread::Found(Self {
@@ -861,15 +864,17 @@ pub(super) async fn ask_on_pr(
     let minion_id = &wt_ctx.minion_id;
     let paused = "Work on this PR is paused: until there is an answer, Gru doesn't handle \
                   reviews, comments or CI failures here and doesn't merge it.";
+    let asked_at = Utc::now();
     let posted = post_numbered(issue_ctx, pr_num, wt_ctx, question, paused, None).await?;
     let open = PrQuestion {
         n: posted.n,
         text: question.to_string(),
         comment_id: posted.comment_id,
         failed_answer: None,
+        asked_at: Some(asked_at),
     };
     let (mid, record) = (minion_id.clone(), open.clone());
-    with_registry(move |reg| {
+    let recorded = with_registry(move |reg| {
         reg.update(&mid, |info| {
             info.questions_asked = posted.count;
             info.pr_question = Some(record);
@@ -877,8 +882,22 @@ pub(super) async fn ask_on_pr(
             info.last_activity = chrono::Utc::now();
         })
     })
-    .await
-    .context("Failed to record the question on the PR")?;
+    .await;
+    if let Err(e) = recorded {
+        // The comment says that work is paused, which isn't true then.
+        let comment = format!(
+            "⚠️ **Minion `{minion_id}` goes on without an answer**\n\n\
+             Gru couldn't save the question above, so work on this PR isn't paused.{}",
+            minion_signature(minion_id)
+        );
+        let (host, owner, repo) = (&issue_ctx.host, &issue_ctx.owner, &issue_ctx.repo);
+        if let Err(e) =
+            crate::github::post_comment_via_cli(host, owner, repo, pr_num, &comment).await
+        {
+            log::warn!("⚠️  Failed to comment on PR #{pr_num}: {e:#}");
+        }
+        return Err(e.context("Failed to record the question on the PR"));
+    }
     println!(
         "❓ Minion {minion_id} asked a question on PR #{pr_num}. Reviews, CI fixes and merging \
          are paused until a maintainer replies."
@@ -897,6 +916,40 @@ pub(super) fn failed_pr_answer_comment(minion_id: &str, reason: &str) -> String 
         reason = truncate_message(reason.trim(), MAX_REASON_CHARS).replace("```", "'''"),
         signature = minion_signature(minion_id),
     )
+}
+
+/// The PR comment for an answer that came after the Minion's `--timeout` deadline.
+fn expired_on_pr_comment(minion_id: &str) -> String {
+    format!(
+        "<!-- gru:resume-failed minion_id={minion_id} -->\n\
+         ⚠️ **Minion `{minion_id}` has run out of time**\n\n\
+         Its `--timeout` deadline passed while it waited, so the Lab doesn't continue it. This \
+         PR is still paused, with the Minion's work and session kept. To continue with the \
+         answer, run `gru resume {minion_id} --timeout <duration>`.{signature}",
+        signature = minion_signature(minion_id),
+    )
+}
+
+/// Says on the PR that the Minion can't continue with the answer `reply`, because
+/// its deadline has passed. The Lab doesn't come back to that reply. If the
+/// comment can't be posted, it isn't recorded, so the Lab tries again.
+pub(crate) async fn report_expired_on_pr(
+    (host, owner, repo): (&str, &str, &str),
+    pr_num: u64,
+    minion_id: &str,
+    reply: u64,
+) -> Result<()> {
+    let comment = expired_on_pr_comment(minion_id);
+    crate::github::post_comment_via_cli(host, owner, repo, pr_num, &comment).await?;
+    let mid = minion_id.to_string();
+    with_registry(move |reg| {
+        reg.update(&mid, |info| {
+            if let Some(question) = &mut info.pr_question {
+                question.failed_answer = question.failed_answer.max(Some(reply));
+            }
+        })
+    })
+    .await
 }
 
 /// The PR comment that says that question `n` is gone and the Minion no longer
@@ -1259,6 +1312,7 @@ mod tests {
             text: "A or B?".to_string(),
             comment_id: Some(2),
             failed_answer: None,
+            asked_at: None,
         };
         let node_ids = |comments: &[IssueThreadComment], q: &PrQuestion| {
             Replies::find_on_pr(comments, "M001", q).map(|r| r.node_ids())

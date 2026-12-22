@@ -1820,15 +1820,20 @@ pub(crate) struct IssueThreadComment {
     pub(crate) created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Lists all comments on an issue, oldest first.
+/// Lists the comments on an issue or PR, oldest first: all of them, or those
+/// posted or edited after `since`.
 pub(crate) async fn list_issue_comments(
     host: &str,
     owner: &str,
     repo: &str,
     number: u64,
+    since: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Vec<IssueThreadComment>> {
+    let since = since.map_or_else(String::new, |t| {
+        format!("&since={}", t.format("%Y-%m-%dT%H:%M:%SZ"))
+    });
     let endpoint = format!(
-        "repos/{}/issues/{number}/comments?per_page=100",
+        "repos/{}/issues/{number}/comments?per_page=100{since}",
         repo_slug(owner, repo)
     );
     let jq = ".[] | {id, node_id, body, author: .user.login, author_type: .user.type, \

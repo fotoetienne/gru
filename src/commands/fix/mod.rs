@@ -14,7 +14,8 @@ pub(crate) use adopt::{handle_adopt, run_adopted_pipeline, AdoptOptions, ADOPT_C
 pub(crate) use agent::{continuation_prompt, EXTRA_CONTEXT_FILENAME, PROMPT_FILENAME};
 pub(crate) use helpers::update_orchestration_phase;
 pub(crate) use question::{
-    format_wait, report_missing_question, report_unstarted_resume, QuestionThread, Replies,
+    format_wait, report_expired_on_pr, report_missing_question, report_unstarted_resume,
+    QuestionThread, Replies,
 };
 pub(crate) use resolve::fetch_issue_details;
 use resolve::{check_existing_minions, claim_issue, resolve_issue};
@@ -826,6 +827,9 @@ non-resumable Minions); last: {minion_id} is not resumable ({reason})"
                                 info.no_questions |= explicit_no_questions;
                                 info.timeout_deadline =
                                     extend_deadline(info.timeout_deadline, extended_deadline);
+                                if extended_deadline.is_some() {
+                                    info.retry_pr_answer();
+                                }
                             })
                         })
                         .await

@@ -1617,24 +1617,63 @@ async fn hold_unwakeable_pr(
     }
 }
 
-/// Whether a maintainer has replied to a Minion's question on its PR. Also
-/// `true` if the question is gone, which the monitor then deals with. `false`
+/// What a scan found out about a Minion's question on its PR.
+#[derive(Clone, Copy)]
+enum PrAnswer {
+    /// A maintainer replied, with this comment.
+    Reply(u64),
+    /// The question's comment is gone. The monitor deals with that.
+    QuestionGone,
+}
+
+/// Looks for a maintainer's reply to a Minion's question on its PR. `None` also
 /// if the comments can't be read; the next scan tries again.
-async fn pr_question_answered(
+async fn find_pr_answer(
     repo: (&str, &str, &str),
     pr_number: &str,
     minion_id: &str,
     question: &crate::minion_registry::PrQuestion,
-) -> bool {
-    let Ok(pr) = pr_number.parse() else {
-        return false;
-    };
+) -> Option<PrAnswer> {
+    let pr = pr_number.parse().ok()?;
     match crate::commands::fix::Replies::fetch_on_pr(repo, pr, minion_id, question).await {
-        Ok(replies) => replies.map_or(true, |r| r.latest_answer(question.failed_answer).is_some()),
+        // Zero: reported already, see `report_expired_answer`.
+        Ok(None) => (question.failed_answer != Some(0)).then_some(PrAnswer::QuestionGone),
+        Ok(Some(replies)) => replies
+            .latest_answer(question.failed_answer)
+            .map(PrAnswer::Reply),
         Err(e) => {
             log::warn!("⚠️  Failed to check for an answer to {minion_id}: {e:#}");
-            false
+            None
         }
+    }
+}
+
+fn deadline_passed(info: &MinionInfo) -> bool {
+    info.timeout_deadline.is_some_and(|d| Utc::now() >= d)
+}
+
+/// Says on the PR that a Minion can't continue with `answer` because its
+/// `--timeout` deadline has passed.
+async fn report_expired_answer(
+    repo: (&str, &str, &str),
+    pr_number: &str,
+    minion_id: &str,
+    answer: PrAnswer,
+) {
+    tprintln!(
+        "⏰ {minion_id}: its question on PR #{pr_number} was answered, but its timeout_deadline \
+         has passed. Run `gru resume {minion_id} --timeout <duration>`."
+    );
+    let Ok(pr) = pr_number.parse() else { return };
+    // Without the question's comment there is no reply to name; zero keeps this
+    // from being reported again.
+    let reply = match answer {
+        PrAnswer::Reply(id) => id,
+        PrAnswer::QuestionGone => 0,
+    };
+    let reported = crate::commands::fix::report_expired_on_pr(repo, pr, minion_id, reply).await;
+    if let Err(e) = reported {
+        log::warn!("⚠️  Failed to report the deadline of {minion_id} on PR #{pr_number}: {e:#}");
     }
 }
 
@@ -1798,17 +1837,19 @@ async fn find_minions_needing_wake(
 
         // A Minion with an open question on the PR handles nothing else there
         // until it has the answer.
-        let answered = match &info.pr_question {
+        let answer = match &info.pr_question {
             Some(q) => {
                 let repo = (&*host, &*owner, &*repo_name);
-                if !pr_question_answered(repo, &pr_number, &minion_id, q).await {
+                let answer = find_pr_answer(repo, &pr_number, &minion_id, q).await;
+                if answer.is_none() {
                     log::debug!("{minion_id} waits for an answer on PR #{pr_number}");
                     continue;
                 }
-                true
+                answer
             }
-            None => false,
+            None => None,
         };
+        let answered = answer.is_some();
 
         let since = info.last_review_check_time.unwrap_or(info.started_at);
         let unaddressed = pr_monitor::count_unaddressed_reviews(&reviews, &minion_id, since);
@@ -1920,6 +1961,13 @@ async fn find_minions_needing_wake(
                 checked_at,
             )
             .await;
+            continue;
+        }
+        // The time a Minion spends waiting isn't its fault, so it doesn't fail.
+        // Only a person can give it more, though.
+        if let Some(answer) = answer.filter(|_| deadline_passed(&info)) {
+            let repo = (&*host, &*owner, &*repo_name);
+            report_expired_answer(repo, &pr_number, &minion_id, answer).await;
             continue;
         }
         let mid = minion_id.clone();
@@ -2264,6 +2312,13 @@ async fn should_resume_candidate(
     // the Minion waiting instead of failing it.
     if candidate.info.orchestration_phase == OrchestrationPhase::Waiting {
         return true;
+    }
+
+    // Asked on its PR, and its monitor was interrupted: the wake scan deals with
+    // the answer, and with the deadline.
+    if candidate.info.pr_question.is_some() && deadline_passed(&candidate.info) {
+        mark_minion_completed(&candidate.minion_id).await;
+        return false;
     }
 
     // Skip minions whose timeout_deadline has passed
@@ -6801,12 +6856,14 @@ esac
             reg.update("M001", |info| {
                 info.pr = Some("9".to_string());
                 info.attempt_count = 0;
+                info.timeout_deadline = None;
                 info.set_phase(OrchestrationPhase::Completed);
                 info.pr_question = Some(crate::minion_registry::PrQuestion {
                     n: 1,
                     text: "A or B?".to_string(),
                     comment_id: Some(1),
                     failed_answer: Some(2),
+                    asked_at: None,
                 });
             })
         })
@@ -6857,6 +6914,102 @@ esac
         assert_eq!(info.pr_question, None);
         assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
         assert!(home.join("unlabelled").exists());
+    }
+
+    /// An answer after the `--timeout` deadline doesn't fail the Minion.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_late_answer_on_pr_is_reported_once() {
+        let test = "commands::lab::tests::test_late_answer_on_pr_is_reported_once";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let (home, config) = waiting_minion_fixture().await;
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh.calls"
+case "$*" in
+    "issue comment"*) [ ! -f "$HOME/offline" ] ;;
+    *graphql*) exit 1 ;;
+    *issues/42" --cache"*) echo open ;;
+    *issues/9/comments*) cat "$HOME/comments" ;;
+    *pulls/9/reviews*) ;;
+    *pulls/9*" --jq"*) echo open ;;
+    *pulls/9*) echo '{"state":"open","merged":false,"mergeable":true,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z"}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        // The monitor was interrupted after the deadline.
+        with_registry(|reg| {
+            reg.update("M001", |info| {
+                info.pr = Some("9".to_string());
+                info.attempt_count = 0;
+                info.answer_pending = false;
+                info.set_phase(OrchestrationPhase::MonitoringPr);
+                info.pr_question = Some(crate::minion_registry::PrQuestion {
+                    n: 1,
+                    text: "A or B?".to_string(),
+                    comment_id: Some(1),
+                    failed_answer: None,
+                    asked_at: None,
+                });
+            })
+        })
+        .await
+        .unwrap();
+        let get = || async {
+            with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
+                .await
+                .unwrap()
+        };
+        let candidate = ResumableMinion {
+            minion_id: "M001".to_string(),
+            info: get().await,
+        };
+        assert!(!should_resume_candidate(&candidate, "github.com", 3).await);
+        assert_eq!(
+            get().await.orchestration_phase,
+            OrchestrationPhase::Completed
+        );
+
+        // Scans, and returns how many notices were attempted so far.
+        let scan = || async {
+            let (mut times, mut session) = (HashMap::new(), HashSet::new());
+            let stop = AtomicBool::new(false);
+            find_minions_needing_wake(&config, 3, &mut times, &mut session, &stop)
+                .await
+                .unwrap();
+            let calls = std::fs::read_to_string(home.join("gh.calls")).unwrap();
+            assert!(!calls.contains("gru:failed"), "{calls}");
+            calls.matches("gru resume M001 --timeout").count()
+        };
+        std::fs::write(home.join("comments"), "").unwrap();
+        assert_eq!(scan().await, 0, "no answer yet");
+
+        std::fs::write(home.join("comments"), comment_line(4, "me", "OWNER", "B")).unwrap();
+        std::fs::write(home.join("offline"), "").unwrap();
+        assert_eq!(scan().await, 1);
+        std::fs::remove_file(home.join("offline")).unwrap();
+        assert_eq!(scan().await, 2, "the first one wasn't posted");
+        assert_eq!(scan().await, 2, "once per answer");
+        let info = get().await;
+        assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+        assert_eq!(info.pr_question.unwrap().failed_answer, Some(4));
+
+        // The question is gone too.
+        with_registry(|reg| {
+            reg.update("M001", |info| {
+                let question = info.pr_question.as_mut().unwrap();
+                question.comment_id = None;
+                question.failed_answer = None;
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(scan().await, 3);
+        assert_eq!(scan().await, 3);
     }
 
     #[cfg(unix)]
