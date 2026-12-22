@@ -700,6 +700,28 @@ pub(crate) struct PrQuestion {
     pub(crate) other_input: bool,
 }
 
+/// CI jobs that GitHub refused to start over billing, and what Gru did about it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CiRefusal {
+    /// Name of a check that was refused.
+    pub(crate) check: String,
+    /// GitHub's reason.
+    pub(crate) message: String,
+    /// The PR has the comment about it.
+    #[serde(default)]
+    pub(crate) commented: bool,
+    /// The PR and the issue were labelled `gru:blocked`.
+    #[serde(default)]
+    pub(crate) labelled: bool,
+    /// How many CI fix runs the agent had before, which still count afterwards.
+    #[serde(default)]
+    pub(crate) fix_runs: u32,
+    /// The Lab saw that the checks have run and really failed, so the Minion has
+    /// something to fix.
+    #[serde(default)]
+    pub(crate) failed: bool,
+}
+
 /// Generates a default session ID for backwards compatibility
 fn default_session_id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -908,6 +930,12 @@ pub(crate) struct MinionInfo {
     /// retried while this is set.
     #[serde(default)]
     pub(crate) waiting_label_left: bool,
+
+    /// GitHub refused to start CI jobs on the PR over billing. Cleared, together
+    /// with `gru:blocked`, once the checks have run. Until then, the auto-merge
+    /// sweep leaves the PR alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ci_refusal: Option<CiRefusal>,
 
     /// Node IDs of the PR comments the agent got as replies to its questions, so
     /// the PR monitor doesn't hand them to it again as new comments.
@@ -1884,6 +1912,7 @@ pub(crate) mod test_support {
             input_since_question: false,
             pr_question: None,
             waiting_label_left: false,
+            ci_refusal: None,
             answered_comments: Vec::new(),
             no_questions: false,
         }

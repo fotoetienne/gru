@@ -6,8 +6,9 @@ use crate::github;
 use crate::labels;
 use crate::shutdown::ShutdownSignal;
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::process::Stdio;
@@ -138,6 +139,11 @@ impl fmt::Display for CheckConclusion {
 /// and the raw GitHub API response (pr_monitor.rs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CheckRun {
+    /// GitHub's ID of the check run, which its annotations are read with.
+    #[serde(default)]
+    pub(crate) id: Option<u64>,
+    #[serde(default)]
+    pub(crate) completed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub(crate) name: String,
     #[serde(default)]
@@ -630,6 +636,7 @@ const CHECK_RUNS_GRAPHQL_QUERY: &str = concat!(
             nodes {
               __typename
               ... on CheckRun {
+                databaseId
                 name
                 status
                 conclusion
@@ -653,6 +660,7 @@ const CHECK_RUNS_GRAPHQL_QUERY: &str = concat!(
 
 /// Raw fields of a check run, in a shape shared by the GraphQL and REST paths.
 struct RawCheckRun<'a> {
+    id: Option<u64>,
     name: Option<&'a str>,
     status: &'a str,
     conclusion: Option<&'a str>,
@@ -704,6 +712,8 @@ fn build_check_run(raw: RawCheckRun<'_>) -> Option<CheckRun> {
     };
 
     Some(CheckRun {
+        id: raw.id,
+        completed_at: raw.completed_at.and_then(|t| t.parse().ok()),
         name: raw.name.unwrap_or("unknown").to_string(),
         status,
         conclusion,
@@ -763,6 +773,7 @@ fn parse_graphql_check_runs(stdout: &str) -> Result<GraphqlCheckRuns> {
             continue;
         }
         if let Some(run) = build_check_run(RawCheckRun {
+            id: node["databaseId"].as_u64(),
             name: node["name"].as_str(),
             status: node["status"].as_str().unwrap_or(""),
             conclusion: node["conclusion"].as_str(),
@@ -867,7 +878,7 @@ async fn fetch_check_runs_rest(
         "repos/{}/commits/{}/check-runs?per_page=100",
         repo_full, git_ref
     );
-    let jq_filter = ".check_runs[] | {app: {id: .app.id, slug: .app.slug}, check_suite: {id: .check_suite.id}, name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, output_title: .output.title, output_summary: .output.summary, output_text: .output.text}";
+    let jq_filter = ".check_runs[] | {id: .id, app: {id: .app.id, slug: .app.slug}, check_suite: {id: .check_suite.id}, name: .name, status: .status, conclusion: .conclusion, started_at: .started_at, completed_at: .completed_at, output_title: .output.title, output_summary: .output.summary, output_text: .output.text}";
     let stdout = github::run_gh_with_retry(
         host,
         &[
@@ -893,6 +904,7 @@ fn parse_rest_check_runs(stdout: &str) -> Result<Vec<(CheckSource, CheckRun)>> {
         let json: serde_json::Value = serde_json::from_str(line)
             .with_context(|| format!("Failed to parse check run JSON: {}", line))?;
         if let Some(run) = build_check_run(RawCheckRun {
+            id: json["id"].as_u64(),
             name: json["name"].as_str(),
             status: json["status"].as_str().unwrap_or(""),
             conclusion: json["conclusion"].as_str(),
@@ -1017,8 +1029,229 @@ fn filter_failed_checks(checks: Vec<CheckRun>) -> Vec<CheckRun> {
         .collect()
 }
 
+/// The checks that have finished and failed, while others may still run.
+fn completed_failures(mut checks: Vec<CheckRun>) -> Vec<CheckRun> {
+    checks.retain(|c| c.status == CheckStatus::Completed);
+    filter_failed_checks(checks)
+}
+
+/// GitHub refused to start a job because of the account's billing, so there is
+/// nothing to fix in the code. Returned (as an error) by [`monitor_and_fix_ci`],
+/// which leaves it to the caller to report it. Detect with [`ci_refused`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CiRefused {
+    /// Name of a check that was refused; there may be more.
+    pub(crate) check: String,
+    /// GitHub's reason, as it says it.
+    pub(crate) message: String,
+}
+
+impl fmt::Display for CiRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "GitHub didn't start `{}`: {}", self.check, self.message)
+    }
+}
+
+impl std::error::Error for CiRefused {}
+
+/// The refusal, if `err` (anywhere in its chain) is a [`CiRefused`].
+pub(crate) fn ci_refused(err: &anyhow::Error) -> Option<&CiRefused> {
+    err.chain().find_map(|e| e.downcast_ref())
+}
+
+/// Whether an annotation says that GitHub didn't start the job because of the
+/// account's billing. Other reasons for not starting a job don't count.
+fn is_billing_refusal(message: &str) -> bool {
+    let message = message.trim_start().to_lowercase();
+    message.starts_with("the job was not started because")
+        && ["billing", "payment", "spending limit", "budget"]
+            .iter()
+            .any(|word| message.contains(word))
+}
+
+/// The first annotation in GitHub's response `json` that is a billing refusal.
+fn parse_billing_refusal(json: &str) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Annotation {
+        message: Option<String>,
+    }
+    let annotations: Vec<Annotation> =
+        serde_json::from_str(json).context("Failed to parse check run annotations")?;
+    Ok(annotations
+        .into_iter()
+        .filter_map(|a| a.message)
+        .find(|m| is_billing_refusal(m))
+        .map(|m| m.trim().to_string()))
+}
+
+/// How long `gh` caches a check run's annotations. A failed run doesn't get new
+/// ones, a rerun job has a new ID, and an escalated PR is looked at every 30 seconds.
+const ANNOTATIONS_CACHE: &str = "10m";
+
+/// How many checks' annotations may be unreadable before [`find_refusal`] gives up.
+/// Each has had its retries, so GitHub is probably down.
+const MAX_ANNOTATION_ERRORS: u32 = 2;
+
+/// Looks in the annotations of `failed` checks for a job that GitHub refused to
+/// start over billing, and stops at the first. An error means that none was found
+/// but some annotations couldn't be read; after [`MAX_ANNOTATION_ERRORS`], the rest
+/// isn't tried.
+async fn find_refusal(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    failed: &[CheckRun],
+) -> Result<Option<CiRefused>> {
+    let repo_full = github::repo_slug(owner, repo);
+    let mut errors = 0;
+    let mut error = None;
+    for check in failed {
+        let Some(id) = check.id else { continue };
+        let endpoint = format!("repos/{repo_full}/check-runs/{id}/annotations?per_page=100");
+        let found =
+            github::run_gh_with_retry(host, &["api", &endpoint, "--cache", ANNOTATIONS_CACHE])
+                .await
+                .and_then(|json| parse_billing_refusal(&json));
+        match found {
+            Ok(Some(message)) => {
+                return Ok(Some(CiRefused {
+                    check: check.name.clone(),
+                    message,
+                }))
+            }
+            Ok(None) => {}
+            Err(e) => {
+                error = Some(e);
+                errors += 1;
+                if errors >= MAX_ANNOTATION_ERRORS {
+                    break;
+                }
+            }
+        }
+    }
+    error.map_or(Ok(None), Err)
+}
+
+/// How long ago the last check must have finished before a commit counts as passed.
+/// Right after a push, only some checks may be registered.
+/// The same goes for the PR's last change, which may have been a push.
+const PASSED_AGE: chrono::Duration = chrono::Duration::seconds(60);
+
+/// How long a PR without any checks must be unchanged before none are expected.
+const NO_CHECKS_AGE: chrono::Duration = chrono::Duration::seconds(CI_WAIT_TIMEOUT_SECS as i64);
+
+/// The state of the checks on a PR's head commit.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PrChecks {
+    /// Some haven't finished, there are none yet, or they passed so recently
+    /// ([`PASSED_AGE`]) that more may follow.
+    Pending,
+    /// Also if there are none and none are expected any more ([`NO_CHECKS_AGE`]).
+    Passed,
+    Failed,
+    /// At least one was refused over billing. Others may have failed, or may not
+    /// have finished.
+    Refused(CiRefused),
+    /// The PR was merged, whatever the checks say.
+    Merged,
+    /// The PR was closed without merging.
+    Closed,
+}
+
+/// Looks once at the checks on the head commit of a PR. An error if they, or the
+/// annotations of failed ones, can't be read.
+pub(crate) async fn look_at_pr_checks(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> Result<PrChecks> {
+    let pr = PrHead::fetch(host, owner, repo, pr_number).await?;
+    match &*pr.state {
+        "MERGED" => return Ok(PrChecks::Merged),
+        "CLOSED" => return Ok(PrChecks::Closed),
+        _ => {}
+    }
+    let quiet_for = pr.updated_at.map(|t| Utc::now() - t);
+    let checks = fetch_check_runs(host, owner, repo, &pr.sha).await?;
+    if checks.is_empty() {
+        // Maybe none will come: the workflow is gone or skips this commit.
+        let none_expected = quiet_for.is_some_and(|t| t >= NO_CHECKS_AGE);
+        return Ok(if none_expected {
+            PrChecks::Passed
+        } else {
+            PrChecks::Pending
+        });
+    }
+    let all_completed = all_checks_completed(&checks);
+    let last_completed = checks.iter().filter_map(|c| c.completed_at).max();
+    let failed = completed_failures(checks);
+    if !all_completed {
+        // The others don't change that one was refused.
+        return Ok(match find_refusal(host, owner, repo, &failed).await {
+            Ok(Some(refusal)) => PrChecks::Refused(refusal),
+            Ok(None) => PrChecks::Pending,
+            Err(e) => {
+                log::debug!("Failed to check why CI failed on PR #{pr_number}: {e:#}");
+                PrChecks::Pending
+            }
+        });
+    }
+    if failed.is_empty() {
+        let recent = last_completed.is_some_and(|t| Utc::now() - t < PASSED_AGE)
+            || quiet_for.is_some_and(|t| t < PASSED_AGE);
+        return Ok(if recent {
+            PrChecks::Pending
+        } else {
+            PrChecks::Passed
+        });
+    }
+    let refusal = find_refusal(host, owner, repo, &failed).await?;
+    Ok(refusal.map_or(PrChecks::Failed, PrChecks::Refused))
+}
+
+/// What [`look_at_pr_checks`] needs to know about the PR itself.
+struct PrHead {
+    sha: String,
+    /// As GitHub's GraphQL API names it; empty if unknown.
+    state: String,
+    /// The last push, comment, label change etc.
+    updated_at: Option<DateTime<Utc>>,
+}
+
+impl PrHead {
+    async fn fetch(host: &str, owner: &str, repo: &str, pr_number: u64) -> Result<Self> {
+        let repo_full = github::repo_slug(owner, repo);
+        let number = pr_number.to_string();
+        let args = [
+            "pr",
+            "view",
+            &number,
+            "--repo",
+            &repo_full,
+            "--json",
+            "headRefOid,state,updatedAt",
+            "--jq",
+            r#"[.headRefOid, .state, .updatedAt] | join(" ")"#,
+        ];
+        let stdout = github::run_gh(host, &args)
+            .await
+            .with_context(|| format!("Failed to read the head of PR #{pr_number}"))?;
+        let mut fields = stdout.split_whitespace();
+        Ok(Self {
+            sha: fields
+                .next()
+                .with_context(|| format!("PR #{pr_number} has no head"))?
+                .to_string(),
+            state: fields.next().unwrap_or_default().to_string(),
+            updated_at: fields.next().and_then(|t| t.parse().ok()),
+        })
+    }
+}
+
 /// Waits for CI checks to complete on a PR, polling at regular intervals.
-/// Returns the overall CI result.
+/// Returns the overall CI result, or a [`CiRefused`] error as soon as a check turns
+/// out to have been refused over billing, even if others haven't finished.
 pub(crate) async fn wait_for_ci(
     host: &str,
     owner: &str,
@@ -1033,6 +1266,9 @@ pub(crate) async fn wait_for_ci(
     // Phase 1: Wait for checks to appear
     eprintln!("⏳ Waiting for CI checks to start...");
     let mut checks_found = false;
+    // Failed checks that weren't refused, or where that couldn't be read. The caller
+    // looks at the latter once more when all have finished.
+    let mut looked_at = HashSet::new();
 
     loop {
         if start.elapsed() > wait_timeout && !checks_found {
@@ -1096,6 +1332,16 @@ pub(crate) async fn wait_for_ci(
             } else {
                 return Ok(CiResult::Failed(failed));
             }
+        }
+
+        let mut new_failures = completed_failures(checks.clone());
+        new_failures.retain(|c| c.id.is_some_and(|id| looked_at.insert(id)));
+        let remaining = completion_timeout.saturating_sub(start.elapsed());
+        match tokio::time::timeout(remaining, find_refusal(host, owner, repo, &new_failures)).await
+        {
+            Ok(Ok(Some(refusal))) => return Err(refusal.into()),
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(e)) => log::debug!("Failed to check why CI failed: {e:#}"),
         }
 
         // Show progress
@@ -1936,32 +2182,40 @@ async fn post_escalation_comment_body(
     pr_number: u64,
     body: &str,
 ) -> Result<()> {
-    let repo_full = github::repo_slug(owner, repo);
+    post_pr_comment(host, owner, repo, pr_number, body).await?;
+    // Best-effort
+    if let Err(e) = add_blocked_label(host, owner, repo, pr_number).await {
+        log::warn!("⚠️  Failed to label PR #{pr_number}: {e:#}");
+    }
+    Ok(())
+}
 
-    let pr_str = pr_number.to_string();
-    github::run_gh(
-        host,
-        &[
-            "pr", "comment", &pr_str, "--repo", &repo_full, "--body", body,
-        ],
-    )
-    .await?;
+pub(crate) async fn post_pr_comment(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    body: &str,
+) -> Result<()> {
+    let repo = github::repo_slug(owner, repo);
+    let pr = pr_number.to_string();
+    let args = ["pr", "comment", &pr, "--repo", &repo, "--body", body];
+    github::run_gh(host, &args).await?;
+    Ok(())
+}
 
-    // Add the blocked label (best-effort)
-    let _ = github::run_gh(
-        host,
-        &[
-            "pr",
-            "edit",
-            &pr_str,
-            "--repo",
-            &repo_full,
-            "--add-label",
-            labels::BLOCKED,
-        ],
-    )
-    .await;
-
+/// Adds `gru:blocked` to a PR. Does nothing if it has the label.
+pub(crate) async fn add_blocked_label(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> Result<()> {
+    let repo = github::repo_slug(owner, repo);
+    let pr = pr_number.to_string();
+    let label = labels::BLOCKED;
+    let args = ["pr", "edit", &pr, "--repo", &repo, "--add-label", label];
+    github::run_gh(host, &args).await?;
     Ok(())
 }
 
@@ -1981,6 +2235,12 @@ async fn post_escalation_comment_body(
 /// `questions_left` is how many questions the agent may ask; if it asks one, the error is a
 /// [`CiQuestion`] and its commits aren't pushed yet.
 ///
+/// If GitHub refused to start jobs over billing, no agent is started for them and the
+/// error is [`CiRefused`], even if other checks failed: a fix couldn't be checked.
+///
+/// `fix_runs` is how many fix runs the agent had before such a refusal; they count
+/// toward the limit. It is updated as this goes on.
+///
 /// The caller triggers `interrupted` when Ctrl-C is pressed. From then on, no agent
 /// is started. A run that is going on ends too: its finished work is pushed, and
 /// unfinished work is escalated. Otherwise the error is [`CiInterrupted`].
@@ -1998,6 +2258,7 @@ pub(crate) async fn monitor_and_fix_ci(
     events_dir: &Path,
     minion_id: &str,
     questions_left: u32,
+    fix_runs: &mut u32,
     interrupted: &ShutdownSignal,
 ) -> Result<bool> {
     monitor_and_fix_ci_within(
@@ -2012,6 +2273,7 @@ pub(crate) async fn monitor_and_fix_ci(
         events_dir,
         minion_id,
         questions_left,
+        fix_runs,
         interrupted,
     )
     .await
@@ -2031,6 +2293,7 @@ async fn monitor_and_fix_ci_within(
     events_dir: &Path,
     minion_id: &str,
     questions_left: u32,
+    fix_runs: &mut u32,
     interrupted: &ShutdownSignal,
 ) -> Result<bool> {
     // Tracks whether a fix commit has already been pushed. When true, a
@@ -2040,7 +2303,6 @@ async fn monitor_and_fix_ci_within(
 
     // Every pass checks CI. It then returns, starts a fix run, or counts a CI
     // timeout. Only a fix run resets that count, so the loop ends.
-    let mut fix_runs = 0;
     let mut max_fix_runs = MAX_CI_FIX_ATTEMPTS;
     let mut ci_timeouts = 0;
     // Whether a signal ended the agent. It isn't started again then.
@@ -2074,7 +2336,7 @@ async fn monitor_and_fix_ci_within(
         let left = LeftoverWork::find(worktree_path, &pending.head_sha).await?;
         if left.is_unfinished(&pending.baseline) {
             eprintln!("🔄 Continuing the CI fix that was cut off");
-            fix_runs = pending.fix_runs;
+            *fix_runs = pending.fix_runs.max(*fix_runs);
             if let Some(action) = run_follow_up(
                 limits,
                 backend,
@@ -2097,7 +2359,7 @@ async fn monitor_and_fix_ci_within(
             }
             baseline = Some(pending.baseline);
             if agent_stopped {
-                max_fix_runs = fix_runs;
+                max_fix_runs = *fix_runs;
             }
         } else {
             PendingFollowUp::clear(events_dir);
@@ -2143,7 +2405,7 @@ async fn monitor_and_fix_ci_within(
                  or merge-queue entry for this PR couldn't be cancelled, so they weren't \
                  pushed (after {}/{} CI fix attempts). Check that GitHub is \
                  reachable (or disable auto-merge yourself), then run `gru resume {}`.",
-                branch, fix_runs, MAX_CI_FIX_ATTEMPTS, minion_id
+                branch, *fix_runs, MAX_CI_FIX_ATTEMPTS, minion_id
             );
             post_exhaustion_escalation_comment(
                 host,
@@ -2151,7 +2413,7 @@ async fn monitor_and_fix_ci_within(
                 repo,
                 pr_number,
                 &reason,
-                fix_runs,
+                *fix_runs,
                 worktree_path,
                 branch,
                 minion_id,
@@ -2179,7 +2441,7 @@ async fn monitor_and_fix_ci_within(
                 "Could not integrate the latest commits on `{}` (or push local ones) before \
                  checking CI (after {}/{} CI fix attempts).\n\n```\n{}\n```",
                 branch,
-                fix_runs,
+                *fix_runs,
                 MAX_CI_FIX_ATTEMPTS,
                 sanitize_push_failure_stderr(&msg)
             );
@@ -2189,7 +2451,7 @@ async fn monitor_and_fix_ci_within(
                 repo,
                 pr_number,
                 &reason,
-                fix_runs,
+                *fix_runs,
                 worktree_path,
                 branch,
                 minion_id,
@@ -2204,7 +2466,7 @@ async fn monitor_and_fix_ci_within(
 
         eprintln!(
             "\n🔍 CI monitoring (after {}/{} fix attempts) for commit {}...",
-            fix_runs,
+            *fix_runs,
             MAX_CI_FIX_ATTEMPTS,
             short_sha(&head_sha)
         );
@@ -2219,8 +2481,20 @@ async fn monitor_and_fix_ci_within(
         if matches!(ci_result, CiResult::Timeout) {
             ci_timeouts += 1;
         }
+        if let CiResult::Failed(checks) = &ci_result {
+            let refusal = tokio::select! {
+                biased;
+                () = interrupted.wait() => return Err(CiInterrupted.into()),
+                refusal = find_refusal(host, owner, repo, checks) => refusal,
+            };
+            match refusal {
+                Ok(Some(refusal)) => return Err(refusal.into()),
+                Ok(None) => {}
+                Err(e) => log::warn!("⚠️  Failed to check why CI failed: {e:#}"),
+            }
+        }
 
-        match decide_ci_action(&ci_result, fix_runs, max_fix_runs, ci_timeouts, post_push) {
+        match decide_ci_action(&ci_result, *fix_runs, max_fix_runs, ci_timeouts, post_push) {
             CiFixAction::Done => {
                 match ci_result {
                     CiResult::AllPassed => eprintln!("✅ All CI checks passed!"),
@@ -2243,7 +2517,7 @@ async fn monitor_and_fix_ci_within(
                     repo,
                     pr_number,
                     ci_timeouts,
-                    fix_runs,
+                    *fix_runs,
                     worktree_path,
                     branch,
                     minion_id,
@@ -2262,7 +2536,7 @@ async fn monitor_and_fix_ci_within(
                     repo,
                     pr_number,
                     &failed_checks,
-                    fix_runs,
+                    *fix_runs,
                     worktree_path,
                     branch,
                     minion_id,
@@ -2276,7 +2550,7 @@ async fn monitor_and_fix_ci_within(
                     repo,
                     pr_number,
                     &head_sha,
-                    fix_runs,
+                    *fix_runs,
                     worktree_path,
                     branch,
                     minion_id,
@@ -2297,7 +2571,7 @@ async fn monitor_and_fix_ci_within(
                             .context("Could not check the worktree before the CI fix")?,
                     ),
                 };
-                fix_runs += 1;
+                *fix_runs += 1;
                 let fix_result = run_ci_fix_attempt(
                     limits,
                     backend,
@@ -2311,7 +2585,7 @@ async fn monitor_and_fix_ci_within(
                     minion_id,
                     &head_sha,
                     failed_checks,
-                    fix_runs,
+                    *fix_runs,
                     questions_left,
                     baseline,
                     interrupted,
@@ -2320,7 +2594,7 @@ async fn monitor_and_fix_ci_within(
                 .await?;
                 if agent_stopped {
                     // Check CI once more, but don't start the agent again.
-                    max_fix_runs = fix_runs;
+                    max_fix_runs = *fix_runs;
                 }
                 match fix_result {
                     // Push succeeded — next CI wait is post-push.
@@ -3331,6 +3605,8 @@ mod tests {
     #[test]
     fn test_classify_test_failure_by_output() {
         let check = CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3343,6 +3619,8 @@ mod tests {
     #[test]
     fn test_classify_test_failure_by_name() {
         let check = CheckRun {
+            id: None,
+            completed_at: None,
             name: "Test Suite".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3355,6 +3633,8 @@ mod tests {
     #[test]
     fn test_classify_build_error_by_output() {
         let check = CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3367,6 +3647,8 @@ mod tests {
     #[test]
     fn test_classify_build_error_by_name() {
         let check = CheckRun {
+            id: None,
+            completed_at: None,
             name: "Build".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3379,6 +3661,8 @@ mod tests {
     #[test]
     fn test_classify_lint_error_by_output() {
         let check = CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3391,6 +3675,8 @@ mod tests {
     #[test]
     fn test_classify_lint_error_by_name() {
         let check = CheckRun {
+            id: None,
+            completed_at: None,
             name: "Clippy Lint".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3403,6 +3689,8 @@ mod tests {
     #[test]
     fn test_classify_format_error_by_output() {
         let check = CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3415,6 +3703,8 @@ mod tests {
     #[test]
     fn test_classify_timeout() {
         let check = CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::TimedOut),
@@ -3427,6 +3717,8 @@ mod tests {
     #[test]
     fn test_classify_unknown() {
         let check = CheckRun {
+            id: None,
+            completed_at: None,
             name: "Custom Check".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3444,6 +3736,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("Justfile"), "").unwrap();
         let checks = vec![CheckRun {
+            id: None,
+            completed_at: None,
             name: "Test Suite".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3464,6 +3758,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let checks = vec![
             CheckRun {
+                id: None,
+                completed_at: None,
                 name: "Build".to_string(),
                 status: CheckStatus::Completed,
                 conclusion: Some(CheckConclusion::Failure),
@@ -3471,6 +3767,8 @@ mod tests {
                 output: Some("error[E0433]: failed to resolve".to_string()),
             },
             CheckRun {
+                id: None,
+                completed_at: None,
                 name: "Lint".to_string(),
                 status: CheckStatus::Completed,
                 conclusion: Some(CheckConclusion::Failure),
@@ -3490,6 +3788,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let long_output = "x".repeat(20_000);
         let checks = vec![CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3509,6 +3809,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
         let checks = vec![CheckRun {
+            id: None,
+            completed_at: None,
             name: "Test".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3529,6 +3831,8 @@ mod tests {
         // A repo with no recognized artifacts should omit the recipe block entirely
         let dir = tempfile::tempdir().unwrap();
         let checks = vec![CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3638,6 +3942,8 @@ mod tests {
         // something actionable rather than a silent, empty failure block.
         let dir = tempfile::tempdir().unwrap();
         let checks = vec![CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI / test".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3661,6 +3967,8 @@ mod tests {
         // Some("") is treated the same as None — no empty fenced block.
         let dir = tempfile::tempdir().unwrap();
         let checks = vec![CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI / test".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3682,6 +3990,8 @@ mod tests {
     fn test_build_ci_fix_prompt_whitespace_output_shows_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let checks = vec![CheckRun {
+            id: None,
+            completed_at: None,
             name: "CI / test".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3922,6 +4232,8 @@ mod tests {
     #[test]
     fn test_decide_ci_action_failed_not_last_attempt() {
         let result = CiResult::Failed(vec![CheckRun {
+            id: None,
+            completed_at: None,
             name: "test".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Failure),
@@ -3990,6 +4302,8 @@ mod tests {
         conclusion: Option<CheckConclusion>,
     ) -> CheckRun {
         CheckRun {
+            id: None,
+            completed_at: None,
             name: name.to_string(),
             status,
             conclusion,
@@ -4528,8 +4842,22 @@ mod tests {
         /// Re-runs `test` in a child where CI behaves as `ci` says (see `FAKE_CI`
         /// in the fake). `Err` has the `gh` calls the child made.
         fn start(test: &str, ci: &str) -> std::result::Result<Self, Vec<String>> {
+            Self::start_with(test, ci, "")
+        }
+
+        /// [`start`](Self::start) with a value for `FAKE_ANNOTATIONS`.
+        fn start_with(
+            test: &str,
+            ci: &str,
+            annotations: &str,
+        ) -> std::result::Result<Self, Vec<String>> {
             let path = std::env::var("PATH").unwrap();
-            let env = [("FAKE_PR", "7"), ("FAKE_CI", ci), ("REAL_PATH", &path)];
+            let env = [
+                ("FAKE_PR", "7"),
+                ("FAKE_CI", ci),
+                ("FAKE_ANNOTATIONS", annotations),
+                ("REAL_PATH", &path),
+            ];
             let test = format!("ci::tests::{test}");
             if let Some(calls) = crate::github::fake_gh::run_in_child(&test, &env) {
                 return Err(calls);
@@ -4589,6 +4917,16 @@ mod tests {
 
         /// [`run`](Self::run) with the signal that Ctrl-C triggers.
         async fn run_until(&self, runs: &[&str], interrupted: &ShutdownSignal) -> Result<bool> {
+            self.run_from(&mut 0, runs, interrupted).await
+        }
+
+        /// [`run_until`](Self::run_until) after `fix_runs` earlier fix runs.
+        async fn run_from(
+            &self,
+            fix_runs: &mut u32,
+            runs: &[&str],
+            interrupted: &ShutdownSignal,
+        ) -> Result<bool> {
             let cases: String = runs
                 .iter()
                 .enumerate()
@@ -4624,6 +4962,7 @@ mod tests {
                 &self.tmp.path().join("events"),
                 "M001",
                 0,
+                fix_runs,
                 interrupted,
             )
             .await
@@ -4720,6 +5059,130 @@ mod tests {
         assert!(!l.run(&[run, run, run]).await.unwrap());
         assert_eq!(l.pushed("%s"), "fix2");
         assert!(l.prompt(3).is_none());
+    }
+
+    #[test]
+    fn test_parse_billing_refusal() {
+        let parse = |message: &str| {
+            let json = serde_json::json!([
+                {"message": null},
+                {"message": "Process completed with exit code 1."},
+                {"message": message},
+            ]);
+            parse_billing_refusal(&json.to_string()).unwrap()
+        };
+        for refusal in [
+            "The job was not started because recent account payments have failed or your spending \
+             limit needs to be increased.",
+            "The job was not started because your account is locked due to a billing issue.",
+            "The job was not started because an Actions budget is preventing further use.",
+        ] {
+            assert_eq!(parse(refusal).as_deref(), Some(refusal));
+        }
+        for other in [
+            "The job was not started because no runner took it.",
+            "test failed: expected 'The job was not started because of billing'",
+        ] {
+            assert_eq!(parse(other), None);
+        }
+        assert_eq!(parse_billing_refusal("[]").unwrap(), None);
+        assert!(parse_billing_refusal("").is_err());
+    }
+
+    /// Each has its own retries, so an outage would hold up the fix for long.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unreadable_annotations_are_not_all_tried() {
+        use crate::github::fake_gh::{count, run_in_child};
+        let test = "ci::tests::test_unreadable_annotations_are_not_all_tried";
+        if let Some(calls) = run_in_child(test, &[("FAKE_ANNOTATIONS", "fail")]) {
+            assert_eq!(count(&calls, "/annotations"), 2, "{calls:#?}");
+            return;
+        }
+        let checks: Vec<_> = (1..=5)
+            .map(|id| CheckRun {
+                id: Some(id),
+                ..make_check("test", CheckStatus::Completed, None)
+            })
+            .collect();
+        let found = find_refusal("github.com", "o", "r", &checks).await;
+        assert!(found.is_err());
+    }
+
+    /// Even with another check that really failed, which comes first here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_refused_job_starts_no_agent() {
+        let l = match FixLoop::start("test_refused_job_starts_no_agent", "refused") {
+            Ok(l) => l,
+            Err(calls) => {
+                let changes = calls.iter().any(|c| {
+                    c.contains("pr comment")
+                        || c.contains("rerun")
+                        || c.contains("rerequest")
+                        || c.contains("-label")
+                });
+                assert!(!changes, "{calls:#?}");
+                return;
+            }
+        };
+        let err = l.run(&["exit 0"]).await.unwrap_err();
+        let refusal = ci_refused(&err).unwrap();
+        assert_eq!(refusal.check, "test");
+        assert!(refusal.message.contains("recent account payments"));
+        assert!(l.prompt(1).is_none());
+    }
+
+    /// The other check stays pending, so waiting for it would end in a timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_refusal_is_noticed_while_other_checks_run() {
+        let test = "test_refusal_is_noticed_while_other_checks_run";
+        let Ok(l) = FixLoop::start(test, "refused_early") else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let err = l.run(&["exit 0"]).await.unwrap_err();
+        assert!(ci_refused(&err).is_some(), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(CI_COMPLETION_TIMEOUT_SECS));
+        assert!(l.prompt(1).is_none());
+        let looked = look_at_pr_checks("github.com", "o", "r", 7).await.unwrap();
+        assert!(matches!(looked, PrChecks::Refused(_)), "{looked:?}");
+    }
+
+    /// A refusal after the first fix was pushed leaves one more run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fix_runs_are_counted_across_refusals() {
+        let l = match FixLoop::start("test_fix_runs_are_counted_across_refusals", "fail") {
+            Ok(l) => l,
+            Err(calls) => {
+                assert!(escalation(&calls).contains("**2/2** attempts"));
+                return;
+            }
+        };
+        let mut fix_runs = 1;
+        let runs = ["exit 0", "exit 0"];
+        let signal = ShutdownSignal::new();
+        let fixed = l.run_from(&mut fix_runs, &runs, &signal).await;
+        assert!(!fixed.unwrap());
+        assert_eq!(fix_runs, 2);
+        assert!(l.prompt(1).is_some() && l.prompt(2).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unreadable_annotations_mean_an_ordinary_failure() {
+        let test = "test_unreadable_annotations_mean_an_ordinary_failure";
+        let l = match FixLoop::start_with(test, "refused", "fail") {
+            Ok(l) => l,
+            Err(calls) => {
+                assert!(escalation(&calls).contains("**2/2** attempts"));
+                return;
+            }
+        };
+        assert!(!l.run(&["exit 0", "exit 0"]).await.unwrap());
+        assert!(l.prompt(2).is_some());
     }
 
     /// A run without commits counts, and the next one hears about its changes.
@@ -4995,7 +5458,11 @@ mod tests {
         };
         let interrupted = ShutdownSignal::new();
         let press_ctrl_c = async {
-            sleep(Duration::from_secs(3)).await;
+            // Once Gru has asked about CI, however long that takes.
+            let log = std::env::var("GRU_FAKE_GH_LOG").unwrap();
+            while !std::fs::read_to_string(&log).is_ok_and(|calls| calls.contains(" sha=")) {
+                sleep(Duration::from_millis(50)).await;
+            }
             interrupted.trigger();
         };
         let (result, ()) = tokio::join!(l.run_until(&["exit 0"], &interrupted), press_ctrl_c);

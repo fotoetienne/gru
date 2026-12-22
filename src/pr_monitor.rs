@@ -476,6 +476,8 @@ impl From<RawCheckRun> for CheckRun {
             }
         });
         CheckRun {
+            id: None,
+            completed_at: None,
             name: raw.name,
             status: raw.status,
             conclusion: raw.conclusion,
@@ -1075,6 +1077,8 @@ fn check_runs_from_poll(data: &graphql::PrPollData) -> Vec<CheckRun> {
     data.check_runs
         .iter()
         .map(|cr| CheckRun {
+            id: None,
+            completed_at: None,
             name: String::new(),
             status: cr
                 .status
@@ -4211,6 +4215,8 @@ mod tests {
     /// Helper to create a CheckRun with only a conclusion (defaults to Queued status)
     fn make_check(conclusion: Option<crate::ci::CheckConclusion>) -> CheckRun {
         CheckRun {
+            id: None,
+            completed_at: None,
             name: String::new(),
             status: Default::default(),
             conclusion,
@@ -4225,6 +4231,8 @@ mod tests {
         conclusion: Option<crate::ci::CheckConclusion>,
     ) -> CheckRun {
         CheckRun {
+            id: None,
+            completed_at: None,
             name: String::new(),
             status,
             conclusion,
