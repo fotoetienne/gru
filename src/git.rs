@@ -481,6 +481,8 @@ pub(crate) struct WorktreeEntry {
     pub(crate) path: PathBuf,
     /// Branch name (without refs/heads/ prefix), None for detached HEAD or bare entries
     pub(crate) branch: Option<String>,
+    /// Whether this is the bare repository itself
+    pub(crate) bare: bool,
 }
 
 /// Parses `git worktree list --porcelain` output into structured entries.
@@ -496,23 +498,28 @@ pub(crate) fn parse_porcelain_worktrees(output: &str) -> Vec<WorktreeEntry> {
     let mut entries = Vec::new();
     let mut current_path: Option<PathBuf> = None;
     let mut current_branch: Option<String> = None;
+    let mut bare = false;
 
     for raw_line in output.lines() {
         // Normalize CRLF: str::lines() splits on \n but doesn't strip \r
         let line = raw_line.trim_end();
         if line.starts_with("worktree ") {
             current_branch = None; // reset stale branch from prior incomplete stanza
+            bare = false;
             current_path = Some(PathBuf::from(line.strip_prefix("worktree ").unwrap()));
         } else if line.starts_with("branch ") {
             let branch_ref = line.strip_prefix("branch ").unwrap();
             current_branch = branch_ref
                 .strip_prefix("refs/heads/")
                 .map(|s| s.to_string());
+        } else if line == "bare" {
+            bare = true;
         } else if line.is_empty() {
             if let Some(path) = current_path.take() {
                 entries.push(WorktreeEntry {
                     path,
                     branch: current_branch.take(),
+                    bare,
                 });
             }
             current_branch = None;
@@ -524,6 +531,7 @@ pub(crate) fn parse_porcelain_worktrees(output: &str) -> Vec<WorktreeEntry> {
         entries.push(WorktreeEntry {
             path,
             branch: current_branch,
+            bare,
         });
     }
 
@@ -1498,7 +1506,7 @@ async fn resolve_ref(worktree_path: &Path, refname: &str) -> Result<Option<Strin
 }
 
 /// Returns the git operation in progress in the worktree (rebase, merge,
-/// cherry-pick, revert), if any.
+/// cherry-pick, revert, bisect), if any.
 pub(crate) async fn operation_in_progress(worktree_path: &Path) -> Result<Option<&'static str>> {
     for (path, op) in [
         ("rebase-merge", "rebase"),
@@ -1506,6 +1514,9 @@ pub(crate) async fn operation_in_progress(worktree_path: &Path) -> Result<Option
         ("MERGE_HEAD", "merge"),
         ("CHERRY_PICK_HEAD", "cherry-pick"),
         ("REVERT_HEAD", "revert"),
+        // Between two commits of a series, neither of the heads above exists.
+        ("sequencer", "cherry-pick or revert"),
+        ("BISECT_LOG", "bisect"),
     ] {
         let out = run_git_in(worktree_path, &["rev-parse", "--git-path", path]).await?;
         if !out.status.success() {
@@ -1516,7 +1527,11 @@ pub(crate) async fn operation_in_progress(worktree_path: &Path) -> Result<Option
             );
         }
         let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if worktree_path.join(&rel).exists() {
+        let path = worktree_path.join(&rel);
+        if path
+            .try_exists()
+            .with_context(|| format!("Failed to look for {}", path.display()))?
+        {
             return Ok(Some(op));
         }
     }
@@ -3647,6 +3662,31 @@ mod tests {
             std::fs::read_to_string(mine.join("base.txt")).unwrap(),
             "resolved by agent"
         );
+    }
+
+    #[tokio::test]
+    async fn test_operation_in_progress_between_cherry_picks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, _theirs) = setup_shared_branch(tmp.path());
+        git_ok(&mine, &["checkout", "-b", "side"]);
+        for text in ["one", "two"] {
+            std::fs::write(mine.join("base.txt"), text).unwrap();
+            git_ok(&mine, &["commit", "-am", text]);
+        }
+        git_ok(&mine, &["checkout", "feature"]);
+        std::fs::write(mine.join("base.txt"), "feature").unwrap();
+        git_ok(&mine, &["commit", "-am", "feature edit"]);
+        assert_eq!(operation_in_progress(&mine).await.unwrap(), None);
+        let pick = run_git_in(&mine, &["cherry-pick", "side~2..side"])
+            .await
+            .unwrap();
+        assert!(!pick.status.success(), "should stop on a conflict");
+        let op = operation_in_progress(&mine).await.unwrap();
+        assert_eq!(op, Some("cherry-pick"));
+        // Committed, with the second commit still to be picked.
+        git_ok(&mine, &["commit", "-am", "resolved"]);
+        let op = operation_in_progress(&mine).await.unwrap();
+        assert_eq!(op, Some("cherry-pick or revert"));
     }
 
     #[tokio::test]

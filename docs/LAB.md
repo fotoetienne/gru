@@ -263,6 +263,7 @@ The checks are those of `gru clean` without `--force`, a little stricter. The wo
 - the Lab still has to remove `gru:blocked` or `gru:waiting` from its PR or issue
 - its branch has commits that aren't in the merged PR, even if they are on another branch
 - another branch than the PR's is checked out
+- a rebase, merge, cherry-pick, revert or bisect is in progress
 - the Minion's directory has files that Gru didn't create
 - the Lab can't check one of these, for example because the remote can't be reached
 

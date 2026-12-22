@@ -135,6 +135,8 @@ After PRs merge or close, remove their worktrees:
 gru clean
 ```
 
+It keeps the worktree of a stopped Minion while its PR is open. Without `--force`, it also keeps a worktree with uncommitted or unpushed work, and one in which a rebase, merge, cherry-pick, revert or bisect is in progress. It lists what it kept and why.
+
 ## Stop the Lab
 
 Press Ctrl-C in the Lab terminal. Running Minions keep working. The next time you start `gru lab`, it picks up where they left off. See [Restarts](LAB.md#restarts).

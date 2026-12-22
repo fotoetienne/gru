@@ -196,6 +196,15 @@ fn worktree_label(wt: &worktree_scanner::Worktree) -> String {
     }
 }
 
+/// The worktree's branch for display.
+fn branch_label(wt: &worktree_scanner::Worktree) -> &str {
+    if wt.branch.is_empty() {
+        "none (HEAD is detached)"
+    } else {
+        &wt.branch
+    }
+}
+
 /// Shorten a path by replacing the home directory prefix with `~`.
 fn shorten_path(path: &Path) -> String {
     display_utils::shorten_path_home(path)
@@ -369,8 +378,16 @@ struct ScanResult {
     skipped_active_minions: Vec<worktree_scanner::Worktree>,
     /// Worktrees skipped because they have open PRs.
     skipped_open_prs: Vec<worktree_scanner::Worktree>,
+    /// Worktrees kept for the state of their checkout, with the reason (see
+    /// [`check_checkout`]).
+    kept: Vec<(worktree_scanner::Worktree, String)>,
+    /// PR numbers that the registry has for the Minions of a checkout.
+    minion_prs: HashMap<PathBuf, Vec<String>>,
     /// Registry entries for stopped minions with no corresponding git worktree.
     orphaned_minions: Vec<(String, PathBuf)>,
+    /// Like those, but git does have a worktree there, of the given repository,
+    /// which the scan didn't find. They are kept.
+    unlisted_worktrees: Vec<(String, PathBuf, PathBuf)>,
     /// Bare repos with stale worktree references that need pruning.
     stale_bare_repos: HashSet<PathBuf>,
     /// Checkouts of minions that asked a question on their PR, which is over now.
@@ -400,6 +417,10 @@ struct RegistryPartition {
     stopped_ids: Vec<(String, PathBuf)>,
     /// Adopted Minions' checkout path → (PR number, issue) (see `Worktree::pr_number`).
     adopted: HashMap<PathBuf, (String, Option<u64>)>,
+    /// Checkout → (Minion ID, branch) of its Minions.
+    branches: HashMap<PathBuf, Vec<(String, String)>>,
+    /// Checkout → PR numbers of its Minions.
+    minion_prs: HashMap<PathBuf, Vec<String>>,
     /// IDs of minions that looked alive at scan time.
     alive_ids: HashSet<String>,
     /// Their checkouts: `active` without the waiting ones.
@@ -460,6 +481,17 @@ fn partition_registry(
             }
         };
 
+        part.branches
+            .entry(canonical.clone())
+            .or_default()
+            .push((minion_id.clone(), info.branch.clone()));
+        if let Some(pr) = &info.pr {
+            part.minion_prs
+                .entry(canonical.clone())
+                .or_default()
+                .push(pr.clone());
+        }
+
         if info.command == crate::commands::fix::ADOPT_COMMAND {
             if let Some(pr) = &info.pr {
                 part.adopted
@@ -503,13 +535,32 @@ fn is_lock_protected(
     locked.contains(canonical_wt_path) || worktree_lock_held(wt, is_running)
 }
 
+/// The branch of a worktree with a detached `HEAD`, from the registry: that of
+/// the Minion its directory is named after, or else of another one that uses it.
+/// Empty if there is none.
+fn registered_branch(
+    wt: &worktree_scanner::Worktree,
+    minions: Option<&Vec<(String, String)>>,
+) -> String {
+    let own_id = worktree_minion_id(wt);
+    minions
+        .into_iter()
+        .flatten()
+        .filter(|(_, branch)| !branch.is_empty())
+        .min_by_key(|(id, _)| (Some(id) != own_id.as_ref(), id))
+        .map(|(_, branch)| branch.clone())
+        .unwrap_or_default()
+}
+
 /// Discover worktrees, check their status, and categorize them for cleanup.
 ///
 /// Detects stale worktree references, fetches bare repos, and uses the registry
-/// for active/stopped minion detection. Returns `None` if no worktrees exist.
+/// for active/stopped minion detection. Without `force`, worktrees that fail
+/// [`check_checkout`] are kept. Returns `None` if no worktrees exist.
 async fn scan_worktrees(
     ws: &workspace::Workspace,
     base_branch: &str,
+    force: bool,
 ) -> Result<Option<ScanResult>> {
     println!("Scanning for worktrees in {}...", ws.repos().display());
 
@@ -534,6 +585,8 @@ async fn scan_worktrees(
         stopped: stopped_minion_worktrees,
         stopped_ids: stopped_minion_ids,
         adopted: adopted_prs,
+        branches,
+        minion_prs,
         alive_ids,
         pr_questions,
         alive: registry_alive,
@@ -560,7 +613,33 @@ async fn scan_worktrees(
             wt.pr_number = Some(pr.clone());
             wt.registry_issue = *issue;
         }
+        if wt.branch.is_empty() {
+            wt.branch = registered_branch(wt, branches.get(&canonical));
+        }
     }
+
+    // Pruning drops git's last reference to commits made on a detached HEAD, and
+    // the state of a rebase. The directory may only have been moved. git prunes
+    // whole repositories, so the other entries of that one stay too.
+    let detached_repos: HashSet<PathBuf> = stale
+        .iter()
+        .filter(|wt| !force && wt.branch.is_empty())
+        .map(|wt| wt.bare_repo_path.clone())
+        .collect();
+    let (stale_kept, stale): (Vec<_>, Vec<_>) = stale
+        .into_iter()
+        .partition(|wt| detached_repos.contains(&wt.bare_repo_path));
+    let mut kept: Vec<_> = stale_kept
+        .into_iter()
+        .filter(|wt| wt.branch.is_empty())
+        .map(|wt| {
+            let reason = format!(
+                "HEAD is detached and {} is missing, so pruning it may lose commits",
+                shorten_path(&wt.path)
+            );
+            (wt, reason)
+        })
+        .collect();
 
     let mut stale_bare_repos = HashSet::new();
     let stale_count = stale.len();
@@ -667,63 +746,85 @@ async fn scan_worktrees(
             ended_pr_questions.insert(canonical_wt_path.clone());
         }
 
-        if is_active_minion {
+        let status = if is_active_minion {
             // Active minion worktree by PID only — PID detection is unreliable (PID
             // reuse). Check GitHub-derived terminal states as a fallback. We
             // intentionally skip the git-level check_merged() here because a
             // newly-created branch identical to base would be a false positive for
             // an active minion, and skip check_remote_deleted() because a running
             // minion's branch is usually not pushed yet (issue #957).
-            let github_status = if wt.check_pr_merged_on_github().await.unwrap_or(false) {
-                Some(worktree_scanner::WorktreeStatus::PrMerged)
+            if wt.check_pr_merged_on_github().await.unwrap_or(false) {
+                worktree_scanner::WorktreeStatus::PrMerged
             } else if matches!(wt.check_issue_closed().await.unwrap_or(None), Some(true)) {
-                Some(worktree_scanner::WorktreeStatus::IssueClosed)
-            } else {
-                None
-            };
-
-            if let Some(status) = github_status {
-                // GitHub says this work is done — cleanable even with a "live" PID.
-                cleanable.push((wt, status));
+                worktree_scanner::WorktreeStatus::IssueClosed
             } else {
                 skipped_active_minions.push(wt);
+                continue;
             }
-            continue;
+        } else {
+            let status = wt
+                .status(base_branch)
+                .await
+                .with_context(|| format!("Failed to check status of {}", wt.path.display()))?;
+            if status != worktree_scanner::WorktreeStatus::Active {
+                status
+            } else if stopped_minion_worktrees.contains(&canonical_wt_path)
+                || ended_pr_questions.contains(&canonical_wt_path)
+            {
+                // Git status says "active" but the minion process is stopped.
+                worktree_scanner::WorktreeStatus::MinionStopped
+            } else {
+                continue;
+            }
+        };
+
+        let prs = minion_prs
+            .get(&canonical_wt_path)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let stopped = status == worktree_scanner::WorktreeStatus::MinionStopped;
+        if !force {
+            // Whether a stopped Minion's PR is open is checked below, for `force` too.
+            let lookup = (!stopped).then_some(github_has_open_pr as PrOpenFn);
+            let checked = check_checkout(&wt, &status, false, prs, &github_pr_heads, lookup).await;
+            if let Err(reason) = checked {
+                kept.push((wt, reason));
+                continue;
+            }
         }
-
-        let status = wt
-            .status(base_branch)
-            .await
-            .with_context(|| format!("Failed to check status of {}", wt.path.display()))?;
-
-        if status != worktree_scanner::WorktreeStatus::Active {
-            cleanable.push((wt, status));
-        } else if stopped_minion_worktrees.contains(&canonical_wt_path)
-            || ended_pr_questions.contains(&canonical_wt_path)
-        {
-            // Git status says "active" but the minion process is stopped.
-            // Before marking as cleanable, check if there's an open PR under review.
-            let has_open_pr = wt.check_has_open_pr().await.unwrap_or_else(|e| {
+        if stopped {
+            let has_open_pr = wt.has_open_pr(prs).await.unwrap_or_else(|e| {
                 log::warn!("Failed to check for open PRs: {:#}", e);
                 // Conservative default: assume an open PR exists so we don't
                 // accidentally clean a worktree under review.
                 true
             });
-
             if has_open_pr {
                 skipped_open_prs.push(wt);
-            } else {
-                cleanable.push((wt, worktree_scanner::WorktreeStatus::MinionStopped));
+                continue;
             }
         }
+        cleanable.push((wt, status));
     }
 
     // Find orphaned registry entries (stopped minions not discovered as git worktrees)
     // These are entries like ad-hoc prompts that have a work directory but no bare repo.
-    let orphaned_minions: Vec<_> = stopped_minion_ids
-        .into_iter()
-        .filter(|(_id, path)| !discovered_paths.contains(path))
-        .collect();
+    let work_dir = canonical_work_dir(ws);
+    let mut orphaned_minions = Vec::new();
+    let mut unlisted_worktrees = Vec::new();
+    for (id, path) in stopped_minion_ids {
+        if discovered_paths.contains(&path) {
+            continue;
+        }
+        // Of other directories, only the registry entry is removed.
+        if let OrphanDirAction::Remove(dir) = classify_orphan_path(&path, &work_dir) {
+            if let Ok(Some(repo)) = linked_worktree_repo(&dir).await {
+                unlisted_worktrees.push((id, path, repo));
+                continue;
+            }
+        }
+        orphaned_minions.push((id, path));
+    }
     // Note: stopped_minion_ids only holds entries whose lock was not held at scan
     // time; clean_orphans takes the lock before deleting anything.
 
@@ -731,7 +832,10 @@ async fn scan_worktrees(
         cleanable,
         skipped_active_minions,
         skipped_open_prs,
+        kept,
+        minion_prs,
         orphaned_minions,
+        unlisted_worktrees,
         stale_bare_repos,
         ended_pr_questions,
         stale_count,
@@ -764,7 +868,7 @@ async fn display_scan_results(ws: &workspace::Workspace, scan: &ScanResult) -> b
         );
         for wt in &scan.skipped_active_minions {
             println!("  {} (active or waiting minion)", worktree_label(wt));
-            println!("    Branch: {}", wt.branch);
+            println!("    Branch: {}", branch_label(wt));
             println!("    Repo: {}", wt.repo);
             println!();
         }
@@ -778,22 +882,45 @@ async fn display_scan_results(ws: &workspace::Workspace, scan: &ScanResult) -> b
         );
         for wt in &scan.skipped_open_prs {
             println!("  {} (open PR)", worktree_label(wt));
-            println!("    Branch: {}", wt.branch);
+            println!("    Branch: {}", branch_label(wt));
             println!("    Repo: {}", wt.repo);
             println!();
         }
     }
 
+    // Display worktrees kept for the state of their checkout
+    if !scan.kept.is_empty() {
+        println!(
+            "Kept {} worktree(s) (--force removes them, unless a stopped minion's PR is open):\n",
+            scan.kept.len()
+        );
+        for (wt, reason) in &scan.kept {
+            println!("  {} ({})", worktree_label(wt), reason);
+            println!("    Branch: {}", branch_label(wt));
+            println!("    Repo: {}", wt.repo);
+            println!();
+        }
+    }
+
+    if !scan.unlisted_worktrees.is_empty() {
+        println!("Kept worktrees that the scan couldn't check:\n");
+        for (minion_id, path, repo) in &scan.unlisted_worktrees {
+            println!("  {} ({})", minion_id, linked_reason(repo));
+            println!("    Path: {}", path.display());
+            println!("    To remove it yourself, use 'git worktree remove'");
+            println!();
+        }
+    }
+
     if scan.cleanable.is_empty() && scan.orphaned_minions.is_empty() {
-        let has_skips =
-            !scan.skipped_active_minions.is_empty() || !scan.skipped_open_prs.is_empty();
+        let has_skips = !scan.skipped_active_minions.is_empty()
+            || !scan.skipped_open_prs.is_empty()
+            || !scan.kept.is_empty()
+            || !scan.unlisted_worktrees.is_empty();
         if !has_skips {
             println!("No worktrees to clean.");
         } else {
-            println!(
-                "No cleanable worktrees found (skipped worktrees have active or waiting minions, \
-                 or open PRs)."
-            );
+            println!("No cleanable worktrees found (see above why the others stay).");
         }
         return false;
     }
@@ -813,7 +940,7 @@ async fn display_scan_results(ws: &workspace::Workspace, scan: &ScanResult) -> b
                 }
             };
             println!("  {} ({})", worktree_label(wt), reason);
-            println!("    Branch: {}", wt.branch);
+            println!("    Branch: {}", branch_label(wt));
             println!("    Repo: {}", wt.repo);
 
             // Check worktree dirty status to inform user what will happen
@@ -1215,6 +1342,22 @@ fn github_pr_heads(
     Box::pin(async move { wt.merged_pr_head_oids().await })
 }
 
+/// Looks up whether a worktree's branch, or one of the given PRs, has an open PR
+/// (injectable for tests).
+type PrOpenFn = fn(
+    &worktree_scanner::Worktree,
+    &[String],
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send>>;
+
+/// Production [`PrOpenFn`]: asks GitHub.
+fn github_has_open_pr(
+    wt: &worktree_scanner::Worktree,
+    minion_prs: &[String],
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send>> {
+    let (wt, minion_prs) = (wt.clone(), minion_prs.to_vec());
+    Box::pin(async move { wt.has_open_pr(&minion_prs).await })
+}
+
 /// Whether the current local tip of `wt`'s branch is covered by a merged PR
 /// head: equal to it, or an ancestor of it. Squash merges leave no trace in the
 /// base branch, so this is what proves the branch holds nothing unmerged.
@@ -1248,6 +1391,180 @@ async fn tip_covered_by_merged_pr(
         }
     }
     Ok(false)
+}
+
+/// What keeps a commit once the worktree and its branch are gone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum KeptBy {
+    /// Another branch or a remote-tracking ref.
+    Refs,
+    /// The merged PR.
+    MergedPr,
+}
+
+/// What keeps `tip`, or `None` if removing `wt` would lose commits. When
+/// `unattended`, only the merged PR counts.
+async fn commits_kept_by(
+    wt: &worktree_scanner::Worktree,
+    status: &worktree_scanner::WorktreeStatus,
+    tip: &str,
+    unattended: bool,
+    pr_heads: PrHeadsFn<'_>,
+) -> Result<Option<KeptBy>> {
+    let stale_remote = matches!(status, worktree_scanner::WorktreeStatus::RemoteDeleted);
+    if !unattended
+        && !has_unpreserved_commits(&wt.bare_repo_path, &wt.branch, tip, stale_remote).await?
+    {
+        return Ok(Some(KeptBy::Refs));
+    }
+    // A squash-merged PR leaves the tip on no other ref: accept it only if the
+    // merged PR's head covers the tip.
+    if matches!(status, worktree_scanner::WorktreeStatus::PrMerged)
+        && tip_covered_by_merged_pr(wt, tip, pr_heads).await?
+    {
+        return Ok(Some(KeptBy::MergedPr));
+    }
+    Ok(None)
+}
+
+/// The `HEAD` of a checkout.
+#[derive(Debug, PartialEq)]
+struct Head {
+    /// `None` if detached.
+    branch: Option<String>,
+    /// `None` on a branch without commits.
+    commit: Option<String>,
+}
+
+async fn read_head(checkout: &Path) -> Result<Head> {
+    let git = |args: &'static [&'static str]| async move {
+        let out = bare_git(checkout, args)
+            .output()
+            .await
+            .with_context(|| format!("failed to run `git {}`", args[0]))?;
+        match out.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            )),
+            // With `--quiet`: `HEAD` is detached, or doesn't exist yet.
+            Some(1) if out.stderr.is_empty() => Ok(None),
+            _ => anyhow::bail!(
+                "`git {}` failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    };
+    let branch = git(&["symbolic-ref", "--quiet", "HEAD"]).await?;
+    let commit = git(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await?;
+    if branch.is_none() && commit.is_none() {
+        anyhow::bail!("HEAD is broken");
+    }
+    let branch = branch.map(|name| match name.strip_prefix("refs/heads/") {
+        Some(short) => short.to_string(),
+        None => name,
+    });
+    Ok(Head { branch, commit })
+}
+
+/// The `HEAD` of a checkout in which no rebase, merge or the like is in progress.
+/// Otherwise, or if that can't be checked, why the checkout has to stay.
+async fn idle_head(checkout: &Path) -> Result<Head, String> {
+    match crate::git::operation_in_progress(checkout).await {
+        Ok(None) => {}
+        Ok(Some(op)) => return Err(format!("a {op} is in progress")),
+        Err(e) => {
+            return Err(format!(
+                "could not check whether a rebase or merge is in progress: {e:#}"
+            ))
+        }
+    }
+    read_head(checkout)
+        .await
+        .map_err(|e| format!("could not check what is checked out: {e:#}"))
+}
+
+/// A checkout that may be removed.
+#[derive(Debug)]
+struct CheckedHead {
+    head: Head,
+    /// What keeps the commits of a detached `HEAD`. `None` if on a branch.
+    kept_by: Option<KeptBy>,
+}
+
+/// Checks whether the state of the checkout allows removing it without
+/// `--force`. Returns its `HEAD` if so, or else why it has to stay.
+///
+/// Commits on the checked-out branch aren't checked, as [`remove_worktree`] does
+/// that. With a detached `HEAD`, it and the branch are. `open_pr` is used if
+/// `HEAD` is detached or the Minion merely stopped; other statuses show that the
+/// work on the branch is over.
+async fn check_checkout(
+    wt: &worktree_scanner::Worktree,
+    status: &worktree_scanner::WorktreeStatus,
+    unattended: bool,
+    minion_prs: &[String],
+    pr_heads: PrHeadsFn<'_>,
+    open_pr: Option<PrOpenFn>,
+) -> Result<CheckedHead, String> {
+    let head = idle_head(&wt.path).await?;
+    let detached = match &head.branch {
+        Some(branch) if *branch != wt.branch => {
+            return Err(format!("branch {branch} was checked out since the scan"))
+        }
+        branch => branch.is_none(),
+    };
+    let mut head_kept_by = None;
+    if detached {
+        // `HEAD` first.
+        let mut tips = vec![("it".to_string(), head.commit.clone())];
+        if !wt.branch.is_empty() {
+            let tip = resolve_branch_tip(&wt.bare_repo_path, &wt.branch)
+                .await
+                .map_err(|e| format!("HEAD is detached, and its branch can't be read: {e:#}"))?;
+            tips.push((format!("branch {}", wt.branch), tip));
+        }
+        for (name, tip) in tips {
+            let Some(tip) = tip else { continue };
+            match commits_kept_by(wt, status, &tip, unattended, pr_heads).await {
+                Ok(Some(by)) => {
+                    head_kept_by.get_or_insert(by);
+                }
+                Ok(None) => {
+                    return Err(format!(
+                        "HEAD is detached, and {name} has commits that aren't pushed or merged"
+                    ))
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "HEAD is detached, and could not verify that {name} has no unpushed \
+                         commits: {e:#}"
+                    ))
+                }
+            }
+        }
+    }
+    let stopped = matches!(status, worktree_scanner::WorktreeStatus::MinionStopped);
+    if let Some(open_pr) = open_pr.filter(|_| detached || stopped) {
+        let detached = if detached {
+            "HEAD is detached, and "
+        } else {
+            ""
+        };
+        match open_pr(wt, minion_prs).await {
+            Ok(false) => {}
+            Ok(true) => return Err(format!("{detached}its PR is open")),
+            Err(e) => {
+                return Err(format!(
+                    "{detached}could not check whether its PR is open: {e:#}"
+                ))
+            }
+        }
+    }
+    Ok(CheckedHead {
+        head,
+        kept_by: head_kept_by,
+    })
 }
 
 /// Attempts to take the per-repository cleanup lock before giving up.
@@ -1697,7 +2014,10 @@ struct RemoveOptions<'a> {
     /// The worktree as in the registry: the Minion directory, or in the legacy
     /// layout the checkout. If not given, the checkout's name decides.
     registry_dir: Option<&'a Path>,
+    /// See [`ScanResult::minion_prs`].
+    minion_prs: &'a [String],
     pr_heads: PrHeadsFn<'a>,
+    open_pr: PrOpenFn,
     /// Runs after all checks, right before anything is deleted. If it fails,
     /// the worktree is kept.
     before_removal: Option<&'a dyn Fn() -> Result<()>>,
@@ -1719,7 +2039,9 @@ async fn remove_worktree(
         pr_question_ended,
         unattended,
         registry_dir,
+        minion_prs,
         pr_heads,
+        open_pr,
         before_removal,
     } = options;
     let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -1821,6 +2143,10 @@ async fn remove_worktree(
     // the minion dir cleanup below can never run for a dirty checkout.
     if !force && is_dirty(&file_status) {
         claims.release(&newly_claimed);
+        // Its changes are likely those of a rebase or merge.
+        if let Ok(Some(op)) = crate::git::operation_in_progress(&wt.path).await {
+            return Ok(Removal::Kept(format!("a {op} is in progress")));
+        }
         return Ok(Removal::Dirty(Some(file_status.summary())));
     }
 
@@ -1837,6 +2163,19 @@ async fn remove_worktree(
         }
     };
 
+    // The scan's result may be minutes old. Under the repo lock, since other
+    // branches may be what keeps the commits of a detached HEAD.
+    let mut head = None;
+    if !force && !gone {
+        match check_checkout(wt, status, unattended, minion_prs, pr_heads, Some(open_pr)).await {
+            Ok(checked) => head = Some(checked),
+            Err(reason) => {
+                claims.release(&newly_claimed);
+                return Ok(Removal::Kept(reason));
+            }
+        }
+    }
+
     // Every status is guarded, `Merged` included: the scan ran before the
     // confirmation prompt and the minion lock, so the minion may have
     // committed since.
@@ -1845,36 +2184,19 @@ async fn remove_worktree(
     let mut checked: Option<(String, bool)> = None;
     let stale_remote = matches!(status, worktree_scanner::WorktreeStatus::RemoteDeleted);
     if !force {
-        let verdict = match resolve_branch_tip(&wt.bare_repo_path, &wt.branch).await {
+        let tip = if wt.branch.is_empty() {
+            Ok(None)
+        } else {
+            resolve_branch_tip(&wt.bare_repo_path, &wt.branch).await
+        };
+        let verdict = match tip {
             Ok(None) => Ok(false),
-            Ok(Some(tip)) => {
-                let by_refs = if unattended {
-                    Ok(true)
-                } else {
-                    has_unpreserved_commits(&wt.bare_repo_path, &wt.branch, &tip, stale_remote)
-                        .await
-                };
-                match by_refs {
-                    // A squash-merged PR leaves the tip on no other ref:
-                    // accept it only if the merged PR's head covers the tip.
-                    Ok(true) if matches!(status, worktree_scanner::WorktreeStatus::PrMerged) => {
-                        match tip_covered_by_merged_pr(wt, &tip, pr_heads).await {
-                            Ok(covered) => {
-                                if covered {
-                                    checked = Some((tip.clone(), false));
-                                }
-                                Ok(!covered)
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    Ok(false) => {
-                        checked = Some((tip.clone(), true));
-                        Ok(false)
-                    }
-                    other => other,
-                }
-            }
+            Ok(Some(tip)) => commits_kept_by(wt, status, &tip, unattended, pr_heads)
+                .await
+                .map(|kept_by| {
+                    checked = kept_by.map(|by| (tip, by == KeptBy::Refs));
+                    kept_by.is_none()
+                }),
             Err(e) => Err(e),
         };
         match verdict {
@@ -1952,6 +2274,35 @@ async fn remove_worktree(
                 )));
             }
         };
+
+    // A rebase may have started, or a commit been made, during the checks above,
+    // or the ref that keeps a detached HEAD's commits may have moved.
+    if let Some(CheckedHead { head, kept_by }) = &head {
+        let changed = match (idle_head(&wt.path).await, &head.commit, kept_by) {
+            (Err(reason), ..) => Some(reason),
+            (Ok(now), ..) if now != *head => Some("HEAD changed during cleanup".to_string()),
+            (Ok(_), Some(tip), Some(KeptBy::Refs)) => {
+                match has_unpreserved_commits(&wt.bare_repo_path, &wt.branch, tip, stale_remote)
+                    .await
+                {
+                    Ok(false) => None,
+                    Ok(true) => Some(
+                        "HEAD is detached, and its only other reference changed during cleanup"
+                            .to_string(),
+                    ),
+                    Err(e) => Some(format!(
+                        "HEAD is detached, and could not verify that it has no unpushed commits: \
+                         {e:#}"
+                    )),
+                }
+            }
+            _ => None,
+        };
+        if let Some(reason) = changed {
+            claims.release(&newly_claimed);
+            return Ok(Removal::Kept(reason));
+        }
+    }
 
     // Re-check owners right before the first destructive step: the status
     // check above awaited, and a lockless owner (e.g. a `gru prompt`) may have
@@ -2043,7 +2394,7 @@ async fn remove_worktree(
                     branch_kept = true;
                 }
             }
-        } else if force {
+        } else if force && !wt.branch.is_empty() {
             // A branch absent during verification is never deleted later
             // without --force: something may have recreated it.
             let branch_result = Command::new("git")
@@ -2214,7 +2565,9 @@ pub(crate) async fn remove_merged_worktree(
         pr_question_ended: false,
         unattended: true,
         registry_dir: Some(registry_dir),
+        minion_prs: &[],
         pr_heads: &github_pr_heads,
+        open_pr: github_has_open_pr,
         before_removal: Some(before_removal),
     };
     let status = worktree_scanner::WorktreeStatus::PrMerged;
@@ -2277,6 +2630,7 @@ async fn remove_worktrees(
         refresh,
         registry_dir,
         &github_pr_heads,
+        github_has_open_pr,
     )
     .await
 }
@@ -2291,6 +2645,7 @@ async fn remove_worktrees_with(
     refresh: Option<RefreshFn<'_>>,
     registry_dir: Option<&Path>,
     pr_heads: PrHeadsFn<'_>,
+    open_pr: PrOpenFn,
 ) -> Result<i32> {
     let mut claims = Claims::new(owners, scan.alive_ids.clone(), acquire);
     if let Some(refresh) = refresh {
@@ -2352,15 +2707,19 @@ async fn remove_worktrees_with(
         print!("Removing {}... ", label);
         std::io::stdout().flush()?;
 
+        let checkout = wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone());
         let options = RemoveOptions {
             force,
-            pr_question_ended: wt
-                .path
-                .canonicalize()
-                .is_ok_and(|p| scan.ended_pr_questions.contains(&p)),
+            pr_question_ended: scan.ended_pr_questions.contains(&checkout),
             unattended: false,
             registry_dir: None,
+            minion_prs: scan
+                .minion_prs
+                .get(&checkout)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
             pr_heads,
+            open_pr,
             before_removal: None,
         };
         match remove_worktree(wt, status, &work_dir, ws.state(), &mut claims, options).await? {
@@ -2449,6 +2808,7 @@ async fn remove_worktrees_with(
         failed += outcome.failed;
         skipped += outcome.skipped_dirty;
         skipped_active += outcome.skipped_active;
+        skipped_kept += outcome.skipped_worktrees;
     }
 
     if let Err(e) = remove_registry_entries(
@@ -2501,6 +2861,49 @@ struct OrphanCleanOutcome {
     skipped_dirty: usize,
     /// Entries left alone because their minion is running (lock held).
     skipped_active: usize,
+    /// Entries left alone because git does have a worktree there.
+    skipped_worktrees: usize,
+}
+
+/// The repository whose linked worktree `dir` or its `checkout/` is, if one is.
+/// Fails if git can't tell, e.g. because the repository is gone.
+async fn linked_worktree_repo(dir: &Path) -> Result<Option<PathBuf>> {
+    for checkout in [dir.to_path_buf(), dir.join("checkout")] {
+        // A repository of its own has a `.git` directory, not a file.
+        let is_link = checkout
+            .join(".git")
+            .symlink_metadata()
+            .is_ok_and(|m| !m.is_dir());
+        if !is_link {
+            continue;
+        }
+        let out = bare_git(&checkout, &["rev-parse", "--git-dir", "--git-common-dir"])
+            .output()
+            .await
+            .context("failed to run `git rev-parse`")?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "`git rev-parse` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (git_dir, common_dir) = stdout
+            .trim_end()
+            .split_once('\n')
+            .context("unexpected output of `git rev-parse`")?;
+        let git_dir = checkout.join(git_dir).canonicalize()?;
+        let common_dir = checkout.join(common_dir).canonicalize()?;
+        if git_dir != common_dir {
+            return Ok(Some(common_dir));
+        }
+    }
+    Ok(None)
+}
+
+/// Why a directory for which [`linked_worktree_repo`] found `repo` is kept.
+fn linked_reason(repo: &Path) -> String {
+    format!("it is a git worktree of {}", shorten_path(repo))
 }
 
 /// Git checkouts (directories with a `.git` entry) strictly beneath `dir`.
@@ -2766,10 +3169,29 @@ async fn clean_orphans_with_barrier(
                 if let Some(reason) = container_reason {
                     kept_reason = Some(reason);
                 } else {
+                    // Not an orphan if git has a worktree there. The scan missed it,
+                    // or it couldn't list that repository's worktrees.
+                    let linked = linked_worktree_repo(&canonical_path).await;
+                    if let Ok(Some(repo)) = &linked {
+                        println!("skipped");
+                        println!(
+                            "    ⚠ {}; if a later 'gru clean' doesn't list it either, remove it \
+                             with 'git worktree remove'",
+                            linked_reason(repo)
+                        );
+                        claims.release(&newly_claimed);
+                        outcome.skipped_worktrees += 1;
+                        continue;
+                    }
                     // Without --force, never delete a directory holding uncommitted work
-                    // (the path itself, or a checkout/ beneath it).
+                    // (the path itself, or a checkout/ beneath it), or one that may be
+                    // a worktree.
                     if !force {
-                        if let Some(reason) = orphan_dirty_reason(&canonical_path).await {
+                        let unsure = linked.err().map(|e| {
+                            format!("could not check whether it is a git worktree ({e:#})")
+                        });
+                        if let Some(reason) = orphan_dirty_reason(&canonical_path).await.or(unsure)
+                        {
                             println!("skipped");
                             println!("    ⚠ {}; use 'gru clean --force' to remove", reason);
                             claims.release(&newly_claimed);
@@ -2849,7 +3271,7 @@ async fn clean_orphans_with_barrier(
 pub(crate) async fn handle_clean(dry_run: bool, force: bool, base_branch: &str) -> Result<i32> {
     let ws = workspace::Workspace::new().context("Failed to initialize workspace")?;
 
-    let scan = match scan_worktrees(&ws, base_branch).await? {
+    let scan = match scan_worktrees(&ws, base_branch, force).await? {
         Some(scan) => scan,
         None => return Ok(0),
     };
@@ -3372,7 +3794,10 @@ mod tests {
             cleanable,
             skipped_active_minions: Vec::new(),
             skipped_open_prs: Vec::new(),
+            kept: Vec::new(),
+            minion_prs: HashMap::new(),
             orphaned_minions: Vec::new(),
+            unlisted_worktrees: Vec::new(),
             stale_bare_repos: HashSet::new(),
             ended_pr_questions: HashSet::new(),
             stale_count: 0,
@@ -3568,11 +3993,7 @@ mod tests {
     }
 
     async fn clean_one(ws: &workspace::Workspace, scan: ScanResult, state: &Path) {
-        let acquire = locker(state);
-        let code = remove_worktrees(ws, &scan, false, Vec::new(), &acquire, None, Some(state))
-            .await
-            .unwrap();
-        assert_eq!(code, 0);
+        clean_with_pr_heads(ws, scan, state, Ok(Vec::new())).await;
     }
 
     #[tokio::test]
@@ -3595,7 +4016,8 @@ mod tests {
         assert!(checkout.exists(), "stale tracking ref is not preservation");
     }
 
-    /// Run `remove_worktrees_with` (no force) using fake merged-PR heads.
+    /// Run `remove_worktrees_with` (no force) using fake merged-PR heads and no
+    /// open PRs.
     async fn clean_with_pr_heads(
         ws: &workspace::Workspace,
         scan: ScanResult,
@@ -3617,6 +4039,7 @@ mod tests {
             None,
             Some(state),
             &fake,
+            |_, _| Box::pin(async { Ok(false) }),
         )
         .await
         .unwrap();
@@ -4216,13 +4639,13 @@ esac
             } else {
                 std::fs::remove_file(home.join("offline")).unwrap();
             }
-            let scan = scan_worktrees(&ws, "main").await.unwrap().unwrap();
+            let scan = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
             assert!(scan.cleanable.is_empty(), "offline: {offline}");
             assert_eq!(scan.skipped_active_minions.len(), 1);
         }
 
         std::fs::write(home.join("pr"), "closed").unwrap();
-        let scan = scan_worktrees(&ws, "main").await.unwrap().unwrap();
+        let scan = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
         assert_eq!(scan.cleanable.len(), 1);
         let path = wt.path.canonicalize().unwrap();
         assert!(scan.ended_pr_questions.contains(&path));
@@ -5370,5 +5793,293 @@ esac
         assert_eq!(code, 0);
         assert!(checkout.join("main.rs").exists(), "checkout kept");
         assert!(notes.join("session.log").exists(), "M001's files kept");
+    }
+
+    /// In a child process (see `fake_gh`): the stopped Minion M001 with PR #9 and
+    /// its worktree. The PR's state is read from `$HOME/pr`; `gh pr list` finds
+    /// none, and the issue is open.
+    #[cfg(unix)]
+    async fn setup_stopped_minion() -> (workspace::Workspace, worktree_scanner::Worktree) {
+        use std::os::unix::fs::PermissionsExt;
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        for (name, value) in [("NAME", "t"), ("EMAIL", "t@t")] {
+            std::env::set_var(format!("GIT_AUTHOR_{name}"), value);
+            std::env::set_var(format!("GIT_COMMITTER_{name}"), value);
+        }
+        std::fs::write(
+            home.join("gh"),
+            "#!/bin/sh\ncase \"$*\" in\n\"pr view 9 \"*) cat \"$HOME/pr\" ;;\n\"pr list\"*) echo 0 ;;\n*) echo OPEN ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(home.join("gh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(home.join("pr"), "OPEN").unwrap();
+        let (ws, wt, minion_dir) = setup_minion_worktree(&home);
+        let (bare, url) = (&wt.bare_repo_path, "https://github.com/owner/repo.git");
+        let local = format!("url.{}.insteadOf", home.join("src").display());
+        run_git(bare, &["config", "remote.origin.url", url]);
+        run_git(bare, &["config", &local, url]);
+        let mut info = crate::minion_registry::test_support::minion_info();
+        info.worktree = minion_dir;
+        info.repo = "owner/repo".to_string();
+        info.branch = wt.branch.clone();
+        info.pr = Some("9".to_string());
+        info.set_phase(crate::minion_registry::OrchestrationPhase::Completed);
+        with_registry(move |reg| reg.register("M001".to_string(), info))
+            .await
+            .unwrap();
+        (ws, wt)
+    }
+
+    #[cfg(unix)]
+    async fn assert_all_there(wt: &worktree_scanner::Worktree) {
+        assert!(wt.path.join("main.rs").exists(), "checkout");
+        let branch = format!("refs/heads/{}", wt.branch);
+        assert!(ref_exists(&wt.bare_repo_path, &branch), "branch");
+        let ids = with_registry(|reg| Ok(reg.list())).await.unwrap();
+        assert_eq!(ids.len(), 1, "registry entry");
+    }
+
+    /// Runs the removal as `gru clean` does.
+    #[cfg(unix)]
+    async fn remove_scanned(ws: &workspace::Workspace, scan: &ScanResult, force: bool) {
+        let refresh: RefreshFn<'_> = Box::new(reload_registry_owners);
+        let acquire = &acquire_minion_lock;
+        let code = remove_worktrees(ws, scan, force, Vec::new(), acquire, Some(refresh), None)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+    }
+
+    /// Starts a rebase of the worktree's branch that stops on a conflict.
+    #[cfg(unix)]
+    fn start_rebase(checkout: &Path) {
+        run_git(checkout, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(checkout.join("main.rs"), "side\n").unwrap();
+        run_git(checkout, &["commit", "-qam", "side"]);
+        run_git(checkout, &["checkout", "-q", "minion/issue-1-M001"]);
+        std::fs::write(checkout.join("main.rs"), "mine\n").unwrap();
+        run_git(checkout, &["commit", "-qam", "mine"]);
+        let rebase = std::process::Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args(["rebase", "side"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(!rebase.status.success(), "rebase should stop");
+    }
+
+    /// Issue #1082.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_during_rebase_keeps_worktree() {
+        let test = "commands::clean::tests::test_scan_during_rebase_keeps_worktree";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let (ws, wt) = setup_stopped_minion().await;
+        start_rebase(&wt.path);
+
+        let scan = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
+        assert!(scan.orphaned_minions.is_empty());
+        assert!(scan.cleanable.is_empty());
+        assert_eq!(scan.kept.len(), 1);
+        assert_eq!(scan.kept[0].0.branch, wt.branch);
+        assert_eq!(scan.kept[0].1, "a rebase is in progress");
+
+        std::fs::write(wt.path.join("main.rs"), "resolved\n").unwrap();
+        run_git(&wt.path, &["add", "main.rs"]);
+        run_git(
+            &wt.path,
+            &["-c", "core.editor=true", "rebase", "--continue"],
+        );
+        remove_scanned(&ws, &scan, false).await;
+        assert_all_there(&wt).await;
+
+        // Not even if the scan took it for an orphan, as it did before.
+        let mut scan = scan_with(Vec::new());
+        let checkout = wt.path.canonicalize().unwrap();
+        scan.orphaned_minions.push(("M001".to_string(), checkout));
+        for force in [false, true] {
+            remove_scanned(&ws, &scan, force).await;
+            assert_all_there(&wt).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_keeps_detached_head() {
+        let test = "commands::clean::tests::test_scan_keeps_detached_head";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let (ws, wt) = setup_stopped_minion().await;
+        let pr = PathBuf::from(std::env::var_os("HOME").unwrap()).join("pr");
+        run_git(&wt.path, &["checkout", "-q", "--detach"]);
+
+        // All commits are on `main`, but the PR is open.
+        let scan = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
+        assert!(scan.orphaned_minions.is_empty() && scan.cleanable.is_empty());
+        assert_eq!(scan.skipped_open_prs.len(), 1);
+
+        // With the PR closed, the commits decide.
+        std::fs::write(&pr, "CLOSED").unwrap();
+        let earlier = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
+        assert_eq!(earlier.cleanable.len(), 1);
+        commit_file(&wt.path, "work.rs");
+        let scan = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
+        assert!(scan.orphaned_minions.is_empty() && scan.cleanable.is_empty());
+        let reason = "HEAD is detached, and it has commits that aren't pushed or merged";
+        assert_eq!(scan.kept[0].1, reason);
+        // The same if the commit was made after the scan.
+        remove_scanned(&ws, &earlier, false).await;
+        assert_all_there(&wt).await;
+
+        // On the branch only.
+        run_git(&wt.path, &["checkout", "-q", "-B", &wt.branch]);
+        run_git(&wt.path, &["checkout", "-q", "--detach", "main"]);
+        let scan = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
+        assert!(scan.kept[0].1.contains("branch minion/issue-1-M001 has"));
+        remove_scanned(&ws, &earlier, false).await;
+        assert_all_there(&wt).await;
+
+        // Pushed, but the PR was reopened after the scan.
+        let pushed = "refs/remotes/origin/pushed";
+        run_git(&wt.bare_repo_path, &["update-ref", pushed, &wt.branch]);
+        std::fs::write(&pr, "OPEN").unwrap();
+        remove_scanned(&ws, &earlier, false).await;
+        assert_all_there(&wt).await;
+
+        std::fs::write(&pr, "CLOSED").unwrap();
+        remove_scanned(&ws, &earlier, false).await;
+        assert!(!wt.path.exists());
+        let left = with_registry(|reg| Ok(reg.list())).await.unwrap();
+        assert!(left.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_force_removes_worktree_during_rebase() {
+        let test = "commands::clean::tests::test_force_removes_worktree_during_rebase";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let (ws, wt) = setup_stopped_minion().await;
+        start_rebase(&wt.path);
+        let pr = PathBuf::from(std::env::var_os("HOME").unwrap()).join("pr");
+        std::fs::write(pr, "CLOSED").unwrap();
+        let scan = scan_worktrees(&ws, "main", true).await.unwrap().unwrap();
+        assert_eq!(scan.cleanable.len(), 1);
+        remove_scanned(&ws, &scan, true).await;
+        assert!(!wt.path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_check_checkout_keeps_when_unsure() {
+        use worktree_scanner::WorktreeStatus::{Merged, MinionStopped};
+        let root = tempfile::tempdir().unwrap();
+        let (_ws, wt, _dir) = setup_minion_worktree(root.path());
+        let check = |status, open_pr: PrOpenFn| {
+            let wt = wt.clone();
+            async move {
+                check_checkout(&wt, &status, false, &[], &github_pr_heads, Some(open_pr))
+                    .await
+                    .map(|checked| checked.head.branch)
+            }
+        };
+        let open: PrOpenFn = |_, _| Box::pin(async { Ok(true) });
+        let unknown: PrOpenFn = |_, _| Box::pin(async { anyhow::bail!("offline") });
+        // The work on the branch is over, whatever the PR.
+        assert_eq!(check(Merged, open).await, Ok(Some(wt.branch.clone())));
+        assert_eq!(
+            check(MinionStopped, open).await,
+            Err("its PR is open".to_string())
+        );
+        let reason = check(MinionStopped, unknown).await.unwrap_err();
+        assert!(reason.contains("could not check"), "{reason}");
+
+        run_git(&wt.path, &["bisect", "start"]);
+        let reason = check(Merged, open).await.unwrap_err();
+        assert_eq!(reason, "a bisect is in progress");
+        run_git(&wt.path, &["bisect", "reset"]);
+
+        run_git(&wt.path, &["checkout", "-q", "-b", "other"]);
+        let reason = check(Merged, open).await.unwrap_err();
+        assert!(reason.contains("branch other"), "{reason}");
+
+        std::fs::write(wt.path.join(".git"), "gitdir: /nowhere\n").unwrap();
+        let reason = check(Merged, open).await.unwrap_err();
+        assert!(reason.contains("could not check"), "{reason}");
+    }
+
+    #[test]
+    fn test_registered_branch_prefers_own_minion() {
+        let wt = worktree_scanner::Worktree {
+            path: PathBuf::from("/work/o/r/minion/issue-1-M002/checkout"),
+            branch: String::new(),
+            repo: "o/r".to_string(),
+            host: "github.com".to_string(),
+            bare_repo_path: PathBuf::from("/repos/o/r.git"),
+            pr_number: None,
+            registry_issue: None,
+        };
+        let entry = |id: &str, branch: &str| (id.to_string(), branch.to_string());
+        let mut minions = vec![entry("M001", "prompt"), entry("M002", "own")];
+        assert_eq!(registered_branch(&wt, Some(&minions)), "own");
+        minions[1].1.clear();
+        assert_eq!(registered_branch(&wt, Some(&minions)), "prompt");
+        assert_eq!(registered_branch(&wt, None), "");
+    }
+
+    /// A worktree the scan can't match to a repo isn't an orphan, and one whose
+    /// directory was moved during a rebase isn't pruned.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_keeps_unlisted_and_moved_worktrees() {
+        let test = "commands::clean::tests::test_scan_keeps_unlisted_and_moved_worktrees";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let (ws, wt) = setup_stopped_minion().await;
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        // A second repo, so that the scan finds a worktree at all.
+        let other = ws.repos().join("owner/other.git");
+        let (from, to) = (&wt.bare_repo_path, other.to_str().unwrap());
+        run_git(from, &["clone", "-q", "--bare", ".", to]);
+        let url = "https://github.com/owner/other.git";
+        run_git(&other, &["config", "remote.origin.url", url]);
+        let local = format!("url.{}.insteadOf", home.join("src").display());
+        run_git(&other, &["config", &local, url]);
+        let second = home.join("second");
+        run_git(
+            &other,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                second.to_str().unwrap(),
+            ],
+        );
+
+        run_git(
+            &wt.bare_repo_path,
+            &["config", "--unset", "remote.origin.url"],
+        );
+        let scan = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
+        assert!(scan.orphaned_minions.is_empty() && scan.cleanable.is_empty());
+        assert_eq!(scan.unlisted_worktrees.len(), 1);
+        assert_eq!(scan.unlisted_worktrees[0].0, "M001");
+
+        std::fs::rename(&second, home.join("moved")).unwrap();
+        let scan = scan_worktrees(&ws, "main", false).await.unwrap().unwrap();
+        assert!(scan.stale_bare_repos.is_empty());
+        assert_eq!((scan.stale_count, scan.kept.len()), (0, 1));
+        assert!(scan.kept[0].1.contains("is missing"));
+        let scan = scan_worktrees(&ws, "main", true).await.unwrap().unwrap();
+        assert_eq!((scan.stale_count, scan.kept.len()), (1, 0));
     }
 }

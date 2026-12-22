@@ -9,7 +9,8 @@ use tokio::process::Command;
 pub(crate) struct Worktree {
     /// Path to the worktree directory
     pub(crate) path: PathBuf,
-    /// Branch name associated with this worktree
+    /// Branch name associated with this worktree. Empty if `HEAD` is detached, as
+    /// during a rebase, unless the caller fills it in from the registry.
     pub(crate) branch: String,
     /// Repository identifier (e.g., "owner/repo")
     pub(crate) repo: String,
@@ -199,6 +200,18 @@ impl Worktree {
         Ok(self.count_prs_in_state("all").await? > 0)
     }
 
+    /// Whether PR number `pr` of this repo is in the given state.
+    async fn is_pr_in_state(&self, pr: &str, state: &str) -> Result<bool> {
+        let pr_state = github::run_gh(
+            &self.host,
+            &[
+                "pr", "view", pr, "--repo", &self.repo, "--json", "state", "--jq", ".state",
+            ],
+        )
+        .await?;
+        Ok(pr_state.trim().eq_ignore_ascii_case(state))
+    }
+
     /// Count PRs in a given state for this branch on GitHub.
     ///
     /// Runs `gh pr list --state <state> --head <branch> --json number --jq length`,
@@ -210,14 +223,11 @@ impl Worktree {
     ///   Callers decide the conservative default for their use case.
     async fn count_prs_in_state(&self, state: &str) -> Result<u64> {
         if let Some(pr) = &self.pr_number {
-            let pr_state = github::run_gh(
-                &self.host,
-                &[
-                    "pr", "view", pr, "--repo", &self.repo, "--json", "state", "--jq", ".state",
-                ],
-            )
-            .await?;
-            return Ok(u64::from(pr_state.trim().eq_ignore_ascii_case(state)));
+            return Ok(u64::from(self.is_pr_in_state(pr, state).await?));
+        }
+        if self.branch.is_empty() {
+            // `gh` would count the PRs of every branch.
+            return Ok(0);
         }
         let child = github::gh_cli_command(&self.host)
             .kill_on_drop(true)
@@ -301,6 +311,8 @@ impl Worktree {
                 ],
             )
             .await?
+        } else if self.branch.is_empty() {
+            return Ok(Vec::new());
         } else {
             github::run_gh(
                 &self.host,
@@ -337,8 +349,27 @@ impl Worktree {
         Ok(self.count_prs_in_state("open").await? > 0)
     }
 
+    /// Like [`Self::check_has_open_pr`], but also looks at `minion_prs`, the PRs
+    /// that the registry has for this worktree's Minions.
+    pub(crate) async fn has_open_pr(&self, minion_prs: &[String]) -> Result<bool> {
+        if self.check_has_open_pr().await? {
+            return Ok(true);
+        }
+        for pr in minion_prs {
+            if self.pr_number.as_ref() != Some(pr) && self.is_pr_in_state(pr, "open").await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Determine the overall status of this worktree
     pub(crate) async fn status(&self, base_branch: &str) -> Result<WorktreeStatus> {
+        if self.branch.is_empty() {
+            // Everything below goes by the branch.
+            return Ok(WorktreeStatus::Active);
+        }
+
         // Check in order of priority
 
         // 1. Check if merged (git-level)
@@ -474,6 +505,11 @@ pub(crate) async fn discover_worktrees(repos_dir: &Path) -> Result<Vec<Worktree>
         };
 
         if !output.status.success() {
+            log::warn!(
+                "Warning: Failed to list worktrees for {}: {}",
+                bare_repo_path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
             continue;
         }
 
@@ -525,6 +561,7 @@ pub(crate) async fn worktree_at(
     let list = git(&bare_repo, &["worktree", "list", "--porcelain"]).await?;
     Ok(parse_worktree_list(&list, repo, host, &bare_repo)
         .into_iter()
+        .filter(|worktree| !worktree.branch.is_empty())
         .find(|worktree| worktree.path.canonicalize().is_ok_and(|path| path == real)))
 }
 
@@ -638,6 +675,7 @@ async fn extract_repo_from_git_config(
 ///
 /// Delegates to `git::parse_porcelain_worktrees` for the actual parsing,
 /// then enriches entries with repo metadata and filters out the bare repo itself.
+/// Worktrees with a detached `HEAD` have an empty branch.
 fn parse_worktree_list(
     output: &str,
     repo: &str,
@@ -646,21 +684,15 @@ fn parse_worktree_list(
 ) -> Vec<Worktree> {
     git::parse_porcelain_worktrees(output)
         .into_iter()
-        .filter_map(|entry| {
-            // Skip the bare repo entry and entries without a branch
-            if entry.path == bare_repo_path {
-                return None;
-            }
-            let branch = entry.branch?;
-            Some(Worktree {
-                path: entry.path,
-                branch,
-                repo: repo.to_string(),
-                host: host.to_string(),
-                bare_repo_path: bare_repo_path.to_path_buf(),
-                pr_number: None,
-                registry_issue: None,
-            })
+        .filter(|entry| !entry.bare && entry.path != bare_repo_path)
+        .map(|entry| Worktree {
+            path: entry.path,
+            branch: entry.branch.unwrap_or_default(),
+            repo: repo.to_string(),
+            host: host.to_string(),
+            bare_repo_path: bare_repo_path.to_path_buf(),
+            pr_number: None,
+            registry_issue: None,
         })
         .collect()
 }
@@ -955,5 +987,16 @@ mod tests {
             worktrees[0].path,
             PathBuf::from("/Users/test/.gru/work/owner/repo/issue-36")
         );
+    }
+
+    #[test]
+    fn test_parse_worktree_list_keeps_detached_head() {
+        // git resolves symlinks, so the bare repo's path may differ from ours.
+        let output = "worktree /private/repos/r.git\nbare\n\nworktree /work/issue-36\nHEAD abcdef1234567890\ndetached\n\n";
+        let bare_path = PathBuf::from("/repos/r.git");
+        let worktrees = parse_worktree_list(output, "owner/repo", "github.com", &bare_path);
+        assert_eq!(worktrees.len(), 1);
+        assert_eq!(worktrees[0].path, PathBuf::from("/work/issue-36"));
+        assert_eq!(worktrees[0].branch, "");
     }
 }
