@@ -3,13 +3,13 @@ use crate::agent_runner;
 use crate::commands::fix::{format_changes, question};
 use crate::github;
 use crate::labels;
+use crate::shutdown::ShutdownSignal;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::process::Command;
 use tokio::time::{sleep, Duration};
@@ -1201,6 +1201,15 @@ pub(crate) async fn get_pr_number(
     Ok(prs.first().and_then(|pr| pr["number"].as_u64()))
 }
 
+/// What happens to a run's edits if the agent's quota ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnQuota {
+    /// Discard them if the checkout was clean before: the fix starts over later.
+    DiscardOwnEdits,
+    /// Keep them: a follow-up run continues later from what is there.
+    Keep,
+}
+
 /// Invokes the agent backend with `prompt` to fix CI failures in the given
 /// worktree, or to finish an earlier fix. Returns the exit code from the agent
 /// process. The run is stopped with a timeout error after `limit`.
@@ -1211,7 +1220,8 @@ pub(crate) async fn get_pr_number(
 /// for immediate context without requiring the file to be opened.
 ///
 /// If the agent may still ask questions and ends its turn with one, the error is
-/// a [`CiQuestion`].
+/// a [`CiQuestion`]. If Ctrl-C was pressed before the agent started, it isn't
+/// started, and the error is [`CiInterrupted`].
 #[allow(clippy::too_many_arguments)]
 async fn invoke_ci_fix(
     backend: &dyn AgentBackend,
@@ -1222,6 +1232,8 @@ async fn invoke_ci_fix(
     mut prompt: String,
     limit: Duration,
     questions_left: u32,
+    on_quota: OnQuota,
+    interrupted: &ShutdownSignal,
 ) -> Result<i32> {
     prompt.push_str(&crate::pr_monitor::format_push_safety_note(branch));
     if questions_left > 0 {
@@ -1232,7 +1244,8 @@ async fn invoke_ci_fix(
     let timeout_str = format!("{}s", limit.as_secs());
     // Only clean up after a quota stop if the edits left behind are the run's own.
     // A merge can be in progress without any changes, and a reset would drop it.
-    let was_clean = is_checkout_clean(worktree_path).await
+    let discard = on_quota == OnQuota::DiscardOwnEdits
+        && is_checkout_clean(worktree_path).await
         && matches!(
             crate::git::operation_in_progress(worktree_path).await,
             Ok(None)
@@ -1252,6 +1265,9 @@ async fn invoke_ci_fix(
         }
     };
 
+    if interrupted.is_triggered() {
+        return Err(CiInterrupted.into());
+    }
     let result = agent_runner::run_agent_with_stream_monitoring(
         cmd,
         backend,
@@ -1278,7 +1294,7 @@ async fn invoke_ci_fix(
         Ok(run_result) if run_result.quota.is_some() => {
             // The fix is retried from scratch after the reset, and that retry
             // syncs the branch first, which refuses a dirty checkout.
-            if was_clean {
+            if discard {
                 if let Err(e) = discard_uncommitted_changes(worktree_path).await {
                     log::warn!(
                         "⚠️  Could not discard the interrupted CI fix's edits: {:#}",
@@ -1324,37 +1340,92 @@ fn exit_code(status: &std::process::ExitStatus) -> i32 {
 }
 
 /// Work in the worktree that isn't on the PR.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct LeftoverWork {
     /// The git operation in progress ("merge", "rebase", ...).
-    operation: Option<&'static str>,
+    operation: Option<String>,
     /// Uncommitted changes to tracked files, as `git status --porcelain` lines.
     changes: Vec<String>,
-    /// Those changes themselves (`git diff HEAD`).
-    diff: String,
+    /// The state of each file with uncommitted changes, by path.
+    files: BTreeMap<String, FileState>,
     /// Whether HEAD moved, i.e. there are new commits.
     commits: bool,
+}
+
+/// The staged and the working copy of a file, independent of HEAD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FileState {
+    /// Its index entries (mode, blob and stage; several if it has conflicts).
+    staged: Vec<String>,
+    /// Hash of the working copy; `None` if there is none.
+    working: Option<u64>,
+}
+
+impl FileState {
+    fn hash_working_copy(path: &Path) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let mut hasher = DefaultHasher::new();
+        if meta.is_symlink() {
+            std::fs::read_link(path).ok()?.hash(&mut hasher);
+        } else if meta.is_file() {
+            std::fs::read(path).ok()?.hash(&mut hasher);
+            #[cfg(unix)]
+            (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0)
+                .hash(&mut hasher);
+        }
+        Some(hasher.finish())
+    }
 }
 
 impl LeftoverWork {
     /// Reads the state of `worktree`. Commits count if HEAD isn't `since`.
     async fn find(worktree: &Path, since: &str) -> Result<Self> {
+        let mut files = BTreeMap::new();
+        // Both, since a staged change can be undone in the working copy.
+        for staged in [true, false] {
+            let mut args = vec!["diff", "--name-only", "--no-renames", "-z"];
+            args.extend(staged.then_some("--cached"));
+            for path in split_nul(git_in(worktree, &args).await?) {
+                let working = FileState::hash_working_copy(&worktree.join(&path));
+                files.entry(path).or_insert(FileState {
+                    staged: Vec::new(),
+                    working,
+                });
+            }
+        }
+        if !files.is_empty() {
+            for line in split_nul(git_in(worktree, &["ls-files", "--stage", "-z"]).await?) {
+                if let Some((entry, path)) = line.split_once('\t') {
+                    if let Some(file) = files.get_mut(path) {
+                        file.staged.push(entry.to_string());
+                    }
+                }
+            }
+        }
         Ok(Self {
-            operation: crate::git::operation_in_progress(worktree).await?,
+            operation: crate::git::operation_in_progress(worktree)
+                .await?
+                .map(str::to_string),
             changes: crate::git::uncommitted_tracked_changes(worktree).await?,
-            diff: git_in(worktree, &["diff", "HEAD"]).await?,
+            files,
             commits: get_head_sha(worktree).await? != since,
         })
     }
 
-    /// Whether there are uncommitted changes that weren't there `before`.
-    fn has_new_changes(&self, before: &Self) -> bool {
-        !self.changes.is_empty() && (self.changes != before.changes || self.diff != before.diff)
+    /// Whether something is half done: an operation in progress, or a file with
+    /// uncommitted changes that aren't exactly those in `baseline`.
+    fn is_unfinished(&self, baseline: &Self) -> bool {
+        self.operation.is_some()
+            || self
+                .files
+                .iter()
+                .any(|(path, state)| baseline.files.get(path) != Some(state))
     }
 
-    /// Whether a run that started with `before` left any work.
-    fn is_new(&self, before: &Self) -> bool {
-        self.operation.is_some() || self.commits || self.has_new_changes(before)
+    /// Whether there is any work that wasn't there at `baseline`.
+    fn is_new(&self, baseline: &Self) -> bool {
+        self.commits || self.is_unfinished(baseline)
     }
 
     /// The changes as a Markdown code block.
@@ -1383,7 +1454,7 @@ fn earlier_changes_note(before: &LeftoverWork) -> String {
 }
 
 /// Prompt for the follow-up run after a CI fix timed out and left `left`
-/// behind. `before` is what was in the worktree when that fix started, and
+/// behind. `before` is what was in the worktree before the first fix run, and
 /// `head_sha` the commit whose CI failed.
 fn follow_up_prompt(
     left: &LeftoverWork,
@@ -1398,7 +1469,7 @@ fn follow_up_prompt(
     );
     prompt.push_str(&failed_checks_sections(failed_checks));
     prompt.push_str("## Unfinished work\nThis is what that agent left in the worktree:\n\n");
-    if let Some(op) = left.operation {
+    if let Some(op) = &left.operation {
         prompt.push_str(&format!("- A {op} is in progress.\n"));
     }
     if left.commits {
@@ -1414,7 +1485,7 @@ fn follow_up_prompt(
     }
     if !before.changes.is_empty() {
         prompt.push_str(&format!(
-            "\nThese files already had uncommitted changes before that agent started. Don't \
+            "\nThese files already had uncommitted changes before any fix of these checks started. Don't \
              revert those changes, and commit them only if they belong to the fix:\n\n{}\n",
             before.changes_block()
         ));
@@ -1436,36 +1507,120 @@ fn follow_up_prompt(
     prompt
 }
 
+/// Name of the file in the Minion directory that records a [`PendingFollowUp`].
+pub(crate) const FOLLOW_UP_MARKER: &str = ".gru_ci_follow_up.json";
+
+/// A follow-up run that hasn't ended yet. It is on disk while the run is going on
+/// and stays there if the agent's quota or a restart ends it. Until the follow-up
+/// has been run again, nothing is pushed or merged. Deleting the file dismisses it.
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingFollowUp {
+    /// The commit whose CI failed.
+    head_sha: String,
+    /// The worktree before the first fix run.
+    baseline: LeftoverWork,
+    failed_checks: Vec<CheckRun>,
+    /// How many fix runs there were.
+    fix_runs: u32,
+    /// Why the last one stopped.
+    timeout: String,
+}
+
+impl PendingFollowUp {
+    fn save(&self, minion_dir: &Path) -> Result<()> {
+        let path = minion_dir.join(FOLLOW_UP_MARKER);
+        std::fs::write(&path, serde_json::to_vec(self)?)
+            .with_context(|| format!("Failed to write {}", path.display()))
+    }
+
+    fn load(minion_dir: &Path) -> Result<Self> {
+        let path = minion_dir.join(FOLLOW_UP_MARKER);
+        let json =
+            std::fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+        serde_json::from_slice(&json).with_context(|| format!("Failed to parse {}", path.display()))
+    }
+
+    fn clear(minion_dir: &Path) {
+        let path = minion_dir.join(FOLLOW_UP_MARKER);
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("⚠️  Could not remove {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+/// Whether a CI fix's follow-up run still has to be finished (see
+/// [`PendingFollowUp`]). Counts as pending if that can't be checked.
+pub(crate) fn is_follow_up_pending(minion_dir: &Path) -> bool {
+    minion_dir
+        .join(FOLLOW_UP_MARKER)
+        .try_exists()
+        .unwrap_or(true)
+}
+
+/// Commits in `worktree` that aren't on the PR branch, in words. `None` if there
+/// are none. Off the branch, as during a rebase, HEAD says nothing about the
+/// branch's commits, so there may be some.
+async fn unpushed_commits(worktree: &Path, branch: &str) -> Option<&'static str> {
+    let on_branch = git_in(worktree, &["symbolic-ref", "-q", "HEAD"])
+        .await
+        .is_ok_and(|head| head.trim() == format!("refs/heads/{branch}"));
+    if !on_branch {
+        return Some("possibly commits");
+    }
+    match crate::git::has_unpushed_commits(worktree, branch).await {
+        Ok(false) => None,
+        Ok(true) => Some("commits"),
+        Err(e) => {
+            log::warn!("⚠️  Could not check for unpushed commits: {e:#}");
+            Some("possibly commits")
+        }
+    }
+}
+
 /// Section of an escalation comment about work left in `worktree`. Empty if
 /// there is none.
-async fn leftover_section(worktree: &Path) -> String {
+async fn leftover_section(worktree: &Path, branch: &str) -> String {
     // The comment may be public, so leave out the user name in the home directory.
     let path = crate::display_utils::shorten_path_home(worktree);
-    let left = match LeftoverWork::find(worktree, "").await {
-        Ok(left) => left,
+    let mut work = Vec::new();
+    let mut unchecked = "";
+    let mut changes = String::new();
+    match LeftoverWork::find(worktree, "").await {
+        Ok(left) => {
+            work.extend(
+                left.operation
+                    .as_ref()
+                    .map(|op| format!("an unfinished {op}")),
+            );
+            if !left.files.is_empty() {
+                work.push("uncommitted work".to_string());
+                changes = format!("\n\n{}", left.changes_block());
+            }
+        }
         Err(e) => {
             log::warn!("⚠️  Could not check the worktree for unfinished work: {e:#}");
-            return format!(
-                "\n### Work left in the worktree\n\n\
-                 Gru couldn't check the Minion's worktree for unfinished work. It is in `{path}`.\n"
-            );
+            unchecked = " Gru couldn't check it for uncommitted work.";
         }
-    };
-    let what = match (left.operation, left.changes.is_empty()) {
-        (None, true) => return String::new(),
-        (Some(op), true) => format!("an unfinished {op}"),
-        (None, false) => "uncommitted work".to_string(),
-        (Some(op), false) => format!("an unfinished {op} and uncommitted work"),
-    };
-    let changes = if left.changes.is_empty() {
+    }
+    if let Some(commits) = unpushed_commits(worktree, branch).await {
+        work.push(format!("{commits} that haven't been pushed to `{branch}`"));
+    }
+    if work.is_empty() && unchecked.is_empty() {
+        return String::new();
+    }
+    let has = if work.is_empty() {
         String::new()
     } else {
-        format!("\n\n{}", left.changes_block())
+        format!(
+            " It has {}, which Gru left as it is. Finish or discard that there.",
+            work.join(" and ")
+        )
     };
     format!(
         "\n### Work left in the worktree\n\n\
-         The Minion's worktree has {what}, which Gru left as it is. Finish or discard it in \
-         `{path}`.{changes}\n"
+         The Minion's worktree is `{path}`.{has}{unchecked}{changes}\n"
     )
 }
 
@@ -1684,6 +1839,7 @@ async fn post_escalation_comment(
     failed_checks: &[CheckRun],
     fix_runs: u32,
     worktree: &Path,
+    branch: &str,
     minion_id: &str,
 ) -> Result<()> {
     let mut detail = format!("{}\n\n### Failed Checks\n\n", escalation_intro(fix_runs));
@@ -1707,7 +1863,7 @@ async fn post_escalation_comment(
         }
     }
 
-    detail.push_str(&leftover_section(worktree).await);
+    detail.push_str(&leftover_section(worktree, branch).await);
     detail.push_str(&format!("\n**Labels:** `{}`\n", labels::BLOCKED));
 
     let body = crate::progress_comments::format_escalation_comment(
@@ -1728,6 +1884,7 @@ async fn post_exhaustion_escalation_comment(
     reason: &str,
     fix_runs: u32,
     worktree: &Path,
+    branch: &str,
     minion_id: &str,
 ) -> Result<()> {
     let detail = format!(
@@ -1737,7 +1894,7 @@ async fn post_exhaustion_escalation_comment(
          **Labels:** `{}`\n",
         escalation_intro(fix_runs),
         reason,
-        leftover_section(worktree).await,
+        leftover_section(worktree, branch).await,
         labels::BLOCKED
     );
 
@@ -1802,8 +1959,11 @@ async fn post_escalation_comment_body(
 /// `questions_left` is how many questions the agent may ask; if it asks one, the error is a
 /// [`CiQuestion`] and its commits aren't pushed yet.
 ///
-/// The caller sets `interrupted` when Ctrl-C is pressed. If that happens during a
-/// fix run, no other run is started.
+/// The caller triggers `interrupted` when Ctrl-C is pressed. From then on, no agent
+/// is started. A run that is going on ends too: its finished work is pushed, and
+/// unfinished work is escalated. Otherwise the error is [`CiInterrupted`].
+///
+/// A follow-up run that was cut off earlier ([`PendingFollowUp`]) comes first.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn monitor_and_fix_ci(
     backend: &dyn AgentBackend,
@@ -1816,7 +1976,7 @@ pub(crate) async fn monitor_and_fix_ci(
     events_dir: &Path,
     minion_id: &str,
     questions_left: u32,
-    interrupted: &AtomicBool,
+    interrupted: &ShutdownSignal,
 ) -> Result<bool> {
     monitor_and_fix_ci_within(
         CI_FIX_LIMITS,
@@ -1849,7 +2009,7 @@ async fn monitor_and_fix_ci_within(
     events_dir: &Path,
     minion_id: &str,
     questions_left: u32,
-    interrupted: &AtomicBool,
+    interrupted: &ShutdownSignal,
 ) -> Result<bool> {
     // Tracks whether a fix commit has already been pushed. When true, a
     // subsequent NoChecks result means CI did not trigger after the push
@@ -1861,6 +2021,66 @@ async fn monitor_and_fix_ci_within(
     let mut fix_runs = 0;
     let mut max_fix_runs = MAX_CI_FIX_ATTEMPTS;
     let mut ci_timeouts = 0;
+    // Whether a signal ended the agent. It isn't started again then.
+    let mut agent_stopped = false;
+    // The worktree before the first fix run.
+    let mut baseline = None;
+
+    if is_follow_up_pending(events_dir) {
+        let pending = match PendingFollowUp::load(events_dir) {
+            Ok(pending) => pending,
+            Err(e) => {
+                log::warn!("⚠️  {e:#}");
+                PendingFollowUp::clear(events_dir);
+                return escalate_failed_run(
+                    host,
+                    owner,
+                    repo,
+                    pr_number,
+                    branch,
+                    "A CI fix was cut off before it was done, and Gru couldn't read its record \
+                     of it."
+                        .to_string(),
+                    0,
+                    worktree_path,
+                    minion_id,
+                )
+                .await
+                .into_result();
+            }
+        };
+        let left = LeftoverWork::find(worktree_path, &pending.head_sha).await?;
+        if left.is_unfinished(&pending.baseline) {
+            eprintln!("🔄 Continuing the CI fix that was cut off");
+            fix_runs = pending.fix_runs;
+            if let Some(action) = run_follow_up(
+                limits,
+                backend,
+                host,
+                owner,
+                repo,
+                pr_number,
+                branch,
+                worktree_path,
+                events_dir,
+                minion_id,
+                &left,
+                &pending,
+                interrupted,
+                &mut agent_stopped,
+            )
+            .await?
+            {
+                return action.into_result();
+            }
+            baseline = Some(pending.baseline);
+            if agent_stopped {
+                max_fix_runs = fix_runs;
+            }
+        } else {
+            PendingFollowUp::clear(events_dir);
+        }
+    }
 
     loop {
         // Pick up commits others pushed to the PR branch (e.g. the author of
@@ -1911,6 +2131,7 @@ async fn monitor_and_fix_ci_within(
                 &reason,
                 fix_runs,
                 worktree_path,
+                branch,
                 minion_id,
             )
             .await
@@ -1921,7 +2142,7 @@ async fn monitor_and_fix_ci_within(
         if let Ok(crate::git::SyncedPush::Pushed) = synced {
             eprintln!("📤 Pushed local commits that weren't on the PR yet");
             post_push = true;
-            sleep(limits.post_push_delay).await;
+            let _ = interrupted.sleep(limits.post_push_delay).await;
         }
         if let Err(e) = synced {
             if crate::git::is_remote_fetch_error(&e) {
@@ -1948,6 +2169,7 @@ async fn monitor_and_fix_ci_within(
                 &reason,
                 fix_runs,
                 worktree_path,
+                branch,
                 minion_id,
             )
             .await
@@ -1966,7 +2188,11 @@ async fn monitor_and_fix_ci_within(
         );
 
         // Wait for CI to complete
-        let ci_result = wait_for_ci(host, owner, repo, &head_sha).await?;
+        let ci_result = tokio::select! {
+            biased;
+            () = interrupted.wait() => return Err(CiInterrupted.into()),
+            result = wait_for_ci(host, owner, repo, &head_sha) => result?,
+        };
 
         if matches!(ci_result, CiResult::Timeout) {
             ci_timeouts += 1;
@@ -1997,6 +2223,7 @@ async fn monitor_and_fix_ci_within(
                     ci_timeouts,
                     fix_runs,
                     worktree_path,
+                    branch,
                     minion_id,
                 )
                 .await;
@@ -2015,6 +2242,7 @@ async fn monitor_and_fix_ci_within(
                     &failed_checks,
                     fix_runs,
                     worktree_path,
+                    branch,
                     minion_id,
                 )
                 .await;
@@ -2028,6 +2256,7 @@ async fn monitor_and_fix_ci_within(
                     &head_sha,
                     fix_runs,
                     worktree_path,
+                    branch,
                     minion_id,
                 )
                 .await;
@@ -2037,9 +2266,16 @@ async fn monitor_and_fix_ci_within(
                     CiResult::Failed(checks) => checks,
                     _ => unreachable!(),
                 };
+                // Without it, edits of someone else could pass for the agent's.
+                let baseline = match &mut baseline {
+                    Some(baseline) => baseline,
+                    none => none.insert(
+                        LeftoverWork::find(worktree_path, &head_sha)
+                            .await
+                            .context("Could not check the worktree before the CI fix")?,
+                    ),
+                };
                 fix_runs += 1;
-                // A Ctrl-C before the run isn't meant for the agent.
-                interrupted.store(false, Ordering::Relaxed);
                 let fix_result = run_ci_fix_attempt(
                     limits,
                     backend,
@@ -2055,10 +2291,12 @@ async fn monitor_and_fix_ci_within(
                     failed_checks,
                     fix_runs,
                     questions_left,
+                    baseline,
                     interrupted,
+                    &mut agent_stopped,
                 )
                 .await?;
-                if interrupted.load(Ordering::Relaxed) {
+                if agent_stopped {
                     // Check CI once more, but don't start the agent again.
                     max_fix_runs = fix_runs;
                 }
@@ -2094,6 +2332,34 @@ enum CiFixLoopAction {
     /// The fix couldn't be pushed (already escalated on the PR): stop with
     /// [`CiPushRefused`] so the monitor stops instead of carrying on.
     PushRefused,
+}
+
+impl CiFixLoopAction {
+    /// The result of the loop for an action that ends it.
+    fn into_result(self) -> Result<bool> {
+        match self {
+            Self::Return(passed) => Ok(passed),
+            _ => Err(CiPushRefused.into()),
+        }
+    }
+}
+
+/// Ctrl-C was pressed, so CI isn't awaited or fixed any more.
+#[derive(Debug)]
+pub(crate) struct CiInterrupted;
+
+impl fmt::Display for CiInterrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "interrupted while waiting for or fixing CI")
+    }
+}
+
+impl std::error::Error for CiInterrupted {}
+
+/// Whether `err` (anywhere in its chain) is a [`CiInterrupted`].
+pub(crate) fn is_ci_interrupted(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<CiInterrupted>().is_some())
 }
 
 /// Returned (as an error) by [`monitor_and_fix_ci`] when local commits
@@ -2209,6 +2475,7 @@ async fn escalate_timeout(
     ci_timeouts: u32,
     fix_runs: u32,
     worktree_path: &Path,
+    branch: &str,
     minion_id: &str,
 ) -> Result<bool> {
     eprintln!("🚨 CI timed out {ci_timeouts} times, escalating to human");
@@ -2220,6 +2487,7 @@ async fn escalate_timeout(
         &format!("CI checks timed out {ci_timeouts} times."),
         fix_runs,
         worktree_path,
+        branch,
         minion_id,
     )
     .await
@@ -2237,6 +2505,7 @@ async fn escalate_checks_failed(
     failed_checks: &[CheckRun],
     fix_runs: u32,
     worktree_path: &Path,
+    branch: &str,
     minion_id: &str,
 ) -> Result<bool> {
     eprintln!(
@@ -2251,6 +2520,7 @@ async fn escalate_checks_failed(
         failed_checks,
         fix_runs,
         worktree_path,
+        branch,
         minion_id,
     )
     .await
@@ -2272,6 +2542,7 @@ async fn escalate_no_checks_after_push(
     local_sha: &str,
     fix_runs: u32,
     worktree_path: &Path,
+    branch: &str,
     minion_id: &str,
 ) -> Result<bool> {
     eprintln!(
@@ -2315,6 +2586,7 @@ async fn escalate_no_checks_after_push(
         &reason,
         fix_runs,
         worktree_path,
+        branch,
         minion_id,
     )
     .await
@@ -2332,6 +2604,7 @@ async fn escalate_exhaustion(
     reason: &str,
     fix_runs: u32,
     worktree_path: &Path,
+    branch: &str,
     minion_id: &str,
 ) -> CiFixLoopAction {
     post_exhaustion_escalation_comment(
@@ -2342,6 +2615,7 @@ async fn escalate_exhaustion(
         reason,
         fix_runs,
         worktree_path,
+        branch,
         minion_id,
     )
     .await
@@ -2363,18 +2637,11 @@ async fn escalate_failed_run(
     worktree_path: &Path,
     minion_id: &str,
 ) -> CiFixLoopAction {
-    let commits = match crate::git::has_unpushed_commits(worktree_path, branch).await {
-        Ok(false) => None,
-        Ok(true) => Some("There are"),
-        Err(e) => {
-            log::warn!("⚠️  Could not check for unpushed commits: {e:#}");
-            Some("Gru couldn't check for unpushed commits. There may be")
-        }
-    };
-    if let Some(there_are) = commits {
+    let unpushed = unpushed_commits(worktree_path, branch).await.is_some();
+    if unpushed {
         reason.push_str(&format!(
-            "\n\n{there_are} commits in the worktree that haven't been pushed to `{branch}`. Once \
-             the work there is finished or discarded, run `gru resume {minion_id}` to push them."
+            "\n\nThe PR may lack commits from the worktree, so monitoring stopped. Once the work \
+             there is finished or discarded, run `gru resume {minion_id}` to push them."
         ));
     }
     let escalated = escalate_exhaustion(
@@ -2385,10 +2652,11 @@ async fn escalate_failed_run(
         &reason,
         fix_runs,
         worktree_path,
+        branch,
         minion_id,
     )
     .await;
-    if commits.is_some() {
+    if unpushed {
         CiFixLoopAction::PushRefused
     } else {
         escalated
@@ -2491,7 +2759,9 @@ async fn run_ci_fix_attempt(
     mut failed_checks: Vec<CheckRun>,
     attempt: u32,
     questions_left: u32,
-    interrupted: &AtomicBool,
+    baseline: &LeftoverWork,
+    interrupted: &ShutdownSignal,
+    agent_stopped: &mut bool,
 ) -> Result<CiFixLoopAction> {
     let check_names: Vec<&str> = failed_checks.iter().map(|c| c.name.as_str()).collect();
     eprintln!("❌ CI checks failed: {}", check_names.join(", "));
@@ -2500,10 +2770,7 @@ async fn run_ci_fix_attempt(
 
     let before = LeftoverWork::find(worktree_path, head_sha)
         .await
-        .unwrap_or_else(|e| {
-            log::warn!("⚠️  Could not check the worktree before the CI fix: {e:#}");
-            LeftoverWork::default()
-        });
+        .context("Could not check the worktree before the CI fix")?;
 
     // Invoke agent to fix
     eprintln!(
@@ -2523,111 +2790,95 @@ async fn run_ci_fix_attempt(
         prompt,
         limits.fix,
         questions_left,
+        OnQuota::DiscardOwnEdits,
+        interrupted,
     )
     .await;
-    note_interrupt(&fix_result, interrupted).await;
+    if let Err(e) = &fix_result {
+        if is_ci_quota_paused(e) || ci_question(e).is_some() || is_ci_interrupted(e) {
+            return fix_result.map(|_| CiFixLoopAction::ContinueNoPush);
+        }
+    }
+    let stopped = was_agent_stopped(&fix_result, interrupted).await;
+    *agent_stopped |= stopped;
 
-    // Ctrl-C: no other run will finish the work, and its commits must not be
-    // pushed without the rest.
-    if interrupted.load(Ordering::Relaxed) {
-        let unfinished = match LeftoverWork::find(worktree_path, head_sha).await {
-            Ok(left) => left.operation.is_some() || left.has_new_changes(&before),
-            Err(e) => {
-                log::warn!("⚠️  Could not check what the CI fix left behind: {e:#}");
-                true
-            }
+    // A run that hit its limit may have been almost done. Its work isn't pushed
+    // unchecked, so let the agent finish or undo it. After Ctrl-C nobody will, and
+    // the commits must not be pushed without the rest.
+    let timeout = fix_result
+        .as_ref()
+        .err()
+        .filter(|e| agent_runner::is_stuck_or_timeout_error(e))
+        .map(|e| e.to_string());
+    if stopped || timeout.is_some() {
+        let stop_reason = match &timeout {
+            Some(timeout) if !stopped => timeout.as_str(),
+            _ => "it was interrupted",
         };
-        if unfinished {
-            eprintln!("🚨 The interrupted CI fix left unfinished work, escalating to human");
+        let failure = match LeftoverWork::find(worktree_path, head_sha).await {
+            Err(e) => Some(format!("Gru couldn't check what it left behind: {e:#}")),
+            Ok(left) if stopped => left
+                .is_unfinished(baseline)
+                .then(|| "Its work isn't finished".to_string()),
+            Ok(left) if left.is_new(baseline) => {
+                eprintln!(
+                    "⏱️  The CI fix stopped with unfinished work ({stop_reason}); asking {} to finish it...",
+                    backend.name()
+                );
+                let pending = PendingFollowUp {
+                    head_sha: head_sha.to_string(),
+                    baseline: baseline.clone(),
+                    failed_checks,
+                    fix_runs: attempt,
+                    timeout: stop_reason.to_string(),
+                };
+                match pending.save(events_dir) {
+                    Err(e) => Some(format!("Gru couldn't prepare a follow-up run: {e:#}")),
+                    Ok(()) => {
+                        let ended = run_follow_up(
+                            limits,
+                            backend,
+                            host,
+                            owner,
+                            repo,
+                            pr_number,
+                            branch,
+                            worktree_path,
+                            events_dir,
+                            minion_id,
+                            &left,
+                            &pending,
+                            interrupted,
+                            agent_stopped,
+                        )
+                        .await?;
+                        if let Some(action) = ended {
+                            return Ok(action);
+                        }
+                        fix_result = Ok(0);
+                        None
+                    }
+                }
+            }
+            Ok(_) => None,
+        };
+        if let Some(failure) = failure {
+            eprintln!("🚨 The CI fix stopped ({stop_reason}). {failure}; escalating to human");
             return Ok(escalate_failed_run(
                 host,
                 owner,
                 repo,
                 pr_number,
                 branch,
-                "The CI fix was interrupted before it was done.".to_string(),
+                format!(
+                    "The CI fix stopped before it was done: {stop_reason}. {}.",
+                    sanitize_push_failure_stderr(&failure)
+                ),
                 attempt,
                 worktree_path,
                 minion_id,
             )
             .await);
-        }
-    }
-
-    // A run that hit its limit may have been almost done. Its work isn't pushed
-    // unchecked, so let the agent finish or undo it.
-    let timeout = fix_result
-        .as_ref()
-        .err()
-        .filter(|e| agent_runner::is_stuck_or_timeout_error(e))
-        .map(|e| e.to_string());
-    if let Some(timeout) = timeout.filter(|_| !interrupted.load(Ordering::Relaxed)) {
-        let left = LeftoverWork::find(worktree_path, head_sha)
-            .await
-            .unwrap_or_else(|e| {
-                log::warn!("⚠️  Could not check what the CI fix left behind: {e:#}");
-                LeftoverWork::default()
-            });
-        if left.is_new(&before) {
-            eprintln!(
-                "⏱️  The CI fix stopped with unfinished work ({timeout}); asking {} to finish it...",
-                backend.name()
-            );
-            let follow_up = invoke_ci_fix(
-                backend,
-                worktree_path,
-                events_dir,
-                host,
-                branch,
-                follow_up_prompt(&left, &before, &failed_checks, head_sha, worktree_path),
-                limits.follow_up,
-                // It may not ask: a question would leave the work unfinished again.
-                0,
-            )
-            .await;
-            note_interrupt(&follow_up, interrupted).await;
-            let failure = match follow_up {
-                Err(e) if is_ci_quota_paused(&e) => return Err(e),
-                Ok(0) => None,
-                Ok(code) => Some(format!("the agent exited with code {code}")),
-                Err(e) => Some(format!("{e:#}")),
-            };
-            let unfinished = match LeftoverWork::find(worktree_path, head_sha).await {
-                Ok(left) if left.operation.is_some() || left.has_new_changes(&before) => {
-                    Some(failure.unwrap_or_else(|| "it didn't finish the work".to_string()))
-                }
-                // Nothing is left half done. If there are commits, CI can check them.
-                Ok(_) => {
-                    if let Some(failure) = failure {
-                        eprintln!("⚠️  The follow-up run failed: {failure}");
-                    }
-                    None
-                }
-                Err(e) => Some(format!("the worktree can't be checked: {e:#}")),
-            };
-            if let Some(failure) = unfinished {
-                eprintln!(
-                    "🚨 The follow-up run left unfinished work ({failure}), escalating to human"
-                );
-                let reason = format!(
-                    "The CI fix stopped before it was done: {timeout}. A follow-up run to \
-                     finish its work failed too: {}.",
-                    sanitize_push_failure_stderr(&failure)
-                );
-                return Ok(escalate_failed_run(
-                    host,
-                    owner,
-                    repo,
-                    pr_number,
-                    branch,
-                    reason,
-                    attempt,
-                    worktree_path,
-                    minion_id,
-                )
-                .await);
-            }
-            fix_result = Ok(0);
         }
     }
 
@@ -2640,7 +2891,6 @@ async fn run_ci_fix_attempt(
                 );
             }
         }
-        Err(e) if is_ci_quota_paused(&e) || ci_question(&e).is_some() => return Err(e),
         Err(e) => {
             eprintln!("⚠️  Agent CI fix failed: {}", e);
             match decide_after_no_commits(attempt, MAX_CI_FIX_ATTEMPTS) {
@@ -2687,6 +2937,7 @@ async fn run_ci_fix_attempt(
                     "The last CI fix attempt produced no new commits.",
                     attempt,
                     worktree_path,
+                    branch,
                     minion_id,
                 )
                 .await);
@@ -2742,6 +2993,7 @@ async fn run_ci_fix_attempt(
             &reason,
             attempt,
             worktree_path,
+            branch,
             minion_id,
         )
         .await;
@@ -2753,21 +3005,112 @@ async fn run_ci_fix_attempt(
         "⏳ Waiting {}s for CI to register new checks...",
         limits.post_push_delay.as_secs()
     );
-    sleep(limits.post_push_delay).await;
+    let _ = interrupted.sleep(limits.post_push_delay).await;
 
     // Loop continues to check CI again
     Ok(CiFixLoopAction::Continue)
 }
 
-/// Sets `interrupted` if the agent's exit code says that Ctrl-C or SIGTERM ended
-/// it. Otherwise gives the caller's Ctrl-C listener a moment to set it: the agent
-/// gets the signal too, and may handle it and exit with any code.
-async fn note_interrupt(run: &Result<i32>, interrupted: &AtomicBool) {
-    if matches!(run, Ok(130 | 143)) {
-        interrupted.store(true, Ordering::Relaxed);
-    } else {
-        sleep(INTERRUPT_GRACE).await;
+/// Runs the agent to finish or undo `left`, what a timed-out CI fix left in the
+/// worktree. `pending` must be saved already. It stays if the agent's quota or
+/// Ctrl-C (before the start) keeps the run from ending, which is an error.
+///
+/// Returns `None` if nothing is left half done, and the action that ends the loop
+/// (after escalating) otherwise.
+#[allow(clippy::too_many_arguments)]
+async fn run_follow_up(
+    limits: CiFixLimits,
+    backend: &dyn AgentBackend,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    branch: &str,
+    worktree_path: &Path,
+    events_dir: &Path,
+    minion_id: &str,
+    left: &LeftoverWork,
+    pending: &PendingFollowUp,
+    interrupted: &ShutdownSignal,
+    agent_stopped: &mut bool,
+) -> Result<Option<CiFixLoopAction>> {
+    let result = invoke_ci_fix(
+        backend,
+        worktree_path,
+        events_dir,
+        host,
+        branch,
+        follow_up_prompt(
+            left,
+            &pending.baseline,
+            &pending.failed_checks,
+            &pending.head_sha,
+            worktree_path,
+        ),
+        limits.follow_up,
+        // It may not ask: a question would leave the work unfinished again.
+        0,
+        OnQuota::Keep,
+        interrupted,
+    )
+    .await;
+    if let Err(e) = &result {
+        if is_ci_quota_paused(e) || is_ci_interrupted(e) {
+            return result.map(|_| None);
+        }
     }
+    *agent_stopped |= was_agent_stopped(&result, interrupted).await;
+    let failure = match result {
+        Ok(0) => None,
+        Ok(code) => Some(format!("the agent exited with code {code}")),
+        Err(e) => Some(format!("{e:#}")),
+    };
+    let unfinished = match LeftoverWork::find(worktree_path, &pending.head_sha).await {
+        Ok(left) if left.is_unfinished(&pending.baseline) => {
+            Some(failure.unwrap_or_else(|| "it didn't finish the work".to_string()))
+        }
+        // Nothing is left half done. If there are commits, CI can check them.
+        Ok(_) => {
+            if let Some(failure) = failure {
+                eprintln!("⚠️  The follow-up run failed: {failure}");
+            }
+            None
+        }
+        Err(e) => Some(format!("the worktree can't be checked: {e:#}")),
+    };
+    PendingFollowUp::clear(events_dir);
+    let Some(failure) = unfinished else {
+        return Ok(None);
+    };
+    eprintln!("🚨 The follow-up run left unfinished work ({failure}), escalating to human");
+    let reason = format!(
+        "The CI fix stopped before it was done: {}. A follow-up run to finish its work failed \
+         too: {}.",
+        pending.timeout,
+        sanitize_push_failure_stderr(&failure)
+    );
+    Ok(Some(
+        escalate_failed_run(
+            host,
+            owner,
+            repo,
+            pr_number,
+            branch,
+            reason,
+            pending.fix_runs,
+            worktree_path,
+            minion_id,
+        )
+        .await,
+    ))
+}
+
+/// Whether a signal ended the agent: its exit code says so, or Ctrl-C was pressed.
+/// The agent gets Ctrl-C too, and may handle it and exit with any code, so this
+/// gives the caller's listener a moment to notice.
+async fn was_agent_stopped(run: &Result<i32>, interrupted: &ShutdownSignal) -> bool {
+    matches!(run, Ok(130 | 143))
+        || interrupted.sleep(INTERRUPT_GRACE).await == crate::shutdown::SleepOutcome::Cancelled
 }
 
 /// Computes a human-readable duration string from start/end timestamps
@@ -3872,6 +4215,8 @@ mod tests {
             String::new(),
             CI_FIX_LIMITS.fix,
             0,
+            OnQuota::DiscardOwnEdits,
+            &ShutdownSignal::new(),
         )
         .await
         .unwrap_err();
@@ -3887,6 +4232,7 @@ mod tests {
             false,
         );
         let events = tempfile::tempdir().unwrap();
+        let interrupted = ShutdownSignal::new();
         let run = |left| {
             invoke_ci_fix(
                 &backend,
@@ -3897,6 +4243,8 @@ mod tests {
                 String::new(),
                 CI_FIX_LIMITS.fix,
                 left,
+                OnQuota::DiscardOwnEdits,
+                &interrupted,
             )
         };
         let err = run(1).await.unwrap_err().context("CI fix");
@@ -3954,6 +4302,8 @@ mod tests {
             String::new(),
             CI_FIX_LIMITS.fix,
             0,
+            OnQuota::DiscardOwnEdits,
+            &ShutdownSignal::new(),
         )
         .await
         .unwrap_err();
@@ -3981,6 +4331,8 @@ mod tests {
             String::new(),
             CI_FIX_LIMITS.fix,
             0,
+            OnQuota::DiscardOwnEdits,
+            &ShutdownSignal::new(),
         )
         .await
         .unwrap_err();
@@ -4183,11 +4535,11 @@ mod tests {
         /// Runs the loop. The agent's n-th run executes `runs[n - 1]` in the
         /// checkout, where `hang` keeps it going until its time is up.
         async fn run(&self, runs: &[&str]) -> Result<bool> {
-            self.run_until(runs, &AtomicBool::new(false)).await
+            self.run_until(runs, &ShutdownSignal::new()).await
         }
 
-        /// [`run`](Self::run) with the flag that Ctrl-C sets.
-        async fn run_until(&self, runs: &[&str], interrupted: &AtomicBool) -> Result<bool> {
+        /// [`run`](Self::run) with the signal that Ctrl-C triggers.
+        async fn run_until(&self, runs: &[&str], interrupted: &ShutdownSignal) -> Result<bool> {
             let cases: String = runs
                 .iter()
                 .enumerate()
@@ -4202,15 +4554,13 @@ mod tests {
                 self.repo.display()
             );
             let backend = crate::agent::test_support::ScriptBackend::new(&script, false);
-            // Only runs that hang have to hit their limit. The others, and what a
-            // run does before it hangs, need time to finish on a busy machine.
-            let limit = |run: Option<&&str>, hang| {
-                let hangs = run.is_some_and(|run| run.contains("hang"));
-                Duration::from_secs(if hangs { hang } else { 120 })
-            };
+            // Only runs that hang have to hit their limit: the fix, and also the
+            // follow-up if two of them hang. The others, and what a run does before
+            // it hangs, need time to finish on a busy machine.
+            let hanging = runs.iter().filter(|run| run.contains("hang")).count();
             let limits = CiFixLimits {
-                fix: limit(runs.first(), 5),
-                follow_up: limit(runs.get(1), 1),
+                fix: Duration::from_secs(if hanging > 0 { 5 } else { 120 }),
+                follow_up: Duration::from_secs(if hanging > 1 { 1 } else { 120 }),
                 post_push_delay: Duration::ZERO,
             };
             monitor_and_fix_ci_within(
@@ -4332,7 +4682,7 @@ mod tests {
             Err(calls) => {
                 let comment = escalation(&calls);
                 assert!(comment.contains("**2/2** attempts"), "{comment}");
-                assert!(comment.contains("has uncommitted work"), "{comment}");
+                assert!(comment.contains("It has uncommitted work"), "{comment}");
                 return;
             }
         };
@@ -4352,9 +4702,9 @@ mod tests {
                 let comment = escalation(&calls);
                 assert!(comment.contains("**1/2** attempts"), "{comment}");
                 assert!(comment.contains("exited with code 1"), "{comment}");
-                assert!(comment.contains("has uncommitted work"), "{comment}");
+                assert!(comment.contains("It has uncommitted work"), "{comment}");
                 assert!(comment.contains("/repo`"), "{comment}");
-                assert!(!comment.contains("haven't been pushed"), "{comment}");
+                assert!(!comment.contains("been pushed"), "{comment}");
                 return;
             }
         };
@@ -4386,11 +4736,49 @@ mod tests {
         assert_eq!(l.pushed("%s"), "pr");
     }
 
+    /// A quota stop keeps the work of the follow-up and of the fix before it, and
+    /// the next call finishes both before it pushes anything.
+    #[cfg(unix)]
+    async fn check_quota_stop_of_follow_up(l: &FixLoop, runs: &[&str]) {
+        let marker = l.tmp.path().join("events");
+        let err = l.run(runs).await.unwrap_err();
+        assert!(is_ci_quota_paused(&err), "{err:#}");
+        assert_eq!(l.pushed("%s"), "pr");
+        assert!(is_follow_up_pending(&marker));
+
+        assert!(l.run(runs).await.unwrap());
+        assert!(!is_follow_up_pending(&marker));
+        assert!(l.prompt(3).unwrap().contains("## Unfinished work"));
+        assert!(l.prompt(4).is_none());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_quota_stop_of_follow_up_keeps_the_work() {
-        let test = "test_quota_stop_of_follow_up_keeps_the_work";
-        let l = match FixLoop::start(test, "fail") {
+    async fn test_quota_stop_of_follow_up_keeps_its_edits() {
+        let test = "test_quota_stop_of_follow_up_keeps_its_edits";
+        let l = match FixLoop::start(test, "fail_first") {
+            Ok(l) => l,
+            Err(calls) => {
+                assert!(
+                    !calls.iter().any(|c| c.contains("pr comment")),
+                    "{calls:#?}"
+                );
+                return;
+            }
+        };
+        // The follow-up starts with a clean checkout: there is only a commit.
+        let first = "echo x > g; git add g; git commit -qm part; hang";
+        let second = "echo half > f; echo 'usage limit reached' >&2; exit 1";
+        check_quota_stop_of_follow_up(&l, &[first, second, "git commit -qam rest"]).await;
+        assert_eq!(l.pushed("%s"), "rest");
+        assert_eq!(l.git(&["show", "FETCH_HEAD:f"]), "half");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_quota_stop_of_follow_up_keeps_a_merge() {
+        let test = "test_quota_stop_of_follow_up_keeps_a_merge";
+        let l = match FixLoop::start(test, "fail_first") {
             Ok(l) => l,
             Err(calls) => {
                 assert!(
@@ -4401,9 +4789,246 @@ mod tests {
             }
         };
         let quota = "echo 'usage limit reached' >&2; exit 1";
-        let err = l.run(&["echo half > f; hang", quota]).await.unwrap_err();
-        assert!(is_ci_quota_paused(&err), "{err:#}");
-        assert_eq!(l.git(&["diff", "--name-only"]), "f");
+        let last = "echo both > f; git add f; git commit -qm merged";
+        check_quota_stop_of_follow_up(&l, &["git merge main; hang", quota, last]).await;
+        assert_eq!(l.pushed("%s"), "merged");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unreadable_follow_up_record_escalates() {
+        let test = "test_unreadable_follow_up_record_escalates";
+        let l = match FixLoop::start(test, "fail") {
+            Ok(l) => l,
+            Err(calls) => {
+                assert!(escalation(&calls).contains("couldn't read its record"));
+                return;
+            }
+        };
+        let minion_dir = l.tmp.path().join("events");
+        std::fs::write(minion_dir.join(FOLLOW_UP_MARKER), "{").unwrap();
+        l.commit("g", "unchecked");
+        let err = l.run(&[]).await.unwrap_err();
+        assert!(is_ci_push_refused(&err), "{err:#}");
+        assert_eq!(l.pushed("%s"), "pr");
+        assert!(!is_follow_up_pending(&minion_dir));
+    }
+
+    /// Edits of the first fix run stay the agent's own in the second one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_follow_up_must_finish_edits_of_an_earlier_fix_run() {
+        let test = "test_follow_up_must_finish_edits_of_an_earlier_fix_run";
+        let l = match FixLoop::start(test, "fail") {
+            Ok(l) => l,
+            Err(calls) => {
+                let comment = escalation(&calls);
+                assert!(comment.contains("**2/2** attempts"), "{comment}");
+                assert!(comment.contains("didn't finish the work"), "{comment}");
+                return;
+            }
+        };
+        let second = "echo x > g; git add g; git commit -qm part; hang";
+        let runs = ["echo half > f; exit 1", second, "exit 0"];
+        let err = l.run(&runs).await.unwrap_err();
+        assert!(is_ci_push_refused(&err), "{err:#}");
+        assert_eq!(l.pushed("%s"), "pr");
+    }
+
+    /// During a rebase, HEAD can be on a pushed commit while the branch isn't.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unfinished_rebase_counts_as_unpushed_commits() {
+        let test = "test_unfinished_rebase_counts_as_unpushed_commits";
+        let l = match FixLoop::start(test, "fail") {
+            Ok(l) => l,
+            Err(calls) => {
+                let comment = escalation(&calls);
+                assert!(comment.contains("an unfinished rebase"), "{comment}");
+                assert!(comment.contains("possibly commits"), "{comment}");
+                return;
+            }
+        };
+        let pushed = l.git(&["rev-parse", "HEAD"]);
+        let first = "echo x > g; git add g; git commit -qm fix; git rebase -x false HEAD~2; hang";
+        let err = l.run(&[first, "exit 1"]).await.unwrap_err();
+        assert!(is_ci_push_refused(&err), "{err:#}");
+        assert_eq!(l.git(&["rev-parse", "HEAD"]), pushed);
+        assert_eq!(l.git(&["log", "-1", "--format=%s", "b"]), "fix");
+    }
+
+    /// Without knowing what was there before, the agent isn't started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_no_fix_run_if_the_worktree_cannot_be_checked() {
+        let test = "test_no_fix_run_if_the_worktree_cannot_be_checked";
+        let l = match FixLoop::start(test, "fail") {
+            Ok(l) => l,
+            Err(calls) => {
+                assert!(
+                    !calls.iter().any(|c| c.contains("pr comment")),
+                    "{calls:#?}"
+                );
+                return;
+            }
+        };
+        // `git diff` fails with this, but `git fetch` doesn't.
+        l.git(&["config", "diff.algorithm", "broken"]);
+        let err = l.run(&["exit 0"]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("before the CI fix"), "{err:#}");
+        assert!(l.prompt(1).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failed_check_after_a_timeout_escalates() {
+        let test = "test_failed_check_after_a_timeout_escalates";
+        let l = match FixLoop::start(test, "fail") {
+            Ok(l) => l,
+            Err(calls) => {
+                let comment = escalation(&calls);
+                assert!(comment.contains("couldn't check what it left"), "{comment}");
+                assert!(comment.contains("/repo`"), "{comment}");
+                return;
+            }
+        };
+        let run =
+            "echo x > g; git add g; git commit -qm part; git config diff.algorithm broken; hang";
+        let err = l.run(&[run]).await.unwrap_err();
+        assert!(is_ci_push_refused(&err), "{err:#}");
+        assert!(l.prompt(2).is_none());
+        l.git(&["config", "--unset", "diff.algorithm"]);
+        assert_eq!(l.pushed("%s"), "pr");
+    }
+
+    /// The comment about a refused push says where the commits are.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_refused_push_reports_the_commits_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = "test_refused_push_reports_the_commits_left";
+        let l = match FixLoop::start(test, "fail") {
+            Ok(l) => l,
+            Err(calls) => {
+                let comment = escalation(&calls);
+                assert!(
+                    comment.contains("It has commits that haven't been pushed to `b`"),
+                    "{comment}"
+                );
+                assert!(comment.contains("/repo`"), "{comment}");
+                return;
+            }
+        };
+        let hooks = l.tmp.path().join("origin.git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = "echo x > g; git add g; git commit -qm fix";
+        let err = l.run(&[run]).await.unwrap_err();
+        assert!(is_ci_push_refused(&err), "{err:#}");
+    }
+
+    /// Ctrl-C while CI is running ends the wait, and no agent is started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_interrupt_while_waiting_for_ci() {
+        let l = match FixLoop::start("test_interrupt_while_waiting_for_ci", "pending") {
+            Ok(l) => l,
+            Err(calls) => {
+                assert!(calls.iter().any(|c| c.contains(" sha=")), "{calls:#?}");
+                assert!(
+                    !calls.iter().any(|c| c.contains("pr comment")),
+                    "{calls:#?}"
+                );
+                return;
+            }
+        };
+        let interrupted = ShutdownSignal::new();
+        let press_ctrl_c = async {
+            sleep(Duration::from_secs(3)).await;
+            interrupted.trigger();
+        };
+        let (result, ()) = tokio::join!(l.run_until(&["exit 0"], &interrupted), press_ctrl_c);
+        let err = result.unwrap_err();
+        assert!(is_ci_interrupted(&err), "{err:#}");
+        assert!(l.prompt(1).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_no_agent_is_started_after_an_interrupt() {
+        let backend = crate::agent::test_support::ScriptBackend::new("exit 0", false);
+        let dir = tempfile::tempdir().unwrap();
+        let interrupted = ShutdownSignal::new();
+        interrupted.trigger();
+        let err = invoke_ci_fix(
+            &backend,
+            dir.path(),
+            dir.path(),
+            "github.com",
+            "b",
+            String::new(),
+            CI_FIX_LIMITS.fix,
+            0,
+            OnQuota::Keep,
+            &interrupted,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_ci_interrupted(&err), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_leftover_work_compares_each_file_with_its_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let write = |file: &str, text: &str| std::fs::write(repo.join(file), text).unwrap();
+        git(&["init", "-q"]);
+        write("a", "base\n");
+        write("b", "base\n");
+        git(&["add", "a", "b"]);
+        git(&["commit", "-qm", "base"]);
+
+        // Committing one of two earlier edits leaves the other as it was.
+        write("a", "edit\n");
+        write("b", "edit\n");
+        let baseline = LeftoverWork::find(repo, "").await.unwrap();
+        git(&["commit", "-qm", "a", "a"]);
+        let left = LeftoverWork::find(repo, "").await.unwrap();
+        assert_eq!(left.files.len(), 1);
+        assert!(!left.is_unfinished(&baseline));
+        write("b", "another edit\n");
+        let left = LeftoverWork::find(repo, "").await.unwrap();
+        assert!(left.is_unfinished(&baseline));
+        git(&["checkout", "-q", "b"]);
+
+        // A staged change counts even if the working copy equals HEAD.
+        let stage = |text: &str| {
+            write("a", text);
+            git(&["add", "a"]);
+            write("a", "edit\n");
+        };
+        stage("staged\n");
+        let baseline = LeftoverWork::find(repo, "").await.unwrap();
+        assert!(!baseline.is_unfinished(&baseline));
+        stage("restaged\n");
+        let left = LeftoverWork::find(repo, "").await.unwrap();
+        assert_eq!(left.changes, baseline.changes);
+        assert!(left.is_unfinished(&baseline));
     }
 
     /// Ctrl-C ends the agent; the loop must not start it again.
@@ -4430,16 +5055,16 @@ mod tests {
             Err(calls) => {
                 let comment = escalation(&calls);
                 assert!(comment.contains("**1/2** attempts"), "{comment}");
-                assert!(comment.contains("has uncommitted work"), "{comment}");
+                assert!(comment.contains("It has uncommitted work"), "{comment}");
                 return;
             }
         };
-        let interrupted = AtomicBool::new(false);
+        let interrupted = ShutdownSignal::new();
         let press_ctrl_c = async {
             while l.prompt(1).is_none() {
                 sleep(Duration::from_millis(20)).await;
             }
-            interrupted.store(true, Ordering::Relaxed);
+            interrupted.trigger();
         };
         let runs = ["echo half > f; hang"];
         let (passed, ()) = tokio::join!(l.run_until(&runs, &interrupted), press_ctrl_c);
@@ -4496,7 +5121,7 @@ mod tests {
     #[test]
     fn test_follow_up_prompt_aborts_a_rebase() {
         let left = LeftoverWork {
-            operation: Some("rebase"),
+            operation: Some("rebase".to_string()),
             ..Default::default()
         };
         let before = LeftoverWork::default();
@@ -4514,9 +5139,9 @@ mod tests {
             Ok(l) => l,
             Err(calls) => {
                 let comment = escalation(&calls);
-                assert!(comment.contains("was interrupted"), "{comment}");
+                assert!(comment.contains("it was interrupted"), "{comment}");
                 assert!(comment.contains("haven't been pushed"), "{comment}");
-                assert!(comment.contains("has uncommitted work"), "{comment}");
+                assert!(comment.contains("It has uncommitted work"), "{comment}");
                 return;
             }
         };
