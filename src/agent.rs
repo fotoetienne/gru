@@ -101,6 +101,9 @@ pub(crate) enum AgentEvent {
     Answer {
         /// The number of the question.
         n: u32,
+        /// The reply's comment ID on GitHub. Every run that gets the reply logs
+        /// it, so it can be there more than once.
+        comment_id: u64,
         /// GitHub login of who wrote the reply.
         author: String,
         /// The full reply.

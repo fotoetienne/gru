@@ -13,7 +13,9 @@ mod worktree;
 pub(crate) use adopt::{handle_adopt, run_adopted_pipeline, AdoptOptions, ADOPT_COMMAND};
 pub(crate) use agent::{continuation_prompt, EXTRA_CONTEXT_FILENAME, PROMPT_FILENAME};
 pub(crate) use helpers::update_orchestration_phase;
-pub(crate) use question::{report_unstarted_resume, Replies};
+pub(crate) use question::{
+    report_missing_question, report_unstarted_resume, QuestionThread, Replies,
+};
 pub(crate) use resolve::fetch_issue_details;
 use resolve::{check_existing_minions, claim_issue, resolve_issue};
 use types::ExistingMinionCheck;

@@ -1812,7 +1812,7 @@ esac"#,
             );
         }
 
-        fn answers(fx: &Fixture) -> Vec<(String, String)> {
+        fn answers(fx: &Fixture) -> Vec<(u64, String, String)> {
             let events = fx
                 .home
                 .join(".gru/work/o/r/minion/issue-42-M001/events.jsonl");
@@ -1822,9 +1822,12 @@ esac"#,
                 .filter_map(|line| {
                     let event = serde_json::from_str::<crate::agent::TimestampedEvent>(line);
                     match event.ok()?.event {
-                        crate::agent::AgentEvent::Answer { n: 1, author, text } => {
-                            Some((author, text))
-                        }
+                        crate::agent::AgentEvent::Answer {
+                            n: 1,
+                            comment_id,
+                            author,
+                            text,
+                        } => Some((comment_id, author, text)),
                         _ => None,
                     }
                 })
@@ -1853,7 +1856,8 @@ esac"#,
             }
             assert!(!claude.contains("Build is green"), "{claude}");
             assert!(!claude.contains("Hello from Gru"), "{claude}");
-            let expected = ["Take B", "and add tests"].map(|t| ("me".to_string(), t.to_string()));
+            let expected = [(2, "Take B"), (5, "and add tests")]
+                .map(|(id, t)| (id, "me".to_string(), t.to_string()));
             assert_eq!(answers(&fx), expected);
             let gh = fx.gh_calls();
             assert!(gh.contains("--add-label gru:in-progress"), "{gh}");

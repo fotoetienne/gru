@@ -217,7 +217,10 @@ pub(crate) async fn run_agent_phase(
         )
         .await
         {
-            Ok(found) => replies = Some(found),
+            Ok(question::QuestionThread::Found(found)) => replies = Some(found),
+            Ok(question::QuestionThread::Missing { .. }) => {
+                log::warn!("⚠️  The question is gone from issue #{issue_num}")
+            }
             Err(e) => log::warn!("⚠️  Failed to read the replies to the question: {e:#}"),
         }
     }

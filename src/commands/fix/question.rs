@@ -103,6 +103,11 @@ fn question_marker(minion_id: &str, n: u32) -> String {
     format!("<!-- gru:question minion_id={minion_id} n={n} -->")
 }
 
+/// How the comment that says question `n` is gone starts.
+fn missing_marker(minion_id: &str, n: u32) -> String {
+    format!("<!-- gru:question-missing minion_id={minion_id} n={n} -->")
+}
+
 /// The issue comment for question `n`. The hidden marker on its first line
 /// lets later steps find the question and the answers after it.
 /// `n` goes into the marker; `count` is how many questions were posted,
@@ -139,6 +144,16 @@ impl Reply {
             "OWNER" | "MEMBER" | "COLLABORATOR"
         )
     }
+}
+
+/// What the issue says about a Minion's latest question.
+pub(crate) enum QuestionThread {
+    Found(Replies),
+    /// The question's comment was deleted or its marker edited out, so nothing
+    /// tells which comments answer it. `reported`: Gru said so on the issue.
+    Missing {
+        reported: bool,
+    },
 }
 
 /// A question and the replies to it, oldest first.
@@ -190,7 +205,8 @@ impl Replies {
         })
     }
 
-    /// Reads the replies to the Minion's latest question from the issue.
+    /// Reads the replies to the Minion's latest question from the issue. An error
+    /// means that the comments couldn't be read.
     pub(crate) async fn fetch(
         host: &str,
         owner: &str,
@@ -198,10 +214,17 @@ impl Replies {
         issue_num: u64,
         minion_id: &str,
         n: u32,
-    ) -> Result<Self> {
+    ) -> Result<QuestionThread> {
         let comments = crate::github::list_issue_comments(host, owner, repo, issue_num).await?;
-        Self::find(&comments, minion_id, n).with_context(|| {
-            format!("Question {n} of Minion {minion_id} isn't on issue #{issue_num}")
+        Ok(match Self::find(&comments, minion_id, n) {
+            Some(replies) => QuestionThread::Found(replies),
+            None => {
+                let marker = missing_marker(minion_id, n);
+                let reported = comments
+                    .iter()
+                    .any(|c| c.body.as_deref().is_some_and(|b| b.starts_with(&marker)));
+                QuestionThread::Missing { reported }
+            }
         })
     }
 
@@ -260,6 +283,7 @@ impl Replies {
         for reply in &self.replies {
             let event = AgentEvent::Answer {
                 n: self.n,
+                comment_id: reply.id,
                 author: reply.author.clone(),
                 text: reply.text.clone(),
             };
@@ -460,9 +484,34 @@ pub(crate) async fn report_unstarted_resume(
         info.orchestration_phase == OrchestrationPhase::Waiting && !info.is_running()
     };
     if record_failed_answer(minion_id, Some(reply), idle).await? {
-        crate::github::mark_issue_waiting_via_cli(host, owner, repo, issue_num).await?;
+        // The reply is dealt with, so this is no reason to try again.
+        if let Err(e) =
+            crate::github::mark_issue_waiting_via_cli(host, owner, repo, issue_num).await
+        {
+            log::warn!("⚠️  Failed to label issue #{issue_num}: {e:#}");
+        }
     }
     Ok(())
+}
+
+/// Says on the issue that question `n` is gone, so the Lab can't tell when it
+/// is answered.
+pub(crate) async fn report_missing_question(
+    (host, owner, repo): (&str, &str, &str),
+    issue_num: u64,
+    minion_id: &str,
+    n: u32,
+) -> Result<()> {
+    let comment = format!(
+        "{marker}\n\
+         ⚠️ **The question of Minion `{minion_id}` is gone from this issue**\n\n\
+         Its comment was deleted or changed, so Gru can't tell which comments answer it and \
+         won't continue by itself. The Minion is still waiting, with its work and session kept. \
+         To continue, run `gru resume {minion_id} --prompt \"<your answer>\"`.{signature}",
+        marker = missing_marker(minion_id, n),
+        signature = minion_signature(minion_id),
+    );
+    crate::github::post_comment_via_cli(host, owner, repo, issue_num, &comment).await
 }
 
 /// Makes the Minion wait again if `applies` to it. Returns whether it did.
