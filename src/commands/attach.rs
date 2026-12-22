@@ -491,64 +491,27 @@ fn unsupported_attach_message(agent_name: &str, minion_id: &str) -> Option<Strin
     ))
 }
 
-/// Graceful stop timeout before escalating to hard kill.
-const AUTO_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Auto-stops a running Minion so `attach` can take over interactively.
 ///
-/// Strategy: send SIGTERM via the registry PID (or fall back to pgrep), then
-/// wait up to 10 seconds for the process to exit. If it's still alive after
-/// the timeout, hard-kill it.
+/// Sends SIGTERM to the worker and everything it started, and kills what is
+/// left after the grace period. Fails if something survives even that: two
+/// agents must not work in the same checkout.
 async fn auto_stop_minion(minion_id: &str, worktree_path: &std::path::Path) -> Result<()> {
+    use super::stop::{stop_processes, Lock};
+
     println!("Stopping Minion {}... attaching.", minion_id);
 
-    // Try graceful termination first
-    let pid_terminated = super::stop::terminate_via_registry_pid(minion_id, false).await;
-
-    if !pid_terminated {
-        // Legacy fallback: scan for processes via pgrep
-        super::stop::terminate_agent_in_worktree(worktree_path, false).await?;
+    // The lock is taken later, just before the agent starts.
+    let mut stopped = stop_processes(minion_id, worktree_path, false, Lock::Ignore).await?;
+    if !stopped.is_complete() {
+        println!("Force-killing Minion {minion_id}: it didn't stop in time.");
+        stopped = stop_processes(minion_id, worktree_path, true, Lock::Ignore).await?;
     }
-
-    // Wait for the process to actually exit (up to 10s), then hard-kill
-    let mid = minion_id.to_string();
-    let deadline = tokio::time::Instant::now() + AUTO_STOP_TIMEOUT;
-    loop {
-        // Check if process is still alive via registry PID
-        let mid_clone = mid.clone();
-        let still_alive = match with_registry(move |reg| {
-            Ok(reg.get(&mid_clone).map(|info| {
-                info.pid
-                    .map(|pid| is_process_alive_with_start_time(pid, info.pid_start_time))
-                    .unwrap_or(false)
-            }))
-        })
-        .await
-        {
-            Ok(Some(alive)) => alive,
-            _ => false,
-        };
-
-        if !still_alive {
-            break;
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            // Hard-kill after timeout
-            println!("Force-killing Minion {} after 10s timeout.", minion_id);
-            let killed = super::stop::terminate_via_registry_pid(minion_id, true).await;
-            if !killed {
-                log::warn!(
-                    "Failed to hard-kill Minion {}; proceeding with attach anyway",
-                    minion_id
-                );
-            }
-            // Brief pause for the kill to take effect
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            break;
-        }
-
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    if let Some(process) = stopped.remaining.first() {
+        anyhow::bail!(
+            "Cannot attach to Minion {minion_id}: {} is still running",
+            process.describe()
+        );
     }
 
     // Don't update the registry here — check_and_claim_session's retry will

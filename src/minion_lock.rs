@@ -177,6 +177,13 @@ fn lock_path(state_dir: &Path, minion_id: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Path of `minion_id`'s lockfile, which its owner keeps open.
+pub(crate) fn lock_file(minion_id: &str) -> Result<PathBuf> {
+    validate_minion_id(minion_id)?;
+    let ws = Workspace::global().context("Failed to initialize workspace for minion lock")?;
+    Ok(lock_path(ws.state(), minion_id)?)
+}
+
 /// RAII guard holding an exclusive advisory lock on a per-minion lockfile.
 ///
 /// When this guard is dropped the kernel releases the lock (via fd close).

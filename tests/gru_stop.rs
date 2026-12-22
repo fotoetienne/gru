@@ -1,0 +1,259 @@
+//! `gru stop` against real worker and agent processes.
+#![cfg(unix)]
+
+mod common;
+
+use common::{Fixture, ISSUE_URL};
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const START: &str = r#"printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"fixture-agent","role":"assistant"}}}'"#;
+
+/// An agent script that writes its PID to `$HOME/agent.pid` and works until it
+/// is stopped, after running `setup`.
+fn agent_script(setup: &str) -> String {
+    format!(
+        "#!/bin/sh\n{setup}\n{START}\n\
+         echo $$ > \"$HOME/agent.tmp\"; mv \"$HOME/agent.tmp\" \"$HOME/agent.pid\"\n\
+         while :; do sleep 1; done\n"
+    )
+}
+
+fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn read_pid(path: &Path) -> u32 {
+    wait_until(&format!("{}", path.display()), || {
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    })
+}
+
+/// Whether `pid` is running. A zombie has ended.
+fn is_running(pid: u32) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+fn parent_of(pid: u32) -> u32 {
+    let output = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Kills what a failed test leaves behind.
+#[derive(Default)]
+struct Cleanup(Vec<u32>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            if is_running(*pid) {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            }
+        }
+    }
+}
+
+struct Running {
+    fixture: Fixture,
+    minion_id: String,
+    worker: u32,
+    agent: u32,
+    cleanup: Cleanup,
+}
+
+impl Running {
+    /// `gru do` in the background, with its agent at work.
+    fn start(agent_setup: &str) -> Self {
+        let fixture = Fixture::new(&agent_script(agent_setup));
+        let output = fixture
+            .gru()
+            .args(["do", ISSUE_URL, "--agent", "claude", "--no-watch"])
+            .args(["--ignore-deps", "--detach"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let agent = read_pid(&fixture.home.join("agent.pid"));
+        let worker = parent_of(agent);
+        let cleanup = Cleanup(vec![worker, agent]);
+        wait_until("the agent's PID in the registry", || {
+            (fixture.minion().1["pid"] == agent).then_some(())
+        });
+        Self {
+            minion_id: fixture.minion().0,
+            fixture,
+            worker,
+            agent,
+            cleanup,
+        }
+    }
+
+    fn checkout(&self) -> PathBuf {
+        Path::new(self.fixture.minion().1["worktree"].as_str().unwrap()).join("checkout")
+    }
+
+    fn stop(&self, args: &[&str]) -> Output {
+        self.fixture
+            .gru()
+            .args(["stop", &self.minion_id])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn assert_stopped(&self, output: &Output) {
+        assert!(output.status.success(), "{output:?}");
+        assert!(!is_running(self.worker), "worker still running: {output:?}");
+        assert!(!is_running(self.agent), "agent still running: {output:?}");
+        let entry = self.fixture.minion().1;
+        assert_eq!(entry["mode"], "stopped");
+        assert_eq!(entry["status"], "stopped");
+        assert!(entry["pid"].is_null(), "{entry}");
+    }
+
+    /// Replaces the worker by one that is resolving rebase conflicts: the
+    /// registry has the worker's PID, and nothing records the agent's.
+    fn switch_to_rebase(&mut self, agent_setup: &str) -> Child {
+        self.assert_stopped(&self.stop(&[]));
+        let pid_file = self.fixture.home.join("agent.pid");
+        fs::remove_file(&pid_file).unwrap();
+        let agent = self.fixture.root.path().join("bin/claude");
+        fs::write(&agent, agent_script(agent_setup)).unwrap();
+
+        // `sh` runs the file named `do`, and `ps` shows a `gru do` worker.
+        let dir = self.fixture.root.path().join("worker");
+        fs::create_dir(&dir).unwrap();
+        let script = format!(
+            "(cd '{}' && exec '{}' --print --output-format stream-json rebase) &\nwait\n",
+            self.checkout().display(),
+            agent.display()
+        );
+        fs::write(dir.join("do"), script).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg0("/fixture/gru")
+            .args(["do", ISSUE_URL, "--worker", &self.minion_id])
+            .current_dir(&dir)
+            .env("HOME", &self.fixture.home)
+            .stdout(Stdio::null());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        self.worker = child.id();
+        self.cleanup.0.push(self.worker);
+        self.agent = read_pid(&pid_file);
+        self.cleanup.0.push(self.agent);
+        self.edit_entry(|entry, worker| {
+            entry["pid"] = worker.into();
+            entry["pid_start_time"] = serde_json::Value::Null;
+            entry["mode"] = "autonomous".into();
+            entry["status"] = "active".into();
+            entry["orchestration_phase"] = "monitoring_pr".into();
+        });
+        child
+    }
+
+    fn edit_entry(&self, edit: impl FnOnce(&mut serde_json::Value, u32)) {
+        let path = self.fixture.home.join(".gru/state/minions.json");
+        let mut registry: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        edit(&mut registry["minions"][&self.minion_id], self.worker);
+        fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn stops_worker_and_agent_of_a_first_run() {
+    let minion = Running::start("");
+    let mut own_session = Command::new("sleep")
+        .arg("60")
+        .current_dir(minion.checkout())
+        .spawn()
+        .unwrap();
+
+    let output = minion.stop(&[]);
+
+    let session_running = own_session.try_wait().unwrap().is_none();
+    own_session.kill().unwrap();
+    own_session.wait().unwrap();
+    minion.assert_stopped(&output);
+    assert!(session_running, "an unrelated process was stopped");
+}
+
+#[test]
+fn stops_worker_that_is_not_recorded() {
+    let minion = Running::start("");
+    minion.edit_entry(|entry, _| entry["pid"] = serde_json::Value::Null);
+    minion.assert_stopped(&minion.stop(&[]));
+}
+
+#[test]
+fn stops_agent_that_resolves_rebase_conflicts() {
+    let mut minion = Running::start("");
+    // Not waited for, like a worker of a busy Lab: a zombie counts as ended.
+    let mut worker = minion.switch_to_rebase("");
+    let output = minion.stop(&[]);
+    minion.assert_stopped(&output);
+    worker.wait().unwrap();
+}
+
+#[test]
+fn stops_agent_whose_worker_is_already_gone() {
+    let mut minion = Running::start("");
+    let mut worker = minion.switch_to_rebase("");
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    assert!(is_running(minion.agent));
+    minion.assert_stopped(&minion.stop(&[]));
+}
+
+#[test]
+fn reports_agent_that_ignores_sigterm_and_force_kills_it() {
+    let mut minion = Running::start("");
+    let mut worker = minion.switch_to_rebase("trap '' TERM");
+
+    let output = minion.stop(&[]);
+    worker.wait().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stderr.contains(&format!("PID {}", minion.agent)),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(is_running(minion.agent));
+    let entry = minion.fixture.minion().1;
+    assert_eq!(entry["mode"], "autonomous");
+    assert_eq!(entry["status"], "active");
+    // Still counts as running, though the worker is gone.
+    assert_eq!(entry["pid"], minion.agent);
+
+    minion.assert_stopped(&minion.stop(&["--force"]));
+}

@@ -293,9 +293,9 @@ system-prompt flag or setting.
 - `ps` shows the process as `antigravity` (the Homebrew `agy` is a symlink), so `gru stop`
   matches both `agy` and `antigravity`, plus the basename of any `[agent.antigravity] binary`.
 - On Linux, the Antigravity IDE binary is usually also named `antigravity`. `gru stop`'s
-  fallback scan (used when no PID is recorded) skips any `antigravity` process that lacks the
+  scan for agents whose worker is already gone skips any `antigravity` process that lacks the
   flags Gru passes to `agy` (`--output-format` or `--conversation`), so an IDE with a Minion's
-  worktree open is left alone. A `gru attach` TUI carries `--conversation`, so the fallback scan
+  worktree open is left alone. A `gru attach` TUI carries `--conversation`, so the scan
   does match it; that is intended, since it is the Minion's own agent process.
 - Concurrent `agy` processes (e.g. `gru lab` with `max_slots > 1`) share
   `~/.gemini/antigravity-cli/`.
@@ -518,7 +518,7 @@ To add a new agent backend:
 3. Register it in `src/agent_registry.rs`:
    - Import the backend type
    - Add the name to `AVAILABLE_AGENTS`
-   - Add a matching arm in `construct_backend()` — this is the single source of truth that both `resolve_backend()` and `all_process_names()` route through. **A name added to `AVAILABLE_AGENTS` without a `construct_backend` arm compiles fine but breaks at runtime in two different ways, neither of which is a clean error**: `resolve_backend()` passes the `AVAILABLE_AGENTS` check and then panics on the `.expect()` around `construct_backend`'s `None` result, while `all_process_names()` (used by `gru stop`'s process-scan fallback) silently drops that backend's process names via its `filter_map` with no error at all. No compile error either way.
+   - Add a matching arm in `construct_backend()` — this is the single source of truth that both `resolve_backend()` and `all_process_names()` route through. **A name added to `AVAILABLE_AGENTS` without a `construct_backend` arm compiles fine but breaks at runtime in two different ways, neither of which is a clean error**: `resolve_backend()` passes the `AVAILABLE_AGENTS` check and then panics on the `.expect()` around `construct_backend`'s `None` result, while `all_process_names()` (used by `gru stop` to find agents whose worker is already gone) silently drops that backend's process names via its `filter_map` with no error at all. No compile error either way.
 4. Map the backend's output format to `AgentEvent` variants in `parse_events()`
 5. Update the `do` command's `--agent` help string in `src/main.rs` (`"Agent backend to use (claude, codex). Defaults to claude."`) — it enumerates backends by name but isn't derived from `AVAILABLE_AGENTS`, so a new backend added without touching it leaves `--help` output stale. The `review`/`prompt` commands' help (`"Agent backend to use (e.g., 'claude')."`) is a non-exhaustive example, not an enumeration, so it doesn't need updating for each new backend
 6. If the backend supports interactive sessions, update the three `--agent` help strings for `chat`/`pm`/`tpm` in `src/main.rs` (they enumerate `"(barehand, claude, pi)"`) and the suggestion list in `interactive_unsupported_error()` (`src/agent_registry.rs`). Like the `do` command's help, all four are hand-maintained rather than derived from a capability query
@@ -526,7 +526,7 @@ To add a new agent backend:
 
 The `AgentBackend` trait (`src/agent.rs`) currently has fourteen methods:
 - `name()` — human-readable identifier
-- `process_names()` — process name(s) to match for `gru stop`'s pgrep fallback
+- `process_names()` — process name(s) by which `gru stop` recognizes an agent whose worker is already gone
 - `build_command()` — construct the CLI command for a new session
 - `parse_events()` — convert stdout lines to normalized `AgentEvent`s
 - `build_resume_command()` — required to implement (no default body); return `None` from it if the backend doesn't support resume, `Some(...)` otherwise

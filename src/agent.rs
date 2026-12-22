@@ -324,8 +324,8 @@ pub(crate) trait AgentBackend: Send + Sync {
     /// Returns the process name(s) to look for when scanning for this backend's
     /// running processes (e.g., `["claude"]`, `["codex"]`).
     ///
-    /// Used by `gru stop`'s process-scan fallback to build a `pgrep -f` pattern
-    /// that covers every registered backend rather than a hardcoded alternation.
+    /// Used by `gru stop` to recognize agents whose worker is already gone; it
+    /// covers every registered backend rather than a hardcoded alternation.
     fn process_names(&self) -> &[&str];
 
     /// Returns the `[agent.<key>]` section name in `config.toml` that
