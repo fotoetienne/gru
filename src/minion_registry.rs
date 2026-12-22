@@ -896,6 +896,12 @@ pub(crate) struct MinionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pr_question: Option<PrQuestion>,
 
+    /// The PR may still be labelled `gru:waiting` although `pr_question` is
+    /// closed. The label holds the PR, so it is removed last, and removing it is
+    /// retried while this is set.
+    #[serde(default)]
+    pub(crate) waiting_label_left: bool,
+
     /// Node IDs of the PR comments the agent got as replies to its questions, so
     /// the PR monitor doesn't hand them to it again as new comments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1864,6 +1870,7 @@ pub(crate) mod test_support {
             question_comment_id: None,
             input_since_question: false,
             pr_question: None,
+            waiting_label_left: false,
             answered_comments: Vec::new(),
             no_questions: false,
         }

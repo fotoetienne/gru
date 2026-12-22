@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::commands::fix::agent::{invoke_agent_for_reviews, ReviewRun};
-use crate::minion_registry::{with_registry, MinionInfo, PrQuestion};
+use crate::minion_registry::{with_registry, PrQuestion};
 use crate::pr_monitor::PrWakeState;
 use question::Replies;
 
@@ -43,19 +43,31 @@ pub(super) async fn questions_left_for_ci(
     questions_left(ctx).await
 }
 
-/// The Minion's open question on its PR, and the comments it got as answers.
-pub(super) async fn load(minion_id: &str) -> (Option<PrQuestion>, Vec<String>) {
-    match question::load_info(minion_id).await {
-        Ok(info) => (info.pr_question, info.answered_comments),
-        Err(e) => {
-            log::warn!("⚠️  Failed to check for an open question: {e:#}");
-            (None, Vec::new())
-        }
+/// What the registry knows about the Minion's questions on its PR.
+pub(super) struct Questions {
+    pub(super) open: Option<PrQuestion>,
+    answered_comments: Vec<String>,
+    waiting_label_left: bool,
+}
+
+impl Questions {
+    pub(super) fn put_into(self, state: &mut MonitorLoopState) {
+        state.question = self.open;
+        state.answered_comments = self.answered_comments;
+        state.waiting_label_left = self.waiting_label_left;
     }
 }
 
-pub(super) async fn is_open(minion_id: &str) -> bool {
-    load(minion_id).await.0.is_some()
+/// Reads [`Questions`], with a few attempts. An error means that a question may
+/// be open.
+pub(super) async fn load(minion_id: &str) -> Result<Questions> {
+    let failure = "Failed to check for an open question";
+    let info = question::with_attempts(failure, || question::load_info(minion_id)).await?;
+    Ok(Questions {
+        open: info.pr_question,
+        answered_comments: info.answered_comments,
+        waiting_label_left: info.waiting_label_left,
+    })
 }
 
 /// Runs the agent on `prompt` about the PR. If it ends its turn with a question,
@@ -124,6 +136,18 @@ pub(super) async fn ask(
     text: &str,
 ) -> Result<()> {
     let pr_num = pr_num(ctx)?;
+    let issue = ctx.issue_ctx;
+    // GitHub's own merge ignores the label, so it is cancelled first. If that
+    // fails, `push_agent_commits`, which follows every question, tries again and
+    // otherwise stops monitoring and holds the PR for a person.
+    merge_judge::cancel_merge_with_retries(
+        &issue.host,
+        &issue.owner,
+        &issue.repo,
+        ctx.pr_number,
+        "an unfinished response",
+    )
+    .await;
     state.question = Some(question::ask_on_pr(ctx.issue_ctx, pr_num, ctx.wt_ctx, text).await?);
     label_waiting(ctx).await;
     Ok(())
@@ -154,37 +178,88 @@ async fn set_label(ctx: &MonitorContext<'_>, waiting: bool) -> Result<()> {
     .await
 }
 
+/// What a look at the PR found.
+enum Look {
+    /// The PR was merged or closed.
+    Over(PrWakeState),
+    /// The question's comment is gone.
+    QuestionGone,
+    /// There is an answer, and the agent can run.
+    Answered(Replies),
+    Nothing,
+}
+
 /// While a question is open: looks for an answer once and either hands it to the
 /// agent or sleeps until the next look. `None` if no question is open.
 pub(super) async fn wait_for_answer(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
 ) -> Option<LoopAction> {
-    let question = state.question.clone()?;
-    if crate::shutdown::global().is_triggered() {
-        return Some(handle_interrupted(ctx));
+    if state.question_unsaved {
+        // Until this is saved, a restart would repeat what was done already.
+        if let Err(e) = save(state, ctx).await {
+            return Some(handle_monitor_error(state, ctx, e).await);
+        }
     }
-    Some(match look_for_answer(state, ctx, question).await {
-        Ok(action) => action,
-        Err(e) => handle_monitor_error(state, ctx, e).await,
+    let left = ctx
+        .monitor_timeout
+        .saturating_sub(state.monitor_start.elapsed());
+    let Some(question) = state.question.clone() else {
+        return bounded(ctx, left, clear_label(state, ctx)).await.err();
+    };
+    let look = match bounded(ctx, left, look_for_answer(state, ctx, &question)).await {
+        Ok(Ok(look)) => look,
+        Ok(Err(e)) => return Some(handle_monitor_error(state, ctx, e).await),
+        Err(action) => return Some(action),
+    };
+    state.consecutive_errors = 0;
+    Some(match look {
+        Look::Over(pr_state) => {
+            drop_question(state, ctx).await;
+            match pr_state {
+                PrWakeState::Merged => handle_merged(state, ctx),
+                _ => handle_closed(state, ctx),
+            }
+        }
+        Look::QuestionGone => {
+            log::warn!("⚠️  The question on PR #{} is gone", ctx.pr_number);
+            drop_question(state, ctx).await;
+            let comment = question::missing_on_pr_comment(&ctx.wt_ctx.minion_id, question.n);
+            post_comment(ctx, &comment).await;
+            LoopAction::Continue
+        }
+        Look::Answered(replies) => pass_on_answer(state, ctx, question, &replies).await,
+        Look::Nothing => sleep_until_next_look(state, ctx).await,
     })
+}
+
+/// Runs `fut`, which only talks to GitHub, unless monitoring is interrupted or
+/// its time (`left`) runs out: such calls can wait long for a rate limit. The
+/// error says how the loop goes on; it notices by itself that time is up.
+async fn bounded<T>(
+    ctx: &MonitorContext<'_>,
+    left: Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, LoopAction> {
+    tokio::select! {
+        biased;
+        _ = crate::shutdown::global().wait() => Err(handle_interrupted(ctx)),
+        Ok(()) = tokio::signal::ctrl_c() => Err(handle_interrupted(ctx)),
+        result = tokio::time::timeout(left, fut) => result.map_err(|_| LoopAction::Continue),
+    }
 }
 
 async fn look_for_answer(
     state: &mut MonitorLoopState,
     ctx: &MonitorContext<'_>,
-    question: PrQuestion,
-) -> Result<LoopAction> {
+    question: &PrQuestion,
+) -> Result<Look> {
     let issue = ctx.issue_ctx;
     let repo = (&*issue.host, &*issue.owner, &*issue.repo);
     let (pr_state, labelled) =
         pr_monitor::get_waiting_state(repo.0, repo.1, repo.2, ctx.pr_number).await?;
     if !pr_state.is_open() {
-        drop_question(state, ctx).await;
-        return Ok(match pr_state {
-            PrWakeState::Merged => handle_merged(state, ctx),
-            _ => handle_closed(state, ctx),
-        });
+        return Ok(Look::Over(pr_state));
     }
     if !labelled {
         label_waiting(ctx).await;
@@ -197,31 +272,40 @@ async fn look_for_answer(
     }
 
     let minion_id = &ctx.wt_ctx.minion_id;
-    let Some(replies) = Replies::fetch_on_pr(repo, pr_num(ctx)?, minion_id, &question).await?
-    else {
-        log::warn!("⚠️  The question on PR #{} is gone", ctx.pr_number);
-        drop_question(state, ctx).await;
-        post_comment(ctx, &question::missing_on_pr_comment(minion_id, question.n)).await;
-        return Ok(LoopAction::Continue);
-    };
-    let answered = replies.latest_answer(question.failed_answer).is_some();
-    // An answer waits for the agent's quota too.
-    if !answered || crate::agent_quota::backend_paused_until(ctx.backend).is_some() {
-        state.consecutive_errors = 0;
-        return Ok(sleep_until_next_look(state, ctx).await);
-    }
-    // First, so the label never stays on a PR nobody waits for.
-    set_label(ctx, false).await?;
-    state.consecutive_errors = 0;
-    Ok(pass_on_answer(state, ctx, question, &replies).await)
+    let replies = Replies::fetch_on_pr(repo, pr_num(ctx)?, minion_id, question).await?;
+    Ok(match replies {
+        None => Look::QuestionGone,
+        // An answer waits for the agent's quota too.
+        Some(replies)
+            if replies.latest_answer(question.failed_answer).is_some()
+                && crate::agent_quota::backend_paused_until(ctx.backend).is_none() =>
+        {
+            Look::Answered(replies)
+        }
+        Some(_) => Look::Nothing,
+    })
 }
 
 /// Stops waiting for an answer.
 async fn drop_question(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
     state.question = None;
-    save(ctx, |info| info.pr_question = None).await;
-    if let Err(e) = set_label(ctx, false).await {
-        log::warn!("⚠️  {e:#}");
+    state.waiting_label_left = true;
+    save_or_warn(state, ctx).await;
+    clear_label(state, ctx).await;
+}
+
+/// Takes `gru:waiting` off the PR once nothing waits for an answer and the
+/// registry says so. If that fails, the next pass of the loop tries again.
+async fn clear_label(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
+    if !state.waiting_label_left || state.question.is_some() || state.question_unsaved {
+        return;
+    }
+    match set_label(ctx, false).await {
+        Ok(()) => {
+            state.waiting_label_left = false;
+            save_or_warn(state, ctx).await;
+        }
+        Err(e) => log::warn!("⚠️  {e:#}"),
     }
 }
 
@@ -277,15 +361,10 @@ async fn pass_on_answer(
     let result = match result {
         Ok(captured) => {
             state.record_session_id(ctx.wt_ctx, captured);
-            let ids = replies.node_ids();
-            state.answered_comments.extend(ids.clone());
-            let next = state.question.clone();
-            save(ctx, move |info| {
-                info.pr_question = next;
-                info.answered_comments.extend(ids);
-                info.attempt_count = 0;
-            })
-            .await;
+            state.answered_comments.extend(replies.answer_node_ids());
+            state.waiting_label_left = state.question.is_none();
+            save_or_warn(state, ctx).await;
+            reset_attempt_count(minion_id).await;
             Ok(())
         }
         Err(e) => {
@@ -295,13 +374,16 @@ async fn pass_on_answer(
                 let comment = question::failed_pr_answer_comment(minion_id, &format!("{e:#}"));
                 post_comment(ctx, &comment).await;
             }
-            state.question = Some(question.clone());
-            save(ctx, move |info| info.pr_question = Some(question)).await;
-            label_waiting(ctx).await;
+            state.question = Some(question);
+            save_or_warn(state, ctx).await;
             Err(e)
         }
     };
     let pushed = push_agent_commits(ctx).await;
+    if pushed {
+        // Only now: the label holds the PR until the work is on it.
+        clear_label(state, ctx).await;
+    }
 
     match result {
         _ if interrupted && pushed => handle_interrupted(ctx),
@@ -330,18 +412,38 @@ async fn post_comment(ctx: &MonitorContext<'_>, body: &str) {
     }
 }
 
-/// Updates the Minion's registry entry. A failure is only a warning.
-async fn save(ctx: &MonitorContext<'_>, change: impl FnOnce(&mut MinionInfo) + Send + 'static) {
+/// Writes `state`'s question fields to the registry. On failure they count as
+/// unsaved, and the loop tries again before it does anything else.
+async fn save(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) -> Result<()> {
+    state.question_unsaved = true;
     let mid = ctx.wt_ctx.minion_id.clone();
-    let result = with_registry(move |reg| {
+    let open = state.question.clone();
+    let answered = state.answered_comments.clone();
+    let label_left = state.waiting_label_left;
+    with_registry(move |reg| {
         reg.update(&mid, |info| {
-            change(info);
+            info.pr_question = open;
+            info.answered_comments = answered;
+            info.waiting_label_left = label_left;
             info.last_activity = Utc::now();
         })
     })
-    .await;
-    if let Err(e) = result {
-        log::warn!("⚠️  Failed to update the open question in the registry: {e:#}");
+    .await
+    .context("Failed to update the open question in the registry")?;
+    state.question_unsaved = false;
+    Ok(())
+}
+
+async fn save_or_warn(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
+    if let Err(e) = save(state, ctx).await {
+        log::warn!("⚠️  {e:#}; trying again");
+    }
+}
+
+/// The last chance to save before monitoring ends.
+pub(super) async fn save_leftovers(state: &mut MonitorLoopState, ctx: &MonitorContext<'_>) {
+    if state.question_unsaved {
+        save_or_warn(state, ctx).await;
     }
 }
 
@@ -349,7 +451,7 @@ async fn save(ctx: &MonitorContext<'_>, change: impl FnOnce(&mut MinionInfo) + S
 mod tests {
     use super::*;
     use crate::agent::test_support::ScriptBackend;
-    use crate::minion_registry::test_support::minion_info;
+    use crate::minion_registry::{test_support::minion_info, MinionInfo};
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -379,10 +481,18 @@ mod tests {
 printf '%s\n' "$*" >> "$HOME/gh.calls"
 case "$*" in
     "issue comment"*)
+        if [ -f "$HOME/break_registry_once" ]; then
+            rm "$HOME/break_registry_once"
+            registry="$HOME/.gru/state/minions.json"
+            mv "$registry" "$HOME/minions.bak"; echo broken > "$registry"
+            (sleep 0.1; mv "$HOME/minions.bak" "$registry") > /dev/null 2>&1 &
+        fi
         [ -f "$HOME/break_registry" ] && echo broken > "$HOME/.gru/state/minions.json"
         if [ -f "$HOME/offline" ]; then echo "HTTP 403" >&2; exit 1; fi
         echo "https://github.com/o/r/pull/9#issuecomment-10" ;;
-    *issues/9/labels*DELETE*) rm -f "$HOME/waiting" ;;
+    *issues/9/labels*DELETE*)
+        if [ -f "$HOME/keep_label" ]; then echo "HTTP 403" >&2; exit 1; fi
+        rm -f "$HOME/waiting" ;;
     *issues/9/labels*) : > "$HOME/waiting" ;;
     *check-runs*)
         echo '{"name":"test","status":"completed","conclusion":"failure","output_text":"boom"}' ;;
@@ -391,6 +501,7 @@ case "$*" in
     *autoMergeRequest*)
         echo '{"data":{"repository":{"pullRequest":{"id":"PR_1","isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"2026-01-01T00:00:00Z"},"mergeQueueEntry":null,"labels":{"nodes":[]},"timelineItems":{"nodes":[]}}}}}' ;;
     *pulls/9" "*)
+        [ -f "$HOME/slow" ] && exec sleep 60
         labels=; [ -f "$HOME/waiting" ] && labels='{"name":"gru:waiting"}'
         merged=false; [ -f "$HOME/merged" ] && merged=true
         state=open; [ -f "$HOME/closed" ] && state=closed
@@ -565,7 +676,8 @@ esac
             "{gh}"
         );
         assert!(gh.contains("\nA or B?\n"), "{gh}");
-        assert!(gh.contains("disablePullRequestAutoMerge"), "{gh}");
+        let cancelled = gh.find("disablePullRequestAutoMerge").unwrap();
+        assert!(cancelled < gh.find("gru:question ").unwrap(), "{gh}");
         assert!(fx.labelled());
         assert!(fx.pushed().await, "finished commits don't wait");
         let info = fx.info().await;
@@ -576,7 +688,7 @@ esac
 
         // A restarted monitor goes on waiting, and puts a missing label back.
         let mut state = new_state();
-        (state.question, state.answered_comments) = load("M001").await;
+        load("M001").await.unwrap().put_into(&mut state);
         std::fs::remove_file(fx.home.join("waiting")).unwrap();
         fx.add_comment(9, "OWNER", "Before the question");
         fx.add_comment(11, "NONE", "I'd say A");
@@ -621,12 +733,13 @@ esac
         assert!(fx.look(&mut state).await.is_none());
         let info = fx.info().await;
         assert_eq!(info.pr_question, None);
-        assert_eq!(info.answered_comments, ["IC_11", "IC_12", "IC_13"]);
+        assert_eq!(info.answered_comments, ["IC_12", "IC_13"]);
 
         // The answer isn't handled again as a new comment.
         fx.handle_comment(&mut state, "IC_13").await;
         assert_eq!(fx.prompts(), "");
-        fx.handle_comment(&mut state, "IC_14").await;
+        // Only maintainers answer; this one was background and is still to do.
+        fx.handle_comment(&mut state, "IC_11").await;
         assert!(fx.prompts().contains("Please rename it"));
     }
 
@@ -869,6 +982,7 @@ esac
         let info = fx.info().await;
         assert!(info.pr_question.is_some());
         assert_eq!(info.last_review_check_time, Some(now));
+        assert_eq!(state.review_baseline, Some(now), "saved again on exit");
         let gh = fx.gh_calls();
         assert!(
             gh.contains("an answer alone doesn't continue the work"),
@@ -942,5 +1056,142 @@ esac
         assert!(matches!(state.terminal_result, Some(MonitorResult::Closed)));
         assert_eq!(fx.info().await.pr_question, None);
         assert!(!fx.labelled());
+    }
+
+    #[tokio::test]
+    async fn test_label_stays_until_answer_is_pushed() {
+        if ran_in_child("test_label_stays_until_answer_is_pushed") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap();
+        fx.add_comment(11, "OWNER", "The first");
+        fx.agent(&format!(
+            "[ -f \"$HOME/waiting\" ] && : > \"$HOME/held\"; {COMMIT}"
+        ));
+        // Removing it fails at first, so the loop has to come back to it.
+        std::fs::write(fx.home.join("keep_label"), "").unwrap();
+        assert!(goes_on(fx.look(&mut state).await));
+        assert!(fx.home.join("held").exists(), "labelled during the run");
+        assert_eq!(state.question, None);
+        assert!(fx.labelled() && fx.info().await.waiting_label_left);
+        std::fs::remove_file(fx.home.join("keep_label")).unwrap();
+
+        // Also after a restart.
+        let mut state = new_state();
+        load("M001").await.unwrap().put_into(&mut state);
+        assert!(fx.look(&mut state).await.is_none());
+        assert!(!fx.labelled() && !fx.info().await.waiting_label_left);
+
+        // A refused push keeps it.
+        ask(&mut state, &fx.ctx(), "And now?").await.unwrap();
+        push_from_elsewhere(&fx, true).await;
+        fx.add_comment(12, "OWNER", "The second");
+        let action = fx.look(&mut state).await;
+        assert!(matches!(action, Some(LoopAction::Break)));
+        assert_eq!(fx.info().await.pr_question, None);
+        assert!(fx.labelled() && fx.info().await.waiting_label_left);
+    }
+
+    /// An answer that was dealt with isn't dealt with again after a restart, so
+    /// nothing else happens until that is saved.
+    #[tokio::test]
+    async fn test_handled_answer_is_saved_first() {
+        if ran_in_child("test_handled_answer_is_saved_first") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap();
+        fx.add_comment(11, "OWNER", "The first");
+        let registry = fx.home.join(".gru/state/minions.json");
+        let saved = std::fs::read(&registry).unwrap();
+        fx.agent("echo broken > \"$HOME/.gru/state/minions.json\"");
+        assert!(goes_on(fx.look(&mut state).await));
+        assert_eq!(state.question, None);
+        assert!(state.question_unsaved && fx.labelled());
+
+        // Not known whether a question is open.
+        std::fs::write(&registry, "broken").unwrap();
+        assert!(load("M001").await.is_err());
+
+        std::fs::write(&registry, saved).unwrap();
+        assert!(fx.info().await.pr_question.is_some());
+        assert!(fx.look(&mut state).await.is_none());
+        let info = fx.info().await;
+        assert_eq!(info.pr_question, None);
+        assert_eq!(info.answered_comments, ["IC_11"]);
+        assert!(!state.question_unsaved && !fx.labelled());
+    }
+
+    /// Without knowing whether a question is open, nothing is done on the PR.
+    #[tokio::test]
+    async fn test_unreadable_registry_stops_monitoring() {
+        if ran_in_child("test_unreadable_registry_stops_monitoring") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        std::fs::write(fx.home.join(".gru/state/minions.json"), "broken").unwrap();
+        fx.agent("");
+        let budget = Duration::from_secs(20);
+        let monitor = monitor_pr_lifecycle(
+            &fx.backend,
+            &fx.issue_ctx,
+            &fx.wt_ctx,
+            "9",
+            None,
+            None,
+            Duration::from_secs(7200),
+        );
+        let result = tokio::time::timeout(budget, monitor).await;
+        assert!(result.expect("stops").is_none());
+        assert_eq!(fx.prompts(), "");
+    }
+
+    #[tokio::test]
+    async fn test_slow_look_can_be_interrupted() {
+        if ran_in_child("test_slow_look_can_be_interrupted") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap();
+        std::fs::write(fx.home.join("slow"), "").unwrap();
+        let limit = Duration::from_secs(20);
+
+        // Monitoring time runs out during the look.
+        let mut ctx = fx.ctx();
+        ctx.monitor_timeout = state.monitor_start.elapsed() + Duration::from_millis(300);
+        let look = tokio::time::timeout(limit, wait_for_answer(&mut state, &ctx)).await;
+        assert!(goes_on(look.expect("bounded")));
+
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let pid = std::process::id().to_string();
+            let mut kill = tokio::process::Command::new("kill");
+            kill.args(["-INT", &pid]).status().await.unwrap();
+        });
+        let look = tokio::time::timeout(limit, fx.look(&mut state)).await;
+        assert!(matches!(
+            look.expect("interrupted"),
+            Some(LoopAction::Break)
+        ));
+        assert!(state.question.is_some());
+        assert_eq!(fx.info().await.pr_question, state.question);
+    }
+
+    #[tokio::test]
+    async fn test_saving_a_posted_question_is_retried() {
+        if ran_in_child("test_saving_a_posted_question_is_retried") {
+            return;
+        }
+        let fx = Fixture::new(|_| {}).await;
+        let mut state = new_state();
+        std::fs::write(fx.home.join("break_registry_once"), "").unwrap();
+        ask(&mut state, &fx.ctx(), "Which one?").await.unwrap();
+        assert!(state.question.is_some());
+        assert_eq!(fx.info().await.pr_question, state.question);
+        assert!(!fx.gh_calls().contains("goes on without an answer"));
     }
 }

@@ -301,7 +301,8 @@ When making changes, keep docs in sync:
 - While `pr_question` is set, the monitor loop only looks for the answer (`wait_for_answer`). A CI fix that asks ends with `CiQuestion` from `ci.rs`; the answer goes to the Minion's own session
 - If a PR question can't be posted, a response goes on without an answer (`PR_REFUSAL_PROMPT`), and later CI fixes of that monitor may not ask (`ci_question_failed`). A CI fix may not ask either if the Minion has no session that could get the answer
 - A passed `timeout_deadline` doesn't fail a Minion with an open question (`waits_for_answer`). For a PR question the Lab keeps it `Completed`, says so once per answer (`report_expired_on_pr`), and `--timeout` on a resume clears `failed_answer` so the same answer is passed on
-- Replies passed to the agent are kept in `answered_comments` by node ID (GraphQL polls have no numeric ID), so they aren't delivered again as new PR comments
+- `gru:waiting` stays on the PR until the answer run succeeded and its commits are pushed; `waiting_label_left` in the registry keeps the monitor and the Lab retrying its removal. If the registry can't be read, a question may be open, so the monitor stops
+- Maintainers' replies passed to the agent are kept in `answered_comments` by node ID (GraphQL polls have no numeric ID), so they aren't delivered again as new PR comments
 - `gru:waiting` holds the merge judge (`has_open_question` in `merge_judge/mod.rs`), and `minion_has_pr_entry` keeps the sweep off the PR. The Lab wakes a `Completed` Minion with an open PR question only for an answer
 
 ### Worktree Management

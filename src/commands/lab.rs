@@ -1677,15 +1677,39 @@ async fn report_expired_answer(
     }
 }
 
-/// Drops a Minion's question on its PR, which was merged or closed while no
-/// monitor was running.
-async fn drop_pr_question(repo: (&str, &str, &str), pr_number: &str, minion_id: &str) {
-    let mid = minion_id.to_string();
-    let dropped = with_registry(move |reg| reg.update(&mid, |info| info.pr_question = None)).await;
-    let (host, owner, name) = repo;
-    let unlabelled = pr_monitor::set_waiting_label(host, owner, name, pr_number, false).await;
-    if let Err(e) = dropped.and(unlabelled) {
-        log::warn!("⚠️  Failed to drop the question of {minion_id} on PR #{pr_number}: {e:#}");
+/// Finishes a Minion's question on its PR if no monitor could: drops it if the PR
+/// was merged or closed meanwhile, and removes a leftover `gru:waiting`. If that
+/// fails, a later scan tries again.
+async fn settle_pr_question(
+    repo: (&str, &str, &str),
+    pr_number: &str,
+    minion_id: &str,
+    info: &MinionInfo,
+    pr_open: bool,
+) {
+    if info.pr_question.is_some() && pr_open {
+        return;
+    }
+    if info.pr_question.is_none() && !info.waiting_label_left {
+        return;
+    }
+    let settle = async {
+        // First, so a failure below is not forgotten.
+        let mid = minion_id.to_string();
+        with_registry(move |reg| {
+            reg.update(&mid, |info| {
+                info.pr_question = None;
+                info.waiting_label_left = true;
+            })
+        })
+        .await?;
+        let (host, owner, name) = repo;
+        pr_monitor::set_waiting_label(host, owner, name, pr_number, false).await?;
+        let mid = minion_id.to_string();
+        with_registry(move |reg| reg.update(&mid, |info| info.waiting_label_left = false)).await
+    };
+    if let Err(e) = settle.await {
+        log::warn!("⚠️  Failed to end the question of {minion_id} on PR #{pr_number}: {e:#}");
     }
 }
 
@@ -1806,9 +1830,8 @@ async fn find_minions_needing_wake(
                 }
             };
 
-        if info.pr_question.is_some() && !wake_state.is_open() {
-            drop_pr_question((&host, &owner, &repo_name), &pr_number, &minion_id).await;
-        }
+        let repo = (&*host, &*owner, &*repo_name);
+        settle_pr_question(repo, &pr_number, &minion_id, &info, wake_state.is_open()).await;
         let mergeable = match wake_state {
             pr_monitor::PrWakeState::Open { mergeable } => mergeable,
             pr_monitor::PrWakeState::Merged => {
@@ -6844,7 +6867,9 @@ case "$*" in
     *graphql*) exit 1 ;;
     *issues/9/comments*) cat "$HOME/comments" ;;
     *pulls/9/reviews*) ;;
-    *issues/9/labels*DELETE*) : > "$HOME/unlabelled" ;;
+    *issues/9/labels*DELETE*)
+        if [ -f "$HOME/keep_label" ]; then echo "HTTP 403" >&2; exit 1; fi
+        : > "$HOME/unlabelled" ;;
     *pulls/9*)
         state=open; [ -f "$HOME/closed" ] && state=closed
         echo '{"state":"'$state'","merged":false,"mergeable":false,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z","labels":[{"name":"gru:waiting"}]}' ;;
@@ -6903,17 +6928,26 @@ esac
 
         // Closed while no monitor was running.
         std::fs::write(home.join("closed"), "").unwrap();
-        let (mut times, mut session) = (HashMap::new(), HashSet::new());
-        let stop = AtomicBool::new(false);
-        find_minions_needing_wake(&config, 3, &mut times, &mut session, &stop)
-            .await
-            .unwrap();
-        let info = with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
-            .await
-            .unwrap();
-        assert_eq!(info.pr_question, None);
-        assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
-        assert!(home.join("unlabelled").exists());
+        for label_stays in [true, false] {
+            let keep = home.join("keep_label");
+            if label_stays {
+                std::fs::write(&keep, "").unwrap();
+            } else {
+                std::fs::remove_file(&keep).unwrap();
+            }
+            let (mut times, mut session) = (HashMap::new(), HashSet::new());
+            let stop = AtomicBool::new(false);
+            find_minions_needing_wake(&config, 3, &mut times, &mut session, &stop)
+                .await
+                .unwrap();
+            let info = with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(info.pr_question, None);
+            assert_eq!(info.orchestration_phase, OrchestrationPhase::Completed);
+            assert_eq!(info.waiting_label_left, label_stays);
+            assert_eq!(home.join("unlabelled").exists(), !label_stays);
+        }
     }
 
     /// An answer after the `--timeout` deadline doesn't fail the Minion.
@@ -7793,6 +7827,7 @@ esac
             question_comment_id: None,
             input_since_question: false,
             pr_question: None,
+            waiting_label_left: false,
             answered_comments: Vec::new(),
             no_questions: false,
         }
@@ -8254,6 +8289,7 @@ esac
                 question_comment_id: None,
                 input_since_question: false,
                 pr_question: None,
+                waiting_label_left: false,
                 answered_comments: Vec::new(),
                 no_questions: false,
             },

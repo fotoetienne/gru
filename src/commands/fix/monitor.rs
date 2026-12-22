@@ -1017,6 +1017,10 @@ struct MonitorLoopState {
     question: Option<minion_registry::PrQuestion>,
     /// Node IDs of comments the agent got as answers.
     answered_comments: Vec<String>,
+    /// See [`minion_registry::MinionInfo::waiting_label_left`].
+    waiting_label_left: bool,
+    /// The registry doesn't have the three fields above as they are here.
+    question_unsaved: bool,
     /// When [`quiet_reconcile`] last ran while a question was open.
     question_reconciled: Option<tokio::time::Instant>,
     /// A CI fix asked a question that couldn't be posted, so further ones may
@@ -1230,6 +1234,8 @@ impl MonitorLoopState {
             terminal_result: None,
             question: None,
             answered_comments: Vec::new(),
+            waiting_label_left: false,
+            question_unsaved: false,
             question_reconciled: None,
             ci_question_failed: false,
             consecutive_errors: 0,
@@ -2106,6 +2112,7 @@ async fn handle_new_reviews(
             // Keep the baseline: the feedback isn't handled until the fix is on the PR.
             // If the agent asked about it, the answer continues that work instead.
             if state.question.is_some() {
+                state.review_baseline = Some(check_time);
                 save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
             }
             println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
@@ -2591,9 +2598,14 @@ async fn push_pending_commits(
     // would take it as soon as checks pass, so cancel it first. Gru's own
     // merge is held separately (see `handle_ready_to_merge`).
     // An open question means unfinished work too, also with nothing to push.
-    let question_open = pr_question::is_open(&wt_ctx.minion_id).await;
+    // If the registry can't be read, there may be one.
+    let question = pr_question::load(&wt_ctx.minion_id).await;
+    if let Err(e) = &question {
+        log::warn!("⚠️  {e:#}");
+    }
+    let question_open = question.as_ref().map_or(true, |q| q.open.is_some());
     // For the comments about a failure, which ends monitoring for good.
-    let question_note = if question_open {
+    let question_note = if question.is_ok_and(|q| q.open.is_some()) {
         " Its open question is only picked up after `gru resume`; an answer alone doesn't \
          continue the work."
     } else {
@@ -2821,6 +2833,7 @@ async fn handle_new_issue_comments(
             // Keep the baseline: the feedback isn't handled until the fix is on the PR.
             // If the agent asked about it, the answer continues that work instead.
             if state.question.is_some() {
+                state.review_baseline = Some(check_time);
                 save_review_check_time(&ctx.wt_ctx.minion_id, check_time).await;
             }
             println!("❌ Changes could not be pushed; stopping monitoring (see PR comment)");
@@ -3904,9 +3917,16 @@ pub(crate) async fn monitor_pr_lifecycle(
         .is_some_and(|(head, pending)| head == pending);
 
     // The PR's work waits for an answer, so there's nothing to review yet.
-    let (open_question, answered_comments) = pr_question::load(&wt_ctx.minion_id).await;
+    // Without knowing whether one is open, the Minion mustn't touch the PR.
+    let questions = match pr_question::load(&wt_ctx.minion_id).await {
+        Ok(questions) => questions,
+        Err(e) => {
+            log::error!("❌ Not monitoring PR #{pr_number}: {e:#}");
+            return None;
+        }
+    };
 
-    let already_reviewed = if review_pending || open_question.is_some() {
+    let already_reviewed = if review_pending || questions.open.is_some() {
         // For a pending review: its subprocess was already spawned for this SHA in a
         // prior session that may still be running.  Skip to avoid a duplicate.
         true
@@ -3924,7 +3944,7 @@ pub(crate) async fn monitor_pr_lifecycle(
     };
 
     if already_reviewed {
-        if open_question.is_some() {
+        if questions.open.is_some() {
             println!("\n⏭️  Skipping self-review: a question is open on the PR");
         } else if review_pending {
             println!(
@@ -4074,8 +4094,7 @@ pub(crate) async fn monitor_pr_lifecycle(
     };
 
     let mut state = MonitorLoopState::new(initial_baseline, confidence_threshold, policy_mode);
-    state.question = open_question;
-    state.answered_comments = answered_comments;
+    questions.put_into(&mut state);
     // A failed startup reconcile stays pending, so it's retried on the
     // bounded periodic check even if the PR stays quiet.
     if !reconciled {
@@ -4193,6 +4212,8 @@ pub(crate) async fn monitor_pr_lifecycle(
             LoopAction::Break => break,
         }
     }
+
+    pr_question::save_leftovers(&mut state, &ctx).await;
 
     // Monitoring ended (timeout, interrupt) while the agent is paused on
     // quota, so held feedback may still be waiting. Record the pause on the

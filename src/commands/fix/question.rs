@@ -28,10 +28,10 @@ use tokio::time::Duration;
 const OPEN_TAG: &str = "<gru-question>";
 const CLOSE_TAG: &str = "</gru-question>";
 
-/// How often to try a GitHub call that the Minion can't go on without, and the
+/// How often to try something that the Minion can't go on without, and the
 /// wait after each failure.
 const ATTEMPTS: u32 = 3;
-const RETRY_DELAY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
+const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
 
 /// Longest question to post. GitHub rejects comments over 65536 characters.
 const MAX_QUESTION_CHARS: usize = 60_000;
@@ -423,10 +423,12 @@ impl Replies {
         Ok(Self::find_on_pr(&comments, minion_id, q))
     }
 
-    /// The node IDs of all replies.
-    pub(super) fn node_ids(&self) -> Vec<String> {
+    /// The node IDs of the replies that count as answers. The others were only
+    /// background for the agent, so the PR monitor still handles them.
+    pub(super) fn answer_node_ids(&self) -> Vec<String> {
         self.replies
             .iter()
+            .filter(|r| r.is_from_maintainer())
             .filter_map(|r| r.node_id.clone())
             .collect()
     }
@@ -873,13 +875,15 @@ pub(super) async fn ask_on_pr(
         failed_answer: None,
         asked_at: Some(asked_at),
     };
-    let (mid, record) = (minion_id.clone(), open.clone());
-    let recorded = with_registry(move |reg| {
-        reg.update(&mid, |info| {
-            info.questions_asked = posted.count;
-            info.pr_question = Some(record);
-            info.attempt_count = 0;
-            info.last_activity = chrono::Utc::now();
+    let recorded = with_attempts("Failed to record the question on the PR", || {
+        let (mid, record) = (minion_id.clone(), open.clone());
+        with_registry(move |reg| {
+            reg.update(&mid, |info| {
+                info.questions_asked = posted.count;
+                info.pr_question = Some(record);
+                info.attempt_count = 0;
+                info.last_activity = chrono::Utc::now();
+            })
         })
     })
     .await;
@@ -896,7 +900,7 @@ pub(super) async fn ask_on_pr(
         {
             log::warn!("⚠️  Failed to comment on PR #{pr_num}: {e:#}");
         }
-        return Err(e.context("Failed to record the question on the PR"));
+        return Err(e);
     }
     println!(
         "❓ Minion {minion_id} asked a question on PR #{pr_num}. Reviews, CI fixes and merging \
@@ -1135,8 +1139,8 @@ async fn post(issue_ctx: &IssueContext, issue_num: u64, comment: &str) -> Result
     .await
 }
 
-/// Calls GitHub up to [`ATTEMPTS`] times. `failure` says what went wrong.
-async fn with_attempts<T, F: Future<Output = Result<T>>>(
+/// Calls `call` up to [`ATTEMPTS`] times. `failure` says what went wrong.
+pub(super) async fn with_attempts<T, F: Future<Output = Result<T>>>(
     failure: &str,
     call: impl Fn() -> F,
 ) -> Result<T> {
@@ -1315,7 +1319,7 @@ mod tests {
             asked_at: None,
         };
         let node_ids = |comments: &[IssueThreadComment], q: &PrQuestion| {
-            Replies::find_on_pr(comments, "M001", q).map(|r| r.node_ids())
+            Replies::find_on_pr(comments, "M001", q).map(|r| r.answer_node_ids())
         };
         let expected = Some(vec!["IC_3".to_string(), "IC_5".to_string()]);
         assert_eq!(node_ids(&comments, &q), expected);
