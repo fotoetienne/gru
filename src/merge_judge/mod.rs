@@ -40,6 +40,7 @@ use state::pending_merge_backoff_minutes;
 pub(crate) use state::{CancelWork, JudgeState, PendingEscalation, PendingMerge};
 
 use crate::agent::AgentBackend;
+use crate::check_source::{self, check_source_fields, CheckResult, CheckSource};
 use crate::github;
 use crate::labels;
 
@@ -532,7 +533,13 @@ pub(crate) async fn get_pr_snapshot(
     pr_number: &str,
 ) -> Result<(PrStateFingerprint, CurrentFacts)> {
     let snap: Option<GqlSnapshot> =
-        run_pr_graphql(host, owner, repo, pr_number, PR_SNAPSHOT_QUERY, true).await?;
+        match run_pr_graphql(host, owner, repo, pr_number, PR_SNAPSHOT_QUERY, true).await {
+            Err(e) if crate::graphql::is_workflow_run_unavailable(&format!("{e:#}")) => {
+                log::info!("Using REST snapshot for PR #{pr_number}: {e:#}");
+                None
+            }
+            other => other?,
+        };
     if let Some(snap) = snap {
         if let Some(out) = snap.into_snapshot(pr_number)? {
             return Ok(out);
@@ -542,15 +549,19 @@ pub(crate) async fn get_pr_snapshot(
     get_pr_snapshot_rest(host, owner, repo, pr_number).await
 }
 
-const PR_SNAPSHOT_QUERY: &str = "query PrSnapshot($owner: String!, $repo: String!, $number: Int!) { \
+const PR_SNAPSHOT_QUERY: &str = concat!(
+    "query PrSnapshot($owner: String!, $repo: String!, $number: Int!) { \
      repository(owner: $owner, name: $repo) { pullRequest(number: $number) { \
      headRefOid baseRefName mergeable \
      labels(first: 50) { pageInfo { hasNextPage } nodes { name } } \
      comments { totalCount } reviews { totalCount } \
      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { comments { totalCount } } } \
      commits(last: 1) { nodes { commit { statusCheckRollup { \
-     contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { status conclusion } } } \
-     } } } } } } }";
+     contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion ",
+    check_source_fields!(),
+    " } } } \
+     } } } } } } }"
+);
 
 #[derive(Deserialize)]
 struct GqlSnapshot {
@@ -601,6 +612,8 @@ struct GqlSnapContext {
     typename: String,
     status: Option<String>,
     conclusion: Option<String>,
+    #[serde(flatten)]
+    source: CheckSource,
 }
 
 impl GqlSnapshot {
@@ -629,16 +642,20 @@ impl GqlSnapshot {
         // GraphQL's uppercase enums are normalized to REST's lowercase.
         let ci_conclusion = match contexts {
             None => "NONE".to_string(),
-            Some(c) => roll_up_statuses(
+            Some(c) => roll_up_statuses(check_source::latest(
                 c.nodes
                     .into_iter()
                     .flatten()
                     .filter(|n| n.typename == "CheckRun")
-                    .map(|n| CheckRunStatus {
-                        status: n.status.unwrap_or_default().to_lowercase(),
-                        conclusion: n.conclusion.map(|c| c.to_lowercase()),
-                    }),
-            ),
+                    .map(|n| {
+                        let status = CheckRunStatus {
+                            status: n.status.unwrap_or_default().to_lowercase(),
+                            conclusion: n.conclusion.map(|c| c.to_lowercase()),
+                        };
+                        (n.source, status)
+                    })
+                    .collect(),
+            )),
         };
         let mergeable = match self.mergeable.as_deref() {
             Some("MERGEABLE") => Some(true),
@@ -855,7 +872,8 @@ async fn current_comment_count(
         .sum())
 }
 
-/// Fetch check-runs for `head_sha` and roll them up into a single conclusion.
+/// Fetch check-runs for `head_sha` and roll them up into a single conclusion,
+/// leaving out superseded ones.
 ///
 /// Returns:
 /// - "FAILURE" if any check failed / was cancelled / timed out / action_required
@@ -876,7 +894,7 @@ async fn fetch_ci_conclusion(host: &str, repo_full: &str, head_sha: &str) -> Str
             "20s",
             "--paginate",
             "--jq",
-            ".check_runs[] | {status, conclusion}",
+            ".check_runs[] | {id, name, status, conclusion, app: {id: .app.id, slug: .app.slug}, check_suite: {id: .check_suite.id}}",
         ],
     )
     .await
@@ -888,7 +906,13 @@ async fn fetch_ci_conclusion(host: &str, repo_full: &str, head_sha: &str) -> Str
         }
     };
 
-    roll_up_check_runs(&output)
+    match check_source::latest_rest(host, repo_full, head_sha, parse_check_runs(&output)).await {
+        Ok(runs) => roll_up_statuses(runs),
+        Err(e) => {
+            log::warn!("Failed to tell the check runs of {head_sha} apart: {e:#}");
+            "NONE".to_string()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -899,16 +923,21 @@ struct CheckRunStatus {
     conclusion: Option<String>,
 }
 
-/// Roll up newline-delimited check-run JSON (one object per line) into a
-/// single conclusion string.
-fn roll_up_check_runs(ndjson: &str) -> String {
-    roll_up_statuses(ndjson.lines().filter_map(|line| {
-        let line = line.trim();
-        if line.is_empty() {
-            return None;
-        }
-        serde_json::from_str::<CheckRunStatus>(line).ok()
-    }))
+impl CheckResult for CheckRunStatus {
+    fn is_skipped(&self) -> bool {
+        self.conclusion.as_deref() == Some("skipped")
+    }
+}
+
+/// Parse newline-delimited check-run JSON (one object per line).
+fn parse_check_runs(ndjson: &str) -> Vec<(CheckSource, CheckRunStatus)> {
+    ndjson
+        .lines()
+        .filter_map(|line| {
+            let source = serde_json::from_str(line).ok()?;
+            Some((source, serde_json::from_str(line).ok()?))
+        })
+        .collect()
 }
 
 /// Roll up already-parsed check runs (REST-style lowercase values).
@@ -4295,6 +4324,10 @@ That's my verdict."#;
         assert_eq!(ids, vec![4, 5]);
     }
 
+    fn roll_up_check_runs(ndjson: &str) -> String {
+        roll_up_statuses(check_source::latest(parse_check_runs(ndjson)))
+    }
+
     #[test]
     fn test_roll_up_check_runs_all_success() {
         let nd = r#"{"status":"completed","conclusion":"success"}
@@ -5122,6 +5155,19 @@ That's my verdict."#;
             parse_snapshot(&only_status).unwrap().1.ci_conclusion,
             "NONE"
         );
+    }
+
+    #[test]
+    fn test_graphql_snapshot_judges_only_the_newest_run_of_a_check() {
+        for (case, nodes, passed) in check_source::test_cases() {
+            let mut json: serde_json::Value =
+                serde_json::from_str(&snapshot_json(false, false, false)).unwrap();
+            json["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+                ["statusCheckRollup"]["contexts"]["nodes"] = nodes.into();
+            let (_, facts) = parse_snapshot(&json.to_string()).unwrap();
+            let expected = if passed { "SUCCESS" } else { "FAILURE" };
+            assert_eq!(facts.ci_conclusion, expected, "{case}");
+        }
     }
 
     #[test]

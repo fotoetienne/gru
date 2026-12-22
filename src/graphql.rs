@@ -8,6 +8,7 @@
 //! are expected to fall back to REST when [`fetch_pr_merge_data`] returns
 //! [`FetchOutcome::Unavailable`].
 
+use crate::check_source::{self, check_source_fields, CheckResult, CheckSource};
 use crate::github;
 use crate::github::DEFAULT_MAX_RETRIES;
 use anyhow::{Context, Result};
@@ -22,7 +23,8 @@ const GHOST_PR_AUTHOR: &str = "<ghost-pr-author>";
 const GHOST_REVIEW_AUTHOR_PREFIX: &str = "<ghost-review-author-";
 const GHOST_COMMENT_AUTHOR_PREFIX: &str = "<ghost-comment-author-";
 
-const QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!) {
+const QUERY: &str = concat!(
+    r#"query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       isDraft
@@ -56,6 +58,9 @@ const QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!) {
                     name
                     status
                     conclusion
+                    "#,
+    check_source_fields!(),
+    r#"
                   }
                   ... on StatusContext {
                     context
@@ -70,9 +75,11 @@ const QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!) {
       }
     }
   }
-}"#;
+}"#
+);
 
-const POLL_QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!) {
+const POLL_QUERY: &str = concat!(
+    r#"query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       state
@@ -119,6 +126,9 @@ const POLL_QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!
                     name
                     status
                     conclusion
+                    "#,
+    check_source_fields!(),
+    r#"
                   }
                   ... on StatusContext {
                     context
@@ -133,7 +143,8 @@ const POLL_QUERY: &str = r#"query($owner: String!, $repo: String!, $number: Int!
       }
     }
   }
-}"#;
+}"#
+);
 
 /// Outcome of attempting to fetch merge-readiness data via GraphQL.
 #[derive(Debug)]
@@ -171,7 +182,8 @@ pub(crate) struct MergeReadinessData {
     pub status_contexts: Vec<StatusContextInfo>,
     /// Top-level rollup state aggregating all contexts (`success`, `pending`,
     /// `failure`, `error`, `expected`). `None` when no commits / no checks
-    /// exist on the head commit. Lower-cased to match REST conventions.
+    /// exist on the head commit, or when it counts superseded check runs.
+    /// Lower-cased to match REST conventions.
     pub rollup_state: Option<String>,
     #[allow(dead_code)]
     pub labels: Vec<String>,
@@ -191,6 +203,12 @@ pub(crate) struct ReviewInfo {
 pub(crate) struct CheckRunInfo {
     pub status: Option<String>,
     pub conclusion: Option<String>,
+}
+
+impl CheckResult for CheckRunInfo {
+    fn is_skipped(&self) -> bool {
+        self.conclusion.as_deref() == Some("skipped")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +251,7 @@ pub(crate) async fn fetch_pr_merge_data(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if is_graphql_unavailable(&stderr) {
+        if is_graphql_unavailable(&stderr) || is_workflow_run_unavailable(&stderr) {
             log::info!(
                 "GraphQL unavailable for {}/{} PR #{}: {}. Falling back to REST.",
                 owner,
@@ -509,7 +527,8 @@ fn rate_limit_in_body(stdout: &[u8]) -> Option<String> {
 /// Rate limits are checked first: they must propagate to the caller's backoff
 /// rather than trigger a REST fallback.
 fn poll_stderr_is_unavailable(stderr: &str) -> bool {
-    !is_graphql_rate_limited(stderr) && is_graphql_unavailable(stderr)
+    !is_graphql_rate_limited(stderr)
+        && (is_graphql_unavailable(stderr) || is_workflow_run_unavailable(stderr))
 }
 
 #[cfg(test)]
@@ -599,32 +618,7 @@ fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
         })
         .collect();
 
-    let mut check_runs = Vec::new();
-    let mut status_contexts = Vec::new();
-    let mut rollup_state = None;
-    let mut contexts_has_more = false;
-    if let Some(commit_node) = pr.commits.nodes.into_iter().next() {
-        if let Some(rollup) = commit_node.commit.status_check_rollup {
-            rollup_state = rollup.state.as_deref().map(normalize_enum);
-            contexts_has_more = rollup.contexts.page_info.has_next_page;
-            for ctx in rollup.contexts.nodes {
-                match ctx.typename.as_str() {
-                    "CheckRun" => check_runs.push(CheckRunInfo {
-                        status: ctx.status.map(|s| normalize_enum(&s)),
-                        conclusion: ctx.conclusion.map(|c| normalize_enum(&c)),
-                    }),
-                    "StatusContext" => {
-                        if let Some(state) = ctx.state {
-                            status_contexts.push(StatusContextInfo {
-                                state: normalize_enum(&state),
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+    let checks = parse_checks(pr.commits);
 
     Ok(PrPollData {
         state: state.to_string(),
@@ -637,13 +631,13 @@ fn parse_poll_response(resp: PollResponse) -> Result<PrPollData> {
         labels: pr.labels.nodes.into_iter().map(|l| l.name).collect(),
         reviews,
         comments,
-        check_runs,
-        status_contexts,
-        rollup_state,
+        check_runs: checks.check_runs,
+        status_contexts: checks.status_contexts,
+        rollup_state: checks.rollup_state,
         labels_has_more: pr.labels.page_info.has_next_page,
         reviews_has_more: pr.reviews.page_info.has_next_page,
         reviews_missing_id,
-        contexts_has_more,
+        contexts_has_more: checks.has_more,
         comments_has_previous: pr.comments.page_info.has_previous_page,
     })
 }
@@ -688,6 +682,15 @@ pub(crate) fn is_graphql_unavailable(stderr: &str) -> bool {
         || lower.contains("graphql not enabled")
 }
 
+/// Whether a query failed because it asks for the workflow of check runs: the
+/// token may not read workflow runs, or an older GHES lacks the `event` field.
+/// REST still works then.
+pub(crate) fn is_workflow_run_unavailable(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("resource not accessible by")
+        || lower.contains("doesn't exist on type 'workflowrun'")
+}
+
 fn parse_response(resp: GqlResponse) -> Result<MergeReadinessData> {
     if !resp.errors.is_empty() {
         let messages: Vec<String> = resp.errors.iter().map(|e| e.message.clone()).collect();
@@ -719,8 +722,7 @@ fn parse_response(resp: GqlResponse) -> Result<MergeReadinessData> {
         .map(|a| a.login)
         .unwrap_or_else(|| GHOST_PR_AUTHOR.to_string());
 
-    let mut has_more_pages =
-        pr.reviews.page_info.has_next_page || pr.labels.page_info.has_next_page;
+    let has_more_pages = pr.reviews.page_info.has_next_page || pr.labels.page_info.has_next_page;
 
     // Review states are intentionally left in SCREAMING_SNAKE_CASE to match
     // the REST `ReviewApiResponse.state` format that `evaluate_reviews`
@@ -742,36 +744,7 @@ fn parse_response(resp: GqlResponse) -> Result<MergeReadinessData> {
 
     let labels: Vec<String> = pr.labels.nodes.into_iter().map(|l| l.name).collect();
 
-    let mut check_runs: Vec<CheckRunInfo> = Vec::new();
-    let mut status_contexts: Vec<StatusContextInfo> = Vec::new();
-    let mut rollup_state: Option<String> = None;
-    if let Some(commit_node) = pr.commits.nodes.into_iter().next() {
-        if let Some(rollup) = commit_node.commit.status_check_rollup {
-            rollup_state = rollup.state.as_deref().map(normalize_enum);
-            if rollup.contexts.page_info.has_next_page {
-                has_more_pages = true;
-            }
-            for ctx in rollup.contexts.nodes {
-                match ctx.typename.as_str() {
-                    "CheckRun" => check_runs.push(CheckRunInfo {
-                        status: ctx.status.map(|s| normalize_enum(&s)),
-                        conclusion: ctx.conclusion.map(|c| normalize_enum(&c)),
-                    }),
-                    "StatusContext" => {
-                        if let Some(state) = ctx.state {
-                            status_contexts.push(StatusContextInfo {
-                                state: normalize_enum(&state),
-                            });
-                        }
-                    }
-                    // Unknown context type — ignore. Unknown types contribute
-                    // no signal, and silently including them would risk
-                    // misclassifying CI state.
-                    _ => {}
-                }
-            }
-        }
-    }
+    let checks = parse_checks(pr.commits);
 
     Ok(MergeReadinessData {
         head_sha: pr.head_ref_oid,
@@ -779,12 +752,74 @@ fn parse_response(resp: GqlResponse) -> Result<MergeReadinessData> {
         mergeable,
         author_login,
         reviews,
+        check_runs: checks.check_runs,
+        status_contexts: checks.status_contexts,
+        rollup_state: checks.rollup_state,
+        labels,
+        has_more_pages: has_more_pages || checks.has_more,
+    })
+}
+
+/// The checks of a PR's head commit.
+#[derive(Default)]
+struct HeadChecks {
+    check_runs: Vec<CheckRunInfo>,
+    status_contexts: Vec<StatusContextInfo>,
+    rollup_state: Option<String>,
+    has_more: bool,
+}
+
+/// Reads the head commit's rollup, without superseded check runs.
+fn parse_checks(commits: GqlCommitConnection) -> HeadChecks {
+    let Some(rollup) = commits
+        .nodes
+        .into_iter()
+        .next()
+        .and_then(|n| n.commit.status_check_rollup)
+    else {
+        return HeadChecks::default();
+    };
+
+    let mut runs = Vec::new();
+    let mut status_contexts = Vec::new();
+    for ctx in rollup.contexts.nodes {
+        match ctx.typename.as_str() {
+            "CheckRun" => runs.push((
+                ctx.source,
+                CheckRunInfo {
+                    status: ctx.status.map(|s| normalize_enum(&s)),
+                    conclusion: ctx.conclusion.map(|c| normalize_enum(&c)),
+                },
+            )),
+            "StatusContext" => {
+                if let Some(state) = ctx.state {
+                    status_contexts.push(StatusContextInfo {
+                        state: normalize_enum(&state),
+                    });
+                }
+            }
+            // Unknown context type — ignore. Unknown types contribute
+            // no signal, and silently including them would risk
+            // misclassifying CI state.
+            _ => {}
+        }
+    }
+
+    let total = runs.len();
+    let check_runs = check_source::latest(runs);
+    // GitHub's aggregate still counts superseded runs, so it says nothing
+    // once there are any. The single contexts are judged instead.
+    let rollup_state = rollup
+        .state
+        .as_deref()
+        .map(normalize_enum)
+        .filter(|_| check_runs.len() == total);
+    HeadChecks {
         check_runs,
         status_contexts,
         rollup_state,
-        labels,
-        has_more_pages,
-    })
+        has_more: rollup.contexts.page_info.has_next_page,
+    }
 }
 
 /// GraphQL enum values are SCREAMING_SNAKE_CASE. Lower-case them to match the
@@ -920,6 +955,8 @@ struct GqlContext {
     conclusion: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    #[serde(flatten)]
+    source: CheckSource,
 }
 
 // --- Poll query response types ---
@@ -1309,6 +1346,20 @@ mod tests {
         ));
         assert!(!is_graphql_unavailable("500 Internal Server Error"));
         assert!(!is_graphql_unavailable("rate limit exceeded"));
+    }
+
+    #[test]
+    fn workflow_run_errors_fall_back_to_rest() {
+        for stderr in [
+            "gh: Resource not accessible by personal access token",
+            "gh: Field 'event' doesn't exist on type 'WorkflowRun'",
+        ] {
+            assert!(is_workflow_run_unavailable(stderr));
+            assert!(poll_stderr_is_unavailable(stderr));
+        }
+        assert!(!is_workflow_run_unavailable(
+            "gh: Field 'foo' doesn't exist on type 'PullRequest'"
+        ));
     }
 
     // --- Poll query tests ---

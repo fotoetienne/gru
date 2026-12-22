@@ -4,6 +4,7 @@ mod agent_registry;
 mod agent_runner;
 mod antigravity_backend;
 mod barehand_backend;
+mod check_source;
 mod ci;
 mod claude_backend;
 mod claude_runner;

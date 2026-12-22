@@ -9,6 +9,7 @@
 //! 3. Review approved — last-state-per-reviewer, DISMISSED clears prior state
 //! 4. No merge conflicts — `mergeable` field from GitHub API
 
+use crate::check_source::{self, CheckResult, CheckSource};
 use crate::github;
 use crate::github::ReviewUser;
 use crate::github::DEFAULT_MAX_RETRIES;
@@ -340,6 +341,12 @@ struct CheckRun {
     status: Option<String>,
 }
 
+impl CheckResult for CheckRun {
+    fn is_skipped(&self) -> bool {
+        self.conclusion.as_deref() == Some("skipped")
+    }
+}
+
 /// Combined commit status from the legacy Statuses API.
 #[derive(Debug, Deserialize)]
 struct CombinedStatus {
@@ -440,6 +447,7 @@ async fn get_reviews(
     Ok(reviews)
 }
 
+/// Fetch check runs for a commit, without superseded ones.
 async fn get_check_runs(
     host: &str,
     owner: &str,
@@ -469,12 +477,14 @@ async fn get_check_runs(
         if line.is_empty() {
             continue;
         }
+        let source: CheckSource =
+            serde_json::from_str(line).context("Failed to parse check run JSON line")?;
         let check_run: CheckRun =
             serde_json::from_str(line).context("Failed to parse check run JSON line")?;
-        check_runs.push(check_run);
+        check_runs.push((source, check_run));
     }
 
-    Ok(check_runs)
+    check_source::latest_rest(host, &repo_full, sha, check_runs).await
 }
 
 /// Fetch the combined commit status (legacy Statuses API) for a given SHA.
