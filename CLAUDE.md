@@ -317,7 +317,7 @@ When making changes, keep docs in sync:
 ### Error Handling
 - Retry with exponential backoff for transient failures
 - CI auto-fix: max 2 agent runs (`MAX_CI_FIX_ATTEMPTS` in `ci.rs`), then escalate. CI is checked again after the last one's push, and CI timeouts have their own limit (`MAX_CI_TIMEOUTS`)
-- A CI fix that times out (20 minutes) and leaves commits, uncommitted changes to tracked files, or a merge in progress gets one follow-up run (10 minutes, `CI_FIX_FOLLOW_UP_TIMEOUT_SECS`) to finish or undo it, which doesn't count as an attempt. If uncommitted changes or a merge are still there after that, Gru escalates; commits alone are pushed, and CI checks them. Every CI escalation comment says what is left in the worktree; Gru never discards or commits it
+- A CI fix that times out (20 minutes) and leaves commits, uncommitted changes to tracked files, or a merge in progress gets one follow-up run (10 minutes, `CI_FIX_FOLLOW_UP_TIMEOUT_SECS`) to finish or undo it, which doesn't count as an attempt. If uncommitted changes or a merge are still there after that, Gru escalates; commits alone are pushed, and CI checks them. Every CI escalation comment says what is left in the worktree; Gru never discards or commits it. Exception: if the agent's quota runs out during the follow-up, the retry after the reset pushes the commits first and passes uncommitted changes on only if CI still fails
 - PR monitor API retries: max 5 attempts (`DEFAULT_MAX_RETRIES` in `pr_monitor.rs`)
 - Escalate via comments with `gru:blocked` label
 - CI failures analyzed and auto-fixed when possible

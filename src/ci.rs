@@ -28,7 +28,8 @@ const CI_WAIT_TIMEOUT_SECS: u64 = 300;
 /// Maximum time to wait for CI checks to complete (30 minutes)
 const CI_COMPLETION_TIMEOUT_SECS: u64 = 1800;
 
-/// How often CI may time out before escalating to human
+/// How often CI may time out before escalating to human. Counted anew after each
+/// pushed fix, so MAX_CI_FIX_ATTEMPTS still bounds the loop.
 const MAX_CI_TIMEOUTS: u32 = 2;
 
 /// Delay after pushing before polling CI, to allow GitHub to register checks (60s)
@@ -550,7 +551,21 @@ pub(crate) fn build_ci_fix_prompt(
         "Your PR's CI checks failed (attempt {}/{}). Please analyze the failure and fix it.\n\n",
         attempt, MAX_CI_FIX_ATTEMPTS
     );
+    prompt.push_str(&failed_checks_sections(failed_checks));
 
+    prompt.push_str("Please fix the failing checks.");
+    if let Some(hints) = detect_repo_build_hints(worktree_path) {
+        prompt.push(' ');
+        prompt.push_str(&hints);
+    }
+    prompt.push_str("\n\nAfter fixing, commit the changes.\n");
+
+    prompt
+}
+
+/// The failed checks and their (truncated) output, for a prompt.
+fn failed_checks_sections(failed_checks: &[CheckRun]) -> String {
+    let mut prompt = String::new();
     for check in failed_checks {
         let failure_type = classify_failure(check);
         let conclusion = check
@@ -589,14 +604,6 @@ pub(crate) fn build_ci_fix_prompt(
             }
         }
     }
-
-    prompt.push_str("Please fix the failing checks.");
-    if let Some(hints) = detect_repo_build_hints(worktree_path) {
-        prompt.push(' ');
-        prompt.push_str(&hints);
-    }
-    prompt.push_str("\n\nAfter fixing, commit the changes.\n");
-
     prompt
 }
 
@@ -1385,15 +1392,12 @@ fn follow_up_prompt(
     head_sha: &str,
     worktree_path: &Path,
 ) -> String {
-    let checks: Vec<String> = failed_checks
-        .iter()
-        .map(|c| format!("`{}`", c.name))
-        .collect();
-    let mut prompt = format!(
-        "An agent was fixing the failed CI checks of your PR ({}) and ran out of time before it \
-         was done. This is what it left in the worktree:\n\n",
-        checks.join(", ")
+    let mut prompt = String::from(
+        "An agent was fixing the failed CI checks of your PR and ran out of time before it was \
+         done. These checks had failed:\n\n",
     );
+    prompt.push_str(&failed_checks_sections(failed_checks));
+    prompt.push_str("## Unfinished work\nThis is what that agent left in the worktree:\n\n");
     if let Some(op) = left.operation {
         prompt.push_str(&format!("- A {op} is in progress.\n"));
     }
@@ -1853,7 +1857,7 @@ async fn monitor_and_fix_ci_within(
     let mut post_push = false;
 
     // Every pass checks CI. It then returns, starts a fix run, or counts a CI
-    // timeout, so both limits together end the loop.
+    // timeout. Only a fix run resets that count, so the loop ends.
     let mut fix_runs = 0;
     let mut max_fix_runs = MAX_CI_FIX_ATTEMPTS;
     let mut ci_timeouts = 0;
@@ -2062,6 +2066,7 @@ async fn monitor_and_fix_ci_within(
                     // Push succeeded — next CI wait is post-push.
                     CiFixLoopAction::Continue => {
                         post_push = true;
+                        ci_timeouts = 0;
                         continue;
                     }
                     // Retrying after an agent error or no-commits: nothing was
@@ -2358,13 +2363,17 @@ async fn escalate_failed_run(
     worktree_path: &Path,
     minion_id: &str,
 ) -> CiFixLoopAction {
-    let unpushed = !matches!(
-        crate::git::has_unpushed_commits(worktree_path, branch).await,
-        Ok(false)
-    );
-    if unpushed {
+    let commits = match crate::git::has_unpushed_commits(worktree_path, branch).await {
+        Ok(false) => None,
+        Ok(true) => Some("There are"),
+        Err(e) => {
+            log::warn!("⚠️  Could not check for unpushed commits: {e:#}");
+            Some("Gru couldn't check for unpushed commits. There may be")
+        }
+    };
+    if let Some(there_are) = commits {
         reason.push_str(&format!(
-            "\n\nThere are commits in the worktree that haven't been pushed to `{branch}`. Once \
+            "\n\n{there_are} commits in the worktree that haven't been pushed to `{branch}`. Once \
              the work there is finished or discarded, run `gru resume {minion_id}` to push them."
         ));
     }
@@ -2379,7 +2388,7 @@ async fn escalate_failed_run(
         minion_id,
     )
     .await;
-    if unpushed {
+    if commits.is_some() {
         CiFixLoopAction::PushRefused
     } else {
         escalated
@@ -2517,6 +2526,33 @@ async fn run_ci_fix_attempt(
     )
     .await;
     note_interrupt(&fix_result, interrupted).await;
+
+    // Ctrl-C: no other run will finish the work, and its commits must not be
+    // pushed without the rest.
+    if interrupted.load(Ordering::Relaxed) {
+        let unfinished = match LeftoverWork::find(worktree_path, head_sha).await {
+            Ok(left) => left.operation.is_some() || left.has_new_changes(&before),
+            Err(e) => {
+                log::warn!("⚠️  Could not check what the CI fix left behind: {e:#}");
+                true
+            }
+        };
+        if unfinished {
+            eprintln!("🚨 The interrupted CI fix left unfinished work, escalating to human");
+            return Ok(escalate_failed_run(
+                host,
+                owner,
+                repo,
+                pr_number,
+                branch,
+                "The CI fix was interrupted before it was done.".to_string(),
+                attempt,
+                worktree_path,
+                minion_id,
+            )
+            .await);
+        }
+    }
 
     // A run that hit its limit may have been almost done. Its work isn't pushed
     // unchecked, so let the agent finish or undo it.
@@ -4234,6 +4270,8 @@ mod tests {
         assert_eq!(l.git(&["show", "FETCH_HEAD:f"]), "fixed");
         let prompt = l.prompt(2).unwrap();
         assert!(prompt.contains(" M f"), "{prompt}");
+        // The check's output: this agent doesn't know what the first one saw.
+        assert!(prompt.contains("tests ran"), "{prompt}");
         assert!(prompt.contains("do not push"), "{prompt}");
         assert!(l.prompt(3).is_none());
     }
@@ -4465,5 +4503,28 @@ mod tests {
         let prompt = follow_up_prompt(&left, &before, &[], "abc", Path::new("/nonexistent"));
         assert!(prompt.contains("A rebase is in progress"), "{prompt}");
         assert!(prompt.contains("abort a rebase"), "{prompt}");
+    }
+
+    /// Commits of an interrupted run aren't pushed without its uncommitted changes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_interrupted_fix_run_does_not_push_part_of_its_work() {
+        let test = "test_interrupted_fix_run_does_not_push_part_of_its_work";
+        let l = match FixLoop::start(test, "fail_first") {
+            Ok(l) => l,
+            Err(calls) => {
+                let comment = escalation(&calls);
+                assert!(comment.contains("was interrupted"), "{comment}");
+                assert!(comment.contains("haven't been pushed"), "{comment}");
+                assert!(comment.contains("has uncommitted work"), "{comment}");
+                return;
+            }
+        };
+        let run = "echo x > g; git add g; git commit -qm part; echo half > f; exit 130";
+        let err = l.run(&[run]).await.unwrap_err();
+        assert!(is_ci_push_refused(&err), "{err:#}");
+        assert_eq!(l.pushed("%s"), "pr");
+        assert_eq!(l.git(&["diff", "--name-only"]), "f");
+        assert!(l.prompt(2).is_none());
     }
 }
