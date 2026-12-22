@@ -2295,6 +2295,7 @@ esac"#
                         comment_id: Some(1),
                         failed_answer: Some(2),
                         asked_at: None,
+                        other_input: false,
                     });
                 })
             })

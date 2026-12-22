@@ -8,8 +8,8 @@
 //! the Lab resumes the Minion anyway and it goes ahead with its default.
 //!
 //! While the Minion handles reviews and CI, Gru posts the block on the PR
-//! instead and the PR monitor waits for the answer (see `monitor/pr_question.rs`).
-//! Those questions don't time out.
+//! instead and the PR monitor waits for the answer, for just as long (see
+//! `monitor/pr_question.rs`).
 
 use super::pr::truncate_message;
 use super::types::{IssueContext, WorktreeContext};
@@ -54,9 +54,10 @@ const MIN_PROMPT_ROOM_BYTES: usize = 4_000;
 /// Longest failure reason to post on the issue.
 const MAX_REASON_CHARS: usize = 2_000;
 
-/// Tells the agent to go on although no maintainer answered.
+/// Tells the agent to go on although no maintainer answered. It should also
+/// mention the decision somewhere, which depends on where it asked.
 const GO_AHEAD: &str = "Go ahead with the default you named, or your best guess if you named \
-     none. Don't ask the same question again, and mention the decision in the PR description.";
+     none. Don't ask the same question again, and mention the decision in";
 
 /// Between the question and the instructions in a question comment.
 const QUESTION_END: &str = "\n\n---\n\n";
@@ -191,6 +192,17 @@ fn no_answer_marker(minion_id: &str, n: u32) -> String {
     format!("<!-- gru:no-answer minion_id={minion_id} n={n} -->")
 }
 
+/// How the comment that says question `n` was answered after all starts.
+fn late_answer_marker(minion_id: &str, n: u32) -> String {
+    format!("<!-- gru:late-answer minion_id={minion_id} n={n} -->")
+}
+
+/// How the comment of a running monitor that says the Minion's deadline passed
+/// before question `n` was answered starts.
+fn expired_marker(minion_id: &str, n: u32) -> String {
+    format!("<!-- gru:question-expired minion_id={minion_id} n={n} -->")
+}
+
 /// The default named in a question, without its label.
 fn stated_default(question: &str) -> Option<&str> {
     let (_, default) = ["**Default:**", "**Default**:"]
@@ -303,9 +315,15 @@ pub(crate) struct Replies {
     question_id: u64,
     asked_at: Option<DateTime<Utc>>,
     question: String,
-    /// Gru said on the issue that nobody answered.
-    no_answer_reported: bool,
-    /// See [`MinionInfo::input_since_question`].
+    /// Gru said on the issue or PR that nobody answered.
+    pub(super) no_answer_reported: bool,
+    /// Gru took that back on the PR.
+    late_answer_reported: bool,
+    /// The PR monitor said that the Minion's deadline has passed.
+    pub(super) expiry_reported: bool,
+    /// Asked on the PR, not on the issue.
+    on_pr: bool,
+    /// See [`MinionInfo::input_since_question`] and [`PrQuestion::other_input`].
     pub(super) other_input: bool,
     replies: Vec<Reply>,
 }
@@ -341,16 +359,18 @@ impl Replies {
         let question = question
             .rsplit_once(QUESTION_END)
             .map_or(question, |(q, _)| q);
-        let marker = no_answer_marker(minion_id, n);
-        let no_answer_reported = comments[at + 1..]
-            .iter()
-            .any(|c| may_be_from_gru(c) && body(c).starts_with(&marker));
         Some(Self {
             n,
             question_id: comments[at].id,
             asked_at: comments[at].created_at,
             question: question.to_string(),
-            no_answer_reported,
+            no_answer_reported: Self::has_marker(
+                &comments[at + 1..],
+                &no_answer_marker(minion_id, n),
+            ),
+            late_answer_reported: false,
+            expiry_reported: false,
+            on_pr: false,
             other_input: false,
             replies: Self::collect(&comments[at + 1..]),
         })
@@ -376,17 +396,26 @@ impl Replies {
             }
         };
         // Comments are sorted by ID.
-        let after = comments.partition_point(|c| c.id <= question_id);
+        let after = &comments[comments.partition_point(|c| c.id <= question_id)..];
         Some(Self {
             n: q.n,
             question_id,
-            // Questions on a PR don't time out.
-            asked_at: None,
+            asked_at: q.asked_at,
             question: q.text.clone(),
-            no_answer_reported: false,
-            other_input: false,
-            replies: Self::collect(&comments[after..]),
+            no_answer_reported: Self::has_marker(after, &no_answer_marker(minion_id, q.n)),
+            late_answer_reported: Self::has_marker(after, &late_answer_marker(minion_id, q.n)),
+            expiry_reported: Self::has_marker(after, &expired_marker(minion_id, q.n)),
+            on_pr: true,
+            other_input: q.other_input,
+            replies: Self::collect(after),
         })
+    }
+
+    /// Whether one of `comments` is Gru's and starts with `marker`.
+    fn has_marker(comments: &[IssueThreadComment], marker: &str) -> bool {
+        comments
+            .iter()
+            .any(|c| may_be_from_gru(c) && c.body.as_deref().is_some_and(|b| b.starts_with(marker)))
     }
 
     /// The comments that are replies: not from Gru or a bot, and not empty.
@@ -485,16 +514,21 @@ impl Replies {
     }
 
     /// Whether a maintainer replied.
-    fn is_answered(&self) -> bool {
+    pub(super) fn is_answered(&self) -> bool {
         self.replies.iter().any(Reply::is_from_maintainer)
     }
 
     /// What to tell the agent if no maintainer replied.
     fn unanswered_advice(&self) -> String {
-        if self.other_input {
-            format!("If you already have the answer, follow it. Otherwise: {GO_AHEAD}")
+        let place = if self.on_pr {
+            "a reply on the PR"
         } else {
-            format!("Nobody answered it. {GO_AHEAD}")
+            "the PR description"
+        };
+        if self.other_input {
+            format!("If you already have the answer, follow it. Otherwise: {GO_AHEAD} {place}.")
+        } else {
+            format!("Nobody answered it. {GO_AHEAD} {place}.")
         }
     }
 
@@ -505,9 +539,9 @@ impl Replies {
     }
 
     /// The question's comment ID if nobody answered it within `timeout`, and the
-    /// Minion should be resumed to go ahead with its default. The ID stands in
-    /// for the answer's: if that resume fails, it is recorded as `failed`, so
-    /// the timeout only applies once.
+    /// Minion should go ahead with its default. The ID stands in for the
+    /// answer's: if that run fails, it is recorded as `failed`, so the timeout
+    /// only applies once.
     pub(crate) fn timed_out(
         &self,
         failed: Option<u64>,
@@ -592,7 +626,7 @@ impl Replies {
         ))
     }
 
-    /// The issue comment that says the Minion goes on without an answer.
+    /// The issue or PR comment that says the Minion goes on without an answer.
     fn no_answer_comment(&self, minion_id: &str, now: DateTime<Utc>) -> String {
         let after = self.waited(now).map_or(String::new(), |waited| {
             format!(" after {}", format_wait(waited))
@@ -604,11 +638,19 @@ impl Replies {
             ),
             None => "proceeding with the default named in the question, or a best guess if there is none.".to_string(),
         };
+        let change = if self.on_pr {
+            "To change the decision, comment on this PR. The Minion handles new comments once it \
+             is done with this."
+                .to_string()
+        } else {
+            format!(
+                "The Minion may not see replies here any more. To change the decision, comment on \
+                 the PR once it is open. Before that, run `gru stop {minion_id}`, then \
+                 `gru resume {minion_id} --prompt \"<your answer>\"`."
+            )
+        };
         format!(
-            "{marker}\n⏱️ No answer{after}; {assumption}\n\n\
-             The Minion may not see replies here any more. To change the decision, comment on \
-             the PR once it is open. Before that, run `gru stop {minion_id}`, then \
-             `gru resume {minion_id} --prompt \"<your answer>\"`.{signature}",
+            "{marker}\n⏱️ No answer{after}; {assumption}\n\n{change}{signature}",
             marker = no_answer_marker(minion_id, self.n),
             signature = minion_signature(minion_id),
         )
@@ -633,14 +675,56 @@ impl Replies {
             post(issue_ctx, issue_num, &comment).await?;
             println!("⏱️  No answer on issue #{issue_num}, going with the default");
         }
+        self.log_no_answer(&wt_ctx.minion_dir).await;
+        Ok(())
+    }
+
+    /// Says on the PR that the Minion goes ahead with its default, unless a
+    /// comment there says so already. Tries only
+    /// once: a comment may exist although posting it seemed to fail, so the
+    /// caller has to read the comments again first.
+    pub(super) async fn report_no_answer_on_pr(
+        &self,
+        (host, owner, repo): (&str, &str, &str),
+        pr_num: u64,
+        minion_id: &str,
+    ) -> Result<()> {
+        if self.no_answer_reported {
+            return Ok(());
+        }
+        let comment = self.no_answer_comment(minion_id, Utc::now());
+        crate::github::post_comment_via_cli(host, owner, repo, pr_num, &comment).await
+    }
+
+    /// If a maintainer answered although the PR says that nobody did, says there,
+    /// once, that the answer counts.
+    pub(super) async fn report_late_answer_on_pr(
+        &self,
+        (host, owner, repo): (&str, &str, &str),
+        pr_num: u64,
+        minion_id: &str,
+    ) -> Result<()> {
+        if !self.is_answered() || !self.no_answer_reported || self.late_answer_reported {
+            return Ok(());
+        }
+        let comment = format!(
+            "{marker}\n💬 The question was answered after all. The Minion follows the answer \
+             instead of its default.{signature}",
+            marker = late_answer_marker(minion_id, self.n),
+            signature = minion_signature(minion_id),
+        );
+        crate::github::post_comment_via_cli(host, owner, repo, pr_num, &comment).await
+    }
+
+    /// Logs to `events.jsonl` in `minion_dir` that nobody answered.
+    pub(super) async fn log_no_answer(&self, minion_dir: &Path) {
         let event = AgentEvent::NoAnswer {
             n: self.n,
             default: stated_default(&self.question).map(str::to_string),
         };
-        if let Err(e) = crate::agent_runner::log_event(&wt_ctx.minion_dir, &event).await {
+        if let Err(e) = crate::agent_runner::log_event(minion_dir, &event).await {
             log::warn!("⚠️  Failed to log the missing answer to events.jsonl: {e:#}");
         }
-        Ok(())
     }
 
     /// Logs the replies to `events.jsonl` in `minion_dir`.
@@ -698,7 +782,8 @@ pub(super) fn waiting_continuation_prompt(issue_num: u64, replies: Option<&Repli
     )
 }
 
-/// The prompt that continues work on a PR after a maintainer answered a question.
+/// The prompt that continues work on a PR after a maintainer answered a question,
+/// or nobody did in time.
 /// The question may come from a CI fix, which runs in a session of its own.
 pub(super) fn pr_answer_prompt(pr_number: &str, minion_id: &str, replies: &Replies) -> String {
     let block = replies.prompt_block(MAX_PROMPT_BYTES).unwrap_or_default();
@@ -755,6 +840,15 @@ fn in_time(timeout: Duration, deadline: DateTime<Utc>, now: DateTime<Utc>) -> bo
     (deadline - now).to_std().is_ok_and(|left| timeout < left)
 }
 
+/// How long the Minion will wait for an answer to a question asked now, if not
+/// forever. Past its own deadline, it doesn't go on without one.
+fn timeout_from_now(info: &MinionInfo) -> Option<Duration> {
+    crate::config::question_timeout().filter(|t| {
+        info.timeout_deadline
+            .map_or(true, |deadline| in_time(*t, deadline, Utc::now()))
+    })
+}
+
 /// Records whether someone talked to the agent of a Minion with an open question.
 pub(super) async fn note_input(minion_id: &str, given: bool) {
     let mid = minion_id.to_string();
@@ -801,12 +895,7 @@ pub(super) async fn ask(
     question: &str,
 ) -> Result<()> {
     let minion_id = &wt_ctx.minion_id;
-    let info = load_info(minion_id).await?;
-    // Past the Minion's own deadline, the Lab can't resume it.
-    let timeout = crate::config::question_timeout().filter(|t| {
-        info.timeout_deadline
-            .map_or(true, |deadline| in_time(*t, deadline, Utc::now()))
-    });
+    let timeout = timeout_from_now(&load_info(minion_id).await?);
     let paused = "Work on this issue is paused.";
     let Posted {
         count, comment_id, ..
@@ -866,14 +955,16 @@ pub(super) async fn ask_on_pr(
     let minion_id = &wt_ctx.minion_id;
     let paused = "Work on this PR is paused: until there is an answer, Gru doesn't handle \
                   reviews, comments or CI failures here and doesn't merge it.";
+    let timeout = timeout_from_now(&load_info(minion_id).await?);
     let asked_at = Utc::now();
-    let posted = post_numbered(issue_ctx, pr_num, wt_ctx, question, paused, None).await?;
+    let posted = post_numbered(issue_ctx, pr_num, wt_ctx, question, paused, timeout).await?;
     let open = PrQuestion {
         n: posted.n,
         text: question.to_string(),
         comment_id: posted.comment_id,
         failed_answer: None,
         asked_at: Some(asked_at),
+        other_input: false,
     };
     let recorded = with_attempts("Failed to record the question on the PR", || {
         let (mid, record) = (minion_id.clone(), open.clone());
@@ -904,7 +995,8 @@ pub(super) async fn ask_on_pr(
     }
     println!(
         "❓ Minion {minion_id} asked a question on PR #{pr_num}. Reviews, CI fixes and merging \
-         are paused until a maintainer replies."
+         are paused until a maintainer replies{}.",
+        timeout.map_or(String::new(), |t| format!(", or for {}", format_wait(t)))
     );
     Ok(open)
 }
@@ -922,28 +1014,51 @@ pub(super) fn failed_pr_answer_comment(minion_id: &str, reason: &str) -> String 
     )
 }
 
-/// The PR comment for an answer that came after the Minion's `--timeout` deadline.
-fn expired_on_pr_comment(minion_id: &str) -> String {
+/// The PR comment for an answer that came after the Minion's `--timeout`
+/// deadline, or for none in time. `monitored`: the question's number if the
+/// Minion's monitor is still running. It passes on an answer, but doesn't go
+/// ahead without one.
+pub(super) fn expired_on_pr_comment(minion_id: &str, monitored: Option<u32>) -> String {
+    let (marker, effect, next) = if let Some(n) = monitored {
+        (
+            expired_marker(minion_id, n),
+            "it doesn't go ahead with its default",
+            format!(
+                "To continue, answer the question in a comment. If the Minion's process has \
+                 ended, run `gru resume {minion_id} --timeout <duration>`, which also lets it go \
+                 ahead with its default."
+            ),
+        )
+    } else {
+        (
+            format!("<!-- gru:resume-failed minion_id={minion_id} -->"),
+            "the Lab doesn't continue it",
+            format!(
+                "To continue with the answer, or with the Minion's default if there is none, run \
+                 `gru resume {minion_id} --timeout <duration>`."
+            ),
+        )
+    };
     format!(
-        "<!-- gru:resume-failed minion_id={minion_id} -->\n\
+        "{marker}\n\
          ⚠️ **Minion `{minion_id}` has run out of time**\n\n\
-         Its `--timeout` deadline passed while it waited, so the Lab doesn't continue it. This \
-         PR is still paused, with the Minion's work and session kept. To continue with the \
-         answer, run `gru resume {minion_id} --timeout <duration>`.{signature}",
+         Its `--timeout` deadline passed while it waited, so {effect}. This PR is still paused, \
+         with the Minion's work and session kept. {next}{signature}",
         signature = minion_signature(minion_id),
     )
 }
 
-/// Says on the PR that the Minion can't continue with the answer `reply`, because
-/// its deadline has passed. The Lab doesn't come back to that reply. If the
-/// comment can't be posted, it isn't recorded, so the Lab tries again.
+/// Says on the PR that the Minion can't continue with the answer `reply` (or, if
+/// nobody answered in time, the question's ID), because its deadline has passed.
+/// The Lab doesn't come back to that reply. If the comment can't be posted, it
+/// isn't recorded, so the Lab tries again.
 pub(crate) async fn report_expired_on_pr(
     (host, owner, repo): (&str, &str, &str),
     pr_num: u64,
     minion_id: &str,
     reply: u64,
 ) -> Result<()> {
-    let comment = expired_on_pr_comment(minion_id);
+    let comment = expired_on_pr_comment(minion_id, None);
     crate::github::post_comment_via_cli(host, owner, repo, pr_num, &comment).await?;
     let mid = minion_id.to_string();
     with_registry(move |reg| {
@@ -1317,6 +1432,7 @@ mod tests {
             comment_id: Some(2),
             failed_answer: None,
             asked_at: None,
+            other_input: false,
         };
         let node_ids = |comments: &[IssueThreadComment], q: &PrQuestion| {
             Replies::find_on_pr(comments, "M001", q).map(|r| r.answer_node_ids())

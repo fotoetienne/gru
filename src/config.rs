@@ -158,8 +158,8 @@ pub(crate) struct AgentConfig {
     #[serde(default = "default_questions")]
     pub(crate) questions: bool,
 
-    /// How long `gru lab` waits for an answer to a question before the Minion
-    /// goes ahead with its default.
+    /// How long to wait for an answer to a question, on the issue or the PR,
+    /// before the Minion goes ahead with its default.
     #[serde(default)]
     pub(crate) question_timeout: QuestionTimeout,
 
@@ -771,10 +771,24 @@ pub(crate) fn questions_enabled((host, owner, repo): (&str, &str, &str)) -> bool
     }
 }
 
-/// How long `gru lab` waits for an answer to a question, for telling people so.
-/// `None` if it waits indefinitely, or if the config can't be loaded.
+/// How long to wait for an answer to a question, for the PR monitor and for
+/// telling people so. For questions on issues, `gru lab` uses the config it
+/// started with. `None` to wait indefinitely, or if the config can't be loaded.
 pub(crate) fn question_timeout() -> Option<Duration> {
-    match try_load_config_strict() {
+    question_timeout_in(current_config_path())
+}
+
+/// What [`question_timeout`] is in a process that `gru lab` starts.
+/// `lab_config`: the Lab's `--config`, if given.
+pub(crate) fn question_timeout_in_worker(lab_config: Option<&Path>) -> Option<Duration> {
+    question_timeout_in(resolve_config_path(lab_config.map(Into::into)))
+}
+
+fn question_timeout_in(path: Option<PathBuf>) -> Option<Duration> {
+    let config = path
+        .filter(|path| path.exists())
+        .map(|path| LabConfig::load_partial(&path));
+    match config.transpose() {
         Ok(Some(config)) => config.agent.question_timeout.0,
         Ok(None) => QuestionTimeout::default().0,
         Err(e) => {
@@ -1473,7 +1487,7 @@ impl LabConfig {
 # # Let Minions pause an issue (gru:waiting) to ask a question (default: true)
 # questions = true
 #
-# # How long `gru lab` waits for an answer before the Minion goes ahead with
+# # How long to wait for an answer before the Minion goes ahead with
 # # its default; 0 or "none" waits indefinitely (default: "30m")
 # question_timeout = "30m"
 

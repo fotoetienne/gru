@@ -684,13 +684,19 @@ pub(crate) struct PrQuestion {
     /// `None` if GitHub's reply to posting it didn't say.
     #[serde(default)]
     pub(crate) comment_id: Option<u64>,
-    /// Comment ID of the newest reply the agent failed to deal with. The next
-    /// try needs a newer one.
+    /// Comment ID of the newest reply the agent failed to deal with, or of the
+    /// question itself if it failed without an answer. The next try needs a
+    /// newer reply.
     #[serde(default)]
     pub(crate) failed_answer: Option<u64>,
     /// Just before it was posted, so older comments needn't be fetched.
+    /// The time without an answer counts from here.
     #[serde(default)]
     pub(crate) asked_at: Option<DateTime<Utc>>,
+    /// Someone talked to the agent with `gru attach` since. That may have been
+    /// the answer, so the question doesn't time out.
+    #[serde(default)]
+    pub(crate) other_input: bool,
 }
 
 /// Generates a default session ID for backwards compatibility
@@ -1028,6 +1034,20 @@ impl MinionInfo {
     /// isn't its fault, so it doesn't fail for it.
     pub(crate) fn waits_for_answer(&self) -> bool {
         self.orchestration_phase == OrchestrationPhase::Waiting || self.pr_question.is_some()
+    }
+
+    /// Records that someone talks to the agent directly, which may answer its
+    /// open question.
+    pub(crate) fn note_attached(&mut self) {
+        self.input_since_question |= self.has_open_question();
+        if let Some(question) = &mut self.pr_question {
+            question.other_input = true;
+        }
+    }
+
+    /// Whether the Minion's `--timeout` deadline has passed.
+    pub(crate) fn deadline_passed(&self) -> bool {
+        self.timeout_deadline.is_some_and(|d| Utc::now() >= d)
     }
 
     /// Lets the next monitor pass on an answer again that failed before: someone
@@ -1888,6 +1908,28 @@ mod tests {
             mode: MinionMode::Autonomous,
             ..test_support::minion_info()
         }
+    }
+
+    #[test]
+    fn test_attaching_may_answer_the_question() {
+        let mut info = test_minion_info();
+        info.note_attached();
+        assert!(!info.input_since_question && info.pr_question.is_none());
+
+        // An entry saved before `other_input` existed.
+        let question = serde_json::from_str(r#"{"n": 1, "text": "A or B?"}"#).unwrap();
+        info.pr_question = Some(question);
+        assert!(!info.pr_question.as_ref().unwrap().other_input);
+        info.note_attached();
+        assert!(!info.input_since_question, "nothing asked on the issue");
+        let saved = serde_json::to_string(&info).unwrap();
+        let info: MinionInfo = serde_json::from_str(&saved).unwrap();
+        assert!(info.pr_question.unwrap().other_input);
+
+        let mut info = test_minion_info();
+        info.answer_pending = true;
+        info.note_attached();
+        assert!(info.input_since_question);
     }
 
     #[test]
