@@ -55,7 +55,7 @@ pub(crate) struct RepoConfig {
     #[serde(default)]
     pub(crate) review_agent: Option<String>,
 
-    /// Whether Minions in this repo may ask questions on their issue.
+    /// Whether Minions in this repo may ask questions on their issue or PR.
     /// Overrides `[agent] questions`.
     #[serde(default)]
     pub(crate) questions: Option<bool>,
@@ -153,7 +153,7 @@ pub(crate) struct AgentConfig {
     #[serde(default = "default_quota_pause_mins")]
     pub(crate) quota_default_pause_mins: u64,
 
-    /// Whether Minions may pause their issue to ask a question
+    /// Whether Minions may pause their issue or PR to ask a question
     /// (`gru:waiting`). `gru do --no-questions` turns it off for one Minion.
     #[serde(default = "default_questions")]
     pub(crate) questions: bool,

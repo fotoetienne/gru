@@ -633,6 +633,33 @@ mod tests {
             assert!(state.last_fingerprint().is_none());
         }
 
+        /// A Minion's open question holds the PR: it isn't judged, and an approved
+        /// merge doesn't go ahead.
+        #[tokio::test]
+        async fn open_question_holds_judging_and_merging() {
+            let test = "open_question_holds_judging_and_merging";
+            let clean = ("FAKE_MERGE_STATE", "CLEAN");
+            if let Some(calls) = run(test, &[clean, ("FAKE_LABEL", "gru:waiting")]) {
+                assert_eq!(count(&calls, "pr diff"), 0, "{calls:#?}");
+                assert_eq!(count(&calls, "pulls/9/merge"), 0, "{calls:#?}");
+                let calls = run(test, &[clean, ("FAKE_LABEL", "other")]).unwrap();
+                assert_eq!(count(&calls, "pulls/9/merge"), 1, "{calls:#?}");
+                return;
+            }
+            let waiting = std::env::var("FAKE_LABEL").as_deref() == Ok("gru:waiting");
+            let mut state = JudgeState::new();
+            assert_eq!(judge(&mut state).await.is_none(), waiting);
+            assert_eq!(state.last_fingerprint().is_none(), waiting);
+            let pending = PendingMerge {
+                head_sha: "abc".to_string(),
+                base_ref: "main".to_string(),
+                direct: true,
+            };
+            let merged =
+                finish_merge("github.com", "o", "r", "9", &pending, None, "abc", true).await;
+            assert_eq!(merged.is_err(), waiting, "{merged:?}");
+        }
+
         /// A review that settles its request after the snapshot goes to the
         /// Minion first; a policy-file change escalates despite a pending one.
         #[tokio::test]

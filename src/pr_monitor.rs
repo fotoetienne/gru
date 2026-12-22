@@ -158,7 +158,7 @@ fn default_api_review_comment_created_at() -> DateTime<Utc> {
 /// A general PR conversation comment (issue comment, not a formal review)
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct IssueComment {
-    #[allow(dead_code)] // deserialized from GitHub API; available for future deduplication
+    #[allow(dead_code)] // deserialized from GitHub's REST API; 0 from GraphQL polls
     pub(crate) id: u64,
     pub(crate) body: String,
     pub(crate) user: User,
@@ -257,12 +257,13 @@ pub(crate) async fn add_auto_merge_label(
     Ok(())
 }
 
-/// Add the `gru:ready-to-merge` label to a PR.
-async fn add_ready_to_merge_label(
+/// Add `label` to a PR.
+async fn add_pr_label(
     host: &str,
     owner: &str,
     repo: &str,
     pr_number: &str,
+    label: &str,
 ) -> Result<()> {
     let repo_full = github::repo_slug(owner, repo);
     let endpoint = format!("repos/{repo_full}/issues/{pr_number}/labels");
@@ -274,7 +275,7 @@ async fn add_ready_to_merge_label(
             "-X",
             "POST",
             "-f",
-            &format!("labels[]={READY_TO_MERGE_LABEL}"),
+            &format!("labels[]={label}"),
         ],
         DEFAULT_MAX_RETRIES,
     )
@@ -283,7 +284,8 @@ async fn add_ready_to_merge_label(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!(
-            "Failed to add ready-to-merge label to PR #{}: {}",
+            "Failed to add {} label to PR #{}: {}",
+            label,
             pr_number,
             stderr
         );
@@ -292,16 +294,17 @@ async fn add_ready_to_merge_label(
     Ok(())
 }
 
-/// Remove the `gru:ready-to-merge` label from a PR.
-async fn remove_ready_to_merge_label(
+/// Remove `label` from a PR, if it has it.
+async fn remove_pr_label(
     host: &str,
     owner: &str,
     repo: &str,
     pr_number: &str,
+    label: &str,
 ) -> Result<()> {
     let repo_full = github::repo_slug(owner, repo);
 
-    let label_encoded = READY_TO_MERGE_LABEL.replace(':', "%3A");
+    let label_encoded = label.replace(':', "%3A");
     let endpoint = format!("repos/{repo_full}/issues/{pr_number}/labels/{label_encoded}");
     let output = gh_api_with_retry(
         host,
@@ -315,7 +318,7 @@ async fn remove_ready_to_merge_label(
         if !stderr.contains("404") && !stderr.contains("Not Found") {
             anyhow::bail!(
                 "Failed to remove {} label from PR #{}: {}",
-                READY_TO_MERGE_LABEL,
+                label,
                 pr_number,
                 stderr
             );
@@ -323,6 +326,37 @@ async fn remove_ready_to_merge_label(
     }
 
     Ok(())
+}
+
+/// Labels a PR `gru:waiting` (its Minion asked a question there), or takes the
+/// label off.
+pub(crate) async fn set_waiting_label(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+    waiting: bool,
+) -> Result<()> {
+    if waiting {
+        ensure_label_exists(host, owner, repo, labels::WAITING).await?;
+        add_pr_label(host, owner, repo, pr_number, labels::WAITING).await
+    } else {
+        remove_pr_label(host, owner, repo, pr_number, labels::WAITING).await
+    }
+}
+
+/// The state of a PR, and whether it is labelled `gru:waiting`.
+pub(crate) async fn get_waiting_state(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    pr_number: &str,
+) -> Result<(PrWakeState, bool)> {
+    let pr = get_pr(host, owner, repo, pr_number).await?;
+    Ok((
+        classify_pr_wake_state(&pr.state, pr.merged, pr.mergeable),
+        pr.has_label(labels::WAITING),
+    ))
 }
 
 /// Check merge readiness using the unified module and update the `ready-to-merge` label.
@@ -380,14 +414,14 @@ async fn apply_readiness_transition(
 
     if is_ready && !*was_ready {
         // Transition: not ready → ready
-        match add_ready_to_merge_label(host, owner, repo, pr_number).await {
+        match add_pr_label(host, owner, repo, pr_number, READY_TO_MERGE_LABEL).await {
             Ok(()) => println!("✅ PR #{} is ready to merge", pr_number),
             Err(e) => log::warn!("Failed to add ready-to-merge label: {:#}", e),
         }
     } else if !is_ready && *was_ready {
         // Transition: ready → not ready
         let reason = readiness.failure_reasons().join(", ");
-        match remove_ready_to_merge_label(host, owner, repo, pr_number).await {
+        match remove_pr_label(host, owner, repo, pr_number, READY_TO_MERGE_LABEL).await {
             Ok(()) => println!(
                 "⚠️  PR #{} is no longer ready to merge ({})",
                 pr_number, reason

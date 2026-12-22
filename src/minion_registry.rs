@@ -672,8 +672,23 @@ impl OrchestrationPhase {
     }
 }
 
-/// Most questions one Minion may ask on its issue.
+/// Most questions one Minion may ask, on its issue and its PR together.
 pub(crate) const MAX_QUESTIONS: u32 = 3;
+
+/// A question a Minion asked on its PR.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PrQuestion {
+    /// The number in the comment's marker.
+    pub(crate) n: u32,
+    pub(crate) text: String,
+    /// `None` if GitHub's reply to posting it didn't say.
+    #[serde(default)]
+    pub(crate) comment_id: Option<u64>,
+    /// Comment ID of the newest reply the agent failed to deal with. The next
+    /// try needs a newer one.
+    #[serde(default)]
+    pub(crate) failed_answer: Option<u64>,
+}
 
 /// Generates a default session ID for backwards compatibility
 fn default_session_id() -> String {
@@ -833,7 +848,7 @@ pub(crate) struct MinionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) managed_checkout: Option<bool>,
 
-    /// How many questions this Minion has posted on its issue.
+    /// How many questions this Minion has posted, on its issue and its PR.
     #[serde(default)]
     pub(crate) questions_asked: u32,
 
@@ -860,7 +875,7 @@ pub(crate) struct MinionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failed_answer: Option<u64>,
 
-    /// Comment ID of the last question posted. `None` if GitHub's reply didn't
+    /// Comment ID of the last question posted on the issue. `None` if GitHub's reply didn't
     /// say, or if an older version posted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) question_comment_id: Option<u64>,
@@ -870,6 +885,18 @@ pub(crate) struct MinionInfo {
     /// Gru doesn't claim that there was none.
     #[serde(default)]
     pub(crate) input_since_question: bool,
+
+    /// The open question on the Minion's PR. Set from posting it until an agent
+    /// run that got the answer succeeds. While it is set, the PR monitor only
+    /// looks for the answer. Its phase stays `MonitoringPr`, or `Completed` if
+    /// the monitor's time ran out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pr_question: Option<PrQuestion>,
+
+    /// Node IDs of the PR comments the agent got as replies to its questions, so
+    /// the PR monitor doesn't hand them to it again as new comments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) answered_comments: Vec<String>,
 
     /// Set by `gru do --no-questions` or `questions = false` in the config:
     /// the agent is told not to ask, and any question it asks is ignored.
@@ -972,7 +999,7 @@ impl MinionInfo {
         self.orchestration_phase = phase;
     }
 
-    /// How many more questions this Minion may ask on its issue.
+    /// How many more questions this Minion may ask.
     pub(crate) fn questions_left(&self) -> u32 {
         if self.no_questions {
             0
@@ -1818,6 +1845,8 @@ pub(crate) mod test_support {
             failed_answer: None,
             question_comment_id: None,
             input_since_question: false,
+            pr_question: None,
+            answered_comments: Vec::new(),
             no_questions: false,
         }
     }

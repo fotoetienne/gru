@@ -89,7 +89,7 @@ pub(crate) enum AgentEvent {
         model: Option<String>,
     },
     /// The agent ended its turn with a question for a human. Written by Gru
-    /// when it posts the question on the issue, not by a backend.
+    /// when it posts the question on the issue or PR, not by a backend.
     Question {
         /// 1 for the Minion's first question.
         n: u32,
@@ -675,7 +675,9 @@ pub(crate) mod test_support {
 
     /// Scriptable backend: every command it builds runs `sh -c <script>`, and
     /// a stdout line `init:<id>` is treated as the CLI reporting its own
-    /// session ID (as Antigravity's `init` event does).
+    /// session ID (as Antigravity's `init` event does). `say:<text>` is a
+    /// message, with `\n` for line ends. Resumed runs get their prompt in
+    /// `$PROMPT`.
     pub(crate) struct ScriptBackend {
         pub(crate) script: String,
         pub(crate) assigns_session_id: bool,
@@ -721,6 +723,17 @@ pub(crate) mod test_support {
             if let Some(id) = line.strip_prefix("init:") {
                 *self.captured.lock().unwrap() = Some(id.to_string());
             }
+            if let Some(text) = line.strip_prefix("say:") {
+                return vec![
+                    AgentEvent::TextDelta {
+                        text: text.replace("\\n", "\n"),
+                    },
+                    AgentEvent::MessageComplete {
+                        stop_reason: None,
+                        usage: None,
+                    },
+                ];
+            }
             if let Some(name) = line.strip_prefix("tool:") {
                 return vec![AgentEvent::ToolUse {
                     tool_name: name.to_string(),
@@ -735,10 +748,12 @@ pub(crate) mod test_support {
             &self,
             _worktree_path: &Path,
             _session_id: &Uuid,
-            _prompt: &str,
+            prompt: &str,
             _github_host: &str,
         ) -> Option<TokioCommand> {
-            Some(self.sh())
+            let mut cmd = self.sh();
+            cmd.env("PROMPT", prompt);
+            Some(cmd)
         }
 
         fn build_interactive_resume_command(

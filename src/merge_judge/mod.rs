@@ -499,6 +499,9 @@ fn merge_gate_failure(
     if gate.labels.iter().any(|l| l == NEEDS_HUMAN_REVIEW_LABEL) {
         return Some(format!("PR has {NEEDS_HUMAN_REVIEW_LABEL}"));
     }
+    if has_open_question(&gate.labels) {
+        return Some(format!("PR has {}", labels::WAITING));
+    }
     // Both the monitor and the sweeper only act on PRs that opted in with
     // this label; if someone withdrew it since, don't merge.
     if !gate.labels.iter().any(|l| l == labels::AUTO_MERGE) {
@@ -1658,8 +1661,15 @@ pub(crate) async fn evaluate(
 
     // Checked after the policy steps above so a policy-file change still
     // escalates, and an unapproved GitHub merge is still cancelled, while a
-    // review is pending. The fingerprint isn't recorded, so the next poll
+    // question is open or a review is pending. The fingerprint isn't recorded, so the next poll
     // checks again without using up a wait verdict or a failure.
+    if has_open_question(&facts.labels) {
+        println!(
+            "⏸️  PR #{pr_number} has {}: a Minion's question is open, so it isn't judged",
+            labels::WAITING
+        );
+        return Ok(None);
+    }
     match check_pending_reviews(host, owner, repo, pr_number, minion_id).await? {
         ReviewCheck::Hold => return Ok(None),
         // Gru's own comment isn't a change worth another judge run.
@@ -2145,10 +2155,18 @@ async fn apply_merge_cancellations(
     Ok(())
 }
 
+/// True if the PR is labelled `gru:waiting`: its Minion asked a question there,
+/// so its work isn't finished.
+fn has_open_question(labels: &[String]) -> bool {
+    labels.iter().any(|l| l == labels::WAITING)
+}
+
 /// True if the PR's labels withdraw authorization for a pending merge: a
-/// human added the review hold, or the auto-merge opt-in was removed.
+/// human added the review hold, its Minion asked a question, or the auto-merge
+/// opt-in was removed.
 fn merge_authorization_withdrawn(labels: &[String]) -> bool {
     labels.iter().any(|l| l == NEEDS_HUMAN_REVIEW_LABEL)
+        || has_open_question(labels)
         || !labels.iter().any(|l| l == labels::AUTO_MERGE)
 }
 
@@ -5300,6 +5318,8 @@ That's my verdict."#;
         assert!(merge_gate_failure(&pending, &gate("def", "main", &[]), "abc", true).is_some());
         let held = gate("abc", "main", &["gru:auto-merge", NEEDS_HUMAN_REVIEW_LABEL]);
         assert!(merge_gate_failure(&pending, &held, "abc", true).is_some());
+        let waiting = gate("abc", "main", &["gru:auto-merge", labels::WAITING]);
+        assert!(merge_gate_failure(&pending, &waiting, "abc", true).is_some());
         assert!(merge_gate_failure(&pending, &ok, "old", true).is_some());
         assert!(merge_gate_failure(&pending, &ok, "abc", false).is_some());
     }
@@ -5513,6 +5533,10 @@ That's my verdict."#;
         assert!(merge_authorization_withdrawn(&labels(&[
             "gru:auto-merge",
             NEEDS_HUMAN_REVIEW_LABEL
+        ])));
+        assert!(merge_authorization_withdrawn(&labels(&[
+            "gru:auto-merge",
+            "gru:waiting"
         ])));
         assert!(merge_authorization_withdrawn(&labels(&[])));
     }

@@ -3,7 +3,7 @@ mod agent;
 mod helpers;
 pub(crate) mod monitor;
 mod pr;
-mod question;
+pub(crate) mod question;
 mod resolve;
 mod types;
 mod worker;

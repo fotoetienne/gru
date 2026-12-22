@@ -542,7 +542,9 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
         failed_answer: None,
         question_comment_id: None,
         input_since_question: false,
-        no_questions: false,
+        pr_question: None,
+        answered_comments: Vec::new(),
+        no_questions: !crate::config::questions_enabled((&host, &owner, &repo)),
     };
     let mid = minion_id.clone();
     let repo_for_register = repo_name.clone();
@@ -1027,6 +1029,8 @@ mod tests {
             failed_answer: None,
             question_comment_id: None,
             input_since_question: false,
+            pr_question: None,
+            answered_comments: Vec::new(),
             no_questions: false,
         }
     }

@@ -1617,7 +1617,28 @@ async fn hold_unwakeable_pr(
     }
 }
 
-/// Scan Completed minions for open PRs with new external reviews or merge conflicts,
+/// Whether a maintainer has replied to a Minion's question on its PR. `false` if
+/// the comments can't be read; the next scan tries again.
+async fn pr_question_answered(
+    repo: (&str, &str, &str),
+    pr_number: &str,
+    minion_id: &str,
+    question: &crate::minion_registry::PrQuestion,
+) -> bool {
+    let Ok(pr) = pr_number.parse() else {
+        return false;
+    };
+    match crate::commands::fix::Replies::fetch_on_pr(repo, pr, minion_id, question).await {
+        Ok(replies) => replies.latest_answer(question.failed_answer).is_some(),
+        Err(e) => {
+            log::warn!("⚠️  Failed to check for an answer to {minion_id}: {e:#}");
+            false
+        }
+    }
+}
+
+/// Scan Completed minions for open PRs with new external reviews, merge conflicts, or
+/// an answer to their question,
 /// and flip them back to `MonitoringPr` so the resume chain picks them up.
 ///
 /// `wake_check_times` is an in-memory map of (repo, pr_number) → last GitHub API poll time,
@@ -1759,6 +1780,20 @@ async fn find_minions_needing_wake(
         };
         let has_merge_conflict = mergeable == Some(false);
 
+        // A Minion with an open question on the PR handles nothing else there
+        // until it has the answer.
+        let answered = match &info.pr_question {
+            Some(q) => {
+                let repo = (&*host, &*owner, &*repo_name);
+                if !pr_question_answered(repo, &pr_number, &minion_id, q).await {
+                    log::debug!("{minion_id} waits for an answer on PR #{pr_number}");
+                    continue;
+                }
+                true
+            }
+            None => false,
+        };
+
         let since = info.last_review_check_time.unwrap_or(info.started_at);
         let unaddressed = pr_monitor::count_unaddressed_reviews(&reviews, &minion_id, since);
 
@@ -1767,7 +1802,10 @@ async fn find_minions_needing_wake(
         // when no formal review or conflict shows up here.
         let quota_wait_over = quota_wait_over(&info, Utc::now());
         // The PR is known to be open here (Merged/Closed `continue`d above).
-        if !should_wake_minion(true, unaddressed, has_merge_conflict) && !quota_wait_over {
+        if !should_wake_minion(true, unaddressed, has_merge_conflict)
+            && !quota_wait_over
+            && !answered
+        {
             log::debug!(
                 "No wake needed for {} (unaddressed={}, conflict={})",
                 minion_id,
@@ -1784,6 +1822,16 @@ async fn find_minions_needing_wake(
         // is driven by last_review_check_time.
         let issue_display = info.issue.map_or("?".to_string(), |n| n.to_string());
         let wake_reason = match (unaddressed > 0, has_merge_conflict) {
+            _ if answered => {
+                tprintln!(
+                    "🔔 Waking up {} (issue #{}, {}): its question on PR #{} was answered",
+                    minion_id,
+                    issue_display,
+                    info.repo,
+                    pr_number
+                );
+                format!("Continue with the answer to the question on PR #{pr_number}")
+            }
             (true, true) => {
                 tprintln!(
                     "🔔 Waking up {} (issue #{}, {}): {} new review(s) + merge conflict on PR #{}",
@@ -5614,7 +5662,8 @@ fn has_pending_quota_response(info: &MinionInfo) -> bool {
 /// it is `Failed` (its push was refused, so the PR needs a human and the sweep
 /// must not merge it). It is also responsible while it still has work to do:
 /// an active phase (interrupted or waiting for a Lab slot to be resumed), a
-/// recorded quota pause, or an unfinished quota-interrupted response. Those
+/// recorded quota pause, an open question on the PR, or an unfinished
+/// quota-interrupted response. Those
 /// Minions may have fixes that aren't pushed yet.
 ///
 /// Only PR-monitoring entries (`do`, `fix`, `adopt`) count when stopped: a
@@ -5649,6 +5698,7 @@ fn minion_has_pr_entry_with(
                     && (info.orchestration_phase == OrchestrationPhase::Failed
                         || !info.orchestration_phase.is_terminal()
                         || info.quota_paused_until.is_some()
+                        || info.pr_question.is_some()
                         || has_pending_quota_response(info)))
                 || lock_held(id))
     })
@@ -5656,7 +5706,7 @@ fn minion_has_pr_entry_with(
 
 /// Returns `true` if a non-archived Minion in the registry still owns the given
 /// PR (see [`minion_has_pr_entry_with`]: running, locked, `Failed`, unfinished,
-/// quota-paused or with a pending quota response). Fails-safe to `true` on registry errors to avoid
+/// quota-paused, waiting for an answer on the PR, or with a pending quota response). Fails-safe to `true` on registry errors to avoid
 /// double-queuing a merge.
 async fn is_pr_monitored_by_live_minion(
     full_repo: &str,
@@ -6706,6 +6756,76 @@ esac
         assert!(!poll(1).await, "the issue is closed");
     }
 
+    /// A Minion whose monitor ended with a question open on its PR is woken for
+    /// the answer, and for nothing else.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_lab_wakes_minion_for_answer_on_pr() {
+        let test = "commands::lab::tests::test_lab_wakes_minion_for_answer_on_pr";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let (home, config) = waiting_minion_fixture().await;
+        std::fs::write(
+            home.join("gh"),
+            r#"#!/bin/sh
+case "$*" in
+    *graphql*) exit 1 ;;
+    *issues/9/comments*) cat "$HOME/comments" ;;
+    *pulls/9/reviews*) ;;
+    *pulls/9*) echo '{"state":"open","merged":false,"mergeable":false,"user":{"login":"me"},"head":{"sha":"abc"},"base":{"ref":"main"},"created_at":"2026-01-01T00:00:00Z"}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        with_registry(|reg| {
+            reg.update("M001", |info| {
+                info.pr = Some("9".to_string());
+                info.attempt_count = 0;
+                info.set_phase(OrchestrationPhase::Completed);
+                info.pr_question = Some(crate::minion_registry::PrQuestion {
+                    n: 1,
+                    text: "A or B?".to_string(),
+                    comment_id: Some(1),
+                    failed_answer: Some(2),
+                });
+            })
+        })
+        .await
+        .unwrap();
+        let failed = comment_line(2, "me", "OWNER", "B");
+        let stranger = comment_line(3, "eve", "NONE", "A");
+        for (more, expected) in [
+            // The PR has a conflict, but that has to wait for the answer.
+            (String::new(), OrchestrationPhase::Completed),
+            (
+                comment_line(4, "me", "OWNER", "B, really"),
+                OrchestrationPhase::MonitoringPr,
+            ),
+        ] {
+            std::fs::write(home.join("comments"), format!("{failed}{stranger}{more}")).unwrap();
+            let (mut times, mut session) = (HashMap::new(), HashSet::new());
+            let stop = AtomicBool::new(false);
+            find_minions_needing_wake(&config, 3, &mut times, &mut session, &stop)
+                .await
+                .unwrap();
+            let info = with_registry(|reg| Ok(reg.get("M001").cloned().unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(info.orchestration_phase, expected);
+        }
+        let minions = with_registry(|reg| {
+            reg.update("M001", |i| i.set_phase(OrchestrationPhase::Completed))?;
+            Ok(reg.list())
+        })
+        .await
+        .unwrap();
+        assert!(
+            minion_has_pr_entry_with(&minions, "o/r", "9", |_| false),
+            "the sweep leaves the PR to the Minion"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_lab_resumes_after_question_timeout_once() {
@@ -7486,6 +7606,8 @@ esac
             failed_answer: None,
             question_comment_id: None,
             input_since_question: false,
+            pr_question: None,
+            answered_comments: Vec::new(),
             no_questions: false,
         }
     }
@@ -7945,6 +8067,8 @@ esac
                 failed_answer: None,
                 question_comment_id: None,
                 input_since_question: false,
+                pr_question: None,
+                answered_comments: Vec::new(),
                 no_questions: false,
             },
         }

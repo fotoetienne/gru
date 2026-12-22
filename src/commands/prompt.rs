@@ -772,6 +772,8 @@ fn build_minion_registry_info(
         failed_answer: None,
         question_comment_id: None,
         input_since_question: false,
+        pr_question: None,
+        answered_comments: Vec::new(),
         no_questions: false,
     }
 }

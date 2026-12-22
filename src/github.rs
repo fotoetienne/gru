@@ -1806,6 +1806,9 @@ fn comment_id_from_url(url: &str) -> Option<u64> {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct IssueThreadComment {
     pub(crate) id: u64,
+    /// The global ID, which GraphQL uses too.
+    #[serde(default)]
+    pub(crate) node_id: Option<String>,
     pub(crate) body: Option<String>,
     /// `None` if the account was deleted.
     pub(crate) author: Option<String>,
@@ -1828,7 +1831,7 @@ pub(crate) async fn list_issue_comments(
         "repos/{}/issues/{number}/comments?per_page=100",
         repo_slug(owner, repo)
     );
-    let jq = ".[] | {id, body, author: .user.login, author_type: .user.type, \
+    let jq = ".[] | {id, node_id, body, author: .user.login, author_type: .user.type, \
               association: .author_association, created_at}";
     let stdout = run_gh_with_retry(host, &["api", "--paginate", &endpoint, "--jq", jq])
         .await
@@ -4547,6 +4550,7 @@ pub(crate) mod fake_gh {
     /// (and `_2`) those of the query for their comments. Threads are ones `main`
     /// requires to be resolved; `FAKE_RULES=fail` (or `hang`) makes reading that rule fail, and
     /// `FAKE_AUTO_MERGE=off` turns the repo's auto-merge off. No repo has a merge policy.
+    /// `FAKE_LABEL` is one more label on the PR, for the PR-gate and snapshot queries.
     /// `FAKE_ISSUE` is the JSON `gh issue view` prints.
     /// Calls are logged `\036`-separated; anything unmatched succeeds empty.
     const SCRIPT: &str = r#"#!/bin/sh
@@ -4616,6 +4620,7 @@ case "$*" in
         fi
         gate_labels='{"name":"gru:auto-merge"}'
         [ "$FAKE_OPT_IN" = no ] && gate_labels=''
+        [ -n "$FAKE_LABEL" ] && gate_labels="$gate_labels"',{"name":"'"$FAKE_LABEL"'"}'
         printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_1","headRefOid":"abc","baseRefName":"main","state":"OPEN","labels":{"pageInfo":{"hasNextPage":false},"nodes":['"$gate_labels"']}}}}}' ;;
     *PrSnapshot*)
         if [ "$FAKE_GRAPHQL" = fail ]; then
@@ -4628,7 +4633,9 @@ case "$*" in
         fi
         next=false
         [ "$FAKE_SNAP" = truncated ] && next=true
-        printf '%s\n' '{"data":{"repository":{"pullRequest":{"headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","labels":{"pageInfo":{"hasNextPage":'"$next"'},"nodes":[{"name":"gru:auto-merge"}]},"comments":{"totalCount":0},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},"commits":{"nodes":[]}}}}}' ;;
+        more=''
+        [ -n "$FAKE_LABEL" ] && more=',{"name":"'"$FAKE_LABEL"'"}'
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","labels":{"pageInfo":{"hasNextPage":'"$next"'},"nodes":[{"name":"gru:auto-merge"}'"$more"']},"comments":{"totalCount":0},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},"commits":{"nodes":[]}}}}}' ;;
     *PrCommentCounts*)
         if [ "$FAKE_GRAPHQL" = fail ]; then
             echo 'HTTP 404: Not Found' >&2

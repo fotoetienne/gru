@@ -263,7 +263,7 @@ When making changes, keep docs in sync:
 ### GitHub Integration
 - Never stage files with `git add -A` - always be explicit
 - Authentication priority: `gh` CLI token (`gh auth token`), then `GRU_GITHUB_TOKEN` env var as fallback
-- Labels drive state machine: `gru:todo` → `gru:in-progress` → `gru:done`/`gru:failed` (`gru:waiting` while a Minion's question is open)
+- Labels drive state machine: `gru:todo` → `gru:in-progress` → `gru:done`/`gru:failed` (`gru:waiting` while a Minion's question is open, on the issue or the PR)
 - Comments use YAML frontmatter for structured events
 - Issue/PR parsing supports both numbers (when in repo) and full GitHub URLs
 
@@ -297,6 +297,10 @@ When making changes, keep docs in sync:
 - If the question's comment is gone, the Lab says so once, with a `<!-- gru:question-missing ... -->` marker that later polls look for
 - Agents that comment on issues with `gh` themselves have to end the comment with `<!-- gru -->`, or it counts as an answer
 - The Lab starts nothing else on an issue whose latest Minion is `Waiting`, whatever its labels, and puts `gru:waiting` back
+- Once the PR exists (review and comment responses, CI fixes), `src/commands/fix/monitor/pr_question.rs` posts the block on the PR and labels the PR `gru:waiting`. The phase stays `MonitoringPr`; `pr_question` in the registry marks the open question, and both kinds count toward `MAX_QUESTIONS`
+- While `pr_question` is set, the monitor loop only looks for the answer (`wait_for_answer`). A CI fix that asks ends with `CiQuestion` from `ci.rs`; the answer goes to the Minion's own session
+- Replies passed to the agent are kept in `answered_comments` by node ID (GraphQL polls have no numeric ID), so they aren't delivered again as new PR comments
+- `gru:waiting` holds the merge judge (`has_open_question` in `merge_judge/mod.rs`), and `minion_has_pr_entry` keeps the sweep off the PR. The Lab wakes a `Completed` Minion with an open PR question only for an answer
 
 ### Worktree Management
 - Worktree paths use branch names as directory paths (e.g., `minion/issue-42-M001/`)

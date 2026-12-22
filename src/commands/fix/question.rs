@@ -1,23 +1,28 @@
-//! Questions a Minion asks on its issue.
+//! Questions a Minion asks on its issue, or on its PR once it has one.
 //!
-//! The agent ends its turn with a `<gru-question>` block. Gru posts it as an
-//! issue comment, labels the issue `gru:waiting`, and lets the worker exit. The
+//! The agent ends its turn with a `<gru-question>` block. Before the PR exists,
+//! Gru posts it as an issue comment, labels the issue `gru:waiting`, and lets the worker exit. The
 //! worktree and the agent session stay, so a resume continues from there. The
 //! Lab starts that resume once a maintainer has replied; the replies go into
 //! the agent's prompt. If nobody answers in time (`[agent] question_timeout`),
 //! the Lab resumes the Minion anyway and it goes ahead with its default.
+//!
+//! While the Minion handles reviews and CI, Gru posts the block on the PR
+//! instead and the PR monitor waits for the answer (see `monitor/pr_question.rs`).
+//! Those questions don't time out.
 
 use super::pr::truncate_message;
 use super::types::{IssueContext, WorktreeContext};
 use crate::agent::AgentEvent;
 use crate::github::IssueThreadComment;
 use crate::minion_registry::{
-    with_registry, MinionInfo, MinionMode, OrchestrationPhase, MAX_QUESTIONS,
+    with_registry, MinionInfo, MinionMode, OrchestrationPhase, PrQuestion, MAX_QUESTIONS,
 };
 use crate::progress_comments::{is_gru_comment, minion_signature};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::future::Future;
+use std::path::Path;
 use tokio::time::Duration;
 
 const OPEN_TAG: &str = "<gru-question>";
@@ -62,6 +67,12 @@ pub(super) const REFUSAL_PROMPT: &str =
      the default you named, or your best guess, and finish the work. Mention the decision in \
      the PR description. Don't end your turn with another question.";
 
+/// [`REFUSAL_PROMPT`] for a question asked while handling the PR.
+pub(super) const PR_REFUSAL_PROMPT: &str =
+    "Gru didn't post your question: you can't ask questions (any more). Go with the default you \
+     named, or your best guess, and finish the work. Mention the decision in a reply on the PR. \
+     Don't end your turn with another question.";
+
 /// Added to the prompt of a resumed session that may not ask (any more).
 pub(super) const NO_QUESTIONS_NOTE: &str =
     "Don't ask any more questions on the issue: if something is still open, go with your best \
@@ -81,6 +92,38 @@ pub(super) fn parse_question(message: &str) -> Option<String> {
     (!question.is_empty()).then(|| question.to_string())
 }
 
+/// Where the events of the runs in `minion_dir` end now, for [`asked_since`].
+pub(crate) async fn events_end(minion_dir: &Path) -> u64 {
+    tokio::fs::metadata(minion_dir.join("events.jsonl"))
+        .await
+        .map_or(0, |m| m.len())
+}
+
+/// The question the agent run logged after `start` ended with, if any.
+pub(crate) async fn asked_since(minion_dir: &Path, start: u64) -> Option<String> {
+    let events = minion_dir.join("events.jsonl");
+    let message = super::pr::final_assistant_message_since(&events, start).await?;
+    parse_question(&message)
+}
+
+/// The block an agent asks with.
+fn question_block(context: &str) -> String {
+    format!(
+        "\
+{OPEN_TAG}
+**Question:** the decision you need
+
+**Options:**
+1. first option
+2. second option
+
+**Context:** {context}
+
+**Default:** what you would do without an answer
+{CLOSE_TAG}"
+    )
+}
+
 /// The `do` prompt's section on questions, or an empty string if the Minion
 /// may not ask any.
 pub(super) fn prompt_section(questions_left: u32) -> String {
@@ -97,21 +140,39 @@ requirements that contradict each other.
 To ask, leave your work as it is (uncommitted changes are kept) and end your turn with this block \
 as the very last thing in your message:
 
-{OPEN_TAG}
-**Question:** the decision you need
-
-**Options:**
-1. first option
-2. second option
-
-**Context:** what you found and why the issue doesn't settle it
-
-**Default:** what you would do without an answer
-{CLOSE_TAG}
+{block}
 
 Leave out the options if there aren't any. Gru posts the block on the issue, so don't post it \
-yourself, and continues this session later. This only works before the PR exists, not when you \
-respond to reviews. Questions you can still ask: {questions_left}."
+yourself, and continues this session later. Questions you can still ask: {questions_left}.",
+        block = question_block("what you found and why the issue doesn't settle it"),
+    )
+}
+
+/// The section on questions for prompts about the PR (reviews, comments, CI).
+/// The session may know the block from the `do` prompt, so one that may not ask
+/// (any more) is told so.
+pub(crate) fn pr_prompt_section(questions_left: u32) -> String {
+    if questions_left == 0 {
+        return "\n\n## Questions\n\
+                Don't end your turn with a question: if something is open, go with your best \
+                guess and mention the decision in a reply on the PR.\n"
+            .to_string();
+    }
+    format!(
+        "\n\n## Asking a question
+Make every decision you reasonably can yourself. Ask only if the feedback, the code and the docs \
+leave a decision open and a wrong guess would be costly.
+
+To ask, commit the work you have finished and end your turn with this block as the very last \
+thing in your message:
+
+{block}
+
+Leave out the options if there aren't any. Gru posts the block on the PR, so don't post it \
+yourself. The work continues once a maintainer has replied, maybe in another session, so name \
+the files, checks or comments it is about. Questions you can still ask: {questions_left}.
+",
+        block = question_block("what you found and what is left to do"),
     )
 }
 
@@ -159,12 +220,14 @@ pub(crate) fn format_wait(duration: Duration) -> String {
 /// The issue comment for question `n`. The hidden marker on its first line
 /// lets later steps find the question and the answers after it.
 /// `n` goes into the marker; `count` is how many questions were posted,
-/// including this one. `timeout`: how long the Lab waits for an answer.
+/// including this one. `paused` says what waits for the answer. `timeout`: how
+/// long the Lab waits for it, if not forever.
 fn question_comment(
     minion_id: &str,
     n: u32,
     count: u32,
     question: &str,
+    paused: &str,
     timeout: Option<Duration>,
 ) -> String {
     let deadline = timeout.map_or(String::new(), |timeout| {
@@ -177,7 +240,7 @@ fn question_comment(
         "{marker}\n\
          ❓ **Minion `{minion_id}` has a question** ({count} of at most {MAX_QUESTIONS})\n\n\
          {question}{QUESTION_END}\
-         Work on this issue is paused. Answer in a comment; the answer has to come from an \
+         {paused} Answer in a comment; the answer has to come from an \
          owner, member or collaborator of this repo. `gru lab` then continues the work.{deadline} If \
          `gru lab` isn't running, run `gru resume {minion_id}`.{signature}",
         marker = question_marker(minion_id, n),
@@ -190,6 +253,7 @@ fn question_comment(
 #[derive(Debug, Clone, PartialEq)]
 struct Reply {
     id: u64,
+    node_id: Option<String>,
     author: String,
     association: String,
     text: String,
@@ -277,19 +341,6 @@ impl Replies {
         let question = question
             .rsplit_once(QUESTION_END)
             .map_or(question, |(q, _)| q);
-        let replies = comments[at + 1..]
-            .iter()
-            .filter_map(|c| {
-                let author = c.author.clone()?;
-                let text = body(c).trim().to_string();
-                (!is_bot(c) && !text.is_empty() && !is_gru_comment(&text)).then(|| Reply {
-                    id: c.id,
-                    author,
-                    association: c.association.clone().unwrap_or_else(|| "NONE".to_string()),
-                    text,
-                })
-            })
-            .collect();
         let marker = no_answer_marker(minion_id, n);
         let no_answer_reported = comments[at + 1..]
             .iter()
@@ -301,8 +352,81 @@ impl Replies {
             question: question.to_string(),
             no_answer_reported,
             other_input: false,
-            replies,
+            replies: Self::collect(&comments[at + 1..]),
         })
+    }
+
+    /// What people wrote after question `q` of `minion_id` on its PR. The
+    /// registry has the question's text and ID, so this works too if the comment
+    /// was edited or deleted. `None` if its ID isn't known and its marker isn't
+    /// there.
+    fn find_on_pr(
+        comments: &[IssueThreadComment],
+        minion_id: &str,
+        q: &PrQuestion,
+    ) -> Option<Self> {
+        let marker = question_marker(minion_id, q.n);
+        let question_id = match q.comment_id {
+            Some(id) => id,
+            None => {
+                let is_question = |c: &&IssueThreadComment| {
+                    may_be_from_gru(c) && c.body.as_deref().is_some_and(|b| b.starts_with(&marker))
+                };
+                comments.iter().find(is_question)?.id
+            }
+        };
+        // Comments are sorted by ID.
+        let after = comments.partition_point(|c| c.id <= question_id);
+        Some(Self {
+            n: q.n,
+            question_id,
+            // Questions on a PR don't time out.
+            asked_at: None,
+            question: q.text.clone(),
+            no_answer_reported: false,
+            other_input: false,
+            replies: Self::collect(&comments[after..]),
+        })
+    }
+
+    /// The comments that are replies: not from Gru or a bot, and not empty.
+    fn collect(comments: &[IssueThreadComment]) -> Vec<Reply> {
+        comments
+            .iter()
+            .filter_map(|c| {
+                let author = c.author.clone()?;
+                let text = c.body.as_deref().unwrap_or_default().replace("\r\n", "\n");
+                let text = text.trim().to_string();
+                (!is_bot(c) && !text.is_empty() && !is_gru_comment(&text)).then(|| Reply {
+                    id: c.id,
+                    node_id: c.node_id.clone(),
+                    author,
+                    association: c.association.clone().unwrap_or_else(|| "NONE".to_string()),
+                    text,
+                })
+            })
+            .collect()
+    }
+
+    /// Reads the replies to a question on a PR. An error means that they aren't
+    /// known.
+    pub(crate) async fn fetch_on_pr(
+        (host, owner, repo): (&str, &str, &str),
+        pr_num: u64,
+        minion_id: &str,
+        q: &PrQuestion,
+    ) -> Result<Self> {
+        let comments = crate::github::list_issue_comments(host, owner, repo, pr_num).await?;
+        Self::find_on_pr(&comments, minion_id, q)
+            .with_context(|| format!("Question {} isn't on PR #{pr_num}", q.n))
+    }
+
+    /// The node IDs of all replies.
+    pub(super) fn node_ids(&self) -> Vec<String> {
+        self.replies
+            .iter()
+            .filter_map(|r| r.node_id.clone())
+            .collect()
     }
 
     /// Reads the replies to the Minion's latest question from the issue. An error
@@ -411,7 +535,7 @@ impl Replies {
         if question.ends_with(CUT) {
             question.push_str(&format!(
                 "\n\nThe question is cut off here. Before you go on, read all of it, including \
-                 the default you named, in the comment with ID {} on the issue.",
+                 the default you named, in the comment with ID {} on GitHub.",
                 self.question_id
             ));
         }
@@ -440,7 +564,7 @@ impl Replies {
         let mut replies: Vec<_> = kept.into_iter().map(|(_, entry)| entry).collect();
         if omitted > 0 {
             replies.push(format!(
-                "({omitted} more left out for length; read them on the issue.)"
+                "({omitted} more left out for length; read them on GitHub.)"
             ));
         }
         let advice = if self.is_answered() {
@@ -458,7 +582,7 @@ impl Replies {
         };
         Some(format!(
             "Your question was:\n\n{question}\n\nThese comments were posted after it:\n\n{}\n\n\
-             If a comment is cut off, read the rest on the issue. {advice}",
+             If a comment is cut off, read the rest on GitHub. {advice}",
             replies.join("\n\n"),
         ))
     }
@@ -515,7 +639,7 @@ impl Replies {
     }
 
     /// Logs the replies to `events.jsonl` in `minion_dir`.
-    async fn log(&self, minion_dir: &std::path::Path) {
+    pub(super) async fn log(&self, minion_dir: &Path) {
         for reply in &self.replies {
             let event = AgentEvent::Answer {
                 n: self.n,
@@ -566,6 +690,21 @@ pub(super) fn waiting_continuation_prompt(issue_num: u64, replies: Option<&Repli
          mention the decision in the PR description. Then \
          continue working on the issue where you left off: commit your work, push, and write \
          PR_DESCRIPTION.md when it is complete."
+    )
+}
+
+/// The prompt that continues work on a PR after a maintainer answered a question.
+/// The question may come from a CI fix, which runs in a session of its own.
+pub(super) fn pr_answer_prompt(pr_number: &str, minion_id: &str, replies: &Replies) -> String {
+    let block = replies.prompt_block(MAX_PROMPT_BYTES).unwrap_or_default();
+    format!(
+        "While handling PR #{pr_number} (a review, a comment, or failed CI checks), you or \
+         another session of yours stopped to ask a question. {block}\n\n\
+         Then finish the work that was waiting for it. Check `git status` and `git log` for what \
+         is already done, make the remaining changes, run the tests, and commit. If review \
+         comments the question was about have no reply from you yet, reply to each once with the \
+         outcome. If the answer itself needs a reply, post it as a PR comment. End everything \
+         you post with the signature `\\n\\n<sub>🤖 {minion_id}</sub>`."
     )
 }
 
@@ -657,34 +796,16 @@ pub(super) async fn ask(
     question: &str,
 ) -> Result<()> {
     let minion_id = &wt_ctx.minion_id;
-    let mid = minion_id.clone();
-    let (n, count, deadline) = with_registry(move |reg| {
-        reg.update(&mid, |info| info.last_question_number += 1)?;
-        Ok(reg.get(&mid).map_or((1, 1, None), |info| {
-            let count = info.questions_asked + 1;
-            (info.last_question_number, count, info.timeout_deadline)
-        }))
-    })
-    .await
-    .context("Failed to record the question in the registry")?;
-
+    let info = load_info(minion_id).await?;
     // Past the Minion's own deadline, the Lab can't resume it.
-    let timeout = crate::config::question_timeout()
-        .filter(|t| deadline.map_or(true, |deadline| in_time(*t, deadline, Utc::now())));
-    let comment_id = post(
-        issue_ctx,
-        issue_num,
-        &question_comment(minion_id, n, count, question, timeout),
-    )
-    .await?;
-
-    let event = AgentEvent::Question {
-        n,
-        text: question.to_string(),
-    };
-    if let Err(e) = crate::agent_runner::log_event(&wt_ctx.minion_dir, &event).await {
-        log::warn!("⚠️  Failed to log the question to events.jsonl: {e:#}");
-    }
+    let timeout = crate::config::question_timeout().filter(|t| {
+        info.timeout_deadline
+            .map_or(true, |deadline| in_time(*t, deadline, Utc::now()))
+    });
+    let paused = "Work on this issue is paused.";
+    let Posted {
+        count, comment_id, ..
+    } = post_numbered(issue_ctx, issue_num, wt_ctx, question, paused, timeout).await?;
 
     let mid = minion_id.clone();
     with_registry(move |reg| {
@@ -727,6 +848,55 @@ pub(super) async fn ask(
         timeout.map_or(String::new(), |t| format!(", or after {}", format_wait(t)))
     );
     Ok(())
+}
+
+/// Posts `question` on the Minion's PR and records it as open. An error means
+/// that it isn't; like for [`ask`], it then doesn't count.
+pub(super) async fn ask_on_pr(
+    issue_ctx: &IssueContext,
+    pr_num: u64,
+    wt_ctx: &WorktreeContext,
+    question: &str,
+) -> Result<PrQuestion> {
+    let minion_id = &wt_ctx.minion_id;
+    let paused = "Work on this PR is paused: until there is an answer, Gru doesn't handle \
+                  reviews, comments or CI failures here and doesn't merge it.";
+    let posted = post_numbered(issue_ctx, pr_num, wt_ctx, question, paused, None).await?;
+    let open = PrQuestion {
+        n: posted.n,
+        text: question.to_string(),
+        comment_id: posted.comment_id,
+        failed_answer: None,
+    };
+    let (mid, record) = (minion_id.clone(), open.clone());
+    with_registry(move |reg| {
+        reg.update(&mid, |info| {
+            info.questions_asked = posted.count;
+            info.pr_question = Some(record);
+            info.attempt_count = 0;
+            info.last_activity = chrono::Utc::now();
+        })
+    })
+    .await
+    .context("Failed to record the question on the PR")?;
+    println!(
+        "❓ Minion {minion_id} asked a question on PR #{pr_num}. Reviews, CI fixes and merging \
+         are paused until a maintainer replies."
+    );
+    Ok(open)
+}
+
+/// The PR comment that says why the agent couldn't deal with an answer.
+pub(super) fn failed_pr_answer_comment(minion_id: &str, reason: &str) -> String {
+    format!(
+        "<!-- gru:resume-failed minion_id={minion_id} -->\n\
+         ⚠️ **Minion `{minion_id}` couldn't continue after its question**\n\n\
+         ```text\n{reason}\n```\n\n\
+         This PR is still paused, with the Minion's work and session kept. To try again, post \
+         another comment.{signature}",
+        reason = truncate_message(reason.trim(), MAX_REASON_CHARS).replace("```", "'''"),
+        signature = minion_signature(minion_id),
+    )
 }
 
 /// Puts a Minion back to waiting whose agent failed on the run that was to deal
@@ -839,12 +1009,59 @@ fn failed_resume_comment(minion_id: &str, reason: &str) -> String {
     )
 }
 
+/// A question that was posted.
+struct Posted {
+    /// The number in its marker.
+    n: u32,
+    /// How many questions the Minion has asked with it.
+    count: u32,
+    comment_id: Option<u64>,
+}
+
+/// Posts `question` on issue or PR `number` under the Minion's next question
+/// number and logs it to `events.jsonl`.
+async fn post_numbered(
+    issue_ctx: &IssueContext,
+    number: u64,
+    wt_ctx: &WorktreeContext,
+    question: &str,
+    paused: &str,
+    timeout: Option<Duration>,
+) -> Result<Posted> {
+    let minion_id = &wt_ctx.minion_id;
+    let mid = minion_id.clone();
+    let (n, count) = with_registry(move |reg| {
+        reg.update(&mid, |info| info.last_question_number += 1)?;
+        Ok(reg.get(&mid).map_or((1, 1), |info| {
+            (info.last_question_number, info.questions_asked + 1)
+        }))
+    })
+    .await
+    .context("Failed to record the question in the registry")?;
+
+    let comment = question_comment(minion_id, n, count, question, paused, timeout);
+    let comment_id = post(issue_ctx, number, &comment).await?;
+
+    let event = AgentEvent::Question {
+        n,
+        text: question.to_string(),
+    };
+    if let Err(e) = crate::agent_runner::log_event(&wt_ctx.minion_dir, &event).await {
+        log::warn!("⚠️  Failed to log the question to events.jsonl: {e:#}");
+    }
+    Ok(Posted {
+        n,
+        count,
+        comment_id,
+    })
+}
+
 /// Posts a comment with a few attempts: a question, or the assumption made
-/// without an answer. The issue is where people see them. Returns the comment's
-/// ID, if known.
+/// without an answer. GitHub is where people see them. Returns the comment's ID,
+/// if known.
 async fn post(issue_ctx: &IssueContext, issue_num: u64, comment: &str) -> Result<Option<u64>> {
     let (host, owner, repo) = (&issue_ctx.host, &issue_ctx.owner, &issue_ctx.repo);
-    with_attempts(&format!("Failed to comment on issue #{issue_num}"), || {
+    with_attempts(&format!("Failed to comment on #{issue_num}"), || {
         crate::github::post_comment_for_id(host, owner, repo, issue_num, comment)
     })
     .await
@@ -920,18 +1137,19 @@ mod tests {
 
     #[test]
     fn test_question_comment_starts_with_marker() {
-        let comment = question_comment("M042", 1, 1, "A or B?", None);
+        let comment = question_comment("M042", 1, 1, "A or B?", "Paused.", None);
         assert!(
             comment.starts_with("<!-- gru:question minion_id=M042 n=1 -->\n"),
             "{comment}"
         );
         assert!(comment.contains("\n\nA or B?\n\n"), "{comment}");
-        let long = question_comment("M042", 1, 1, &"é".repeat(70_000), None);
+        let long = question_comment("M042", 1, 1, &"é".repeat(70_000), "Paused.", None);
         assert!(long.chars().count() < 65_536);
     }
 
     fn comment(id: u64, author: &str, association: &str, body: &str) -> IssueThreadComment {
         IssueThreadComment {
+            node_id: Some(format!("IC_{id}")),
             id,
             body: Some(body.to_string()),
             author: Some(author.to_string()),
@@ -942,7 +1160,14 @@ mod tests {
     }
 
     fn asked(id: u64, minion_id: &str, n: u32) -> IssueThreadComment {
-        let body = question_comment(minion_id, n, n, "A or B?\n\n---\n\n**Default:** A", None);
+        let body = question_comment(
+            minion_id,
+            n,
+            n,
+            "A or B?\n\n---\n\n**Default:** A",
+            "Paused.",
+            None,
+        );
         comment(id, "me", "OWNER", &body)
     }
 
@@ -1006,6 +1231,48 @@ mod tests {
     }
 
     #[test]
+    fn test_replies_to_a_question_on_a_pr() {
+        let comments = [
+            comment(1, "me", "OWNER", "before"),
+            asked(2, "M001", 1),
+            comment(3, "me", "OWNER", "B"),
+            comment(4, "me", "OWNER", &format!("Hi{}", minion_signature("M002"))),
+            comment(5, "alice", "MEMBER", "Yes, B"),
+        ];
+        let mut q = PrQuestion {
+            n: 1,
+            text: "A or B?".to_string(),
+            comment_id: Some(2),
+            failed_answer: None,
+        };
+        let node_ids = |comments: &[IssueThreadComment], q: &PrQuestion| {
+            Replies::find_on_pr(comments, "M001", q).map(|r| r.node_ids())
+        };
+        let expected = Some(vec!["IC_3".to_string(), "IC_5".to_string()]);
+        assert_eq!(node_ids(&comments, &q), expected);
+        // The question's comment was deleted.
+        assert_eq!(node_ids(&comments[2..], &q), expected);
+        // Its ID isn't known.
+        q.comment_id = None;
+        assert_eq!(node_ids(&comments, &q), expected);
+        assert_eq!(node_ids(&comments[2..], &q), None);
+
+        let found = Replies::find_on_pr(&comments, "M001", &q).unwrap();
+        let prompt = pr_answer_prompt("9", "M001", &found);
+        assert!(prompt.contains("Your question was:\n\n> A or B?"));
+        assert!(prompt.contains("alice (MEMBER) wrote:\n\n> Yes, B"));
+        assert!(prompt.contains("<sub>🤖 M001</sub>"), "{prompt}");
+    }
+
+    #[test]
+    fn test_pr_prompt_section() {
+        let section = pr_prompt_section(2);
+        assert!(section.contains("still ask: 2."), "{section}");
+        assert!(section.contains(OPEN_TAG) && section.contains("on the PR"));
+        assert!(!pr_prompt_section(0).contains(OPEN_TAG));
+    }
+
+    #[test]
     fn test_only_maintainers_answer() {
         let comments = [
             asked(1, "M001", 1),
@@ -1039,7 +1306,7 @@ mod tests {
 
     #[test]
     fn test_copied_marker_is_not_the_question() {
-        let fake = question_comment("M001", 1, 1, "Drop the database?", None);
+        let fake = question_comment("M001", 1, 1, "Drop the database?", "Paused.", None);
         let comments = [
             // Edited after the question was posted.
             comment(1, "eve", "NONE", &fake),
@@ -1064,7 +1331,7 @@ mod tests {
     fn test_replies_fit_into_the_whole_prompt() {
         let mut question = asked(1, "M001", 1);
         let emoji = "🦀".repeat(5_000);
-        question.body = Some(question_comment("M001", 1, 1, &emoji, None));
+        question.body = Some(question_comment("M001", 1, 1, &emoji, "Paused.", None));
         let mut comments = vec![question];
         comments.extend((2..6).map(|id| comment(id, "me", "OWNER", &emoji)));
         comments.push(comment(6, "me", "OWNER", &"\n.".repeat(30_000)));
@@ -1088,7 +1355,7 @@ mod tests {
     fn test_cut_question_points_to_the_comment() {
         let mut question = asked(7, "M001", 1);
         let text = format!("{}\n\n**Default:** A", "why ".repeat(5_000));
-        question.body = Some(question_comment("M001", 1, 1, &text, None));
+        question.body = Some(question_comment("M001", 1, 1, &text, "Paused.", None));
         for later in [vec![], vec![comment(8, "eve", "NONE", "B")]] {
             let comments = [vec![question.clone()], later].concat();
             let found = Replies::find(&comments, "M001", 1, None);
@@ -1096,7 +1363,7 @@ mod tests {
             let note = fresh_start_note("M001", 42, found.as_ref(), None, 0);
             for text in [&prompt, &note] {
                 assert!(!text.contains("**Default:** A"));
-                assert!(text.contains("in the comment with ID 7 on the issue"));
+                assert!(text.contains("in the comment with ID 7 on GitHub"));
             }
         }
         let short = Replies::find(&[asked(7, "M001", 1)], "M001", 1, None);
@@ -1216,9 +1483,9 @@ mod tests {
         assert!(!in_time(mins(1), now - chrono::Duration::minutes(1), now));
 
         let timeout = Some(Duration::from_secs(1800));
-        let comment = question_comment("M001", 1, 1, "A or B?", timeout);
+        let comment = question_comment("M001", 1, 1, "A or B?", "Paused.", timeout);
         assert!(comment.contains("within 30 min"), "{comment}");
-        let comment = question_comment("M001", 1, 1, "A or B?", None);
+        let comment = question_comment("M001", 1, 1, "A or B?", "Paused.", None);
         assert!(!comment.contains("within"), "{comment}");
     }
 

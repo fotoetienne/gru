@@ -451,8 +451,9 @@ pub(crate) async fn handle_status(
                 // Includes a peer's extension of the shared backend pause,
                 // which this Minion's own record may not have caught up with.
                 let quota_paused_until = info.quota_pause_end();
-                let waiting =
-                    info.orchestration_phase == crate::minion_registry::OrchestrationPhase::Waiting;
+                let waiting = info.pr_question.is_some()
+                    || info.orchestration_phase
+                        == crate::minion_registry::OrchestrationPhase::Waiting;
                 BasicMinionData {
                     minion_id,
                     repo: info.repo,

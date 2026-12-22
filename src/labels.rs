@@ -16,7 +16,7 @@ pub(crate) const DONE: &str = "gru:done";
 pub(crate) const FAILED: &str = "gru:failed";
 /// Needs human intervention.
 pub(crate) const BLOCKED: &str = "gru:blocked";
-/// A Minion asked a question on the issue and is paused until it's resumed.
+/// A Minion asked a question on the issue or PR and is paused until the answer.
 pub(crate) const WAITING: &str = "gru:waiting";
 
 /// Issue labels that prevent the Lab from automatically retrying a failed run.
