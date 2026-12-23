@@ -56,8 +56,8 @@ pub(crate) async fn handle_chat(
         }
     }
 
-    // Precedence: --agent > [repos."<spec>"] agent > [agent] default. The
-    // `[repos.*]` lookup needs both the repo and its host.
+    // Precedence: --agent > [repos."<spec>"] agent > [github_hosts.<name>]
+    // agent > [agent] default. The lookup needs both the repo and its host.
     let agent_name = crate::agent_registry::agent_name_for_target(
         agent.as_deref(),
         github_host

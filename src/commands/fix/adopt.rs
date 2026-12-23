@@ -380,7 +380,8 @@ pub(crate) async fn handle_adopt(pr_arg: &str, opts: AdoptOptions) -> Result<i32
     let (host, owner, repo, pr) = resolve_pr_target(pr_arg, &host_registry).await?;
     let repo_name = github::repo_slug(&owner, &repo);
 
-    // Precedence: --agent > [repos."<spec>"] agent > [agent] default.
+    // Precedence: --agent > [repos."<spec>"] agent > [github_hosts.<name>]
+    // agent > [agent] default.
     let agent_name =
         agent_registry::agent_name_for_target(opts.agent.as_deref(), Some((&host, &owner, &repo)));
     let agent = agent_registry::resolve_agent(&agent_name)?;

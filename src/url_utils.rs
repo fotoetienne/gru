@@ -351,6 +351,7 @@ mod tests {
             GhHostConfig {
                 host: "ghe.netflix.net".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         HostRegistry::from_config(&config)
@@ -363,6 +364,7 @@ mod tests {
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some("https://github.netflix.net".to_string()),
+                ..Default::default()
             },
         );
         HostRegistry::from_config(&config)
@@ -578,6 +580,7 @@ mod tests {
             GhHostConfig {
                 host: "ported-do.ghe.test".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         let registry = HostRegistry::from_config(&config);

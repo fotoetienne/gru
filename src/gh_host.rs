@@ -326,6 +326,7 @@ mod tests {
             GhHostConfig {
                 host: "ghe.example.com".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config
@@ -384,6 +385,7 @@ mod tests {
             GhHostConfig {
                 host: "ghe.corp.com".to_string(),
                 web_url: Some("https://github.corp.com".to_string()),
+                ..Default::default()
             },
         );
         config

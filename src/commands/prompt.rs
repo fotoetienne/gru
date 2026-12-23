@@ -981,7 +981,8 @@ fn fetched_target_repo(fetched: &FetchedContext) -> Option<(String, String, Stri
     None
 }
 
-/// The `(host, owner, repo)` a prompt targets for `[repos.*]` agent lookup:
+/// The `(host, owner, repo)` a prompt targets, to look up the agent
+/// configured for that repo or its host:
 /// the `--issue` repo, else the `--pr` repo, else the `--worktree` checkout's
 /// `origin`, else the CWD's GitHub remote. `None` outside a recognized
 /// GitHub repo.
@@ -1031,7 +1032,8 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
     let mut fetched =
         build_prompt_context(&resolved_prompt, &opts.issue, &opts.pr, custom_params).await?;
 
-    // Precedence: --agent > [repos."<spec>"] agent > [agent] default.
+    // Precedence: --agent > [repos."<spec>"] agent > [github_hosts.<name>]
+    // agent > [agent] default.
     let agent_name = match &opts.agent {
         Some(name) => name.clone(),
         None => {

@@ -611,7 +611,8 @@ pub(crate) async fn handle_fix(issue: &str, mut opts: FixOptions) -> Result<i32>
     let issue_ctx = resolve_issue(issue, &host_registry).await?;
 
     // Precedence for new Minions: --agent > [repos."<spec>"] agent >
-    // [agent] default. Resumed Minions keep their recorded agent (below).
+    // [github_hosts.<name>] agent > [agent] default. Resumed Minions keep
+    // their recorded agent (below).
     // Config is only consulted when `--agent` wasn't given.
     let repo_target = (
         issue_ctx.host.as_str(),

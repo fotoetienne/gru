@@ -10,8 +10,8 @@ pub struct FixOptions {
     pub quiet: bool,
     pub force_new: bool,
     /// Explicit `--agent` value. `None` means resolve from config for the
-    /// target repo (`[repos."<spec>"] agent`, then `[agent] default`) once
-    /// the issue is identified; `handle_fix` then fills it in so the worker
+    /// target repo (`[repos."<spec>"] agent`, then `[github_hosts.<name>]
+    /// agent`, then `[agent] default`) once the issue is identified; `handle_fix` then fills it in so the worker
     /// receives the resolved name.
     pub agent: Option<String>,
     pub no_watch: bool,

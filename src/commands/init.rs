@@ -310,7 +310,8 @@ pub(crate) async fn handle_init(repo_arg: String, host_override: Option<String>)
     }
 
     // 4. Add repo to daemon.repos in config
-    let github_hosts = match LabConfig::load_partial(&config_path) {
+    // (only hosts matter here, so a wrong agent name doesn't get in the way)
+    let github_hosts = match LabConfig::load_hosts_only(&config_path) {
         Ok(cfg) => cfg.github_hosts,
         Err(e) => {
             log::warn!(
@@ -612,6 +613,7 @@ mod tests {
         GhHostConfig {
             host: h.to_string(),
             web_url: None,
+            ..Default::default()
         }
     }
 

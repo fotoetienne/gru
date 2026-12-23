@@ -3957,7 +3957,7 @@ pub(crate) async fn monitor_pr_lifecycle(
         );
     }
 
-    // `review_agent` (repo, then global) overrides the agent for the
+    // `review_agent` (repo, host, then global) overrides the agent for the
     // self-review and the judge. Review responses stay on `backend`.
     let review_agent = crate::agent_registry::resolve_review_agent_name(
         &issue_ctx.host,
