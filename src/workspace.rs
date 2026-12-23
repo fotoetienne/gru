@@ -295,6 +295,12 @@ pub(crate) fn set_test_workspace(root: PathBuf) -> io::Result<TestWorkspaceGuard
     Ok(TestWorkspaceGuard { _private: () })
 }
 
+/// Whether [`set_test_workspace`] is in effect on this thread.
+#[cfg(test)]
+pub(crate) fn has_test_workspace() -> bool {
+    TEST_WORKSPACE_OVERRIDE.with(|cell| cell.borrow().is_some())
+}
+
 /// RAII guard that clears the thread-local workspace override on drop.
 #[cfg(test)]
 pub(crate) struct TestWorkspaceGuard {

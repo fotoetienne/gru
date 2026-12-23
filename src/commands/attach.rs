@@ -350,6 +350,8 @@ pub(crate) async fn handle_attach(
         }
     };
 
+    let build_jobs = crate::build_jobs::limit(&mut cmd).await;
+
     // Spawn agent process (not exec - we need to update registry after exit)
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
     let mut child = match cmd.spawn() {
@@ -388,6 +390,7 @@ pub(crate) async fn handle_attach(
     // skipping registry cleanup. By catching ctrl_c(), we ensure the "mode=Stopped"
     // update always runs.
     let status = super::child_process::wait_with_ctrlc_handling(&mut child).await?;
+    drop(build_jobs);
 
     // Update registry: mode=Stopped, pid=None
     let mid = minion.minion_id.clone();

@@ -326,6 +326,8 @@ where
 {
     backend.preflight(&cmd)?;
     make_non_interactive(&mut cmd);
+    // Lends slots to the agent's builds until this function returns.
+    let _build_jobs = crate::build_jobs::limit(&mut cmd).await;
     // Ensure stdout is piped so we can read the agent's event stream.
     // This is defensive — backends should already set this in build_command(),
     // but forcing it here prevents silent failures from misconfigured commands.
@@ -1427,6 +1429,72 @@ mod tests {
 
         assert_eq!(result.captured_session_id.as_deref(), Some("first"));
         assert_eq!(*calls.lock().unwrap(), vec!["first".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_build_without_a_slot_is_only_stuck_if_idle() {
+        use fs2::FileExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let _workspace = crate::workspace::set_test_workspace(tmp.path().join("gru")).unwrap();
+        let config = tmp.path().join("config.toml");
+        std::fs::write(&config, "[daemon]\nbuild_jobs = 1\n").unwrap();
+        let _config = crate::config::set_test_config_path(config);
+        // Another Minion's build has the only slot.
+        let slots = tmp.path().join("gru/state/build_jobs");
+        std::fs::create_dir_all(&slots).unwrap();
+        let slot = std::fs::File::create(slots.join("0.lock")).unwrap();
+        slot.lock_exclusive().unwrap();
+
+        let out = tmp.path().join("out");
+        let run = |script: &str| {
+            let mut cmd = sh(script);
+            cmd.env("OUT", &out);
+            let limits = SilenceLimits {
+                poll: Duration::from_millis(300),
+                idle: Duration::from_millis(1500),
+                model_idle: Duration::from_millis(1500),
+                warning: Duration::from_secs(60),
+                hard_cap: Duration::from_secs(60),
+            };
+            let backend = ScriptBackend::new("", false);
+            let callback = None::<fn(&AgentEvent)>;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            // Whatever runs these tests may have set them.
+            let build_vars = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS", "CARGO_BUILD_JOBS"];
+            temp_env::with_vars_unset(build_vars, || {
+                runtime.block_on(run_agent_with_limits(
+                    cmd,
+                    &backend,
+                    tmp.path(),
+                    None,
+                    callback,
+                    None,
+                    None,
+                    limits,
+                ))
+            })
+        };
+        // Has the pipe open, like a build, and gets no slot. Its one job keeps it
+        // busy for longer than an agent may be idle.
+        let waiting = r#"printf %s "$CARGO_MAKEFLAGS" > "$OUT"
+            exec 3<>"${CARGO_MAKEFLAGS##*fifo:}"
+            (sleep 4; kill $$) & while :; do :; done"#;
+        assert_eq!(
+            run(waiting).unwrap().status.code(),
+            None,
+            "ended by its own kill"
+        );
+        let flags = std::fs::read_to_string(&out).unwrap();
+        assert!(flags.starts_with("-j --jobserver-auth=fifo:/"), "{flags}");
+
+        // Tests that hang have the pipe open too, but are idle.
+        let hung = r#"exec 3<>"${CARGO_MAKEFLAGS##*fifo:}" && exec sleep 4"#;
+        let err = run(hung).unwrap_err();
+        assert!(is_stuck_or_timeout_error(&err));
     }
 
     #[tokio::test]
