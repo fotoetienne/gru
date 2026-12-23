@@ -16,6 +16,7 @@ mod copilot_review;
 mod dependencies;
 mod disk_space;
 mod display_utils;
+mod feedback_trust;
 mod file_lock;
 mod gh_host;
 mod git;
@@ -467,7 +468,7 @@ be authored by you unless --any-author is given."
         #[arg(
             short,
             long,
-            help = "GitHub PR number or URL for context (populates {{ pr_number }}, {{ pr_title }}, {{ pr_body }})"
+            help = "GitHub PR number or URL for context (populates {{ pr_number }}, {{ pr_title }}, {{ pr_body }}, {{ review_comments }})"
         )]
         pr: Option<String>,
 

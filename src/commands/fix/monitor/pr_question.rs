@@ -1354,7 +1354,7 @@ esac
         let prompt = fx.prompts();
         assert!(prompt.contains("Nobody answered it. Go ahead"), "{prompt}");
         assert!(prompt.contains("the decision in a reply on the PR."));
-        assert!(prompt.contains("> I'd say B"), "{prompt}");
+        assert!(!prompt.contains("I'd say B"), "by an outsider: {prompt}");
         let gh = fx.gh_calls();
         assert_eq!(gh.matches("<!-- gru:no-answer").count(), 1, "{gh}");
         assert!(gh.contains("No answer after 31 min; proceeding with the default:\n\n> A\n"));

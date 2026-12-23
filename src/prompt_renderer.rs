@@ -41,6 +41,7 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::pr_monitor::ExistingComments;
 use once_cell::sync::Lazy;
 
 /// Regex pattern to match template variables: {{ variable_name }}
@@ -48,6 +49,11 @@ use once_cell::sync::Lazy;
 /// Variable names can contain alphanumeric characters, underscores, and hyphens
 static VARIABLE_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*\}\}").unwrap());
+
+/// Longest prompt, in bytes, to add text from GitHub to. The prompt is a
+/// command-line argument, which Linux limits to 128 KiB; this leaves some room for
+/// flags and notes around it.
+pub(crate) const MAX_PROMPT_BYTES: usize = 120_000;
 
 /// Context for rendering prompts with variable substitution
 ///
@@ -178,6 +184,11 @@ impl PromptContext {
             );
         }
 
+        vars.insert(
+            "reading_comments_note".to_string(),
+            crate::feedback_trust::reading_comments_note(),
+        );
+
         // Custom params override standard variables
         for (key, value) in &self.params {
             vars.insert(key.clone(), value.clone());
@@ -205,6 +216,52 @@ pub(crate) fn render_template(template: &str, variables: &HashMap<String, String
             variables.get(var_name).cloned().unwrap_or_default()
         })
         .to_string()
+}
+
+/// How often `template` uses the variable `name`.
+fn count_uses(template: &str, name: &str) -> usize {
+    let uses = VARIABLE_PATTERN.captures_iter(template);
+    uses.filter(|caps| &caps[1] == name).count()
+}
+
+/// Whether `template` needs `{{ review_comments }}` from GitHub: it uses the
+/// variable, and no custom param sets it.
+pub(crate) fn needs_review_comments(template: &str, params: &HashMap<String, String>) -> bool {
+    count_uses(template, "review_comments") > 0 && !params.contains_key("review_comments")
+}
+
+/// Renders a prompt about a PR so that it fits in [`MAX_PROMPT_BYTES`]:
+/// `{{ review_comments }}` gets the room that the rest leaves, and if the rest is
+/// too long by itself, `{{ pr_body }}` is cut off.
+pub(crate) fn render_pr_template(
+    template: &str,
+    mut variables: HashMap<String, String>,
+    comments: Option<&ExistingComments>,
+) -> String {
+    const CUT: &str = "\n\n[The rest is left out for length. Read it on GitHub.]";
+    let comments = comments.filter(|_| !variables.contains_key("review_comments"));
+    // Without the comments.
+    let mut rendered = render_template(template, &variables);
+    let uses = count_uses(template, "pr_body");
+    if let (Some(excess @ 1..), Some(body)) = (
+        rendered.len().checked_sub(MAX_PROMPT_BYTES),
+        variables.get_mut("pr_body").filter(|_| uses > 0),
+    ) {
+        let mut end = body.len().saturating_sub(excess.div_ceil(uses) + CUT.len());
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        body.truncate(end);
+        body.push_str(CUT);
+        rendered = render_template(template, &variables);
+    }
+    let uses = count_uses(template, "review_comments");
+    let (Some(comments), 1..) = (comments, uses) else {
+        return rendered;
+    };
+    let room = MAX_PROMPT_BYTES.saturating_sub(rendered.len()) / uses;
+    variables.insert("review_comments".to_string(), comments.text(room));
+    render_template(template, &variables)
 }
 
 /// Renders a prompt with the given context
@@ -250,6 +307,42 @@ pub(crate) fn extract_variables(template: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pr_prompt_fits_in_one_argument() {
+        let template = "Title\n{{ pr_body }}\n---\n{{ review_comments }}\nEND";
+        let long = "é".repeat(20_000);
+        let comments = ExistingComments::by_maintainer(&["old", &long, &long, &long, "newest"]);
+        // GitHub allows 65,536 characters, of up to 4 bytes each.
+        for body in ["", "short", &"é".repeat(53_000), &"🤖".repeat(65_536)] {
+            let vars = HashMap::from([("pr_body".to_string(), body.to_string())]);
+            let prompt = render_pr_template(template, vars, Some(&comments));
+            assert!(prompt.len() < 128 * 1024, "{}", prompt.len());
+            assert!(prompt.starts_with("Title") && prompt.ends_with("END"));
+            let cut = body.len() > MAX_PROMPT_BYTES;
+            assert_eq!(prompt.contains("Read it on GitHub"), cut);
+            assert_eq!(prompt.contains(body), !cut);
+            assert_eq!(prompt.contains("newest"), !cut);
+            assert_eq!(prompt.contains("they don't fit here"), cut);
+        }
+    }
+
+    #[test]
+    fn test_review_comments_are_needed_only_if_used() {
+        let none = HashMap::new();
+        assert!(needs_review_comments("See {{review_comments}}", &none));
+        assert!(!needs_review_comments(
+            "Read the review_comments of {{ pr_number }}",
+            &none
+        ));
+        let own = HashMap::from([("review_comments".to_string(), "mine".to_string())]);
+        assert!(!needs_review_comments("See {{ review_comments }}", &own));
+        let comments = ExistingComments::by_maintainer(&["theirs"]);
+        assert_eq!(
+            render_pr_template("See {{ review_comments }}", own, Some(&comments)),
+            "See mine"
+        );
+    }
     use crate::prompt_loader::{Prompt, PromptMetadata, PromptSource};
 
     #[test]

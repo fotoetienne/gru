@@ -29,7 +29,7 @@ Each issue gets its own Minion, which carries the work from issue to merge:
 - **Implements and tests** the change in an isolated git worktree, so your own checkout is never touched
 - **Reviews its own work** with a code-reviewer subagent before opening the PR, then posts a review on the PR and addresses what it finds
 - **Fixes CI failures** by feeding the logs back to the agent (up to 2 attempts before escalating)
-- **Responds to review comments** from you or anyone else on the PR
+- **Responds to review comments** from the repo's maintainers and trusted review bots
 - **Rebases and resolves merge conflicts** when the base branch moves
 - **Merges** when the PR is labeled `gru:auto-merge` and an LLM merge judge decides it's safe; otherwise it waits for you
 

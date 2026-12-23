@@ -12,10 +12,11 @@ use crate::minion_registry::{
     MinionRegistry, OrchestrationPhase,
 };
 use crate::minion_resolver;
+use crate::pr_monitor::ExistingComments;
 use crate::pr_state::PrState;
 use crate::progress::{ProgressConfig, ProgressDisplay};
 use crate::prompt_loader;
-use crate::prompt_renderer::{render_template, PromptContext};
+use crate::prompt_renderer::{render_pr_template, PromptContext};
 use crate::tmux::TmuxGuard;
 use crate::url_utils::{parse_pr_info, PrInfo};
 use crate::workspace;
@@ -607,14 +608,18 @@ async fn find_issue_for_pr(
 struct PrDetails {
     title: String,
     body: String,
+    review_comments: ExistingComments,
 }
 
-/// Fetches PR title and body from GitHub for prompt rendering via gh CLI.
+/// Fetches a PR's title, body and review comments from GitHub for prompt rendering
+/// via gh CLI.
 async fn fetch_pr_details(owner: &str, repo: &str, host: &str, pr_num: u64) -> Result<PrDetails> {
     let info = github::get_pr_via_cli(owner, repo, host, pr_num)
         .await
         .context("Failed to fetch PR details via gh CLI")?;
+    let number = pr_num.to_string();
     Ok(PrDetails {
+        review_comments: ExistingComments::fetch(host, owner, repo, &number).await,
         title: info.title,
         body: info.body.unwrap_or_default(),
     })
@@ -686,7 +691,7 @@ fn build_review_prompt(
     prompt_ctx.minion_id = Some(minion_id.to_string());
 
     let variables = prompt_ctx.to_variables();
-    render_template(template_content, &variables)
+    render_pr_template(template_content, variables, Some(&details.review_comments))
 }
 
 #[cfg(test)]
@@ -737,6 +742,7 @@ mod tests {
     fn test_build_review_prompt_with_details() {
         let tmp = tempfile::tempdir().unwrap();
         let details = PrDetails {
+            review_comments: ExistingComments::by_maintainer(&["THE EXISTING COMMENTS"]),
             title: "Fix the widget".to_string(),
             body: "This PR fixes the broken widget".to_string(),
         };
@@ -751,6 +757,7 @@ mod tests {
             "M042",
         );
         assert!(prompt.starts_with("# PR #456: Fix the widget"));
+        assert!(prompt.contains("THE EXISTING COMMENTS"));
         assert!(prompt.contains("octocat/hello-world/pull/456"));
         assert!(prompt.contains("This PR fixes the broken widget"));
         assert!(prompt.contains("## 1. Fetch PR Details"));
@@ -816,6 +823,7 @@ mod tests {
     fn test_build_review_prompt_uses_template_variables() {
         let tmp = tempfile::tempdir().unwrap();
         let details = PrDetails {
+            review_comments: ExistingComments::by_maintainer(&["THE EXISTING COMMENTS"]),
             title: "Template test".to_string(),
             body: "Body content here".to_string(),
         };
@@ -863,6 +871,7 @@ CUSTOM: Review PR #{{ pr_number }} - {{ pr_title }}"#,
         .unwrap();
 
         let details = PrDetails {
+            review_comments: ExistingComments::by_maintainer(&["THE EXISTING COMMENTS"]),
             title: "Custom test".to_string(),
             body: "Custom body".to_string(),
         };

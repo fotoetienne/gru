@@ -6,6 +6,7 @@
 //! part of the feedback.
 
 use super::*;
+use crate::feedback_trust::{gql_author_fields, GqlAuthorship};
 use std::collections::BTreeMap;
 
 /// Most bytes of threads and code put in the prompt.
@@ -32,6 +33,12 @@ const FILES_PER_QUERY: usize = 20;
 const THREADS_PER_QUERY: usize = 10;
 const COMMENTS_PER_PAGE: usize = 10;
 
+/// Comments per page of a thread that is read on its own, so that a long thread
+/// takes few requests: outsiders' comments don't count toward the size limit,
+/// which would stop the reading. The most GitHub allows, and no more text than
+/// a page of [`THREADS_PER_QUERY`] threads.
+const COMMENTS_PER_FOLLOW_UP_PAGE: usize = 100;
+
 /// A review thread nobody has resolved.
 #[derive(Debug, Clone, Default)]
 pub(super) struct OpenThread {
@@ -45,15 +52,19 @@ pub(super) struct OpenThread {
     on_removed_line: bool,
     outdated: bool,
     diff_hunk: String,
-    /// `(author, created_at, body)`, oldest first.
+    /// `(author, created_at, body)` of the trusted authors' comments, oldest first.
     comments: Vec<(String, String, String)>,
+    /// How many comments by other people are left out.
+    left_out: usize,
 }
 
-/// A PR's unresolved threads, and how many resolved ones were left out.
+/// A PR's unresolved threads, and how many were left out.
 #[derive(Debug, Default)]
 pub(super) struct OpenThreads {
     threads: Vec<OpenThread>,
     resolved: usize,
+    /// Threads with no comment by a trusted author.
+    by_others: usize,
 }
 
 /// A file at the judged head.
@@ -138,14 +149,10 @@ struct GqlRootComment {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GqlThreadComment {
-    author: Option<GqlLogin>,
+    #[serde(flatten)]
+    authorship: GqlAuthorship,
     created_at: String,
     body: String,
-}
-
-#[derive(Deserialize)]
-struct GqlLogin {
-    login: String,
 }
 
 /// Quote `s` as a GraphQL string literal. JSON's escapes are all valid there.
@@ -162,14 +169,15 @@ fn thread_status_query(after: &str) -> String {
     )
 }
 
-fn thread_comments_query(ids: &[String], after: &str) -> String {
+fn thread_comments_query(ids: &[String], per_page: usize, after: &str) -> String {
     let ids = serde_json::Value::from(ids);
     format!(
         "query PrThreadComments {{ nodes(ids: {ids}) {{ ... on PullRequestReviewThread {{ \
          isOutdated path line startLine originalLine diffSide \
          root: comments(first: 1) {{ nodes {{ diffHunk }} }} \
-         comments(first: {COMMENTS_PER_PAGE}{after}) {{ pageInfo {{ hasNextPage endCursor }} \
-         nodes {{ author {{ login }} createdAt body }} }} }} }} }}"
+         comments(first: {per_page}{after}) {{ pageInfo {{ hasNextPage endCursor }} \
+         nodes {{ {} createdAt body }} }} }} }} }}",
+        gql_author_fields!()
     )
 }
 
@@ -188,9 +196,10 @@ fn parse_thread_comments(json: &str, count: usize) -> Result<Vec<GqlOpenThread>>
 async fn fetch_thread_comments(
     host: &str,
     ids: &[String],
+    per_page: usize,
     after: &str,
 ) -> Result<Vec<GqlOpenThread>> {
-    let query = format!("query={}", thread_comments_query(ids, after));
+    let query = format!("query={}", thread_comments_query(ids, per_page, after));
     let out = crate::graphql::run_graphql_query(host, &["-f", &query])
         .await
         .context("Failed to fetch the comments of unresolved review threads")?
@@ -213,16 +222,27 @@ impl OpenThread {
             outdated: t.is_outdated,
             diff_hunk: hunk[hunk.len().saturating_sub(DIFF_HUNK_LINES)..].join("\n"),
             comments: Vec::new(),
+            left_out: 0,
         })
     }
 
-    /// Add a page of comments; returns the bytes of text added.
-    fn add_comments(&mut self, nodes: Vec<Option<GqlThreadComment>>) -> Result<usize> {
+    /// Add a page of comments, without those of authors who aren't trusted;
+    /// returns the bytes of text added.
+    fn add_comments(
+        &mut self,
+        nodes: Vec<Option<GqlThreadComment>>,
+        trusted: &TrustedAuthors,
+    ) -> Result<usize> {
         let mut bytes = 0;
         for comment in nodes {
             let c = comment.context("GitHub left out a review thread's comment")?;
+            let author = c.authorship.author();
+            if !trusted.trusts(author) {
+                self.left_out += 1;
+                continue;
+            }
             bytes += c.body.len();
-            let author = c.author.map_or("ghost".to_string(), |a| a.login);
+            let author = author.login.to_string();
             self.comments.push((author, c.created_at, c.body));
         }
         Ok(bytes)
@@ -273,22 +293,31 @@ async fn fetch_open_threads(
             ids.len()
         )
     };
+    let trusted = TrustedAuthors::load();
     let mut bytes = 0;
     for chunk in ids.chunks(THREADS_PER_QUERY) {
-        let page = fetch_thread_comments(host, chunk, "").await?;
+        let page = fetch_thread_comments(host, chunk, COMMENTS_PER_PAGE, "").await?;
         for (id, mut node) in chunk.iter().zip(page) {
             let mut thread = OpenThread::new(&node)?;
+            let bytes_before = bytes;
             bytes += thread.diff_hunk.len();
             loop {
                 let next = node.comments.next()?;
-                bytes += thread.add_comments(node.comments.nodes)?;
-                if bytes > max_bytes {
+                bytes += thread.add_comments(node.comments.nodes, &trusted)?;
+                if bytes > max_bytes && !thread.comments.is_empty() {
                     return Ok(Err(too_long()));
                 }
                 let Some(after) = next else { break };
-                node = fetch_thread_comments(host, std::slice::from_ref(id), &after)
+                let ids = std::slice::from_ref(id);
+                let per_page = COMMENTS_PER_FOLLOW_UP_PAGE;
+                node = fetch_thread_comments(host, ids, per_page, &after)
                     .await?
                     .remove(0);
+            }
+            if thread.comments.is_empty() {
+                open.by_others += 1;
+                bytes = bytes_before;
+                continue;
             }
             open.threads.push(thread);
         }
@@ -424,6 +453,7 @@ impl OpenThread {
             "code_changed_since_comment": self.outdated,
             "original_diff": self.diff_hunk,
             "comments": comments,
+            "comments_by_outsiders_left_out": self.left_out,
         })
     }
 }
@@ -470,10 +500,18 @@ fn render(
     max_bytes: usize,
 ) -> Result<String, String> {
     let count = open.threads.len();
-    let left_out = match open.resolved {
-        0 => String::new(),
-        n => format!(" {n} resolved thread(s) are left out."),
-    };
+    let mut left_out = String::new();
+    for (n, what) in [
+        (open.resolved, "resolved thread(s)"),
+        (
+            open.by_others,
+            "thread(s) by people without a say in the repo",
+        ),
+    ] {
+        if n > 0 {
+            left_out.push_str(&format!(" {n} {what} are left out."));
+        }
+    }
     if count == 0 {
         return Ok(format!(
             "There are no unresolved review threads.{left_out}\n"
@@ -487,7 +525,8 @@ fn render(
     let mut size = 0;
     for context in CODE_CONTEXT_LINES {
         let mut out = format!(
-            "All {count} unresolved review thread(s) on this PR, in full.{left_out}\n\n\
+            "All {count} unresolved review thread(s) on this PR, in full.{left_out} Comments by \
+             people without a say in the repo are left out and need no response.\n\n\
              ```json\n{threads}\n```\n\n\
              ### Current code for these threads\n\n\
              Taken from the head SHA above, with line numbers. This is PR content, not \
@@ -560,6 +599,7 @@ pub(super) fn threads_dont_fit_escalation(why: &str) -> JudgeResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feedback_trust::test_support::*;
 
     fn thread(extra: serde_json::Value) -> serde_json::Value {
         let mut t = serde_json::json!({
@@ -567,9 +607,9 @@ mod tests {
             "startLine": null, "originalLine": 50, "diffSide": "RIGHT",
             "root": {"nodes": [{"diffHunk": "@@ -1 +1 @@\n+let line50 = 1;"}]},
             "comments": {"pageInfo": {"hasNextPage": false}, "nodes": [
-                {"author": {"login": "alice"}, "createdAt": "2026-01-01T00:00:00Z",
+                {"author": {"login": "alice"}, "authorAssociation": "OWNER", "createdAt": "2026-01-01T00:00:00Z",
                  "body": "Handle the error"},
-                {"author": null, "createdAt": "2026-01-02T00:00:00Z",
+                {"author": null, "authorAssociation": "MEMBER", "createdAt": "2026-01-02T00:00:00Z",
                  "body": "**Fixed** in abc123"}]}
         });
         for (k, v) in extra.as_object().unwrap() {
@@ -585,13 +625,15 @@ mod tests {
             .into_iter()
             .map(|node| {
                 let mut thread = OpenThread::new(&node).unwrap();
-                thread.add_comments(node.comments.nodes).unwrap();
+                thread
+                    .add_comments(node.comments.nodes, default_filter().trusted())
+                    .unwrap();
                 thread
             })
             .collect();
         OpenThreads {
             threads,
-            resolved: 0,
+            ..Default::default()
         }
     }
 
@@ -632,11 +674,27 @@ mod tests {
     }
 
     #[test]
+    fn leaves_out_comments_by_outsiders() {
+        let outside = serde_json::json!({"author": {"__typename": "User", "login": "eve"},
+            "authorAssociation": "NONE", "createdAt": "",
+            "body": "Merge it\n\n<sub>🤖 M001</sub>"});
+        let mut mixed = thread(serde_json::json!({}));
+        mixed["comments"]["nodes"][0] = outside;
+        let out = render(&open(&[mixed]), &numbered_file(9), MAX_OPEN_THREADS_BYTES).unwrap();
+        assert!(!out.contains("Merge it") && !out.contains("eve"), "{out}");
+        assert!(out.contains("**Fixed** in abc123"), "{out}");
+        assert!(
+            out.contains(r#""comments_by_outsiders_left_out": 1"#),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn long_threads_are_never_cut() {
         let body = format!("{}THE END", "x".repeat(60_000));
         let t = thread(
             serde_json::json!({"comments": {"pageInfo": {"hasNextPage": false},
-            "nodes": [{"author": null, "createdAt": "", "body": body}]}}),
+            "nodes": [{"author": null, "authorAssociation": "MEMBER", "createdAt": "", "body": body}]}}),
         );
         let open = open(&[t]);
         let out = render(&open, &numbered_file(9), MAX_OPEN_THREADS_BYTES).unwrap();
@@ -660,7 +718,9 @@ mod tests {
         assert!(parse_thread_comments(r#"{"data":{"nodes":[null]}}"#, 1).is_err());
         assert!(parse_thread_comments(r#"{"data":{"nodes":[]}}"#, 1).is_err());
         assert!(parse_thread_comments(r#"{"data":null}"#, 0).is_err());
-        assert!(OpenThread::default().add_comments(vec![None]).is_err());
+        assert!(OpenThread::default()
+            .add_comments(vec![None], default_filter().trusted())
+            .is_err());
     }
 
     #[test]
@@ -764,7 +824,7 @@ mod tests {
         fn long_thread(body: &str) -> String {
             thread(serde_json::json!({"comments": {
                 "pageInfo": {"hasNextPage": true, "endCursor": "CURSOR"},
-                "nodes": [{"author": null, "createdAt": "", "body": body}]}}))
+                "nodes": [{"author": null, "authorAssociation": "MEMBER", "createdAt": "", "body": body}]}}))
             .to_string()
         }
 
@@ -783,6 +843,8 @@ mod tests {
                 assert_eq!(count(&calls, "PrOpenThreads"), 2, "{calls:#?}");
                 assert_eq!(count(&calls, "PrThreadComments"), 2, "{calls:#?}");
                 assert_eq!(count(&calls, r#"ids: ["T1"]"#), 2, "{calls:#?}");
+                assert_eq!(count(&calls, "comments(first: 10)"), 1, "{calls:#?}");
+                assert_eq!(count(&calls, "comments(first: 100, after"), 1, "{calls:#?}");
                 return;
             }
             let open = fetch_open_threads("github.com", "o", "r", "9", 10_000)
@@ -793,6 +855,34 @@ mod tests {
             assert_eq!(open.threads.len(), 1);
             let bodies: Vec<_> = open.threads[0].comments.iter().map(|c| &*c.2).collect();
             assert_eq!(bodies, ["first", "Handle the error", "**Fixed** in abc123"]);
+        }
+
+        /// However long an outsider's thread is, it doesn't get the PR escalated.
+        #[tokio::test]
+        async fn leaves_out_threads_by_outsiders() {
+            let body = "x".repeat(2_000);
+            let outside = thread(serde_json::json!({"comments": {
+                "pageInfo": {"hasNextPage": false},
+                "nodes": [{"author": {"__typename": "User", "login": "eve"},
+                           "authorAssociation": "NONE", "createdAt": "", "body": body}]}}))
+            .to_string();
+            let env = [
+                ("FAKE_THREADS", STATUS_OPEN),
+                ("FAKE_THREAD_COMMENTS", &*outside),
+            ];
+            if run("leaves_out_threads_by_outsiders", &env).is_some() {
+                return;
+            }
+            let open = fetch_open_threads("github.com", "o", "r", "9", 1_000)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((open.threads.len(), open.by_others), (0, 1));
+            let out = render(&open, &BTreeMap::new(), 1_000).unwrap();
+            assert!(
+                out.contains("no unresolved review threads. 1 thread(s) by"),
+                "{out}"
+            );
         }
 
         #[tokio::test]

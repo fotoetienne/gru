@@ -130,6 +130,7 @@ git commit --no-verify
 - `src/check_source.rs` - Drops check runs superseded by a newer run of the same check; everything that judges check runs goes through it
 - `src/pr_monitor.rs` - PR polling for reviews, CI status, and merge state
 - `src/copilot_review.rs` - Recognizes Copilot reviews that approve and raise nothing, so they don't use a review round
+- `src/feedback_trust.rs` - Whose PR feedback counts: maintainers by `author_association` and trusted bots by account; everything that reads PR feedback goes through it
 - `src/pr_state.rs` - PR state persistence (`.gru_pr_state.json`)
 - `src/worktree_scanner.rs` - Discovers and checks status of worktrees
 - `src/github.rs` - GitHub API functions (gh CLI wrappers)
@@ -272,6 +273,12 @@ When making changes, keep docs in sync:
 - Labels drive state machine: `gru:todo` → `gru:in-progress` → `gru:done`/`gru:failed` (`gru:waiting` while a Minion's question is open, on the issue or the PR)
 - Comments use YAML frontmatter for structured events
 - Issue/PR parsing supports both numbers (when in repo) and full GitHub URLs
+
+### PR Feedback from Outsiders
+- Only comments, reviews and inline comments by `OWNER`, `MEMBER`, `COLLABORATOR`, or a trusted bot (`[agent] trusted_bots`, plus Copilot's reviewer) count. `TrustedAuthors` in `feedback_trust.rs` decides by what GitHub reports about the author, never by the text: anybody can copy a Minion's signature or a Gru marker
+- `FeedbackFilter` adds the log line (`warn`, once per item and process). Check trust before looking at signatures
+- It applies to the monitor (GraphQL and REST), the Lab's wake scan, merge readiness, and the merge judge's comment counts, prompt and open threads. New code that reads PR feedback has to use it too
+- Prompts of agents that may read comments themselves include `reading_comments_note()` (`{{ reading_comments_note }}` in prompt files), which names the trusted bots. The `review` prompt gets the comments from Gru, already filtered (`{{ review_comments }}`)
 
 ### Issue Dependencies
 - **Body-text convention:** Use `**Blocked by:** #X, #Y` in issue bodies to declare dependencies

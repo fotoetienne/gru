@@ -163,6 +163,11 @@ pub(crate) struct AgentConfig {
     #[serde(default)]
     pub(crate) question_timeout: QuestionTimeout,
 
+    /// Bots whose PR feedback is passed on to agents, besides Copilot's
+    /// reviewer (see `feedback_trust.rs`), by account name.
+    #[serde(default)]
+    pub(crate) trusted_bots: Vec<String>,
+
     /// Agent (built-in backend or profile) for automated self-reviews and the
     /// merge-readiness judge. Unset means they use the usual agent resolution.
     #[serde(default)]
@@ -312,6 +317,7 @@ impl Default for AgentConfig {
             review_agent: None,
             questions: true,
             question_timeout: QuestionTimeout::default(),
+            trusted_bots: Vec::new(),
         }
     }
 }
@@ -831,6 +837,50 @@ fn question_timeout_in(path: Option<PathBuf>) -> Option<Duration> {
             None
         }
     }
+}
+
+/// The config file with `[agent] trusted_bots`: in a Lab (`lab_config` is set) the
+/// one that it and the processes it starts use, else the current one.
+fn trusted_bots_path(lab_config: Option<Option<&Path>>) -> Option<PathBuf> {
+    match lab_config {
+        Some(path) => resolve_config_path(path.map(Into::into)),
+        None => current_config_path(),
+    }
+}
+
+/// `[agent] trusted_bots` from [`trusted_bots_path`]. Read independently of every other setting, so that a mistake
+/// elsewhere doesn't drop a bot's feedback. If the list itself can't be read or
+/// the file is gone, for example because it is being edited, the last list that
+/// could be read is used: feedback skipped in the meantime wouldn't be looked at
+/// again.
+pub(crate) fn trusted_bots() -> Vec<String> {
+    let lab_config = crate::commands::lab::running_lab_config();
+    let Some(path) = trusted_bots_path(lab_config.map(|path| path.map(PathBuf::as_path))) else {
+        return Vec::new();
+    };
+    /// The last list read, and whether reading it has failed since.
+    static LAST: std::sync::Mutex<(Vec<String>, bool)> = std::sync::Mutex::new((Vec::new(), false));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let loaded = if path.exists() {
+        LabConfig::load_trusted_bots(&path)
+    } else if last.0.is_empty() {
+        // Most likely there is no config file at all.
+        return Vec::new();
+    } else {
+        Err(anyhow::anyhow!("{} is gone", path.display()))
+    };
+    match loaded {
+        Ok(bots) => *last = (bots, false),
+        Err(e) => {
+            if !std::mem::replace(&mut last.1, true) {
+                log::warn!(
+                    "⚠️  Failed to load [agent] trusted_bots, using the last known list ({}): {e:#}",
+                    if last.0.is_empty() { "empty".to_string() } else { last.0.join(", ") }
+                );
+            }
+        }
+    }
+    last.0.clone()
 }
 
 /// Loads config for resolving a specific agent name (explicit `--agent` or a
@@ -1561,6 +1611,9 @@ impl LabConfig {
 # # How long to wait for an answer before the Minion goes ahead with
 # # its default; 0 or "none" waits indefinitely (default: "30m")
 # question_timeout = "30m"
+#
+# # Bots whose PR feedback Minions act on, besides Copilot's reviewer
+# trusted_bots = ["coderabbitai"]
 
 # [agent.claude]
 # # Override the Claude Code CLI binary path
@@ -1815,6 +1868,19 @@ impl LabConfig {
         }
     }
 
+    fn load_trusted_bots(path: &Path) -> Result<Vec<String>> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+        let table: toml::Table = toml::from_str(&contents).context("Invalid TOML")?;
+        match table
+            .get("agent")
+            .and_then(|agent| agent.get("trusted_bots"))
+        {
+            None => Ok(Vec::new()),
+            Some(bots) => bots.clone().try_into().context("Expected a list of names"),
+        }
+    }
+
     /// Parse config for host/repo lookups, ignoring the `[agent]` table.
     ///
     /// The `[agent]` table is dropped before typed deserialization, so any
@@ -1993,6 +2059,15 @@ impl LabConfig {
     fn validate_agent_settings(&self) -> Result<()> {
         self.validate_agent_profiles()?;
         self.validate_review_agent()?;
+
+        for bot in &self.agent.trusted_bots {
+            if !crate::feedback_trust::is_valid_bot_name(bot) {
+                anyhow::bail!(
+                    "agent.trusted_bots: '{bot}' isn't an account name. Use the bot's login, \
+                     such as \"coderabbitai\" or \"coderabbitai[bot]\"."
+                );
+            }
+        }
 
         if let Some(fallback) = &self.agent.quota_fallback {
             if !crate::agent_registry::AVAILABLE_AGENTS.contains(&fallback.as_str())
@@ -5168,6 +5243,46 @@ agent = "pi"
                 .unwrap();
         assert!(cfg.questions_for_repo("github.com", "a", "b"));
         assert!(!cfg.questions_for_repo("github.com", "a", "other"));
+    }
+
+    #[test]
+    fn test_trusted_bots() {
+        let parse = |bots: &str| load_partial_str(&format!("[agent]\ntrusted_bots = {bots}\n"));
+        let config = parse(r#"["coderabbitai", "my-app[bot]"]"#).unwrap();
+        assert_eq!(config.agent.trusted_bots, ["coderabbitai", "my-app[bot]"]);
+        assert!(load_partial_str("[agent]\n")
+            .unwrap()
+            .agent
+            .trusted_bots
+            .is_empty());
+        let err = format!("{:#}", parse(r#"["*"]"#).unwrap_err());
+        assert!(err.contains("isn't an account name"), "{err}");
+
+        // Read even if another setting is wrong.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[agent]\ndefault = \"gone\"\ntrusted_bots = [\"a\"]\n",
+        )
+        .unwrap();
+        let _guard = set_test_config_path(path.clone());
+        assert_eq!(trusted_bots(), ["a"]);
+        // The Lab ignores the current config, as do its workers.
+        assert_eq!(trusted_bots_path(None), Some(path.clone()));
+        let default = LabConfig::default_path().ok();
+        assert_eq!(trusted_bots_path(Some(None)), default);
+        let given = Path::new("/lab.toml");
+        assert_eq!(trusted_bots_path(Some(Some(given))), Some(given.into()));
+        // Kept while the file can't be read or is gone.
+        fs::write(&path, "[agent]\ntrusted_bots = 1\n").unwrap();
+        assert_eq!(trusted_bots(), ["a"]);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(trusted_bots(), ["a"]);
+        fs::write(&path, "[agent]\n").unwrap();
+        assert!(trusted_bots().is_empty());
+        fs::remove_file(&path).unwrap();
+        assert!(trusted_bots().is_empty());
     }
 
     #[test]

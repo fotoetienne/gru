@@ -115,12 +115,32 @@ After the agent commits, it runs a code-reviewer subagent and addresses what it 
 
 1. **Self-review.** The Minion posts a review on its own PR, then addresses that review like any other.
 2. **Polling.** It polls the PR right away, then waits 60 seconds, doubling the wait each time nothing happens, up to 5 minutes. Any event resets the wait. Each poll checks, in order, for new reviews, new PR comments, merge conflicts, and failed CI checks, then for merge readiness.
-3. **Reviews and comments.** New review feedback or PR comments from anyone go back to the agent, which pushes fixes and replies. The exception is a GitHub Copilot review that recommends approval with no open issues, inline comments, or caveats: the Minion skips it, and it doesn't count as a round of review feedback.
+3. **Reviews and comments.** New review feedback or PR comments from maintainers and trusted bots go back to the agent, which pushes fixes and replies (see [Whose feedback counts](#whose-feedback-counts)). The exception is a GitHub Copilot review that recommends approval with no open issues, inline comments, or caveats: the Minion skips it, and it doesn't count as a round of review feedback.
 4. **Merge conflicts.** The Minion rebases onto the base branch, resolves conflicts, and force-pushes.
 5. **CI failures.** The failing logs go back to the agent, up to 2 fix attempts.
 6. **Merge readiness.** When the PR passes the checks below, it gets `gru:ready-to-merge`. If it also has `gru:auto-merge`, the merge judge runs.
 
 The Minion stops when the PR merges or closes, when it queues an auto-merge (see [Auto-merge](#auto-merge)), and after 24 hours of monitoring.
+
+### Whose feedback counts
+
+In a public repo anyone can comment on a PR, so Minions act only on feedback from:
+
+- **Owners, members and collaborators** of the repo, going by the `author_association` that GitHub reports. Other Minions are included, since they post from a maintainer's account.
+- **Trusted bots.** Copilot's reviewer always is one. To add others, list their account names under `[agent]` in `~/.gru/config.toml`:
+
+  ```toml
+  [agent]
+  trusted_bots = ["coderabbitai"]
+  ```
+
+  A change takes effect with the next poll. Whatever a listed bot writes reaches your agents, so leave out bots that repeat what other people wrote. Its approval counts toward merging, too. Feedback that was skipped before a bot was listed isn't picked up later.
+
+This applies to PR comments, reviews and inline comments. Anything by other authors is skipped, whatever its text says: it starts no agent, uses no review round, doesn't wake a finished Minion, and isn't shown to the merge judge. A change request by such an author doesn't block the merge, and an approval doesn't count as one. Gru logs once who wrote it, and doesn't reply on GitHub. If GitHub doesn't report the author's association, the feedback is skipped too.
+
+To have a Minion act on an outside comment, ask for it in a comment of your own, and say there what you want done.
+
+If Gru itself posts from a GitHub App's account, add that account to `trusted_bots`. Otherwise its Minions' self-reviews are skipped too, they don't count for merge readiness, and the merge judge may overlook a new comment because it takes it for one of Gru's own.
 
 ### Merge readiness
 
@@ -128,8 +148,8 @@ A PR is ready to merge when all of these hold:
 
 - It isn't a draft.
 - Every check run has completed with `success`, `skipped`, or `neutral`, and the combined commit status (if the repo uses legacy statuses) is `success`. A PR with no checks and no statuses passes.
-- No reviewer has an outstanding change request. Only that reviewer's later approval, or a dismissal of the review, clears one; a later comment-only review doesn't.
-- Someone has approved the PR, or the PR author has left a review. The second case covers the Minion's self-review, since GitHub doesn't let the PR author approve their own PR.
+- No reviewer [whose feedback counts](#whose-feedback-counts) has an outstanding change request. Only that reviewer's later approval, or a dismissal of the review, clears one; a later comment-only review doesn't.
+- Someone whose feedback counts has approved the PR, or the PR author has left a review. The second case covers the Minion's self-review, since GitHub doesn't let the PR author approve their own PR.
 - GitHub reports no merge conflicts.
 
 ## Auto-merge
@@ -145,7 +165,7 @@ How the PR merges depends on whether a Minion is still monitoring it.
 
 **A Minion is monitoring the PR.** When the PR is ready to merge, the Minion asks an LLM merge judge whether it is safe. The judge answers merge, wait, or escalate, with a confidence score from 1 to 10. `merge.confidence_threshold` (default 8) goes into the judge's prompt as the score it needs before it answers merge. The Minion always reads it from `~/.gru/config.toml`, even when the Lab was started with `--config`. Gru acts on the answer and doesn't compare the score to the threshold itself. When the answer is merge, the Minion runs `gh pr merge --squash --auto` and stops monitoring, even if GitHub holds the merge for required checks or a merge queue. From then on, the PR gets no CI fixes or review replies from that run. If the merge is still pending and the PR gets a new review or merge conflict, the Lab can wake the Minion up (see [Restarts](#restarts)). The judge can also ask to wait and re-check later. If the judge escalates, asks to wait 3 times in a row, or fails 3 times in a row, the PR gets `gru:needs-human-review` and a comment explaining why. The judge doesn't run again until a human removes that label.
 
-**What the judge sees.** The judge gets every unresolved review thread in full, with its replies and the current code around it, and is told to check each reply against that code. Resolved threads are left out. If the open threads don't fit in its prompt, Gru escalates the PR instead of judging part of the feedback. A thread doesn't have to be resolved on GitHub for the PR to merge, unless the repo requires it: Gru never resolves threads itself, so in a repo that requires resolved threads, someone has to resolve them before the PR can merge.
+**What the judge sees.** The judge gets every unresolved review thread in full, with its replies and the current code around it, and is told to check each reply against that code. Resolved threads are left out, and so are comments by people [whose feedback doesn't count](#whose-feedback-counts). If the open threads don't fit in its prompt, Gru escalates the PR instead of judging part of the feedback. A thread doesn't have to be resolved on GitHub for the PR to merge, unless the repo requires it: Gru never resolves threads itself, so in a repo that requires resolved threads, someone has to resolve them before the PR can merge.
 
 **When GitHub won't merge.** If the repo has auto-merge turned off and the PR still has unmet requirements, or a direct merge finds the PR `BLOCKED`, Gru logs why, including the number of unresolved threads when the base branch requires them to be resolved. It then checks from time to time and tries the merge again only once the PR is no longer blocked. To let GitHub hold merges until requirements are met, turn on "Allow auto-merge" in the repo's settings.
 
@@ -323,7 +343,7 @@ Issues keep their labels meanwhile, and retries stay queued, so the pause uses u
   - **While the agent is working** (implementing, or creating the PR), Ctrl-C kills the process partway through. A running Lab resumes the Minion as interrupted on a later poll.
   - **While the Minion is polling the PR**, Ctrl-C ends monitoring cleanly, and Gru records the Minion as finished (`Completed`). The Lab won't resume it as interrupted. It only wakes it up for a new review or merge conflict. To continue right away, run `gru resume <id>` again.
 - **Interrupted Minions resume.** On startup and on each poll, the Lab resumes Minions whose process died partway through. Each resume adds one to the Minion's resume count, and the count goes back to zero whenever the Minion finishes handling a round of reviews or PR comments. Once the count passes `max_resume_attempts`, the Lab labels the issue `gru:failed` instead of resuming it.
-- **Exited Minions wake up.** If a Minion has already exited and its PR gets a new review or a merge conflict, the Lab starts it again to respond or rebase. If it left a question open on the PR, only an answer wakes it. Each Minion is checked at most every 5 minutes, and only while its resume count is below `max_resume_attempts`. Since handling a round of feedback resets the count, a Minion that keeps making progress keeps getting woken up.
+- **Exited Minions wake up.** If a Minion has already exited and its PR gets a new review from a maintainer or trusted bot, or a merge conflict, the Lab starts it again to respond or rebase. If it left a question open on the PR, only an answer wakes it. Each Minion is checked at most every 5 minutes, and only while its resume count is below `max_resume_attempts`. Since handling a round of feedback resets the count, a Minion that keeps making progress keeps getting woken up.
 - **Orphaned issues reset.** An issue left in `gru:in-progress` with no live Minion goes back to `gru:todo` once it has gone `recovery_threshold_mins` without an update (see [`gru:blocked`](#grublocked)).
 - **Questions continue once answered or timed out.** See [`gru:waiting`](#gruwaiting).
 

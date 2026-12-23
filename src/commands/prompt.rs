@@ -10,9 +10,10 @@ use crate::minion_registry::{
     initial_session_established, with_registry, MinionInfo as RegistryMinionInfo, MinionMode,
     MinionRegistry, OrchestrationPhase,
 };
+use crate::pr_monitor::ExistingComments;
 use crate::progress::{ProgressConfig, ProgressDisplay};
 use crate::prompt_loader;
-use crate::prompt_renderer::{render_template, PromptContext};
+use crate::prompt_renderer::{needs_review_comments, render_pr_template, PromptContext};
 use crate::url_utils::{parse_github_url, parse_issue_info, GitHubResourceType};
 use crate::workspace;
 use anyhow::{Context, Result};
@@ -455,6 +456,8 @@ struct FetchedContext {
     pr_repo: Option<String>,
     pr_host: Option<String>,
     pr_branch: Option<String>,
+    /// Only fetched if the prompt uses them.
+    review_comments: Option<ExistingComments>,
 }
 
 /// Resolved workspace paths after worktree setup
@@ -524,8 +527,9 @@ async fn resolve_prompt_text(
     }
 }
 
-/// Fetches issue and PR context from GitHub based on --issue and --pr flags.
+/// Fetches issue and PR context for `prompt` from GitHub based on --issue and --pr flags.
 async fn build_prompt_context(
+    prompt: &str,
     issue_opt: &Option<String>,
     pr_opt: &Option<String>,
     custom_params: HashMap<String, String>,
@@ -539,6 +543,7 @@ async fn build_prompt_context(
     let mut pr_repo: Option<String> = None;
     let mut pr_host: Option<String> = None;
     let mut pr_branch: Option<String> = None;
+    let mut review_comments = None;
 
     if let Some(ref issue_str) = issue_opt {
         let (issue_ctx, o, r, h, num) = fetch_issue_context(issue_str).await?;
@@ -554,6 +559,10 @@ async fn build_prompt_context(
         context.pr_number = pr_ctx.pr_number;
         context.pr_title = pr_ctx.pr_title;
         context.pr_body = pr_ctx.pr_body;
+        if needs_review_comments(prompt, &custom_params) {
+            let number = pr_ctx.pr_number.unwrap_or_default().to_string();
+            review_comments = Some(ExistingComments::fetch(&h, &o, &r, &number).await);
+        }
         pr_owner = Some(o.clone());
         pr_repo = Some(r.clone());
         pr_host = Some(h.clone());
@@ -580,6 +589,7 @@ async fn build_prompt_context(
         pr_repo,
         pr_host,
         pr_branch,
+        review_comments,
     })
 }
 
@@ -944,7 +954,8 @@ async fn render_and_save_prompt(
 ) -> Result<String> {
     fetched.context.cwd = Some(ws.run_dir.clone());
     let variables = fetched.context.to_variables();
-    let rendered = render_template(resolved_prompt, &variables);
+    let comments = fetched.review_comments.as_ref();
+    let rendered = render_pr_template(resolved_prompt, variables, comments);
 
     let prompt_file = ws
         .workspace_path
@@ -1017,7 +1028,8 @@ pub(crate) async fn handle_prompt(prompt: &str, opts: PromptOptions) -> Result<i
     .await?;
 
     // Phase 3: Build context from --issue / --pr
-    let mut fetched = build_prompt_context(&opts.issue, &opts.pr, custom_params).await?;
+    let mut fetched =
+        build_prompt_context(&resolved_prompt, &opts.issue, &opts.pr, custom_params).await?;
 
     // Precedence: --agent > [repos."<spec>"] agent > [agent] default.
     let agent_name = match &opts.agent {

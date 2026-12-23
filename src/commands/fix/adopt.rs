@@ -22,6 +22,7 @@ use crate::agent::AgentBackend;
 use crate::agent_registry;
 use crate::agent_runner::{parse_timeout, EXIT_CODE_SIGNAL_TERMINATED};
 use crate::config::HostRegistry;
+use crate::feedback_trust::reading_comments_note;
 use crate::git;
 use crate::github;
 use crate::minion;
@@ -317,6 +318,7 @@ fn build_orientation_prompt(
     };
     let branch = &wt_ctx.branch_name;
     let repo_full = github::repo_slug(&issue_ctx.owner, &issue_ctx.repo);
+    let reading_note = reading_comments_note();
     format!(
         "# Adopted PR #{pr}: {pr_title}\n\n\
 You are Minion {minion_id}. A developer wrote this pull request and has handed it to you to \
@@ -336,7 +338,8 @@ session ends, Gru integrates the author's new commits and pushes yours itself.\n
 ## Right now\n\n\
 Get familiar with the change: read the PR with `gh pr view {pr} --repo {repo_full}` and the \
 commits on this branch (`git log`, `git diff`). Do not edit files, commit or push in this step. \
-Finish with a short summary of what the PR does.\n",
+Finish with a short summary of what the PR does.\n\n\
+{reading_note}\n",
         minion_id = wt_ctx.minion_id,
     )
 }
@@ -1120,6 +1123,7 @@ mod tests {
         assert!(prompt.contains("Never force-push"));
         assert!(prompt.contains("gh pr view 7 --repo octo/app"));
         assert!(prompt.contains("Do not edit files"));
+        assert!(prompt.contains(&reading_comments_note()));
     }
 
     #[cfg(unix)]

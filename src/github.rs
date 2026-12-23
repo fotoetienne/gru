@@ -4664,7 +4664,7 @@ case "$*" in
         printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewRequests":{"nodes":['"$FAKE_REVIEW_REQUESTS"']},"timelineItems":{"pageInfo":{"hasPreviousPage":'"${FAKE_TIMELINE_MORE:-false}"'},"nodes":['"$FAKE_REVIEW_TIMELINE"']}}}}}' ;;
     *isDraft*)
         if [ "$FAKE_READY" = yes ]; then
-            printf '%s\n' '{"data":{"repository":{"pullRequest":{"isDraft":false,"mergeable":"MERGEABLE","headRefOid":"abc","author":{"login":"gru-bot"},"labels":{"nodes":[{"name":"gru:auto-merge"}],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[{"state":"APPROVED","author":{"login":"alice"}}],"pageInfo":{"hasNextPage":false}},"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}}}}'
+            printf '%s\n' '{"data":{"repository":{"pullRequest":{"isDraft":false,"mergeable":"MERGEABLE","headRefOid":"abc","author":{"login":"gru-bot"},"labels":{"nodes":[{"name":"gru:auto-merge"}],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[{"state":"APPROVED","authorAssociation":"OWNER","author":{"login":"alice"}}],"pageInfo":{"hasNextPage":false}},"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}}}}'
         fi ;;
     *actions/runs*)
         if [ "$FAKE_WORKFLOW_RUNS" = fail ]; then
@@ -4731,13 +4731,20 @@ case "$*" in
         [ "$FAKE_SNAP" = truncated ] && next=true
         more=''
         [ -n "$FAKE_LABEL" ] && more=',{"name":"'"$FAKE_LABEL"'"}'
-        printf '%s\n' '{"data":{"repository":{"pullRequest":{"headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","labels":{"pageInfo":{"hasNextPage":'"$next"'},"nodes":[{"name":"gru:auto-merge"}'"$more"']},"comments":{"totalCount":0},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},"commits":{"nodes":[]}}}}}' ;;
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","labels":{"pageInfo":{"hasNextPage":'"$next"'},"nodes":[{"name":"gru:auto-merge"}'"$more"']},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},"commits":{"nodes":[]}}}}}' ;;
     *PrCommentCounts*)
         if [ "$FAKE_GRAPHQL" = fail ]; then
             echo 'HTTP 404: Not Found' >&2
             exit 1
         fi
-        printf '%s\n' '{"data":{"repository":{"pullRequest":{"comments":{"totalCount":'"${FAKE_COMMENT_COUNT:-0}"'},"reviews":{"totalCount":0},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
+        comment='{"authorAssociation":"OWNER","author":{"__typename":"User","login":"alice"}}'
+        comments=''
+        n=0
+        while [ "$n" -lt "${FAKE_COMMENT_COUNT:-0}" ]; do
+            comments="$comments${comments:+,}$comment"
+            n=$((n + 1))
+        done
+        printf '%s\n' '{"data":{"repository":{"pullRequest":{"comments":{"pageInfo":{"hasNextPage":false},"nodes":['"$comments"']},"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
     *disablePullRequestAutoMerge*|*dequeuePullRequest*)
         [ "$FAKE_CANCEL" = fail ] && exit 1
         # `fail_once`: the first cancel fails, later ones succeed.
