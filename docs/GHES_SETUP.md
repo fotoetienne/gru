@@ -100,6 +100,18 @@ web_url = "https://github-web.netflix.com"
 
 Most GHES installations don't need this.
 
+### Optional: agent settings
+
+To use a different agent or account for every repo on this host, set `agent` (and `review_agent` or `questions`) here too:
+
+```toml
+[github_hosts.netflix]
+host = "github.netflix.com"
+agent = "claude-work"   # a built-in backend or an [agent.profiles.<name>] profile
+```
+
+See [Per host](AGENTS.md#per-host).
+
 ## Step 3: Reference repos using the named host
 
 In your config's `daemon.repos`, reference GHES repos with the `name:owner/repo` format (this shorthand is for config files only, not CLI arguments):

@@ -5,14 +5,46 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Configuration for a GitHub Enterprise host
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Configuration for a GitHub host (`[github_hosts.<name>]`): how to reach it,
+/// and optional agent settings for every repo on it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct GhHostConfig {
     /// Hostname for GH_HOST, gh --hostname, and git remote matching
     pub(crate) host: String,
     /// Web UI URL (defaults to https://{host}). Only needed when the web UI
     /// is on a different domain than the git/API host.
     pub(crate) web_url: Option<String>,
+
+    /// Agent for repos on this host. Overrides `[agent] default`; a repo's
+    /// `[repos."<spec>"] agent` overrides this.
+    pub(crate) agent: Option<String>,
+
+    /// Like [`RepoConfig::review_agent`], for every repo on this host.
+    pub(crate) review_agent: Option<String>,
+
+    /// Like [`RepoConfig::questions`], for every repo on this host.
+    pub(crate) questions: Option<bool>,
+}
+
+impl GhHostConfig {
+    /// Keys of the agent settings, which host lookups ignore.
+    const AGENT_KEYS: [&'static str; 3] = ["agent", "review_agent", "questions"];
+
+    fn agent_overrides(&self) -> AgentOverrides<'_> {
+        AgentOverrides {
+            agent: self.agent.as_deref(),
+            review_agent: self.review_agent.as_deref(),
+            questions: self.questions,
+        }
+    }
+}
+
+/// The agent settings that both `[repos."<spec>"]` and `[github_hosts.<name>]`
+/// accept.
+struct AgentOverrides<'a> {
+    agent: Option<&'a str>,
+    review_agent: Option<&'a str>,
+    questions: Option<bool>,
 }
 
 /// Configuration for Gru Lab daemon mode
@@ -47,18 +79,29 @@ pub(crate) struct LabConfig {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RepoConfig {
     /// Agent (built-in backend or `[agent.profiles.<name>]` profile) used for
-    /// this repo when `--agent` isn't passed. Overrides `[agent] default`.
+    /// this repo when `--agent` isn't passed. Overrides the host's `agent` and
+    /// `[agent] default`.
     pub(crate) agent: Option<String>,
 
     /// Agent used for this repo's automated self-reviews and merge-readiness
-    /// judge. Overrides `[agent] review_agent`.
+    /// judge. Overrides the host's and `[agent] review_agent`.
     #[serde(default)]
     pub(crate) review_agent: Option<String>,
 
     /// Whether Minions in this repo may ask questions on their issue or PR.
-    /// Overrides `[agent] questions`.
+    /// Overrides the host's and `[agent] questions`.
     #[serde(default)]
     pub(crate) questions: Option<bool>,
+}
+
+impl RepoConfig {
+    fn agent_overrides(&self) -> AgentOverrides<'_> {
+        AgentOverrides {
+            agent: self.agent.as_deref(),
+            review_agent: self.review_agent.as_deref(),
+            questions: self.questions,
+        }
+    }
 }
 
 /// Merge judge configuration
@@ -1561,6 +1604,11 @@ impl LabConfig {
 # [github_hosts.myhost]
 # host = "ghe.example.com"
 # # web_url = "https://ghe.example.com"  # Optional: only if web UI is on a different domain
+# # Optional agent settings for every repo on this host. [repos."<spec>"]
+# # overrides them, and they override [agent]. Also works with host = "github.com".
+# agent = "codex"
+# review_agent = "claude"
+# questions = false
 
 # [daemon]
 # # Repositories to monitor (required for `gru lab`).
@@ -1699,7 +1747,8 @@ impl LabConfig {
 
 # # Per-repository agent. Keys use the daemon.repos formats; listing a repo
 # # here doesn't add it to `gru lab` polling.
-# # Precedence: --agent > [repos."<spec>"] agent > [agent] default.
+# # Precedence: --agent > [repos."<spec>"] agent > [github_hosts.<name>] agent
+# # > [agent] default.
 # [repos."owner/repo"]
 # agent = "agy-high"
 # questions = false
@@ -1849,6 +1898,7 @@ impl LabConfig {
 
         config.validate_github_hosts()?;
         config.validate_agent()?;
+        config.validate_host_agents()?;
         config.validate_repo_overrides()?;
 
         Ok(config)
@@ -1921,9 +1971,10 @@ impl LabConfig {
         }
     }
 
-    /// Parse config for host/repo lookups, ignoring the `[agent]` table.
+    /// Parse config for host/repo lookups, ignoring the `[agent]` table and
+    /// the agent settings of hosts and repos.
     ///
-    /// The `[agent]` table is dropped before typed deserialization, so any
+    /// They are dropped before typed deserialization, so any
     /// agent mistake — a semantic one (`backend = "nope"`) or a parse-level
     /// one (missing `backend`, unknown profile field, wrong value type) —
     /// can't drop GHES `[github_hosts.*]` entries. The returned config
@@ -1941,6 +1992,13 @@ impl LabConfig {
         if let Some(toml::Value::Table(repos)) = table.get_mut("repos") {
             for (_, value) in repos.iter_mut() {
                 *value = toml::Value::Table(toml::Table::new());
+            }
+        }
+        if let Some(toml::Value::Table(hosts)) = table.get_mut("github_hosts") {
+            for host in hosts.iter_mut().filter_map(|(_, v)| v.as_table_mut()) {
+                for key in GhHostConfig::AGENT_KEYS {
+                    host.remove(key);
+                }
             }
         }
         let config: LabConfig = toml::Value::Table(table)
@@ -2017,6 +2075,7 @@ impl LabConfig {
 
         self.validate_github_hosts()?;
         self.validate_agent()?;
+        self.validate_host_agents()?;
         self.validate_repo_overrides()?;
 
         // Validate repo format and host name references
@@ -2448,7 +2507,8 @@ impl LabConfig {
     ///
     /// Rejects:
     /// - Empty / malformed `host` or `web_url` values.
-    /// - Two entries with the same API `host`.
+    /// - Two entries with the same API `host`. This also means that at most
+    ///   one entry supplies the agent settings for a host.
     /// - Two entries whose derived `web_url` hostnames collide — either with
     ///   each other, or with a different entry's API `host`. Such collisions
     ///   make [`HostRegistry::canonical_host`] ambiguous and the resolution
@@ -2555,6 +2615,46 @@ impl LabConfig {
         Ok(())
     }
 
+    /// `agent` and `review_agent` of every `[github_hosts.<name>]` must name a
+    /// built-in backend or a profile.
+    ///
+    /// Separate from [`Self::validate_github_hosts`], which also runs for
+    /// host-only lookups: a wrong agent name must not break those.
+    fn validate_host_agents(&self) -> Result<()> {
+        let mut names: Vec<&String> = self.github_hosts.keys().collect();
+        names.sort();
+        for name in names {
+            self.validate_agent_overrides(
+                &format!("[github_hosts.{name}]"),
+                &self.github_hosts[name].agent_overrides(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The agents named in `section`'s overrides must be built-in backends or
+    /// profiles.
+    fn validate_agent_overrides(&self, section: &str, overrides: &AgentOverrides) -> Result<()> {
+        for (field, name) in [
+            ("agent", overrides.agent),
+            ("review_agent", overrides.review_agent),
+        ] {
+            let Some(name) = name else { continue };
+            if !crate::agent_registry::AVAILABLE_AGENTS.contains(&name)
+                && !self.agent.profiles.contains_key(name)
+            {
+                anyhow::bail!(
+                    "{}: unknown {} '{}'. Available: {}",
+                    section,
+                    field,
+                    name,
+                    self.agent.available_agent_names().join(", ")
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Validate every `[repos."<spec>"]` entry.
     ///
     /// Keys must parse with [`parse_repo_entry_with_hosts`] (named hosts must
@@ -2615,36 +2715,16 @@ impl LabConfig {
             }
             seen.insert(key, spec);
 
-            if let Some(agent) = &self.repos[spec].agent {
-                if !crate::agent_registry::AVAILABLE_AGENTS.contains(&agent.as_str())
-                    && !self.agent.profiles.contains_key(agent)
-                {
-                    anyhow::bail!(
-                        "[repos.\"{}\"]: unknown agent '{}'. Available: {}",
-                        spec,
-                        agent,
-                        self.agent.available_agent_names().join(", ")
-                    );
-                }
-            }
-            if let Some(agent) = &self.repos[spec].review_agent {
-                if !crate::agent_registry::AVAILABLE_AGENTS.contains(&agent.as_str())
-                    && !self.agent.profiles.contains_key(agent)
-                {
-                    anyhow::bail!(
-                        "[repos.\"{}\"]: unknown review_agent '{}'. Available: {}",
-                        spec,
-                        agent,
-                        self.agent.available_agent_names().join(", ")
-                    );
-                }
-            }
+            self.validate_agent_overrides(
+                &format!("[repos.\"{spec}\"]"),
+                &self.repos[spec].agent_overrides(),
+            )?;
         }
         Ok(())
     }
 
-    /// The `[repos."<spec>"] agent` configured for `(host, owner, repo)`, if
-    /// any.
+    /// The agent configured for `(host, owner, repo)`, if any:
+    /// `[repos."<spec>"] agent`, then `[github_hosts.<name>] agent`.
     ///
     /// Both the config keys and the inputs are normalized by
     /// `canonical_repo_key` before comparing: `:port` is stripped, a
@@ -2653,57 +2733,64 @@ impl LabConfig {
     /// [`HostRegistry::canonical_host`]), and everything is compared
     /// case-insensitively.
     pub(crate) fn agent_for_repo(&self, host: &str, owner: &str, repo: &str) -> Option<&str> {
-        self.repo_setting(host, owner, repo, |r| r.agent.as_deref())
+        self.repo_setting(host, owner, repo, |o| o.agent)
     }
 
     /// The agent for automated self-reviews and the merge judge in `(host,
-    /// owner, repo)`: `[repos."<spec>"] review_agent`, then `[agent]
-    /// review_agent`. `None` means neither is set, so the usual agent
-    /// resolution applies.
+    /// owner, repo)`: `[repos."<spec>"] review_agent`, then
+    /// `[github_hosts.<name>] review_agent`, then `[agent] review_agent`.
+    /// `None` means none is set, so the usual agent resolution applies.
     pub(crate) fn review_agent_for_repo(
         &self,
         host: &str,
         owner: &str,
         repo: &str,
     ) -> Option<&str> {
-        self.repo_setting(host, owner, repo, |r| r.review_agent.as_deref())
+        self.repo_setting(host, owner, repo, |o| o.review_agent)
             .or(self.agent.review_agent.as_deref())
     }
 
     /// Whether new Minions in `(host, owner, repo)` may ask questions:
-    /// `[repos."<spec>"] questions`, then `[agent] questions`.
+    /// `[repos."<spec>"] questions`, then `[github_hosts.<name>] questions`,
+    /// then `[agent] questions`.
     fn questions_for_repo(&self, host: &str, owner: &str, repo: &str) -> bool {
-        self.repo_setting(host, owner, repo, |r| r.questions)
+        self.repo_setting(host, owner, repo, |o| o.questions)
             .unwrap_or(self.agent.questions)
     }
 
-    /// Looks up a field of the `[repos.*]` entry matching `(host, owner,
-    /// repo)` using the same host/key canonicalization as `agent_for_repo`.
+    /// Looks up a setting for `(host, owner, repo)` in the matching `[repos.*]`
+    /// entry, then, if it isn't set there, in the host's `[github_hosts.*]`
+    /// entry. Uses the canonicalization described at [`Self::agent_for_repo`].
     fn repo_setting<'a, T>(
         &'a self,
         host: &str,
         owner: &str,
         repo: &str,
-        get: impl Fn(&'a RepoConfig) -> Option<T>,
+        get: impl Fn(AgentOverrides<'a>) -> Option<T>,
     ) -> Option<T> {
-        if self.repos.is_empty() {
-            return None;
-        }
         let registry = HostRegistry::from_config(self);
         let wanted = canonical_repo_key(&registry, host, owner, repo);
-        sorted_repo_keys(self).find_map(|spec| {
+        let repo_value = sorted_repo_keys(self).find_map(|spec| {
             let (h, o, r) = parse_repo_entry_with_hosts(spec, &self.github_hosts)?;
             if canonical_repo_key(&registry, &h, &o, &r) == wanted {
-                get(&self.repos[spec])
+                get(self.repos[spec].agent_overrides())
             } else {
                 None
             }
+        });
+        // `validate_github_hosts` rejects a second entry for the same host, so
+        // at most one matches.
+        repo_value.or_else(|| {
+            self.github_hosts
+                .values()
+                .find(|h| h.host.eq_ignore_ascii_case(&wanted.0))
+                .and_then(|h| get(h.agent_overrides()))
         })
     }
 
     /// The agent for a new Minion or stateless command in `(host, owner,
     /// repo)` when `--agent` wasn't passed: `[repos."<spec>"] agent`, then
-    /// `[agent] default`.
+    /// `[github_hosts.<name>] agent`, then `[agent] default`.
     pub(crate) fn default_agent_for_repo(&self, host: &str, owner: &str, repo: &str) -> &str {
         self.agent_for_repo(host, owner, repo)
             .unwrap_or(&self.agent.default)
@@ -2796,6 +2883,7 @@ mod tests {
             GhHostConfig {
                 host: "ghe.example.com".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.daemon.repos = repos.iter().map(|r| r.to_string()).collect();
@@ -3810,6 +3898,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some("https://github.netflix.net".to_string()),
+                ..Default::default()
             },
         );
         let result = parse_repo_entry_with_hosts("netflix:corp/service", &hosts);
@@ -3846,6 +3935,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         // Missing repo part
@@ -3900,6 +3990,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some("https://github.netflix.net".to_string()),
+                ..Default::default()
             },
         );
         let registry = HostRegistry::from_config(&config);
@@ -3923,6 +4014,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "GitHub.com".to_string(),
                 web_url: Some("https://ui.github.com".to_string()),
+                ..Default::default()
             },
         );
         let registry = HostRegistry::from_config(&config);
@@ -3943,6 +4035,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some("https://github.netflix.net".to_string()),
+                ..Default::default()
             },
         );
         let registry = HostRegistry::from_config(&config);
@@ -3974,6 +4067,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "ghe.example.com".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         let registry = HostRegistry::from_config(&config);
@@ -3996,6 +4090,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "ghe.example.com".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         let registry = HostRegistry::from_config(&config);
@@ -4013,6 +4108,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some("https://github.netflix.net:443/".to_string()),
+                ..Default::default()
             },
         );
         let registry = HostRegistry::from_config(&config);
@@ -4042,6 +4138,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["netflix:corp/service".to_string()];
@@ -4061,6 +4158,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["netflix:corp/service".to_string()];
@@ -4091,6 +4189,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4106,6 +4205,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "localhost".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4121,6 +4221,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "ghe.example.com:8443".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["ghe:owner/repo".to_string()];
@@ -4139,6 +4240,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "ghe.example.com".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.github_hosts.insert(
@@ -4146,6 +4248,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "ghe.example.com".to_string(),
                 web_url: Some("https://ghe.example.com".to_string()),
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4161,6 +4264,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "ghe.example.com".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.github_hosts.insert(
@@ -4168,6 +4272,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "GHE.Example.COM".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4183,6 +4288,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some("github.netflix.net".to_string()),
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4201,6 +4307,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some(String::new()),
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4216,6 +4323,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some("https:///path".to_string()),
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4234,6 +4342,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.local.example.com".to_string(),
                 web_url: Some("https://localhost".to_string()),
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4252,6 +4361,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some("https://github.netflix.net".to_string()),
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4268,6 +4378,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.alpha.example.com".to_string(),
                 web_url: Some("https://web.example.com".to_string()),
+                ..Default::default()
             },
         );
         config.github_hosts.insert(
@@ -4275,6 +4386,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.beta.example.com".to_string(),
                 web_url: Some("https://web.example.com".to_string()),
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4295,6 +4407,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         config.github_hosts.insert(
@@ -4302,6 +4415,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.other.net".to_string(),
                 web_url: Some("https://git.netflix.net".to_string()),
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -4322,6 +4436,7 @@ repos = ["owner/repo1", "ghe.example.com/org/svc1", "ghe.example.com/org/svc2"]
             GhHostConfig {
                 host: "git.netflix.net".to_string(),
                 web_url: Some("https://git.netflix.net".to_string()),
+                ..Default::default()
             },
         );
         config.daemon.repos = vec!["owner/repo".to_string()];
@@ -5720,6 +5835,146 @@ agent = "pi"
         assert!(LabConfig::load_partial(temp_file.path()).is_err());
         let cfg = LabConfig::load_for_agent_resolution(temp_file.path()).unwrap();
         assert!(cfg.agent.profiles.contains_key("agy-high"));
+    }
+
+    const HOST_AGENTS: &str = r#"
+[github_hosts.corp]
+host = "GHE.corp.com"
+web_url = "https://github.corp.com"
+agent = "claude-work"
+review_agent = "codex"
+questions = false
+
+[github_hosts.public]
+host = "github.com"
+agent = "pi"
+
+[github_hosts.plain]
+host = "ghe.plain.com"
+
+[agent]
+default = "claude"
+review_agent = "barehand"
+
+[agent.profiles.claude-work]
+backend = "claude"
+"#;
+
+    #[test]
+    fn test_host_agent_settings_without_repos() {
+        let cfg = load_partial_str(HOST_AGENTS).unwrap();
+        assert!(cfg.repos.is_empty() && cfg.daemon.repos.is_empty());
+        // Ignoring case and port, and by the web_url hostname.
+        for host in [
+            "ghe.corp.com",
+            "Ghe.Corp.Com:8443",
+            "github.corp.com",
+            "GitHub.corp.com:443",
+        ] {
+            assert_eq!(cfg.default_agent_for_repo(host, "o", "r"), "claude-work");
+            assert_eq!(cfg.review_agent_for_repo(host, "o", "r"), Some("codex"));
+            assert!(!cfg.questions_for_repo(host, "o", "r"));
+        }
+        // An entry for github.com; what it doesn't set comes from [agent].
+        assert_eq!(cfg.default_agent_for_repo("GitHub.com", "o", "r"), "pi");
+        assert_eq!(
+            cfg.review_agent_for_repo("github.com", "o", "r"),
+            Some("barehand")
+        );
+        assert!(cfg.questions_for_repo("github.com", "o", "r"));
+        // A host without agent settings, and an unknown one.
+        for host in ["ghe.plain.com", "ghe.other.com"] {
+            assert_eq!(cfg.agent_for_repo(host, "o", "r"), None);
+            assert_eq!(cfg.default_agent_for_repo(host, "o", "r"), "claude");
+            assert_eq!(cfg.review_agent_for_repo(host, "o", "r"), Some("barehand"));
+            assert!(cfg.questions_for_repo(host, "o", "r"));
+        }
+    }
+
+    #[test]
+    fn test_host_agent_settings_fall_back_field_by_field() {
+        let cfg = load_partial_str(&format!(
+            "{HOST_AGENTS}\n[repos.\"corp:o/asks\"]\nquestions = true\n\
+             [repos.\"corp:o/agent\"]\nagent = \"pi\"\n\
+             [repos.\"github.corp.com/o/review\"]\nreview_agent = \"claude\"\n\
+             [repos.\"corp:o/empty\"]\n"
+        ))
+        .unwrap();
+        let settings = |repo: &str| {
+            let host = "ghe.corp.com";
+            (
+                cfg.default_agent_for_repo(host, "o", repo),
+                cfg.review_agent_for_repo(host, "o", repo).unwrap(),
+                cfg.questions_for_repo(host, "o", repo),
+            )
+        };
+        assert_eq!(settings("asks"), ("claude-work", "codex", true));
+        assert_eq!(settings("agent"), ("pi", "codex", false));
+        assert_eq!(settings("review"), ("claude-work", "claude", false));
+        assert_eq!(settings("empty"), ("claude-work", "codex", false));
+        assert_eq!(settings("unlisted"), ("claude-work", "codex", false));
+    }
+
+    #[test]
+    fn test_host_agent_applies_to_legacy_daemon_web_alias_entry() {
+        // The entry registers the web hostname as a host of its own.
+        let cfg = load_partial_str(&format!(
+            "{HOST_AGENTS}\n[daemon]\nrepos = [\"github.corp.com/o/r\"]\n"
+        ))
+        .unwrap();
+        for host in ["github.corp.com", "ghe.corp.com"] {
+            assert_eq!(cfg.default_agent_for_repo(host, "o", "r"), "claude-work");
+        }
+    }
+
+    #[test]
+    fn test_host_rejects_unknown_agents() {
+        for field in ["agent", "review_agent"] {
+            for name in ["nope", ""] {
+                let toml = format!(
+                    "[github_hosts.corp]\nhost = \"ghe.corp.com\"\n{field} = \"{name}\"\n\
+                     [daemon]\nrepos = [\"a/b\"]\n"
+                );
+                let expected = format!("[github_hosts.corp]: unknown {field} '{name}'");
+                let msg = profile_err(&toml);
+                assert!(msg.contains(&expected), "{msg}");
+
+                // `gru lab` refuses to start.
+                let mut file = NamedTempFile::new().unwrap();
+                file.write_all(toml.as_bytes()).unwrap();
+                let err = LabConfig::load(file.path()).unwrap_err();
+                assert!(format!("{err:#}").contains(&expected), "{err:#}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_conflicting_host_entries_are_rejected() {
+        let msg = profile_err(
+            "[github_hosts.a]\nhost = \"ghe.corp.com\"\nagent = \"pi\"\n\
+             [github_hosts.b]\nhost = \"GHE.corp.com\"\nagent = \"codex\"\n",
+        );
+        assert!(msg.contains("[github_hosts.b]: duplicate host"), "{msg}");
+        assert!(msg.contains("[github_hosts.a]"), "{msg}");
+    }
+
+    #[test]
+    fn test_bad_host_agent_breaks_neither_hosts_nor_agent_resolution() {
+        for bad in ["agent = \"nope\"", "review_agent = 1", "questions = \"no\""] {
+            let mut file = NamedTempFile::new().unwrap();
+            write!(
+                file,
+                "[github_hosts.corp]\nhost = \"ghe.corp.com\"\n{bad}\n\
+                 [agent.profiles.work]\nbackend = \"claude\"\n"
+            )
+            .unwrap();
+            assert!(LabConfig::load_partial(file.path()).is_err(), "{bad}");
+            let hosts = LabConfig::load_hosts_only(file.path()).unwrap();
+            assert_eq!(hosts.github_hosts["corp"].host, "ghe.corp.com");
+            // `gru do --agent work`, or resuming a Minion with that agent.
+            let agents = LabConfig::load_for_agent_resolution(file.path()).unwrap();
+            assert!(agents.agent.profiles.contains_key("work"));
+        }
     }
 
     #[test]

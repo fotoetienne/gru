@@ -18,10 +18,22 @@
 # # web_url is optional — only set it if the web UI lives on a different
 # # domain than the git/API host (uncommon).
 # # web_url = "https://github.mycompany.com"
+# # Optional agent settings for every repo on this host, listed in
+# # daemon.repos or not. They mean the same as in [repos."<spec>"] (see
+# # "Per-repository settings" below), which overrides them one by one.
+# # They override [agent].
+# agent = "claude-work"
+# review_agent = "claude-opus"
+# questions = false
 
 # Example: a second GHES instance
 # [github_hosts.labs]
 # host = "git.labs.example.com"
+
+# Example: agent settings for all of github.com
+# [github_hosts.public]
+# host = "github.com"
+# agent = "claude-personal"
 
 # ─────────────────────────────────────────────────────────────────────
 # Daemon settings (used by `gru lab`)
@@ -230,7 +242,8 @@
 # Agent for automated self-reviews (the `gru review` a Minion runs on its
 # own PR) and the merge-readiness judge. Optional: a built-in backend or the
 # name of a profile (see below). Unset means they use the usual agent
-# resolution. A repo's review_agent (see the per-repo section) overrides this.
+# resolution. The review_agent of a repo (see the per-repo section) or a host
+# (see [github_hosts.<name>] above) overrides this.
 # Review responses (addressing review comments) stay on the Minion's agent.
 # review_agent = "claude-opus"
 #
@@ -238,7 +251,8 @@
 # leaves a costly decision open, or on its PR while it handles reviews or CI.
 # The issue or PR then waits with gru:waiting until a maintainer answers in a
 # comment. `gru do --no-questions` turns this off for one
-# Minion, and a repo's `questions` (see the per-repo section) overrides it.
+# Minion, and the `questions` of a repo (see the per-repo section) or a host
+# (see [github_hosts.<name>] above) overrides it.
 # Applies to Minions started afterwards.
 # questions = true
 #
@@ -379,16 +393,18 @@
 # `agent` picks the backend or [agent.profiles.<name>] profile for new
 # Minions and one-off commands (`gru do`, `gru adopt`, `gru review`,
 # `gru prompt`, `gru chat`, `gru pm`, `gru tpm`) in that repo.
-# Precedence: --agent flag > [repos."<spec>"] agent > [agent] default.
+# Precedence: --agent flag > [repos."<spec>"] agent > host agent
+# (from [github_hosts.<name>]) > [agent] default.
+# Each field a repo doesn't set comes from its host, then from [agent].
 # Resumed Minions keep the agent they started with.
 #
 # Matching ignores case and any :port. Two keys naming the same repo
 # (e.g. "Owner/Repo" and "github.com/owner/repo") are a config error.
 #
 # `review_agent` does the same for automated self-reviews and the merge
-# judge, overriding [agent] review_agent.
+# judge, overriding the host's and [agent] review_agent.
 #
-# `questions` overrides [agent] questions.
+# `questions` overrides the host's and [agent] questions.
 #
 # [repos."owner/repo"]
 # agent = "agy-high"

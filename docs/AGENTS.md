@@ -444,18 +444,37 @@ default = "claude"
 agent = "agy-high"
 ```
 
-For new Minions and one-off commands the order is: `--agent` flag, then `[repos."<spec>"] agent`, then `[agent] default`, then `claude`. Resumed Minions keep their recorded agent.
+For new Minions and one-off commands the order is: `--agent` flag, then `[repos."<spec>"] agent`, then `[github_hosts.<name>] agent` (see [Per host](#per-host)), then `[agent] default`, then `claude`. Resumed Minions keep their recorded agent.
 
 - Keys use the same formats as `daemon.repos`: `"owner/repo"` (github.com), `"name:owner/repo"` (a `[github_hosts.<name>]` host), or `"host/owner/repo"`. Matching ignores case and any `:port`, and a `web_url` hostname matches its API host. Two keys that name the same repository are a config error.
 - A `[repos.*]` entry doesn't add the repo to `gru lab` polling, so you can set an agent for a repo you only use with `gru do`. It does register its host, so a GHES repo listed only here still resolves its host. That host hint applies to that exact repo only, never to the owner's other repos.
 - For GHES repos, use the `"name:owner/repo"` or `"host/owner/repo"` form. A bare `"owner/repo"` key means github.com: it won't match the GHES repo's agent lookup, and if the checkout has a remote for that same repo on another host, Gru follows the remote and logs a warning rather than pointing `gh` at github.com. A remote for a different repo never overrides a `[repos.*]` key.
 - The repo is found from the command's target: the issue for `gru do`, the PR for `gru adopt` and `gru review`, `--issue`/`--pr`, the `--worktree` checkout, or the current checkout's GitHub remote for `gru prompt`, and `--repo` or the current checkout for `gru chat`, `gru pm`, and `gru tpm`. When the repo or its host can't be determined, `[agent] default` applies.
-- Automated self-reviews (the `gru review` a Minion runs on its own PR) follow the same rule, so they use the repo's `[repos.*]` agent, not the agent the Minion was started with. A Minion started with `gru do --agent codex` in a repo set to `agy-high` is reviewed by `agy-high`.
-- To review with a different agent than the one that implements, set `review_agent` (a built-in backend or profile) under `[agent]` or `[repos."<spec>"]`. The repo value wins, then the global one. It applies to automated self-reviews (Gru passes `--agent <review_agent>` to `gru review`) and to the merge-readiness judge. Without it, the self-review uses the rule above (the repo's `[repos.*]` agent, else `[agent] default`), while the merge judge in a live Minion uses that Minion's own agent. The auto-merge sweep for orphaned PRs also honors `review_agent`, and otherwise uses the repo's agent. Review responses, where the Minion addresses comments, stay on the Minion's own agent because they continue its session. An explicit `gru review --agent` still wins. An unknown `review_agent` is a config error.
+- Automated self-reviews (the `gru review` a Minion runs on its own PR) follow the same rule, so they use the repo's or host's agent, not the agent the Minion was started with. A Minion started with `gru do --agent codex` in a repo set to `agy-high` is reviewed by `agy-high`.
+- To review with a different agent than the one that implements, set `review_agent` (a built-in backend or profile) under `[agent]`, `[github_hosts.<name>]` or `[repos."<spec>"]`. The repo value wins, then the host's, then the global one. It applies to automated self-reviews (Gru passes `--agent <review_agent>` to `gru review`) and to the merge-readiness judge. Without it, the self-review uses the rule above (the repo's agent, else its host's, else `[agent] default`), while the merge judge in a live Minion uses that Minion's own agent. The auto-merge sweep for orphaned PRs also honors `review_agent`, and otherwise uses the repo's agent. Review responses, where the Minion addresses comments, stay on the Minion's own agent because they continue its session. An explicit `gru review --agent` still wins. An unknown `review_agent` is a config error.
 - `gru review` uses the repo the PR targets (the base repo, not a fork's head repo). `gru review <minion-id>` looks the PR up in the Minion's own repo, wherever you run it from, and uses that repo's agent rather than the one that wrote the PR, so one agent can review another's work.
 - If two `[repos.*]` keys name the same `owner/repo` on different hosts, each still applies to its own host, but neither is used to guess the host for `gru chat`, `gru pm`, or `gru tpm`; the checkout's remote decides.
 - `gru lab` prints each repo's agent at startup (`• fotoetienne/barehand (agent: agy-high)`) and warns when a `[repos.*]` key matches a `daemon.repos` entry's owner/repo on a different host (for example `[repos."corp/svc"]` next to `"corp:corp/svc"`). The Lab reads `config.toml` once, so restart it after editing.
-- An explicit `--agent` is checked before any GitHub calls. If a `[repos.*]` entry is invalid (unknown host name, malformed key, unknown agent), commands print a warning (even with `--quiet`) and fall back to `[agent] default`; `gru lab` refuses to start.
+- An explicit `--agent` is checked before any GitHub calls. If a `[repos.*]` entry is invalid (unknown host name, malformed key, unknown agent) or a `[github_hosts.*]` entry names an unknown agent, commands print a warning (even with `--quiet`) and fall back to `[agent] default`; `gru lab` refuses to start.
+
+### Per host
+
+To use one agent for every repository on a host, including repos you add later, set it on the host's `[github_hosts.<name>]` table. For example, to keep work and personal accounts apart with two [profiles](#named-profiles):
+
+```toml
+[github_hosts.mycompany]
+host = "ghe.mycompany.com"
+agent = "claude-work"
+
+[agent]
+default = "claude-personal"
+```
+
+- The table accepts `agent`, `review_agent` and `questions`, with the same meaning as in `[repos."<spec>"]`. All are optional.
+- Each setting is looked up on its own: first in `[repos."<spec>"]`, then in `[github_hosts.<name>]`, then in `[agent]`. A repo entry that sets only `questions` still gets its `agent` from the host.
+- It applies to every repo on the host, whether or not it is listed in `daemon.repos`, in `gru lab` and in the one-off commands above. Hosts match like `[repos.*]` keys do: ignoring case and any `:port`, and a `web_url` hostname counts as its API host.
+- An entry with `host = "github.com"` sets the agent for all of github.com.
+- An unknown agent is a config error, and so are two entries for the same host.
 
 ### Named profiles
 
@@ -478,7 +497,7 @@ backend = "claude"
 model = "sonnet"
 ```
 
-A profile name works anywhere a backend name does: `[agent] default = "agy-high"`, `[repos."<spec>"] agent = "agy-high"`, or `--agent claude-sonnet` on `gru do`, `gru adopt`, `gru review`, `gru prompt`, `gru chat`, `gru pm`, and `gru tpm`. The built-in names (`antigravity`, `barehand`, `claude`, `codex`, `pi`) always stay valid.
+A profile name works anywhere a backend name does: `[agent] default = "agy-high"`, `agent = "agy-high"` in `[repos."<spec>"]` or `[github_hosts.<name>]`, or `--agent claude-sonnet` on `gru do`, `gru adopt`, `gru review`, `gru prompt`, `gru chat`, `gru pm`, and `gru tpm`. The built-in names (`antigravity`, `barehand`, `claude`, `codex`, `pi`) always stay valid.
 
 Rules:
 

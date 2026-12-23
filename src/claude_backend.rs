@@ -668,6 +668,7 @@ mod tests {
             crate::config::GhHostConfig {
                 host: host.to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         let registry = crate::config::HostRegistry::from_config(&config);

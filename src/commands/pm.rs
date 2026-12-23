@@ -66,8 +66,8 @@ async fn launch_skill_session(
         }
     }
 
-    // Precedence: --agent > [repos."<spec>"] agent > [agent] default. The
-    // `[repos.*]` lookup needs both the repo and its host.
+    // Precedence: --agent > [repos."<spec>"] agent > [github_hosts.<name>]
+    // agent > [agent] default. The lookup needs both the repo and its host.
     let agent_name = crate::agent_registry::agent_name_for_target(
         agent.as_deref(),
         match (&github_host, &owner, &repo_name) {

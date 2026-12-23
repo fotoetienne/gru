@@ -711,6 +711,7 @@ mod tests {
             crate::config::GhHostConfig {
                 host: "ghe.corp.com".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
         let ghe = crate::config::HostRegistry::from_config(&config);

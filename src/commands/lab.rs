@@ -4216,7 +4216,7 @@ async fn spawn_background_cmd(
 }
 
 /// Startup lines listing each monitored repo with the agent new Minions in it
-/// will use (`[repos."<spec>"] agent`, else `[agent] default`).
+/// will use (see [`LabConfig::default_agent_for_repo`]).
 fn monitored_repo_lines(config: &LabConfig) -> Vec<String> {
     config
         .daemon
@@ -5619,8 +5619,8 @@ async fn sweep_policy_allows_merge(
     }
 
     // `config` is already validated, so `review_agent` names a known agent.
-    // The review agent (`review_agent`, repo then global), else the repo's own
-    // agent (`[repos."<spec>"] agent`), else the default.
+    // The review agent (`review_agent`: repo, host, then global), else the agent
+    // that new Minions in the repo get.
     let backend = match crate::agent_registry::resolve_backend_with_config(
         config
             .review_agent_for_repo(host, owner, repo)

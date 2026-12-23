@@ -116,17 +116,17 @@ pub(crate) fn resolve_default_agent_name() -> String {
 }
 
 /// Resolves the agent name to use for a repository when the user did not
-/// pass `--agent`: `[repos."<spec>"] agent`, then `[agent] default`, then
-/// `DEFAULT_AGENT`.
+/// pass `--agent`: `[repos."<spec>"] agent`, then `[github_hosts.<name>]
+/// agent`, then `[agent] default`, then `DEFAULT_AGENT`.
 ///
 /// `target` is `(host, owner, repo)`; pass `None` when the target repo or its
-/// host is unknown, which skips the `[repos.*]` lookup.
+/// host is unknown, which skips the lookup by repo and host.
 /// `host` may carry a `:port` or be a `web_url` hostname; it's normalized
 /// before matching.
 ///
 /// Config load failures behave like [`resolve_default_agent_name`]: the raw
 /// `[agent] default` is returned so the later [`resolve_agent`] call reports
-/// the real error, and a warning notes that `[repos.*]` was skipped.
+/// the real error, and a warning notes that the repo and host settings were skipped.
 pub(crate) fn resolve_default_agent_name_for_repo(target: Option<(&str, &str, &str)>) -> String {
     let Some((host, owner, repo)) = target else {
         return resolve_default_agent_name();
@@ -136,11 +136,11 @@ pub(crate) fn resolve_default_agent_name_for_repo(target: Option<(&str, &str, &s
         Ok(None) => DEFAULT_AGENT.to_string(),
         Err(err) => {
             // Printed directly rather than via `log::warn!` so `--quiet`
-            // can't hide that a per-repo override was skipped: the command
+            // can't hide that a repo or host override was skipped: the command
             // is about to run a different agent than configured.
             eprintln!(
-                "⚠️  Failed to load config.toml ({:#}); ignoring [repos.*] agent overrides \
-                 and using [agent] default.",
+                "⚠️  Failed to load config.toml ({:#}); ignoring [repos.*] and \
+                 [github_hosts.*] agent overrides and using [agent] default.",
                 err
             );
             crate::config::try_raw_agent_default().unwrap_or_else(|| DEFAULT_AGENT.to_string())
@@ -149,9 +149,10 @@ pub(crate) fn resolve_default_agent_name_for_repo(target: Option<(&str, &str, &s
 }
 
 /// Resolves the agent for a repo's automated self-reviews and merge judge:
-/// `[repos."<spec>"] review_agent`, then `[agent] review_agent`.
+/// `[repos."<spec>"] review_agent`, then `[github_hosts.<name>] review_agent`,
+/// then `[agent] review_agent`.
 ///
-/// `None` means neither is set (or config can't be loaded), so callers keep
+/// `None` means none is set (or config can't be loaded), so callers keep
 /// the usual agent resolution. A config load failure logs a warning.
 pub(crate) fn resolve_review_agent_name(host: &str, owner: &str, repo: &str) -> Option<String> {
     match crate::config::try_load_config_strict() {
@@ -277,8 +278,8 @@ pub(crate) fn configured_barehand_binary() -> String {
 pub(crate) fn interactive_unsupported_error(command: &str, agent_name: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "Agent '{}' does not support interactive sessions, so `gru {}` cannot run with it. \
-         Use `--agent claude`, `--agent pi`, or `--agent barehand`, or change [repos.\"<owner>/<repo>\"] agent \
-         or [agent] default in config.toml.",
+         Use `--agent claude`, `--agent pi`, or `--agent barehand`, or change [repos.\"<owner>/<repo>\"] agent, \
+         [github_hosts.<name>] agent or [agent] default in config.toml.",
         agent_name,
         command
     )
@@ -774,6 +775,34 @@ mod tests {
         let resolved = resolve_agent(&agent_name_for_target(None, barehand)).unwrap();
         assert_eq!(resolved.backend_name, "antigravity");
         assert_eq!(resolved.profile_name.as_deref(), Some("agy-high"));
+    }
+
+    #[test]
+    fn test_agent_precedence_with_host_agent() {
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(
+            b"[github_hosts.corp]\nhost = \"ghe.corp.com\"\nagent = \"codex\"\n\
+              review_agent = \"barehand\"\n\
+              [repos.\"corp:org/svc\"]\nagent = \"pi\"\n",
+        )
+        .unwrap();
+        let _guard = crate::config::set_test_config_path(file.path().to_path_buf());
+
+        let listed = Some(("ghe.corp.com", "org", "svc"));
+        let unlisted = Some(("ghe.corp.com", "org", "new"));
+        assert_eq!(agent_name_for_target(Some("claude"), unlisted), "claude");
+        assert_eq!(agent_name_for_target(None, listed), "pi");
+        assert_eq!(agent_name_for_target(None, unlisted), "codex");
+        assert_eq!(
+            agent_name_for_target(None, Some(("github.com", "org", "new"))),
+            DEFAULT_AGENT
+        );
+        assert_eq!(
+            resolve_review_agent_name("ghe.corp.com", "org", "svc").as_deref(),
+            Some("barehand")
+        );
     }
 
     #[test]

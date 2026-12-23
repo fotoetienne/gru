@@ -2636,6 +2636,7 @@ mod tests {
             GhHostConfig {
                 host: "github.corp.example.com".to_string(),
                 web_url: None,
+                ..Default::default()
             },
         );
 
@@ -2832,6 +2833,7 @@ mod tests {
             crate::config::GhHostConfig {
                 host: host.to_string(),
                 web_url: web_url.map(str::to_string),
+                ..Default::default()
             },
         );
         crate::config::HostRegistry::from_config(&config)

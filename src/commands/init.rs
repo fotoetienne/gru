@@ -612,6 +612,7 @@ mod tests {
         GhHostConfig {
             host: h.to_string(),
             web_url: None,
+            ..Default::default()
         }
     }
 

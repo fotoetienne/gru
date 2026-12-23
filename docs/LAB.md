@@ -30,14 +30,18 @@ When a poll finds nothing to do, the interval doubles each cycle up to `poll_int
 
 The same section holds the retry and recovery limits described under [When things go wrong](#when-things-go-wrong). [`config.example.toml`](config.example.toml) documents every field.
 
-New Minions use `[agent] default`, or a per-repo agent from `[repos."<spec>"]`:
+New Minions use `[agent] default`, a per-host agent from `[github_hosts.<name>]`, or a per-repo agent from `[repos."<spec>"]`. The most specific one wins:
 
 ```toml
+[github_hosts.corp]
+host = "ghe.corp.com"
+agent = "claude"    # every repo on this host
+
 [repos."owner/backend"]
 agent = "codex"     # a built-in backend or an [agent.profiles.<name>] profile
 ```
 
-At startup the Lab lists each repo with its agent (`• owner/backend (agent: codex)`). It warns when a `[repos.*]` key has the same owner/repo as a `daemon.repos` entry but a different host, which usually means a GHES repo was written as `"corp/svc"` instead of `"corp:corp/svc"`. A `[repos.*]` entry doesn't add a repo to polling. See [Per repository](AGENTS.md#per-repository).
+At startup the Lab lists each repo with its agent (`• owner/backend (agent: codex)`). It warns when a `[repos.*]` key has the same owner/repo as a `daemon.repos` entry but a different host, which usually means a GHES repo was written as `"corp/svc"` instead of `"corp:corp/svc"`. A `[repos.*]` entry doesn't add a repo to polling. See [Per repository](AGENTS.md#per-repository) and [Per host](AGENTS.md#per-host).
 
 The Lab reads `config.toml` once at startup. Restart it after editing the file.
 
@@ -253,7 +257,7 @@ If the monitoring process has ended:
 
 If the Minion's `--timeout` deadline passes while the question is open, the Minion isn't failed, but it doesn't go ahead with its default either, and Gru says so on the PR. While the monitoring process is running, an answer still continues the work. After that, run `gru resume <id> --timeout <duration>`, which continues with the answer, or with the default if there is none.
 
-A Minion can ask at most 3 questions, on the issue and the PR together. After that it goes with its best guess. To turn questions off, use `gru do --no-questions`, or set `questions = false` under `[agent]` or `[repos."<spec>"]` in `~/.gru/config.toml`. The Minion learns how to ask from the built-in `do` prompt; a custom `.gru/prompts/do.md` needs `{{ question_instructions }}` where those instructions should go.
+A Minion can ask at most 3 questions, on the issue and the PR together. After that it goes with its best guess. To turn questions off, use `gru do --no-questions`, or set `questions = false` under `[agent]`, `[github_hosts.<name>]` or `[repos."<spec>"]` in `~/.gru/config.toml`. The Minion learns how to ask from the built-in `do` prompt; a custom `.gru/prompts/do.md` needs `{{ question_instructions }}` where those instructions should go.
 
 ### The Minion stops monitoring without a label change
 
