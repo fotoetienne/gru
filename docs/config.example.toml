@@ -21,19 +21,20 @@
 # # Optional agent settings for every repo on this host, listed in
 # # daemon.repos or not. They mean the same as in [repos."<spec>"] (see
 # # "Per-repository settings" below), which overrides them one by one.
-# # They override [agent].
-# agent = "claude-work"
-# review_agent = "claude-opus"
-# questions = false
+# # They override [agent]. The agents here are examples of profiles, which
+# # have to be defined under [agent.profiles.<name>].
+# # agent = "claude-work"
+# # review_agent = "claude-opus"
+# # questions = false
 
 # Example: a second GHES instance
 # [github_hosts.labs]
 # host = "git.labs.example.com"
 
-# Example: agent settings for all of github.com
+# Example: agent for all of github.com (a built-in one or a profile)
 # [github_hosts.public]
 # host = "github.com"
-# agent = "claude-personal"
+# agent = "claude"
 
 # ─────────────────────────────────────────────────────────────────────
 # Daemon settings (used by `gru lab`)

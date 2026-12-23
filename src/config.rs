@@ -1606,9 +1606,9 @@ impl LabConfig {
 # # web_url = "https://ghe.example.com"  # Optional: only if web UI is on a different domain
 # # Optional agent settings for every repo on this host. [repos."<spec>"]
 # # overrides them, and they override [agent]. Also works with host = "github.com".
-# agent = "codex"
-# review_agent = "claude"
-# questions = false
+# # agent = "codex"
+# # review_agent = "claude"
+# # questions = false
 
 # [daemon]
 # # Repositories to monitor (required for `gru lab`).
