@@ -981,7 +981,8 @@ fn fetched_target_repo(fetched: &FetchedContext) -> Option<(String, String, Stri
     None
 }
 
-/// The `(host, owner, repo)` a prompt targets for `[repos.*]` agent lookup:
+/// The `(host, owner, repo)` a prompt targets, to look up the agent
+/// configured for that repo or its host:
 /// the `--issue` repo, else the `--pr` repo, else the `--worktree` checkout's
 /// `origin`, else the CWD's GitHub remote. `None` outside a recognized
 /// GitHub repo.

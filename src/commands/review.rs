@@ -30,7 +30,8 @@ use uuid::Uuid;
 /// Returns the exit code from the claude process
 ///
 /// `agent` is the explicit `--agent` value. When `None`, the agent comes from
-/// the PR's repo (`[repos."<spec>"] agent`, then `[agent] default`) — for
+/// the config for the PR's repo (`[repos."<spec>"] agent`, then
+/// `[github_hosts.<name>] agent`, then `[agent] default`) — for
 /// `gru review <minion-id>` too, so a Minion can be reviewed by a different
 /// agent than the one that wrote it.
 pub(crate) async fn handle_review(pr_arg: Option<String>, agent: Option<String>) -> Result<i32> {

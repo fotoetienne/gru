@@ -30,6 +30,9 @@ impl GhHostConfig {
     /// Keys of the agent settings, which host lookups ignore.
     const AGENT_KEYS: [&'static str; 3] = ["agent", "review_agent", "questions"];
 
+    /// The other keys.
+    const HOST_KEYS: [&'static str; 2] = ["host", "web_url"];
+
     fn agent_overrides(&self) -> AgentOverrides<'_> {
         AgentOverrides {
             agent: self.agent.as_deref(),
@@ -976,6 +979,42 @@ fn config_warning_already_shown() -> bool {
     WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Warnings about keys in `[github_hosts.<name>]` that Gru doesn't know, for
+/// example a misspelled `agent`, without which the host's repos would silently
+/// use `[agent] default`. Not an error, because older versions ignored them.
+fn unknown_host_key_warnings(contents: &str) -> Vec<String> {
+    let Ok(table) = toml::from_str::<toml::Table>(contents) else {
+        return Vec::new();
+    };
+    let Some(hosts) = table.get("github_hosts").and_then(|h| h.as_table()) else {
+        return Vec::new();
+    };
+    let known = [&GhHostConfig::HOST_KEYS[..], &GhHostConfig::AGENT_KEYS].concat();
+    let mut warnings = Vec::new();
+    for (name, host) in hosts {
+        for key in host.as_table().into_iter().flat_map(|host| host.keys()) {
+            if !known.contains(&key.as_str()) {
+                warnings.push(format!(
+                    "[github_hosts.{name}]: ignoring unknown key '{key}'. Known keys: {}",
+                    known.join(", ")
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+/// Logs [`unknown_host_key_warnings`], once per process: a command loads the
+/// config many times.
+fn warn_unknown_host_keys(contents: &str) {
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| {
+        for warning in unknown_host_key_warnings(contents) {
+            log::warn!("⚠️  {warning}");
+        }
+    });
+}
+
 /// Lenient form of [`try_load_agent_config`]: logs a load error (once per
 /// process) and returns `None`.
 ///
@@ -1879,6 +1918,7 @@ impl LabConfig {
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
 
         config.validate()?;
+        warn_unknown_host_keys(&contents);
 
         Ok(config)
     }
@@ -1900,6 +1940,7 @@ impl LabConfig {
         config.validate_agent()?;
         config.validate_host_agents()?;
         config.validate_repo_overrides()?;
+        warn_unknown_host_keys(&contents);
 
         Ok(config)
     }
@@ -5946,6 +5987,36 @@ backend = "claude"
                 assert!(format!("{err:#}").contains(&expected), "{err:#}");
             }
         }
+    }
+
+    #[test]
+    fn test_unknown_host_keys_are_warned_about() {
+        let toml = "[github_hosts.corp]\nhost = \"ghe.corp.com\"\nagnet = \"pi\"\n\
+                    [github_hosts.other]\nhost = \"ghe.other.com\"\nreview-agent = \"pi\"\n";
+        // Still loads, as before.
+        assert!(load_partial_str(toml).is_ok());
+        let warnings = unknown_host_key_warnings(toml);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("[github_hosts.corp]: ignoring unknown key 'agnet'"));
+        assert!(
+            warnings[1].starts_with("[github_hosts.other]: ignoring unknown key 'review-agent'")
+        );
+
+        // Every field of GhHostConfig is known.
+        let mut config = LabConfig::default();
+        config.github_hosts.insert(
+            "corp".to_string(),
+            GhHostConfig {
+                host: "ghe.corp.com".to_string(),
+                web_url: Some("https://github.corp.com".to_string()),
+                agent: Some("pi".to_string()),
+                review_agent: Some("pi".to_string()),
+                questions: Some(true),
+            },
+        );
+        let toml = toml::to_string(&config).unwrap();
+        assert!(toml.contains("questions"), "{toml}");
+        assert_eq!(unknown_host_key_warnings(&toml), Vec::<String>::new());
     }
 
     #[test]

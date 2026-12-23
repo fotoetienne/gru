@@ -474,7 +474,7 @@ default = "claude-personal"
 - Each setting is looked up on its own: first in `[repos."<spec>"]`, then in `[github_hosts.<name>]`, then in `[agent]`. A repo entry that sets only `questions` still gets its `agent` from the host.
 - It applies to every repo on the host, whether or not it is listed in `daemon.repos`, in `gru lab` and in the one-off commands above. Hosts match like `[repos.*]` keys do: ignoring case and any `:port`, and a `web_url` hostname counts as its API host.
 - An entry with `host = "github.com"` sets the agent for all of github.com.
-- An unknown agent is a config error, and so are two entries for the same host.
+- An unknown agent is a config error, and so are two entries for the same host. Gru ignores a key it doesn't know, such as a misspelled `agent`, but logs a warning that names it.
 
 ### Named profiles
 
