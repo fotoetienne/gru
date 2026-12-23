@@ -20,6 +20,7 @@ The Lab reads the `[daemon]` section of `~/.gru/config.toml`:
 [daemon]
 repos = ["owner/frontend", "owner/backend"]
 max_slots = 2               # Minions running at the same time
+build_jobs = 8              # compile jobs of all Minions together (default: CPU cores)
 poll_interval_secs = 30     # base polling interval
 poll_interval_max_secs = 300
 label = "gru:todo"          # label that marks an issue as ready

@@ -99,6 +99,28 @@
 # max_slots times the size of one build. Set to 0 to turn this off.
 # min_free_disk_gb = 10
 
+# How many compile jobs the builds of all Minions on this machine run at the same
+# time, whatever max_slots is. Default: the number of CPU cores. Set to 0 to turn
+# off this limit and the one on tests.
+#
+# Cargo gets its jobs from Gru through CARGO_MAKEFLAGS, and then ignores `-j` and
+# `build.jobs`. Each build may always run one job, so with more builds than
+# build_jobs there is one job per build. A plain `make` isn't limited.
+#
+# If a Cargo.lock has a crate that runs `make` (such as openssl-src or cmake) and
+# GNU Make is older than 4.4, as on macOS, the jobs can't be shared. Each build is
+# then limited to half of build_jobs through CARGO_BUILD_JOBS.
+#
+# Tests aren't limited together. Each test run gets half of build_jobs as its
+# number of threads, through RUST_TEST_THREADS and NEXTEST_TEST_THREADS. While the
+# latter is set, `cargo nextest run` rejects --no-capture and --no-run; run it with
+# `env -u NEXTEST_TEST_THREADS` for those.
+#
+# Variables that are set in Gru's own environment stay as they are. With
+# CARGO_MAKEFLAGS, MAKEFLAGS, MFLAGS or CARGO_BUILD_JOBS set, Gru doesn't limit
+# builds.
+# build_jobs = 8
+
 # Minutes an issue can be gru:in-progress with no live Minion before the
 # lab auto-resets it to the configured daemon pickup label (`daemon.label`).
 # Set to 0 to disable (recommended for multi-lab deployments where another

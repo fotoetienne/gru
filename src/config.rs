@@ -570,6 +570,12 @@ pub(crate) struct DaemonConfig {
     #[serde(default = "default_min_free_disk_gb")]
     pub(crate) min_free_disk_gb: u64,
 
+    /// Compile jobs that the builds of all Minions on this machine share (default:
+    /// number of CPU cores, 0 = no limits). Each test run gets half as many
+    /// threads. See `build_jobs.rs`.
+    #[serde(default = "default_build_jobs")]
+    pub(crate) build_jobs: usize,
+
     /// Minutes an issue can be gru:in-progress without a live Minion before
     /// auto-recovery resets it to the configured daemon pickup label (`daemon.label`).
     /// Set to 0 to disable (recommended for multi-lab deployments where another
@@ -679,6 +685,7 @@ impl Default for DaemonConfig {
             clean_worktrees: default_clean_worktrees(),
             clean_worktrees_grace_mins: default_clean_worktrees_grace_mins(),
             min_free_disk_gb: DEFAULT_MIN_FREE_DISK_GB,
+            build_jobs: default_build_jobs(),
             recovery_threshold_mins: default_recovery_threshold_mins(),
             auto_recovery: AutoRecoveryConfig::default(),
             logs: LabLogsConfig::default(),
@@ -755,6 +762,11 @@ impl Drop for TestConfigGuard {
 pub(crate) fn try_load_config() -> Option<LabConfig> {
     let path = current_config_path()?;
     load_or_warn(&path)
+}
+
+/// `daemon.build_jobs` from the current config file.
+pub(crate) fn build_jobs() -> usize {
+    try_load_config().map_or_else(default_build_jobs, |config| config.daemon.build_jobs)
 }
 
 /// `[merge]` settings from the current config file, read independently of
@@ -1085,6 +1097,10 @@ pub(crate) const DEFAULT_MIN_FREE_DISK_GB: u64 = 10;
 
 fn default_min_free_disk_gb() -> u64 {
     DEFAULT_MIN_FREE_DISK_GB
+}
+
+fn default_build_jobs() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
 fn default_archive_ttl_hours() -> u64 {
@@ -1569,6 +1585,10 @@ impl LabConfig {
 # # Start no Minions while the disk has less free space than this, in GB
 # # (default: 10, 0 = no minimum)
 # min_free_disk_gb = 10
+#
+# # Compile jobs that all Minions together run at the same time
+# # (default: number of CPU cores, 0 = no limits on builds and tests)
+# build_jobs = 8
 
 # [daemon.auto_recovery]
 # # Maximum resets within the window before escalating to gru:blocked (0 = disabled).
@@ -2874,6 +2894,8 @@ repos = ["owner/repo"]
         assert!(config.daemon.clean_worktrees);
         assert_eq!(config.daemon.clean_worktrees_grace_mins, 60);
         assert_eq!(config.daemon.min_free_disk_gb, 10);
+        assert_eq!(config.daemon.build_jobs, default_build_jobs());
+        assert!(config.daemon.build_jobs > 0);
     }
 
     #[test]
@@ -2891,6 +2913,18 @@ repos = ["owner/repo"]
         assert!(!config.daemon.clean_worktrees);
         assert_eq!(config.daemon.clean_worktrees_grace_mins, 5);
         assert_eq!(config.daemon.min_free_disk_gb, 0);
+    }
+
+    #[test]
+    fn test_build_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let _guard = set_test_config_path(path.clone());
+        assert_eq!(build_jobs(), default_build_jobs());
+        for jobs in [0, 6] {
+            std::fs::write(&path, format!("[daemon]\nbuild_jobs = {jobs}\n")).unwrap();
+            assert_eq!(build_jobs(), jobs);
+        }
     }
 
     #[test]

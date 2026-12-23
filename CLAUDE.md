@@ -151,6 +151,7 @@ git commit --no-verify
 - `src/build_output.rs` - Deletes build output (ignored directories with a `CACHEDIR.TAG`) of Minions whose PR has merged; run in the background by `gru lab`
 - `src/worktree_cleanup.rs` - Removes worktree, local branch and registry entry of Minions whose PR has merged, after a grace period, and archives their event logs; same background task as `build_output.rs`, same checks as `gru clean` (`remove_worktree` in `clean.rs`)
 - `src/disk_space.rs` - Free-space check on the disk with `~/.gru`; below `daemon.min_free_disk_gb` the Lab starts no Minions
+- `src/build_jobs.rs` - Limits builds and tests of all Minions together (`daemon.build_jobs`): lends machine-wide slots (file locks) to each agent run's builds through a GNU Make jobserver, and sets test thread variables
 - `src/silence_watchdog.rs` - Decides when a silent agent is stuck (phase-aware idle limits, hard cap)
 - `src/process_activity.rs` - CPU and disk usage sampling for an agent's process tree
 - `src/shutdown.rs` - Process-wide shutdown signal; lets long sleeps (e.g. rate-limit backoff) return early on Ctrl-C
@@ -210,6 +211,7 @@ claude --print \
 - Idle limit: 5 minutes with no output and no process activity (`STREAM_TIMEOUT_SECS = 300`)
 - Idle limit while waiting on the model or a subagent: 10 minutes (`MODEL_IDLE_TIMEOUT_SECS = 600`)
 - Inactivity warning: 5 minutes (`INACTIVITY_WARNING_SECS = 300`)
+- A build waiting for a job slot (`build_jobs.rs`) counts as activity
 - Hard cap: 20 minutes without an event, even if processes are busy (`INACTIVITY_STUCK_SECS = 1200`)
 - Optional timeout flag: `gru do 42 --timeout 10m` (exits if task exceeds duration)
 
@@ -385,6 +387,9 @@ When making changes, keep docs in sync:
 │   ├── minions/        # Per-Minion advisory lockfiles (issue #865)
 │   │   ├── <minion_id>.lock     # Held for lifetime of owning worker/resume/attach process
 │   │   └── <minion_id>.cleanup  # Extra lock `gru clean` holds while deleting a minion (marks cleanup vs live owner)
+│   ├── build_jobs/     # Slots for compile jobs, shared by all Minions (issue #1087)
+│   │   ├── <n>.lock    # Locked by the worker whose agent's builds use the slot; the jobserver pipe itself is in the temp directory
+│   │   └── wanted.lock # Locked (shared) while a build has no slot, so that others give some back
 │   └── agent_quota/    # Agent quota pauses (issue #1005)
 │       ├── <backend>-<model>-<hash>.json  # {"backend", "binary", "model", "until", "message", "limited_by"}; ignored once expired.
 │       │                                  # <model> is "all" for a general limit, or "setting_..." for agents with that `model` setting; <hash> covers backend, binary and model

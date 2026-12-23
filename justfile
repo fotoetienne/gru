@@ -26,8 +26,9 @@ test:
     .githooks/run-check test cargo nextest run
 
 # Run tests with output
+# (Gru sets NEXTEST_TEST_THREADS for its Minions; nextest rejects it with --no-capture)
 test-verbose:
-    cargo nextest run --no-capture
+    env -u NEXTEST_TEST_THREADS cargo nextest run --no-capture
 
 # Run clippy linter with warnings as errors
 lint:
