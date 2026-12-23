@@ -104,20 +104,30 @@
 # off this limit and the one on tests.
 #
 # Cargo gets its jobs from Gru through CARGO_MAKEFLAGS, and then ignores `-j` and
-# `build.jobs`. Each build may always run one job, so with more builds than
-# build_jobs there is one job per build. A plain `make` and Cargo before 1.70
-# aren't limited.
+# `build.jobs`. Each build may always run one job. One such job per Minion counts
+# toward the limit, so if more Minions than build_jobs are building, there is one
+# job per Minion. If a Minion runs several builds at once, each further one adds a
+# job on top. A plain `make` and Cargo before 1.70 aren't limited.
+#
+# This also applies to `gru attach`, but not to `gru chat` and `gru pm`, which
+# aren't Minions.
 #
 # If a Cargo.lock has a crate that runs `make` (such as openssl-src or cmake), or
 # is missing, and GNU Make is older than 4.4, as on macOS, the jobs can't be shared.
-# Each build is then limited to half of build_jobs through CARGO_BUILD_JOBS. Gru
-# checks this when it starts the agent. If such a crate is added later, `make` fails
+# Each build is then limited to half of build_jobs through CARGO_BUILD_JOBS, unless
+# Cargo's config sets `build.jobs`. Gru checks this when it starts the agent. If such a crate is added later, `make` fails
 # with "invalid --jobserver-fds string"; `env -u CARGO_MAKEFLAGS cargo ...` helps.
 #
 # Tests aren't limited together. Each test run gets half of build_jobs as its
 # number of threads, through RUST_TEST_THREADS and NEXTEST_TEST_THREADS. While the
 # latter is set, `cargo nextest run` rejects --no-capture and --no-run; run it with
 # `env -u NEXTEST_TEST_THREADS` for those.
+#
+# A test runner that the project configures itself keeps its setting: Gru leaves out
+# RUST_TEST_THREADS if a Cargo config sets it under [env], and NEXTEST_TEST_THREADS
+# if .config/nextest.toml has `test-threads` in the default profile, or a number
+# lower than Gru's in another one. It looks when it starts the agent, up to three
+# directories deep.
 #
 # Variables that are set in Gru's own environment stay as they are. With
 # CARGO_MAKEFLAGS, MAKEFLAGS, MFLAGS or CARGO_BUILD_JOBS set, Gru doesn't limit

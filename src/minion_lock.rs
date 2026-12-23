@@ -934,10 +934,12 @@ mod tests {
 
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(
-            !is_held_in_dir(tmp.path(), "M902"),
-            "released on child exit"
-        );
+        // macOS can release the lock a moment after `wait` returns.
+        let start = std::time::Instant::now();
+        while is_held_in_dir(tmp.path(), "M902") {
+            assert!(start.elapsed().as_secs() < 5, "released on child exit");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[cfg(unix)]

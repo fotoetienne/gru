@@ -15,19 +15,25 @@
 //!
 //! Every build may run one job without asking the jobserver, so one that gets no
 //! slot is slow but doesn't hang, even if Gru is gone. That job needs a slot too:
-//! while a build has none for it, the brokers of the others lend no more slots and
-//! take back what they can. So the number of jobs settles at the limit, or at one
-//! per build if there are more builds than that.
+//! while a run with a build has none for it, the brokers of the others lend no more
+//! slots and take back what they can. So the number of jobs settles at the limit,
+//! or at one per run if more runs than that are building.
+//!
+//! This is per run, not per build: a broker can tell that its pipe is in use, but
+//! not by how many builds. Each further build that one run has going at the same
+//! time adds a job that isn't counted.
 //!
 //! **Tests** don't use the jobserver. Each run gets a lower thread limit through
-//! the variables of the common test runners.
+//! the variables of the common test runners, unless the project configures the
+//! runner itself: the variables would override that.
 
 use std::path::{Path, PathBuf};
 use tokio::process::Command as TokioCommand;
 
 const CARGO_JOBSERVER_ENV: &str = "CARGO_MAKEFLAGS";
 const CARGO_JOBS_ENV: &str = "CARGO_BUILD_JOBS";
-const TEST_THREAD_ENVS: [&str; 2] = ["RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"];
+const NEXTEST_THREADS_ENV: &str = "NEXTEST_TEST_THREADS";
+const TEST_THREAD_ENVS: [&str; 2] = ["RUST_TEST_THREADS", NEXTEST_THREADS_ENV];
 
 /// Crates whose build scripts pass Cargo's jobserver on to `make`. A `make` older
 /// than 4.4 doesn't know named pipes and stops with "invalid --jobserver-fds
@@ -58,7 +64,8 @@ pub(crate) async fn limit(cmd: &mut TokioCommand) -> Option<JobPool> {
         .ok()?;
     let checkout = cmd.as_std().get_current_dir().map(Path::to_path_buf);
     let limits = tokio::task::spawn_blocking(move || {
-        Limits::new(jobs, slots_dir, checkout.as_deref(), |name| {
+        let project = checkout.map(|dir| Project::read(&dir, cargo_home().as_deref()));
+        Limits::new(jobs, slots_dir, &project.unwrap_or_default(), |name| {
             std::env::var_os(name).is_some()
         })
     })
@@ -79,16 +86,22 @@ impl Limits {
     fn new(
         jobs: usize,
         slots_dir: PathBuf,
-        checkout: Option<&Path>,
+        project: &Project,
         is_set: impl Fn(&str) -> bool,
     ) -> Self {
         let mut limits = Self::default();
         if jobs == 0 {
             return limits;
         }
-        let per_run = jobs.div_ceil(2).to_string();
+        let per_run = jobs.div_ceil(2);
+        // It would raise the number of threads in that profile.
+        let raises_nextest = project.other_profile_threads.is_some_and(|n| n < per_run);
+        let per_run = per_run.to_string();
         for name in TEST_THREAD_ENVS {
-            if !is_set(name) {
+            if !is_set(name)
+                && !project.test_threads.contains(&name)
+                && !(name == NEXTEST_THREADS_ENV && raises_nextest)
+            {
                 limits.env.push((name, per_run.clone()));
             }
         }
@@ -100,10 +113,10 @@ impl Limits {
         {
             return limits;
         }
-        if checkout.is_some_and(uses_make) && !make_knows_named_pipes() {
+        if project.uses_make && !make_knows_named_pipes() {
             log::info!(
                 "Builds here may run `make` from Cargo, which needs GNU Make 4.4 to share \
-                 build_jobs; limiting each build to {per_run} jobs instead"
+                 build_jobs; limiting each build separately instead"
             );
         } else {
             match JobPool::start(jobs, slots_dir) {
@@ -117,47 +130,113 @@ impl Limits {
                 }
                 Err(e) => log::warn!(
                     "⚠️  Can't share build_jobs between Minions ({e}); \
-                     limiting each build to {per_run} jobs instead"
+                     limiting each build separately instead"
                 ),
             }
         }
-        limits.env.push((CARGO_JOBS_ENV, per_run));
+        if !project.build_jobs {
+            limits.env.push((CARGO_JOBS_ENV, per_run));
+        }
         limits
     }
 }
 
-/// Whether a `Cargo.lock` in `checkout` names one of [`MAKE_CRATES`], or might
-/// once there is one: libraries often don't commit it.
-fn uses_make(checkout: &Path) -> bool {
-    if checkout.join("Cargo.toml").exists() && !checkout.join("Cargo.lock").exists() {
-        return true;
+/// What the files of a project say about its builds and tests.
+#[derive(Default)]
+struct Project {
+    /// Cargo may run `make`: a `Cargo.lock` names one of [`MAKE_CRATES`], or might
+    /// once there is one, as libraries often don't commit it.
+    uses_make: bool,
+    /// Those of [`TEST_THREAD_ENVS`] that would override a setting for that runner.
+    /// It is often 1, for tests that can't run at the same time.
+    test_threads: Vec<&'static str>,
+    /// Lowest number of test threads in a nextest profile that isn't the default
+    /// one. Those are often for CI only, with more threads than Gru allows.
+    other_profile_threads: Option<usize>,
+    /// Whether Cargo's config sets `build.jobs`, which [`CARGO_JOBS_ENV`] overrides.
+    build_jobs: bool,
+}
+
+impl Project {
+    fn read(checkout: &Path, cargo_home: Option<&Path>) -> Self {
+        let mut project = Self {
+            uses_make: checkout.join("Cargo.toml").exists()
+                && !checkout.join("Cargo.lock").exists(),
+            ..Self::default()
+        };
+        // Cargo also reads the config of each parent directory.
+        for dir in checkout.ancestors().skip(1) {
+            project.read_cargo_config(&dir.join(".cargo"));
+        }
+        if let Some(dir) = cargo_home {
+            project.read_cargo_config(dir);
+        }
+        project.read_dir(checkout, 3);
+        project
     }
-    fn search(dir: &Path, depth: u32) -> bool {
+
+    fn read_dir(&mut self, dir: &Path, depth: u32) {
         if let Ok(lock) = std::fs::read_to_string(dir.join("Cargo.lock")) {
-            let named = |line: &str| {
-                let name = line.strip_prefix("name = \"")?.strip_suffix('"')?;
-                Some(MAKE_CRATES.contains(&name))
-            };
-            if lock.lines().any(|line| named(line) == Some(true)) {
-                return true;
+            self.uses_make |= lock.lines().any(|line| {
+                line.strip_prefix("name = \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+                    .is_some_and(|name| MAKE_CRATES.contains(&name))
+            });
+        }
+        self.read_cargo_config(&dir.join(".cargo"));
+        self.read_nextest_config(&dir.join(".config/nextest.toml"));
+
+        let entries = std::fs::read_dir(dir).ok().filter(|_| depth > 0);
+        for entry in entries.into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            // file_type doesn't follow symlinks, so this can't go in circles.
+            if entry.file_type().is_ok_and(|t| t.is_dir())
+                && name != "target"
+                && name != "node_modules"
+                && !name.to_string_lossy().starts_with('.')
+            {
+                self.read_dir(&entry.path(), depth - 1);
             }
         }
-        if depth == 0 {
-            return false;
-        }
-        std::fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let name = entry.file_name();
-                // file_type doesn't follow symlinks, so this can't go in circles.
-                entry.file_type().is_ok_and(|t| t.is_dir())
-                    && name != "target"
-                    && name != "node_modules"
-                    && !name.to_string_lossy().starts_with('.')
-                    && search(&entry.path(), depth - 1)
-            })
-        })
     }
-    search(checkout, 3)
+
+    fn read_cargo_config(&mut self, dir: &Path) {
+        // Without the extension is the old name.
+        for config in ["config.toml", "config"].map(|name| read_toml(&dir.join(name))) {
+            let has = |table: &str, key: &str| {
+                let table = config.as_ref().and_then(|config| config.get(table));
+                table.is_some_and(|table| table.get(key).is_some())
+            };
+            self.build_jobs |= has("build", "jobs");
+            let set = TEST_THREAD_ENVS.into_iter().filter(|name| has("env", name));
+            self.test_threads.extend(set);
+        }
+    }
+
+    fn read_nextest_config(&mut self, path: &Path) {
+        let config = read_toml(path);
+        let profiles = config.as_ref().and_then(|c| c.get("profile")?.as_table());
+        for (profile, settings) in profiles.into_iter().flatten() {
+            let Some(threads) = settings.get("test-threads") else {
+                continue;
+            };
+            if profile == "default" {
+                self.test_threads.push(NEXTEST_THREADS_ENV);
+            } else if let Some(threads) = threads.as_integer().and_then(|n| n.try_into().ok()) {
+                let lowest = self.other_profile_threads.unwrap_or(threads);
+                self.other_profile_threads = Some(lowest.min(threads));
+            }
+        }
+    }
+}
+
+fn read_toml(path: &Path) -> Option<toml::Table> {
+    toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn cargo_home() -> Option<PathBuf> {
+    let dir = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    dir.or_else(|| Some(dirs::home_dir()?.join(".cargo")))
 }
 
 fn make_knows_named_pipes() -> bool {
@@ -217,6 +296,10 @@ mod pool {
     /// the last one.
     const MAX_PAUSE: u32 = 5;
 
+    /// The broker gives up after this many failed ticks in a row, about a minute.
+    /// Fewer can pass, such as a system that is out of file descriptors.
+    const MAX_FAILURES: u32 = 600;
+
     /// If builds have slots, and none of their jobs has ended for this long, the
     /// slots were lost with a killed build. If they weren't, there are more jobs
     /// than there should be for a while.
@@ -260,10 +343,19 @@ mod pool {
             let thread = std::thread::Builder::new()
                 .name("build-jobs".into())
                 .spawn(move || {
+                    let mut failures = 0;
                     while stopped.recv_timeout(TICK) == Err(mpsc::RecvTimeoutError::Timeout) {
-                        if let Err(e) = broker.tick() {
-                            log::warn!("⚠️  Stopped handing out build jobs: {e}");
-                            break;
+                        match broker.tick() {
+                            Ok(()) => failures = 0,
+                            Err(e) => {
+                                failures += 1;
+                                if failures == 1 {
+                                    log::warn!("⚠️  Can't hand out build jobs, trying again: {e}");
+                                } else if failures == MAX_FAILURES {
+                                    log::warn!("⚠️  Stopped handing out build jobs: {e}");
+                                    break;
+                                }
+                            }
                         }
                         shared.store(broker.waiting, Ordering::Relaxed);
                     }
@@ -365,14 +457,16 @@ mod pool {
                 .open(self.dir.join("wanted.lock"))
         }
 
-        /// Tells the other brokers that a build has no slot at all, until the file
+        /// Tells the other brokers that this run's build has no slot at all, until the file
         /// is closed. `None` if one of them is just looking.
         fn ask(&self) -> Option<File> {
             let file = self.open_wanted().ok()?;
             FileExt::try_lock_shared(&file).ok().map(|()| file)
         }
 
-        /// Whether a build has no slot at all.
+        /// Whether a run with a build has no slot at all. Looking takes the lock for
+        /// a moment, so two brokers that look at the same time can both see a request
+        /// that isn't there. That costs one skipped offer.
         fn wanted(&self) -> bool {
             self.open_wanted()
                 .is_ok_and(|file| file.try_lock_exclusive().is_err())
@@ -386,7 +480,8 @@ mod pool {
         reader: Option<File>,
         writer: File,
         slots: Slots,
-        /// Slot for the job that a build runs without asking for one.
+        /// Slot for the job that a build runs without asking for one. Only one, even
+        /// if the run has several builds going.
         pub(super) own_job: Option<File>,
         /// Held while there is none for it.
         asking: Option<File>,
@@ -574,7 +669,7 @@ mod tests {
     fn test_zero_turns_everything_off() {
         let tmp = tempfile::tempdir().unwrap();
         let slots = tmp.path().join("slots");
-        let limits = Limits::new(0, slots.clone(), None, |_| false);
+        let limits = Limits::new(0, slots.clone(), &Project::default(), |_| false);
         assert!(limits.env.is_empty());
         assert!(limits.pool.is_none());
         assert!(!slots.exists());
@@ -584,7 +679,7 @@ mod tests {
     fn test_test_threads_are_half_the_jobs() {
         let tmp = tempfile::tempdir().unwrap();
         for (jobs, threads) in [(1, "1"), (2, "1"), (5, "3"), (10, "5")] {
-            let limits = Limits::new(jobs, tmp.path().into(), None, |_| false);
+            let limits = Limits::new(jobs, tmp.path().into(), &Project::default(), |_| false);
             for name in TEST_THREAD_ENVS {
                 assert_eq!(env_of(&limits, name).as_deref(), Some(threads));
             }
@@ -594,7 +689,8 @@ mod tests {
     #[test]
     fn test_user_values_win() {
         let tmp = tempfile::tempdir().unwrap();
-        let limits = |set: &'static str| Limits::new(4, tmp.path().into(), None, |n| n == set);
+        let project = Project::default();
+        let limits = |set: &'static str| Limits::new(4, tmp.path().into(), &project, |n| n == set);
 
         let l = limits("NEXTEST_TEST_THREADS");
         assert_eq!(env_of(&l, "NEXTEST_TEST_THREADS"), None);
@@ -616,14 +712,86 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, format!("[[package]]\nname = \"{name}\"\n")).unwrap();
         };
-        assert!(!uses_make(tmp.path()));
+        assert!(!Project::read(tmp.path(), None).uses_make);
         std::fs::write(tmp.path().join("Cargo.toml"), "").unwrap();
-        assert!(uses_make(tmp.path()), "not known without a lock file");
+        assert!(
+            Project::read(tmp.path(), None).uses_make,
+            "not known without a lock file"
+        );
         write("Cargo.lock", "cmake-parser");
         write("target/package/x/Cargo.lock", "cmake");
-        assert!(!uses_make(tmp.path()));
+        assert!(!Project::read(tmp.path(), None).uses_make);
         write("crates/native/Cargo.lock", "openssl-src");
-        assert!(uses_make(tmp.path()));
+        assert!(Project::read(tmp.path(), None).uses_make);
+    }
+
+    #[test]
+    fn test_project_settings_win() {
+        // Relative to the checkout, whose parent is the temp directory.
+        let read = |path: &str, contents: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let checkout = tmp.path().join("repo");
+            std::fs::create_dir_all(&checkout).unwrap();
+            let path = checkout.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+            Project::read(&checkout, Some(&tmp.path().join("cargo-home")))
+        };
+        let (rust, nextest) = ("RUST_TEST_THREADS", "NEXTEST_TEST_THREADS");
+        let env = "[env]\nRUST_TEST_THREADS = \"1\"\n";
+        for path in [
+            ".cargo/config.toml",
+            ".cargo/config",
+            "crates/a/.cargo/config.toml",
+            "../.cargo/config.toml",
+            "../cargo-home/config.toml",
+        ] {
+            assert_eq!(read(path, env).test_threads, [rust], "{path}");
+        }
+        let forced = "env.RUST_TEST_THREADS = { value = \"1\", force = true }\n";
+        assert_eq!(read(".cargo/config.toml", forced).test_threads, [rust]);
+        let config = "[profile.default]\ntest-threads = 8\n";
+        let project = read(".config/nextest.toml", config);
+        assert_eq!(project.test_threads, [nextest]);
+        // Other profiles only count if the limit, here 2, is higher.
+        for (threads, expected) in [(1, None), (2, Some("2")), (12, Some("2"))] {
+            let config = format!("[profile.ci]\ntest-threads = {threads}\n");
+            let project = read(".config/nextest.toml", &config);
+            let tmp = tempfile::tempdir().unwrap();
+            let limits = Limits::new(4, tmp.path().into(), &project, |_| false);
+            assert_eq!(env_of(&limits, nextest).as_deref(), expected, "{threads}");
+            assert_eq!(env_of(&limits, rust).as_deref(), Some("2"));
+        }
+        let unrelated = read(".config/nextest.toml", "[profile.default]\nretries = 1\n");
+        assert!(unrelated.test_threads.is_empty());
+        let unrelated = read(".cargo/config.toml", "[env]\nFOO = \"1\"\n");
+        assert!(unrelated.test_threads.is_empty() && !unrelated.build_jobs);
+        assert!(read(".cargo/config.toml", "[build]\njobs = 2\n").build_jobs);
+
+        // The other runner is still limited, and so are builds.
+        let tmp = tempfile::tempdir().unwrap();
+        let project = read(".cargo/config.toml", env);
+        let limits = Limits::new(4, tmp.path().into(), &project, |_| false);
+        assert_eq!(env_of(&limits, rust), None);
+        assert_eq!(env_of(&limits, nextest).as_deref(), Some("2"));
+        assert_eq!(limits.pool.is_some(), cfg!(unix));
+    }
+
+    #[test]
+    fn test_builds_are_limited_separately_without_a_pool() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The slots can't be created under a file, so there is no pool.
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        for (build_jobs, expected) in [(false, Some("2")), (true, None)] {
+            let project = Project {
+                build_jobs,
+                ..Project::default()
+            };
+            let limits = Limits::new(4, file.join("slots"), &project, |_| false);
+            assert!(limits.pool.is_none());
+            assert_eq!(env_of(&limits, CARGO_JOBS_ENV).as_deref(), expected);
+        }
     }
 
     #[test]
@@ -855,7 +1023,7 @@ mod tests {
         #[test]
         fn test_pool_serves_and_cleans_up() {
             let f = Fixture::new(2);
-            let limits = Limits::new(2, f.tmp.path().into(), None, |_| false);
+            let limits = Limits::new(2, f.tmp.path().into(), &Project::default(), |_| false);
             let flags = env_of(&limits, CARGO_JOBSERVER_ENV).unwrap();
             let pipe = PathBuf::from(flags.split("fifo:").nth(1).unwrap());
             let pool = limits.pool.unwrap();
@@ -871,6 +1039,25 @@ mod tests {
             drop(pool);
             assert_eq!(f.free(), 2);
             assert!(!pipe.exists());
+        }
+
+        #[test]
+        fn test_pool_goes_on_after_an_error() {
+            let f = Fixture::new(2);
+            let limits = Limits::new(2, f.tmp.path().into(), &Project::default(), |_| false);
+            let flags = env_of(&limits, CARGO_JOBSERVER_ENV).unwrap();
+            let pipe = PathBuf::from(flags.split("fifo:").nth(1).unwrap());
+            let away = pipe.with_extension("away");
+            std::fs::rename(&pipe, &away).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::fs::rename(&away, &pipe).unwrap();
+
+            let mut build = build(&pipe);
+            let start = std::time::Instant::now();
+            while take_jobs(&mut build) == 0 {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
 
         #[test]
