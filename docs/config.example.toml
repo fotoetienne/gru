@@ -105,11 +105,14 @@
 #
 # Cargo gets its jobs from Gru through CARGO_MAKEFLAGS, and then ignores `-j` and
 # `build.jobs`. Each build may always run one job, so with more builds than
-# build_jobs there is one job per build. A plain `make` isn't limited.
+# build_jobs there is one job per build. A plain `make` and Cargo before 1.70
+# aren't limited.
 #
-# If a Cargo.lock has a crate that runs `make` (such as openssl-src or cmake) and
-# GNU Make is older than 4.4, as on macOS, the jobs can't be shared. Each build is
-# then limited to half of build_jobs through CARGO_BUILD_JOBS.
+# If a Cargo.lock has a crate that runs `make` (such as openssl-src or cmake), or
+# is missing, and GNU Make is older than 4.4, as on macOS, the jobs can't be shared.
+# Each build is then limited to half of build_jobs through CARGO_BUILD_JOBS. Gru
+# checks this when it starts the agent. If such a crate is added later, `make` fails
+# with "invalid --jobserver-fds string"; `env -u CARGO_MAKEFLAGS cargo ...` helps.
 #
 # Tests aren't limited together. Each test run gets half of build_jobs as its
 # number of threads, through RUST_TEST_THREADS and NEXTEST_TEST_THREADS. While the

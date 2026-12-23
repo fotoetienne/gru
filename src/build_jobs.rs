@@ -10,7 +10,8 @@
 //! into it for each slot it holds. One pipe for all Minions would be simpler, but
 //! a killed build takes its bytes with it, and nobody could tell how many are
 //! missing. With a pipe per run, they come back as soon as no process of that run
-//! has the pipe open.
+//! has the pipe open. If another build of the run still has it open, they come back
+//! once no job has ended for a few minutes (`LOST_AFTER`).
 //!
 //! Every build may run one job without asking the jobserver, so one that gets no
 //! slot is slow but doesn't hang, even if Gru is gone. That job needs a slot too:
@@ -101,7 +102,7 @@ impl Limits {
         }
         if checkout.is_some_and(uses_make) && !make_knows_named_pipes() {
             log::info!(
-                "Builds here run `make` from Cargo, which needs GNU Make 4.4 to share \
+                "Builds here may run `make` from Cargo, which needs GNU Make 4.4 to share \
                  build_jobs; limiting each build to {per_run} jobs instead"
             );
         } else {
@@ -125,8 +126,12 @@ impl Limits {
     }
 }
 
-/// Whether a `Cargo.lock` in `checkout` names one of [`MAKE_CRATES`].
+/// Whether a `Cargo.lock` in `checkout` names one of [`MAKE_CRATES`], or might
+/// once there is one: libraries often don't commit it.
 fn uses_make(checkout: &Path) -> bool {
+    if checkout.join("Cargo.toml").exists() && !checkout.join("Cargo.lock").exists() {
+        return true;
+    }
     fn search(dir: &Path, depth: u32) -> bool {
         if let Ok(lock) = std::fs::read_to_string(dir.join("Cargo.lock")) {
             let named = |line: &str| {
@@ -212,11 +217,20 @@ mod pool {
     /// the last one.
     const MAX_PAUSE: u32 = 5;
 
+    /// If builds have slots, and none of their jobs has ended for this long, the
+    /// slots were lost with a killed build. If they weren't, there are more jobs
+    /// than there should be for a while.
+    pub(super) const LOST_AFTER: Duration = Duration::from_secs(180);
+
+    const DIR_PREFIX: &str = "gru-build-jobs-";
+
     /// One agent run's share of the slots.
     pub(crate) struct JobPool {
         /// Holds the pipe. Outside `~/.gru`, because the path mustn't have spaces,
         /// and because agents with a sandbox can write there.
         dir: tempfile::TempDir,
+        /// Lock on `dir`, which tells other processes that it is in use.
+        _dir_lock: File,
         waiting: Arc<AtomicBool>,
         /// Dropped to stop the broker.
         stop: Option<mpsc::Sender<()>>,
@@ -230,9 +244,12 @@ mod pool {
             if parent.to_string_lossy().contains(char::is_whitespace) {
                 parent = "/tmp".into();
             }
+            remove_abandoned(&parent);
             let dir = tempfile::Builder::new()
-                .prefix("gru-build-jobs-")
+                .prefix(DIR_PREFIX)
                 .tempdir_in(parent)?;
+            let dir_lock = File::open(dir.path())?;
+            dir_lock.try_lock_exclusive()?;
             let pipe = pipe_in(dir.path());
             create_pipe(&pipe)?;
 
@@ -254,6 +271,7 @@ mod pool {
                 })?;
             Ok(Self {
                 dir,
+                _dir_lock: dir_lock,
                 waiting,
                 stop: Some(stop),
                 broker: Some(thread),
@@ -264,7 +282,7 @@ mod pool {
             pipe_in(self.dir.path())
         }
 
-        /// Whether a build of this run wants more jobs while all slots are taken.
+        /// Whether a build of this run has no slot because all are taken.
         pub(crate) fn is_waiting(&self) -> bool {
             self.waiting.load(Ordering::Relaxed)
         }
@@ -275,6 +293,29 @@ mod pool {
             drop(self.stop.take());
             if let Some(broker) = self.broker.take() {
                 let _ = broker.join();
+            }
+        }
+    }
+
+    /// Removes the directories of workers that were killed, for example by
+    /// `gru stop`.
+    pub(super) fn remove_abandoned(parent: &Path) {
+        // Its owner may not have locked a new one yet.
+        const MIN_AGE: Duration = Duration::from_secs(60);
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let named = entry.file_name().to_string_lossy().starts_with(DIR_PREFIX);
+            if !named || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            let age = modified.and_then(|at| at.elapsed().ok());
+            if age.is_some_and(|age| age >= MIN_AGE)
+                && File::open(entry.path()).is_ok_and(|dir| dir.try_lock_exclusive().is_ok())
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
             }
         }
     }
@@ -353,8 +394,6 @@ mod pool {
         pub(super) lent: Vec<File>,
         /// How many slots to offer next: doubles while builds take them all.
         offer: usize,
-        /// Whether the last offer wasn't taken.
-        refused: bool,
         /// Ticks to wait before the next offer.
         pause: u32,
         backoff: u32,
@@ -389,7 +428,6 @@ mod pool {
                 asking: None,
                 lent: Vec::new(),
                 offer: 1,
-                refused: false,
                 pause: 0,
                 backoff: 1,
                 waiting: false,
@@ -408,7 +446,6 @@ mod pool {
                 self.own_job = None;
                 self.asking = None;
                 self.offer = 1;
-                self.refused = false;
                 self.pause = 0;
                 self.backoff = 1;
                 self.waiting = false;
@@ -423,18 +460,21 @@ mod pool {
                 }
                 self.asking = None;
             }
+            self.waiting = false;
 
             if unused > 0 {
                 // Cargo keeps the pipe open while it runs tests, so nobody may
                 // want a slot for a long time.
-                self.refused = true;
-                self.waiting = false;
                 self.offer = 1;
                 self.pause = self.backoff;
                 self.backoff = (self.backoff * 2).min(MAX_PAUSE);
+            } else if !self.lent.is_empty() {
+                self.backoff = 1;
+                if self.last_return()? >= LOST_AFTER {
+                    self.lent.clear();
+                }
             }
             if self.slots.wanted() {
-                self.waiting = !self.refused;
                 return self.take_back();
             }
             if self.pause > 0 {
@@ -452,15 +492,18 @@ mod pool {
                 self.lent.push(slot);
                 offered += 1;
             }
-            self.waiting = offered == 0 && !self.refused;
             if offered == 0 {
                 self.pause = 1;
             } else {
-                // Taken unless the next tick finds it in the pipe.
-                self.refused = false;
                 self.offer = (offered * 2).min(self.slots.count);
             }
             Ok(())
+        }
+
+        /// How long ago a byte was put into the pipe, by a build or by Gru.
+        fn last_return(&self) -> io::Result<Duration> {
+            let modified = self.writer.metadata()?.modified()?;
+            Ok(modified.elapsed().unwrap_or_default())
         }
 
         /// Waits a moment for a job to end, to get its slot before the build uses
@@ -574,6 +617,8 @@ mod tests {
             std::fs::write(path, format!("[[package]]\nname = \"{name}\"\n")).unwrap();
         };
         assert!(!uses_make(tmp.path()));
+        std::fs::write(tmp.path().join("Cargo.toml"), "").unwrap();
+        assert!(uses_make(tmp.path()), "not known without a lock file");
         write("Cargo.lock", "cmake-parser");
         write("target/package/x/Cargo.lock", "cmake");
         assert!(!uses_make(tmp.path()));
@@ -683,6 +728,7 @@ mod tests {
             assert_eq!(fill(&mut a, &mut build_a), 3);
             assert_eq!(fill(&mut b, &mut build_b), 0);
             assert!(b.waiting);
+            assert!(!a.waiting, "it can run its own job");
 
             // The next job that ends makes room for b's own, although there are
             // more to do in a.
@@ -749,6 +795,22 @@ mod tests {
         }
 
         #[test]
+        fn test_slots_of_killed_build_come_back_during_another_one() {
+            let f = Fixture::new(4);
+            let (mut broker, pipe) = f.broker("a");
+            let mut killed = build(&pipe);
+            assert_eq!(fill(&mut broker, &mut killed), 3);
+            let mut next = build(&pipe);
+            drop(killed);
+            assert_eq!(fill(&mut broker, &mut next), 0);
+
+            let old = std::time::SystemTime::now() - LOST_AFTER;
+            let times = std::fs::FileTimes::new().set_modified(old);
+            next.set_times(times).unwrap();
+            assert_eq!(fill(&mut broker, &mut next), 3);
+        }
+
+        #[test]
         fn test_next_build_within_a_tick_loses_nothing() {
             let f = Fixture::new(4);
             let (mut broker, pipe) = f.broker("a");
@@ -804,14 +866,35 @@ mod tests {
                 .open(&pipe)
                 .unwrap();
             build.read_exact(&mut [0]).unwrap();
-            let start = std::time::Instant::now();
-            while !pool.is_waiting() {
-                assert!(start.elapsed().as_secs() < 10);
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+            assert_eq!(f.free(), 0);
+            assert!(!pool.is_waiting());
             drop(pool);
             assert_eq!(f.free(), 2);
             assert!(!pipe.exists());
+        }
+
+        #[test]
+        fn test_remove_abandoned() {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+            let dir = |name: &str, modified| {
+                let path = tmp.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("jobs"), "").unwrap();
+                let file = File::open(&path).unwrap();
+                let times = std::fs::FileTimes::new().set_modified(modified);
+                file.set_times(times).unwrap();
+                (path, file)
+            };
+            let (abandoned, _) = dir("gru-build-jobs-a", old);
+            let (used, lock) = dir("gru-build-jobs-b", old);
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            let (new, _) = dir("gru-build-jobs-c", std::time::SystemTime::now());
+            let (other, _) = dir("other", old);
+
+            remove_abandoned(tmp.path());
+            assert!(!abandoned.exists());
+            assert!(used.exists() && new.exists() && other.exists());
         }
     }
 }

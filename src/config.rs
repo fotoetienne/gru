@@ -764,9 +764,18 @@ pub(crate) fn try_load_config() -> Option<LabConfig> {
     load_or_warn(&path)
 }
 
-/// `daemon.build_jobs` from the current config file.
+/// `daemon.build_jobs` from the current config file, read independently of
+/// everything else, so a mistake elsewhere can't turn a disabled limit back on.
 pub(crate) fn build_jobs() -> usize {
-    try_load_config().map_or_else(default_build_jobs, |config| config.daemon.build_jobs)
+    let config = current_config_path().filter(|path| path.exists());
+    let jobs = config.map(|path| LabConfig::load_build_jobs(&path));
+    jobs.transpose()
+        .unwrap_or_else(|e| {
+            log::warn!("⚠️  {e:#}; using the default build_jobs");
+            None
+        })
+        .flatten()
+        .unwrap_or_else(default_build_jobs)
 }
 
 /// `[merge]` settings from the current config file, read independently of
@@ -1888,6 +1897,17 @@ impl LabConfig {
         }
     }
 
+    fn load_build_jobs(path: &Path) -> Result<Option<usize>> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+        let table: toml::Table = toml::from_str(&contents)
+            .with_context(|| format!("Invalid TOML in {}", path.display()))?;
+        let jobs = table.get("daemon").and_then(|d| d.get("build_jobs"));
+        jobs.map(|jobs| jobs.clone().try_into())
+            .transpose()
+            .with_context(|| format!("Invalid daemon.build_jobs in {}", path.display()))
+    }
+
     fn load_trusted_bots(path: &Path) -> Result<Vec<String>> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
@@ -2924,6 +2944,13 @@ repos = ["owner/repo"]
         for jobs in [0, 6] {
             std::fs::write(&path, format!("[daemon]\nbuild_jobs = {jobs}\n")).unwrap();
             assert_eq!(build_jobs(), jobs);
+        }
+        let broken_agent = "[daemon]\nbuild_jobs = 0\n[agent]\ndefault = \"deleted\"\n";
+        std::fs::write(&path, broken_agent).unwrap();
+        assert_eq!(build_jobs(), 0);
+        for bad in ["[daemon]\nbuild_jobs = -1\n", "[daemon\n", "[agent]\n"] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(build_jobs(), default_build_jobs());
         }
     }
 
