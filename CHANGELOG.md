@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `gru config check` (#1090) validates `~/.gru/config.toml`, reports unknown keys such as `daemon.max_slotz`, and shows the agent, backend, binary and model for each repo. `gru lab` now logs a warning at startup for each unknown key.
 - Clarifying questions (#1055, #1056, #1058). A Minion that needs a human decision can ask on its issue; the issue then waits with the new `gru:waiting` label. Once an owner, member or collaborator answers in a comment, `gru lab` resumes the Minion with the answer; without the Lab, run `gru resume`. While it handles reviews or CI on its PR, it asks there instead; the PR is then labelled `gru:waiting` and isn't merged until the Minion has the answer. Turn it off with `gru do --no-questions` or `questions = false` in the config. Restart a running `gru lab` after upgrading: older versions can't read the registry entry of a waiting Minion.
 - Agent quota pauses (#1005). When an agent reports its usage quota is exhausted, Gru pauses that backend until the reset instead of failing the issue. `gru lab` requeues the work for the reset without counting a retry attempt, Minions wait out the pause, and `gru status` lists paused agents. See `quota_fallback` and `quota_default_pause_mins` in `docs/config.example.toml`.
 

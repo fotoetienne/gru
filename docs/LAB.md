@@ -45,6 +45,15 @@ At startup the Lab lists each repo with its agent (`• owner/backend (agent: co
 
 The Lab reads `config.toml` once at startup. Restart it after editing the file.
 
+Check the file first with `gru config check`. It validates it like the Lab does at startup, without starting anything or contacting GitHub, and lists the agent, backend, binary and model for each repo:
+
+```bash
+gru config check                  # $GRU_CONFIG_PATH, or else ~/.gru/config.toml
+gru config check --config <path>  # the file you pass to `gru lab --config`
+```
+
+It exits with 1 if the file is missing, has an error, or contains a key Gru doesn't know (a typo such as `daemon.max_slotz`, or a setting your version doesn't support yet). An agent binary that can't be found is only a warning. The Lab logs a warning for each unknown key at startup and ignores it, except in `[repos.*]` and `[agent.profiles.*]`, where it refuses to start.
+
 ### Flags
 
 Flags override the config file for one run:

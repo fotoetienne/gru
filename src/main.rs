@@ -58,8 +58,8 @@ mod worktree_scanner;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use commands::{
-    attach, chat, clean, fix, init, lab, logs, path, pm, prompt, prompts, rebase, resume, review,
-    status, stop, tail, upgrade,
+    attach, chat, clean, config_check, fix, init, lab, logs, path, pm, prompt, prompts, rebase,
+    resume, review, status, stop, tail, upgrade,
 };
 
 /// Version string including git hash (e.g., "0.1.0 (abc1234)")
@@ -532,6 +532,11 @@ be authored by you unless --any-author is given."
         )]
         stop_minions: bool,
     },
+    #[command(about = "Work with the config file")]
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     #[command(about = "Upgrade Gru to the latest GitHub release")]
     Upgrade {
         #[arg(
@@ -545,6 +550,25 @@ be authored by you unless --any-author is given."
     },
     #[command(about = "Generate shell completions", hide = true)]
     Completions { shell: clap_complete::Shell },
+}
+
+/// Config file subcommands
+#[derive(Subcommand)]
+enum ConfigAction {
+    #[command(
+        about = "Validate the config file, report unknown keys, and show which agents it selects",
+        long_about = "Validate the config file, report unknown keys, and show which agents it selects.\n\n\
+Checks what `gru lab` checks at startup, without starting anything or contacting GitHub. Exits \
+with 1 if the file is missing or has errors or unknown keys, and with 0 if there are only warnings."
+    )]
+    Check {
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Config file to check (default: $GRU_CONFIG_PATH, or else ~/.gru/config.toml)"
+        )]
+        config: Option<std::path::PathBuf>,
+    },
 }
 
 /// MCP server subcommands
@@ -747,6 +771,9 @@ async fn async_main() {
             no_resume,
             stop_minions,
         } => lab::handle_lab(config, repos, poll_interval, slots, no_resume, stop_minions).await,
+        Commands::Config {
+            action: ConfigAction::Check { config },
+        } => config_check::handle_config_check(config, cli.quiet),
         Commands::Upgrade { check, force } => upgrade::handle_upgrade(check, force).await,
         Commands::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "gru", &mut std::io::stdout());

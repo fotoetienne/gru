@@ -90,7 +90,7 @@ git commit --no-verify
 
 ### Module Structure
 
-- `src/main.rs` - CLI entry point using Clap, defines commands: init, do, review, rebase, path, attach, resume, clean, status, stop, prompt, prompts, lab, chat, logs, tail, upgrade
+- `src/main.rs` - CLI entry point using Clap, defines commands: init, do, review, rebase, path, attach, resume, clean, status, stop, prompt, prompts, lab, chat, logs, tail, config, upgrade
 - `src/commands/` - Command handlers
   - `fix/` - Handles `gru do`: directory module with submodules for worktree setup, agent execution, monitoring, PR creation, questions on the issue, and resolution
   - `review.rs` - Delegates PR review to Claude CLI
@@ -108,6 +108,7 @@ git commit --no-verify
   - `chat.rs` - Interactive chat with a Minion
   - `logs.rs` - View Minion log files
   - `tail.rs` - Tail Minion event streams
+  - `config_check.rs` - `gru config check`: validates the config file, reports unknown keys, shows the resolved agents
   - `upgrade.rs` - Install the latest GitHub release (`cargo install` or prebuilt binary swap)
   - `child_process.rs` - Child process management utilities
 - `src/agent.rs` - AgentBackend trait and AgentEvent model for multi-agent support
