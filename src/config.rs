@@ -127,12 +127,16 @@ pub(crate) fn format_key_path<S: AsRef<str>>(keys: &[S]) -> String {
 
 /// Hides credentials in URLs and hostnames (`https://user:token@host`).
 pub(crate) fn redact(text: &str) -> String {
-    static USER_INFO: once_cell::sync::Lazy<regex::Regex> =
-        once_cell::sync::Lazy::new(|| regex::Regex::new(r#"[^\s/'"`]+@"#).unwrap());
+    // After `://`, everything up to the `@` is a credential. Without a scheme,
+    // the text may start with a quote that isn't part of it, but an apostrophe
+    // further on is.
+    static USER_INFO: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(://)[^\s/]+@|[^\s/'"`]+(?:'+[^\s/'"`]+)*@"#).unwrap()
+    });
     USER_INFO
         .replace_all(text, |found: &regex::Captures| match &found[0] {
-            "git@" => "git@".to_string(),
-            _ => "***@".to_string(),
+            kept @ ("git@" | "://git@") => kept.to_string(),
+            _ => format!("{}***@", found.get(1).map_or("", |m| m.as_str())),
         })
         .into_owned()
 }
@@ -6154,6 +6158,23 @@ backend = "claude"
                 "typo"
             ]
         );
+    }
+
+    #[test]
+    fn test_redact_hides_credentials_only() {
+        for (text, expected) in [
+            ("'https://u:se'cret@h.com/o/r'.", "'https://***@h.com/o/r'."),
+            ("repo 'u:se'cret@h.com/o/r'", "repo '***@h.com/o/r'"),
+            (
+                "[repos.\"tok@h.com/o/r\"]: x",
+                "[repos.\"***@h.com/o/r\"]: x",
+            ),
+            ("'git@github.com:o/r'", "'git@github.com:o/r'"),
+            ("ssh://git@h.com/o/r", "ssh://git@h.com/o/r"),
+            ("[repos.\"o/r\"]: no 'x'", "[repos.\"o/r\"]: no 'x'"),
+        ] {
+            assert_eq!(redact(text), expected);
+        }
     }
 
     #[test]

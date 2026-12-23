@@ -86,10 +86,14 @@ fn check(contents: &str) -> Report {
     let mut table: toml::Table = match toml::from_str(contents) {
         Ok(table) => table,
         Err(e) => {
-            report.errors.push(describe_toml_error(&e, contents));
+            report.errors.push(describe_toml_error(&e, contents, &[]));
             return report;
         }
     };
+    let mut values = Vec::new();
+    for value in table.values() {
+        collect_strings(value, &mut values);
+    }
 
     // In these tables an unknown key fails the whole load, with an error that
     // doesn't say where the key is. Take them out, to name them all and to check
@@ -115,12 +119,14 @@ fn check(contents: &str) -> Report {
             config
         }
         Err(e) => {
-            report.errors.push(describe_toml_error(&e, contents));
+            report
+                .errors
+                .push(describe_toml_error(&e, contents, &values));
             return report;
         }
     };
     if let Err(e) = config.validate_settings() {
-        report.errors.push(redact(&format!("{e:#}")));
+        report.errors.push(describe_validation_error(&e));
         return report;
     }
 
@@ -303,9 +309,26 @@ fn binary_problem(binary: &str) -> Option<&'static str> {
     }
 }
 
+fn collect_strings(value: &toml::Value, strings: &mut Vec<String>) {
+    match value {
+        toml::Value::String(text) => strings.push(text.clone()),
+        toml::Value::Array(array) => array.iter().for_each(|v| collect_strings(v, strings)),
+        toml::Value::Table(table) => table.values().for_each(|v| collect_strings(v, strings)),
+        _ => {}
+    }
+}
+
+/// Validation errors name the setting. This leaves out a rejected value
+/// (`Got '...'`), which may be a secret in the wrong place.
+fn describe_validation_error(error: &anyhow::Error) -> String {
+    static REJECTED: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s) Got '.*'\.?").unwrap());
+    redact(&REJECTED.replace(&format!("{error:#}"), ""))
+}
+
 /// Describes a TOML error by its position or key. Unlike the error's own text,
 /// this leaves out the line and string values, which may contain a secret.
-fn describe_toml_error(error: &toml::de::Error, contents: &str) -> String {
+/// `values` are the strings in the file, which Gru's own errors may quote.
+fn describe_toml_error(error: &toml::de::Error, contents: &str, values: &[String]) -> String {
     static STRING_VALUE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?s)string ".*""#).unwrap());
 
     let full = error.to_string();
@@ -319,7 +342,12 @@ fn describe_toml_error(error: &toml::de::Error, contents: &str) -> String {
         // Without a position, that text is the message and the key.
         None => full.trim_end().replace("\nin `", " in `"),
     };
-    let message = STRING_VALUE.replace_all(&message, "string");
+    let mut message = STRING_VALUE.replace_all(&message, "string").into_owned();
+    for value in values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        for quote in ['\'', '`'] {
+            message = message.replace(&format!("{quote}{value}{quote}"), "(value hidden)");
+        }
+    }
     format!("Can't parse the config: {}", redact(&message))
 }
 
@@ -375,6 +403,13 @@ mod tests {
             "[agent.profiles.p]\nbackend = \"claude\"\nsk = \"sk-secret\"\n",
             "[daemon]\nrepos = [\"https://sk-secret@github.com/o/r\"]\n",
             "[daemon]\nrepos = [\"sk-secret@github.com/o/r\"]\n",
+            "[agent]\nquestion_timeout = \" sk-secret \"\n",
+            "[merge]\npolicy_mode = \"sk-secret\"\n",
+            "[agent.barehand]\nprovider = \"sk-'secret\"\n",
+            "[agent.pi]\nthinking = \"sk-secret\"\n",
+            "[daemon]\nrepos = [\"https://u:secret'secret@github.com/o/r\"]\n",
+            "[daemon]\nrepos = [\"u:secret'secret@github.com/o/r\"]\n",
+            "[repos.\"https://u:secret'secret@h.com/o/r\"]\nagnet = \"x\"\n",
             "[repos.\"https://u:sk-secret@h.com/o/r\"]\nagnet = \"x\"\n",
             "\"https://u:sk-secret@h.com\" = 1\n",
             "[github_hosts.a]\nhost = \"a.com\"\nweb_url = \"https://sk-secret@b\"\n",
@@ -387,6 +422,24 @@ mod tests {
             }
             let shown = shown.join("\n");
             assert!(!shown.contains("secret"), "{toml}\n{shown}");
+        }
+    }
+
+    #[test]
+    fn hidden_values_leave_a_useful_message() {
+        for (toml, expected) in [
+            (
+                "[agent]\nquestion_timeout = \"soon\"\n",
+                "invalid question_timeout (value hidden): use a duration like \"30m\"",
+            ),
+            (
+                "[agent.pi]\nthinking = \"lots\"\n",
+                "agent.pi.thinking must be one of: off,",
+            ),
+        ] {
+            let errors = check(toml).errors;
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains(expected), "{errors:?}");
         }
     }
 
