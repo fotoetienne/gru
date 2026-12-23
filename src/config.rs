@@ -112,7 +112,7 @@ fn collect_keys(path: &serde_ignored::Path, keys: &mut Vec<String>) {
 }
 
 /// Joins keys as in TOML, quoting those that need it:
-/// `repos."owner/repo".agent`.
+/// `repos."owner/repo".agent`. Credentials in a key are hidden (see [`redact`]).
 pub(crate) fn format_key_path<S: AsRef<str>>(keys: &[S]) -> String {
     let keys: Vec<String> = keys
         .iter()
@@ -122,7 +122,19 @@ pub(crate) fn format_key_path<S: AsRef<str>>(keys: &[S]) -> String {
                 .into_owned()
         })
         .collect();
-    keys.join(".")
+    redact(&keys.join("."))
+}
+
+/// Hides credentials in URLs and hostnames (`https://user:token@host`).
+pub(crate) fn redact(text: &str) -> String {
+    static USER_INFO: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r#"[^\s/'"`]+@"#).unwrap());
+    USER_INFO
+        .replace_all(text, |found: &regex::Captures| match &found[0] {
+            "git@" => "git@".to_string(),
+            _ => "***@".to_string(),
+        })
+        .into_owned()
 }
 
 /// Per-repository overrides (`[repos."<spec>"]`).

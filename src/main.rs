@@ -565,7 +565,7 @@ with 1 if the file is missing or has errors or unknown keys, and with 0 if there
         #[arg(
             long,
             value_name = "PATH",
-            help = "Config file to check (default: $GRU_CONFIG_PATH, or else ~/.gru/config.toml)"
+            help = "Config file to check (default: $GRU_CONFIG_PATH, or else ~/.gru/config.toml; `gru lab` ignores that variable)"
         )]
         config: Option<std::path::PathBuf>,
     },

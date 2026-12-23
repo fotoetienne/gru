@@ -52,7 +52,9 @@ gru config check                  # $GRU_CONFIG_PATH, or else ~/.gru/config.toml
 gru config check --config <path>  # the file you pass to `gru lab --config`
 ```
 
-It exits with 1 if the file is missing, has an error, or contains a key Gru doesn't know (a typo such as `daemon.max_slotz`, or a setting your version doesn't support yet). An agent binary that can't be found is only a warning. The Lab logs a warning for each unknown key at startup and ignores it, except in `[repos.*]` and `[agent.profiles.*]`, where it refuses to start.
+It exits with 1 if the file is missing, has an error, or contains a key Gru doesn't know (a typo such as `daemon.max_slotz`, or a setting your version doesn't support yet). An agent binary that can't be found is only a warning. `gru lab` itself ignores `GRU_CONFIG_PATH`, so if you have it set, pass `--config ~/.gru/config.toml` to check the Lab's default file.
+
+The Lab logs a warning for each unknown key at startup and ignores it, except in `[repos.*]` and `[agent.profiles.*]`, where it refuses to start.
 
 ### Flags
 

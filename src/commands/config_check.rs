@@ -3,12 +3,12 @@
 
 use crate::agent_registry::resolve_agent_with_config;
 use crate::config::{
-    current_config_path, deserialize_with_unknown_keys, format_key_path, AgentProfileConfig,
-    LabConfig, RepoConfig,
+    current_config_path, deserialize_with_unknown_keys, format_key_path, redact,
+    AgentProfileConfig, LabConfig, RepoConfig,
 };
 use anyhow::{Context, Result};
 use once_cell::sync::Lazy;
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
 
@@ -220,10 +220,7 @@ fn resolve_agents(config: &LabConfig) -> Result<Vec<AgentRow>> {
             spec.to_string(),
             config.default_agent_for_repo(&host, &owner, &repo),
         )?;
-        let review_agent = config.review_agent_for_repo(&host, &owner, &repo);
-        if let Some(name) =
-            review_agent.filter(|_| review_agent != config.agent.review_agent.as_deref())
-        {
+        if let Some(name) = config.review_agent_for_repo(&host, &owner, &repo) {
             add(format!("{spec} (review)"), name)?;
         }
     }
@@ -319,17 +316,6 @@ fn describe_toml_error(error: &toml::de::Error, contents: &str) -> String {
     format!("Can't parse the config: {}", redact(&message))
 }
 
-/// Hides credentials in URLs and hostnames (`https://user:token@host`).
-fn redact(text: &str) -> String {
-    static USER_INFO: Lazy<Regex> = Lazy::new(|| Regex::new(r#"[^\s/'"`]+@"#).unwrap());
-    USER_INFO
-        .replace_all(text, |found: &Captures| match &found[0] {
-            "git@" => "git@".to_string(),
-            _ => "***@".to_string(),
-        })
-        .into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +368,8 @@ mod tests {
             "[agent.profiles.p]\nbackend = \"claude\"\nsk = \"sk-secret\"\n",
             "[daemon]\nrepos = [\"https://sk-secret@github.com/o/r\"]\n",
             "[daemon]\nrepos = [\"sk-secret@github.com/o/r\"]\n",
+            "[repos.\"https://u:sk-secret@h.com/o/r\"]\nagnet = \"x\"\n",
+            "\"https://u:sk-secret@h.com\" = 1\n",
             "[github_hosts.a]\nhost = \"a.com\"\nweb_url = \"https://sk-secret@b\"\n",
         ] {
             let report = check(toml);
@@ -427,6 +415,22 @@ mod tests {
                 "a/b (review)|pi|pi|/no/pi|-",
             ]
         );
+    }
+
+    #[test]
+    fn review_agent_is_shown_for_each_repo() {
+        let report = check(
+            "[agent]\nreview_agent = \"codex\"\n\
+             [github_hosts.corp]\nhost = \"ghe.corp.com\"\nreview_agent = \"pi\"\n\
+             [daemon]\nrepos = [\"corp:x/y\", \"corp:x/z\"]\n\
+             [repos.\"corp:x/y\"]\nreview_agent = \"codex\"\n",
+        );
+        let review_agent = |used_for: &str| {
+            let row = report.agents.iter().find(|r| r.used_for == used_for);
+            row.map(|r| r.agent.as_str())
+        };
+        assert_eq!(review_agent("corp:x/y (review)"), Some("codex"));
+        assert_eq!(review_agent("corp:x/z (review)"), Some("pi"));
     }
 
     #[test]
