@@ -2,7 +2,7 @@ use crate::check_source::{self, CheckSource};
 use crate::ci::{self, CheckRun};
 use crate::copilot_review;
 use crate::feedback_trust::{
-    null_as_default, Author, Feedback, FeedbackFilter, READING_COMMENTS_NOTE,
+    null_as_default, reading_comments_note, Author, Feedback, FeedbackFilter,
 };
 use crate::github;
 use crate::github::DEFAULT_MAX_RETRIES;
@@ -1869,6 +1869,7 @@ pub(crate) fn format_issue_comments_prompt(
         ```\n\
         gh api --method POST ",
     );
+    let reading_note = reading_comments_note();
     prompt.push_str(&format!(
         "repos/{owner}/{repo}/issues/{pr_number}/comments \\\n  \
         -f body=$'<reply text>\\n\\n<sub>🤖 {minion_id}</sub>'\n\
@@ -1879,7 +1880,7 @@ pub(crate) fn format_issue_comments_prompt(
         that covers it), `**Declined**` (with the reason), or `**Needs a person**` (with what \
         has to be decided). \
         End with the signature: `\\n\\n<sub>🤖 {minion_id}</sub>`\n\n\
-        {READING_COMMENTS_NOTE}"
+        {reading_note}"
     ));
 
     prompt
@@ -2030,26 +2031,55 @@ async fn fetch_pr_inline_comments_raw(
     Ok(api_comments)
 }
 
-/// Most bytes of [`existing_review_comments`]. The prompt they go in is a
-/// command-line argument, which Linux limits to 128 KiB.
+/// Most bytes of [`ExistingComments`] in a prompt.
 const MAX_EXISTING_COMMENTS_BYTES: usize = 40_000;
 
-/// The PR's inline review comments by trusted authors, for the prompt of an agent
-/// that reviews the PR. Says so if they can't be read.
-pub(crate) async fn existing_review_comments(
-    host: &str,
-    owner: &str,
-    repo: &str,
-    pr_number: &str,
-) -> String {
-    match fetch_pr_inline_comments_raw(host, owner, repo, pr_number).await {
-        Ok(comments) => {
-            let filter = FeedbackFilter::load(host, owner, repo, pr_number);
-            format_existing_comments(&comments, &filter, MAX_EXISTING_COMMENTS_BYTES)
+/// The inline review comments on a PR, for the prompt of an agent that reviews it.
+pub(crate) struct ExistingComments {
+    /// `None` if they couldn't be read.
+    comments: Option<Vec<ApiReviewComment>>,
+    filter: FeedbackFilter,
+}
+
+impl ExistingComments {
+    pub(crate) async fn fetch(host: &str, owner: &str, repo: &str, pr_number: &str) -> Self {
+        let comments = match fetch_pr_inline_comments_raw(host, owner, repo, pr_number).await {
+            Ok(comments) => Some(comments),
+            Err(e) => {
+                log::warn!("⚠️  Could not read the review comments on PR #{pr_number}: {e:#}");
+                None
+            }
+        };
+        Self {
+            comments,
+            filter: FeedbackFilter::load(host, owner, repo, pr_number),
         }
-        Err(e) => {
-            log::warn!("⚠️  Could not read the review comments on PR #{pr_number}: {e:#}");
-            "(Gru couldn't read them. Review the PR without them.)".to_string()
+    }
+
+    /// Those by trusted authors, in about `room` bytes at most.
+    pub(crate) fn text(&self, room: usize) -> String {
+        match &self.comments {
+            Some(comments) => format_existing_comments(
+                comments,
+                &self.filter,
+                room.min(MAX_EXISTING_COMMENTS_BYTES),
+            ),
+            None => "(Gru couldn't read them. Review the PR without them.)".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn by_maintainer(bodies: &[&str]) -> Self {
+        let comment = |(id, body): (usize, &&str)| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "path": "a.rs", "line": 1, "body": body,
+                "user": {"login": "alice", "type": "User"}, "author_association": "OWNER",
+            }))
+            .unwrap()
+        };
+        Self {
+            comments: Some(bodies.iter().enumerate().map(comment).collect()),
+            filter: crate::feedback_trust::test_support::default_filter(),
         }
     }
 }
@@ -2075,7 +2105,7 @@ fn cut_to_json_bytes(text: &str, max_bytes: usize) -> &str {
 }
 
 /// Drops the oldest comments if they don't all fit in `max_bytes`, and cuts off
-/// long ones, so that the newest always does.
+/// long ones, so that the newest does unless there is hardly any room.
 fn format_existing_comments(
     comments: &[ApiReviewComment],
     filter: &FeedbackFilter,
@@ -2109,6 +2139,11 @@ fn format_existing_comments(
         fits
     });
     let omitted = total - fitting.count();
+    if omitted == total {
+        return format!(
+            "(There are {total}, but they don't fit here. Review the PR without them.)"
+        );
+    }
     let list = crate::merge_judge::markdown_code_fence(&lines.split_off(omitted).join("\n"));
     match omitted {
         0 => list,
@@ -2513,7 +2548,7 @@ Each reply must:\n\
         ));
     }
 
-    prompt.push_str(&format!("\n{READING_COMMENTS_NOTE}\n"));
+    prompt.push_str(&format!("\n{}\n", reading_comments_note()));
     prompt
 }
 

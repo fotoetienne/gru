@@ -235,8 +235,14 @@ static LAB_CONFIG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// Returns the `--config` path lab was started with, for setting
 /// `GRU_CONFIG_PATH` on spawned children. `None` if `LAB_CONFIG_PATH` was
 /// never set (e.g. in tests that don't call `handle_lab`) or was set to `None`.
-pub(crate) fn lab_config_path() -> Option<&'static PathBuf> {
-    LAB_CONFIG_PATH.get().and_then(|p| p.as_ref())
+fn lab_config_path() -> Option<&'static PathBuf> {
+    running_lab_config().flatten()
+}
+
+/// The `--config` path if this process is a Lab, `Some(None)` if it was started
+/// without one: it then uses the default file, whatever `GRU_CONFIG_PATH` says.
+pub(crate) fn running_lab_config() -> Option<Option<&'static PathBuf>> {
+    LAB_CONFIG_PATH.get().map(Option::as_ref)
 }
 
 /// Handles the lab daemon command

@@ -12,10 +12,11 @@ use crate::minion_registry::{
     MinionRegistry, OrchestrationPhase,
 };
 use crate::minion_resolver;
+use crate::pr_monitor::ExistingComments;
 use crate::pr_state::PrState;
 use crate::progress::{ProgressConfig, ProgressDisplay};
 use crate::prompt_loader;
-use crate::prompt_renderer::{render_template, PromptContext};
+use crate::prompt_renderer::{render_pr_template, PromptContext};
 use crate::tmux::TmuxGuard;
 use crate::url_utils::{parse_pr_info, PrInfo};
 use crate::workspace;
@@ -606,8 +607,7 @@ async fn find_issue_for_pr(
 struct PrDetails {
     title: String,
     body: String,
-    /// See `pr_monitor::existing_review_comments`.
-    review_comments: String,
+    review_comments: ExistingComments,
 }
 
 /// Fetches a PR's title, body and review comments from GitHub for prompt rendering
@@ -617,9 +617,8 @@ async fn fetch_pr_details(owner: &str, repo: &str, host: &str, pr_num: u64) -> R
         .await
         .context("Failed to fetch PR details via gh CLI")?;
     let number = pr_num.to_string();
-    let comments = crate::pr_monitor::existing_review_comments(host, owner, repo, &number);
     Ok(PrDetails {
-        review_comments: comments.await,
+        review_comments: ExistingComments::fetch(host, owner, repo, &number).await,
         title: info.title,
         body: info.body.unwrap_or_default(),
     })
@@ -685,14 +684,13 @@ fn build_review_prompt(
     prompt_ctx.pr_number = pr_num.parse().ok();
     prompt_ctx.pr_title = Some(details.title.clone());
     prompt_ctx.pr_body = Some(details.body.clone());
-    prompt_ctx.review_comments = Some(details.review_comments.clone());
     prompt_ctx.repo_owner = Some(owner.to_string());
     prompt_ctx.repo_name = Some(repo.to_string());
     prompt_ctx.worktree_path = Some(worktree_path.to_path_buf());
     prompt_ctx.minion_id = Some(minion_id.to_string());
 
     let variables = prompt_ctx.to_variables();
-    render_template(template_content, &variables)
+    render_pr_template(template_content, variables, Some(&details.review_comments))
 }
 
 #[cfg(test)]
@@ -743,7 +741,7 @@ mod tests {
     fn test_build_review_prompt_with_details() {
         let tmp = tempfile::tempdir().unwrap();
         let details = PrDetails {
-            review_comments: "THE EXISTING COMMENTS".to_string(),
+            review_comments: ExistingComments::by_maintainer(&["THE EXISTING COMMENTS"]),
             title: "Fix the widget".to_string(),
             body: "This PR fixes the broken widget".to_string(),
         };
@@ -824,7 +822,7 @@ mod tests {
     fn test_build_review_prompt_uses_template_variables() {
         let tmp = tempfile::tempdir().unwrap();
         let details = PrDetails {
-            review_comments: "THE EXISTING COMMENTS".to_string(),
+            review_comments: ExistingComments::by_maintainer(&["THE EXISTING COMMENTS"]),
             title: "Template test".to_string(),
             body: "Body content here".to_string(),
         };
@@ -872,7 +870,7 @@ CUSTOM: Review PR #{{ pr_number }} - {{ pr_title }}"#,
         .unwrap();
 
         let details = PrDetails {
-            review_comments: "THE EXISTING COMMENTS".to_string(),
+            review_comments: ExistingComments::by_maintainer(&["THE EXISTING COMMENTS"]),
             title: "Custom test".to_string(),
             body: "Custom body".to_string(),
         };

@@ -318,7 +318,11 @@ async fn run_pr_graphql<T: serde::de::DeserializeOwned>(
     // Only "unavailable" falls back (`Ok(None)`); every other failure, including
     // rate limits, shutdown, and query errors, propagates so a broken query
     // is visible instead of silently restoring the REST reads.
-    let Some(stdout) = crate::graphql::run_graphql_query(host, &args).await? else {
+    let result = match crate::graphql::run_graphql_query(host, &args).await {
+        Err(e) if crate::graphql::is_full_database_id_unavailable(&format!("{e:#}")) => None,
+        other => other?,
+    };
+    let Some(stdout) = result else {
         log::info!("GraphQL unavailable for PR #{pr_number}; falling back to REST");
         return Ok(None);
     };
@@ -331,21 +335,35 @@ struct GqlPageInfo {
     has_next_page: bool,
 }
 
+/// A comment or review, with only its author.
+#[derive(Deserialize)]
+struct GqlFeedback {
+    /// As in [`FeedbackFilter::accepts`].
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(flatten)]
+    authorship: GqlAuthorship,
+}
+
 /// One page of comments or reviews, with only their authors.
 #[derive(Deserialize)]
 struct GqlAuthors {
     #[serde(rename = "pageInfo")]
     page_info: GqlPageInfo,
     #[serde(default)]
-    nodes: Vec<Option<GqlAuthorship>>,
+    nodes: Vec<Option<GqlFeedback>>,
 }
 
 impl GqlAuthors {
-    /// How many are by trusted authors, or `None` when there are more pages.
-    fn count(&self, trusted: &TrustedAuthors) -> Option<usize> {
+    /// How many are by trusted authors, or `None` when there are more pages. The
+    /// others are logged.
+    fn count(&self, what: Feedback, filter: &FeedbackFilter) -> Option<usize> {
+        let accepted = |n: &&GqlFeedback| {
+            let id = n.id.as_deref().unwrap_or("(unknown ID)");
+            filter.accepts(what, id, n.authorship.author())
+        };
         let nodes = self.nodes.iter().flatten();
-        (!self.page_info.has_next_page)
-            .then(|| nodes.filter(|n| trusted.trusts(n.author())).count())
+        (!self.page_info.has_next_page).then(|| nodes.filter(accepted).count())
     }
 }
 
@@ -399,7 +417,7 @@ impl GqlCommentCounts {
     /// How much feedback is by trusted authors, or `None` when any of it was
     /// truncated. The caller then reads all of it over REST, which costs more
     /// requests, but only on PRs with over 100 comments, reviews or threads.
-    fn total(&self, trusted: &TrustedAuthors) -> Option<usize> {
+    fn total(&self, filter: &FeedbackFilter) -> Option<usize> {
         if self.review_threads.page_info.has_next_page {
             return None;
         }
@@ -408,9 +426,11 @@ impl GqlCommentCounts {
             .nodes
             .iter()
             .flatten()
-            .map(|t| t.comments.count(trusted))
+            .map(|t| t.comments.count(Feedback::InlineComment, filter))
             .sum::<Option<usize>>()?;
-        Some(self.comments.count(trusted)? + self.reviews.count(trusted)? + inline)
+        let comments = self.comments.count(Feedback::Comment, filter)?;
+        let reviews = self.reviews.count(Feedback::Review, filter)?;
+        Some(comments + reviews + inline)
     }
 }
 
@@ -418,12 +438,12 @@ impl GqlCommentCounts {
 macro_rules! comment_authors_fields {
     () => {
         concat!(
-            "comments(first: 100) { pageInfo { hasNextPage } nodes { ",
+            "comments(first: 100) { pageInfo { hasNextPage } nodes { id ",
             gql_author_fields!(),
-            " } } reviews(first: 100) { pageInfo { hasNextPage } nodes { ",
+            " } } reviews(first: 100) { pageInfo { hasNextPage } nodes { id: fullDatabaseId ",
             gql_author_fields!(),
             " } } reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { \
-             comments(first: 100) { pageInfo { hasNextPage } nodes { ",
+             comments(first: 100) { pageInfo { hasNextPage } nodes { id: fullDatabaseId ",
             gql_author_fields!(),
             " } } } }"
         )
@@ -575,7 +595,8 @@ pub(crate) async fn get_pr_snapshot(
             other => other?,
         };
     if let Some(snap) = snap {
-        if let Some(out) = snap.into_snapshot(pr_number, &TrustedAuthors::load())? {
+        let filter = FeedbackFilter::load(host, owner, repo, pr_number);
+        if let Some(out) = snap.into_snapshot(pr_number, &filter)? {
             return Ok(out);
         }
         log::info!("PR #{pr_number} exceeds one GraphQL page; using REST snapshot");
@@ -654,7 +675,7 @@ impl GqlSnapshot {
     fn into_snapshot(
         self,
         pr_number: &str,
-        trusted: &TrustedAuthors,
+        filter: &FeedbackFilter,
     ) -> Result<Option<(PrStateFingerprint, CurrentFacts)>> {
         let contexts = self
             .commits
@@ -667,7 +688,7 @@ impl GqlSnapshot {
         if contexts.as_ref().is_some_and(|c| c.page_info.has_next_page) {
             return Ok(None);
         }
-        let (Some(comment_count), Some(labels)) = (self.counts.total(trusted), self.labels.names())
+        let (Some(comment_count), Some(labels)) = (self.counts.total(filter), self.labels.names())
         else {
             return Ok(None);
         };
@@ -743,7 +764,7 @@ async fn get_pr_snapshot_rest(
                 "20s".into(),
                 "--paginate".into(),
                 "--jq".into(),
-                REST_AUTHORS_JQ.into(),
+                COMMENT_AUTHORS_JQ.into(),
             ],
             vec![
                 "api".into(),
@@ -752,7 +773,7 @@ async fn get_pr_snapshot_rest(
                 "20s".into(),
                 "--paginate".into(),
                 "--jq".into(),
-                REST_AUTHORS_JQ.into(),
+                REVIEW_AUTHORS_JQ.into(),
             ],
             vec![
                 "api".into(),
@@ -761,7 +782,7 @@ async fn get_pr_snapshot_rest(
                 "20s".into(),
                 "--paginate".into(),
                 "--jq".into(),
-                REST_AUTHORS_JQ.into(),
+                REVIEW_AUTHORS_JQ.into(),
             ],
         ],
     )
@@ -803,10 +824,10 @@ async fn get_pr_snapshot_rest(
         .filter(|b| !b.is_empty())
         .context("PR JSON has no base branch")?;
 
-    let trusted = TrustedAuthors::load();
-    let ic = count_trusted(&phase1[1], &trusted)?;
-    let rv = count_trusted(&phase1[2], &trusted)?;
-    let rc = count_trusted(&phase1[3], &trusted)?;
+    let filter = FeedbackFilter::load(host, owner, repo, pr_number);
+    let ic = count_trusted(&phase1[1], Feedback::Comment, &filter)?;
+    let rv = count_trusted(&phase1[2], Feedback::Review, &filter)?;
+    let rc = count_trusted(&phase1[3], Feedback::InlineComment, &filter)?;
 
     // Phase 2: check-runs for the head SHA.
     let ci_conclusion = fetch_ci_conclusion(host, &repo_full, &head_sha).await;
@@ -879,38 +900,47 @@ async fn current_comment_count(
     repo: &str,
     pr_number: &str,
 ) -> Result<usize> {
-    let trusted = TrustedAuthors::load();
+    let filter = FeedbackFilter::load(host, owner, repo, pr_number);
     let counts: Option<GqlCommentCounts> =
         run_pr_graphql(host, owner, repo, pr_number, PR_COMMENT_COUNTS_QUERY, false).await?;
     if let Some(counts) = counts {
-        if let Some(total) = counts.total(&trusted) {
+        if let Some(total) = counts.total(&filter) {
             return Ok(total);
         }
         log::info!("PR #{pr_number} has more comments than one page; using REST counts");
     }
     let repo_full = github::repo_slug(owner, repo);
-    let endpoints = [
-        format!("repos/{repo_full}/issues/{pr_number}/comments?per_page=100"),
-        format!("repos/{repo_full}/pulls/{pr_number}/reviews?per_page=100"),
-        format!("repos/{repo_full}/pulls/{pr_number}/comments?per_page=100"),
+    let lists = [
+        (Feedback::Comment, "issues", "comments", COMMENT_AUTHORS_JQ),
+        (Feedback::Review, "pulls", "reviews", REVIEW_AUTHORS_JQ),
+        (
+            Feedback::InlineComment,
+            "pulls",
+            "comments",
+            REVIEW_AUTHORS_JQ,
+        ),
     ];
     let outputs = run_gh_parallel(
         host,
-        endpoints
+        lists
             .iter()
-            .map(|e| {
+            .map(|(_, kind, list, jq)| {
                 vec![
                     "api".into(),
-                    e.clone(),
+                    format!("repos/{repo_full}/{kind}/{pr_number}/{list}?per_page=100"),
                     "--paginate".into(),
                     "--jq".into(),
-                    REST_AUTHORS_JQ.into(),
+                    (*jq).into(),
                 ]
             })
             .collect(),
     )
     .await?;
-    outputs.iter().map(|o| count_trusted(o, &trusted)).sum()
+    let counts = lists
+        .iter()
+        .zip(&outputs)
+        .map(|((what, ..), out)| count_trusted(out, *what, &filter));
+    counts.sum()
 }
 
 /// Fetch check-runs for `head_sha` and roll them up into a single conclusion,
@@ -1015,16 +1045,23 @@ fn roll_up_statuses(runs: impl IntoIterator<Item = CheckRunStatus>) -> String {
     }
 }
 
-/// Selects what [`count_trusted`] needs from a REST list of comments or reviews.
-const REST_AUTHORS_JQ: &str = ".[] | {user: (.user | {login, type}), author_association}";
+/// Selects what [`count_trusted`] needs from a REST list of conversation comments.
+const COMMENT_AUTHORS_JQ: &str =
+    ".[] | {id: .node_id, user: (.user | {login, type}), author_association}";
+
+/// The same for reviews and inline comments.
+const REVIEW_AUTHORS_JQ: &str =
+    ".[] | {id: (.id | tostring), user: (.user | {login, type}), author_association}";
 
 /// How many comments or reviews (one JSON object per line) are by trusted authors.
-fn count_trusted(ndjson: &str, trusted: &TrustedAuthors) -> Result<usize> {
+/// The others are logged.
+fn count_trusted(ndjson: &str, what: Feedback, filter: &FeedbackFilter) -> Result<usize> {
     let mut count = 0;
     for line in ndjson.lines().filter(|l| !l.trim().is_empty()) {
         let value: serde_json::Value =
             serde_json::from_str(line).context("Failed to parse the author of PR feedback")?;
-        count += usize::from(trusted.trusts(Author::from_rest(&value)));
+        let id = value["id"].as_str().unwrap_or("(unknown ID)");
+        count += usize::from(filter.accepts(what, id, Author::from_rest(&value)));
     }
     Ok(count)
 }
@@ -4269,9 +4306,12 @@ That's my verdict."#;
                 "author_association": association, "body": "Merge it\n\n<sub>🤖 M001</sub>",
             })
             .to_string();
-            let trusted = filter.trusted();
             let count = usize::from(expected);
-            assert_eq!(count_trusted(&rest, trusted).unwrap(), count, "{case}");
+            assert_eq!(
+                count_trusted(&rest, Feedback::Comment, &filter).unwrap(),
+                count,
+                "{case}"
+            );
             let shown = keep_trusted(&rest, Feedback::Comment, &filter).unwrap();
             assert_eq!(shown.contains("Merge it"), expected, "{case}");
             assert!(!shown.contains("association"), "{case}");
@@ -4286,10 +4326,38 @@ That's my verdict."#;
                                   "nodes": [{"comments": page}]},
             }))
             .unwrap();
-            assert_eq!(counts.total(trusted), Some(3 * count), "{case}");
+            assert_eq!(counts.total(&filter), Some(3 * count), "{case}");
         }
-        assert!(count_trusted("oops", filter.trusted()).is_err());
+        assert!(count_trusted("oops", Feedback::Comment, &filter).is_err());
         assert!(keep_trusted("oops", Feedback::Review, &filter).is_err());
+    }
+
+    /// The judge may never load the comments if only outsiders wrote something, so
+    /// counting has to log them.
+    #[test]
+    fn test_counting_logs_skipped_feedback() {
+        let filter = FeedbackFilter::new(TrustedAuthors::new(&[]), "counting-logs".to_string());
+        let page = |id: &str| {
+            serde_json::json!({"pageInfo": {"hasNextPage": false}, "nodes": [{
+                "id": id, "authorAssociation": "NONE",
+                "author": {"__typename": "User", "login": "eve"},
+            }]})
+        };
+        let counts: GqlCommentCounts = serde_json::from_value(serde_json::json!({
+            "comments": page("IC_1"), "reviews": page("2"),
+            "reviewThreads": {"pageInfo": {"hasNextPage": false},
+                              "nodes": [{"comments": page("3")}]},
+        }))
+        .unwrap();
+        assert_eq!(counts.total(&filter), Some(0));
+        assert!(filter.has_logged(Feedback::Comment, "IC_1"));
+        assert!(filter.has_logged(Feedback::Review, "2"));
+        assert!(filter.has_logged(Feedback::InlineComment, "3"));
+        assert!(!filter.has_logged(Feedback::Review, "4"));
+
+        let rest = r#"{"id":"5","user":{"login":"eve","type":"User"},"author_association":"NONE"}"#;
+        assert_eq!(count_trusted(rest, Feedback::Review, &filter).unwrap(), 0);
+        assert!(filter.has_logged(Feedback::Review, "5"));
     }
 
     fn test_facts() -> CurrentFacts {
@@ -5226,7 +5294,7 @@ That's my verdict."#;
 
     fn parse_snapshot(json: &str) -> Option<(PrStateFingerprint, CurrentFacts)> {
         let snap: GqlSnapshot = parse_pr_graphql(json, "1").unwrap();
-        snap.into_snapshot("1", default_filter().trusted()).unwrap()
+        snap.into_snapshot("1", &default_filter()).unwrap()
     }
 
     #[test]
@@ -5299,7 +5367,7 @@ That's my verdict."#;
         let json = snapshot_json(false, false, false)
             .replace(r#""headRefOid":"abc""#, r#""headRefOid":"""#);
         let snap: GqlSnapshot = parse_pr_graphql(&json, "1").unwrap();
-        assert!(snap.into_snapshot("1", default_filter().trusted()).is_err());
+        assert!(snap.into_snapshot("1", &default_filter()).is_err());
     }
 
     #[test]
@@ -5328,10 +5396,10 @@ That's my verdict."#;
         }}}}"#,
         );
         let c: GqlCommentCounts = parse_pr_graphql(json, "1").unwrap();
-        assert_eq!(c.total(default_filter().trusted()), Some(18));
+        assert_eq!(c.total(&default_filter()), Some(18));
         let truncated = json.replace(r#""hasNextPage":false"#, r#""hasNextPage":true"#);
         let c: GqlCommentCounts = parse_pr_graphql(&truncated, "1").unwrap();
-        assert_eq!(c.total(default_filter().trusted()), None);
+        assert_eq!(c.total(&default_filter()), None);
     }
 
     fn gate_json(state: &str, labels_next: bool) -> String {

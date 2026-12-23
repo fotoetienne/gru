@@ -729,6 +729,14 @@ pub(crate) fn is_workflow_run_unavailable(stderr: &str) -> bool {
         || lower.contains("doesn't exist on type 'workflowrun'")
 }
 
+/// Whether a query failed because an older GHES lacks `fullDatabaseId`, the ID of
+/// a review or inline comment. REST has it.
+pub(crate) fn is_full_database_id_unavailable(stderr: &str) -> bool {
+    stderr
+        .to_lowercase()
+        .contains("field 'fulldatabaseid' doesn't exist")
+}
+
 fn parse_response(resp: GqlResponse) -> Result<MergeReadinessData> {
     if !resp.errors.is_empty() {
         let messages: Vec<String> = resp.errors.iter().map(|e| e.message.clone()).collect();

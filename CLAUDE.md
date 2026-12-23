@@ -278,7 +278,7 @@ When making changes, keep docs in sync:
 - Only comments, reviews and inline comments by `OWNER`, `MEMBER`, `COLLABORATOR`, or a trusted bot (`[agent] trusted_bots`, plus Copilot's reviewer) count. `TrustedAuthors` in `feedback_trust.rs` decides by what GitHub reports about the author, never by the text: anybody can copy a Minion's signature or a Gru marker
 - `FeedbackFilter` adds the log line (`warn`, once per item and process). Check trust before looking at signatures
 - It applies to the monitor (GraphQL and REST), the Lab's wake scan, merge readiness, and the merge judge's comment counts, prompt and open threads. New code that reads PR feedback has to use it too
-- Prompts of agents that may read comments themselves include `READING_COMMENTS_NOTE`. The `review` prompt gets the comments from Gru, already filtered (`{{ review_comments }}`)
+- Prompts of agents that may read comments themselves include `reading_comments_note()` (`{{ reading_comments_note }}` in prompt files), which names the trusted bots. The `review` prompt gets the comments from Gru, already filtered (`{{ review_comments }}`)
 
 ### Issue Dependencies
 - **Body-text convention:** Use `**Blocked by:** #X, #Y` in issue bodies to declare dependencies

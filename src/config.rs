@@ -839,15 +839,23 @@ fn question_timeout_in(path: Option<PathBuf>) -> Option<Duration> {
     }
 }
 
-/// `[agent] trusted_bots`, from the config file that `gru lab` started with or the
-/// current one. Read independently of every other setting, so that a mistake
+/// The config file with `[agent] trusted_bots`: in a Lab (`lab_config` is set) the
+/// one that it and the processes it starts use, else the current one.
+fn trusted_bots_path(lab_config: Option<Option<&Path>>) -> Option<PathBuf> {
+    match lab_config {
+        Some(path) => resolve_config_path(path.map(Into::into)),
+        None => current_config_path(),
+    }
+}
+
+/// `[agent] trusted_bots` from [`trusted_bots_path`]. Read independently of every other setting, so that a mistake
 /// elsewhere doesn't drop a bot's feedback. If the list itself can't be read or
 /// the file is gone, for example because it is being edited, the last list that
 /// could be read is used: feedback skipped in the meantime wouldn't be looked at
 /// again.
 pub(crate) fn trusted_bots() -> Vec<String> {
-    let lab_config = crate::commands::lab::lab_config_path().cloned();
-    let Some(path) = lab_config.or_else(current_config_path) else {
+    let lab_config = crate::commands::lab::running_lab_config();
+    let Some(path) = trusted_bots_path(lab_config.map(|path| path.map(PathBuf::as_path))) else {
         return Vec::new();
     };
     /// The last list read, and whether reading it has failed since.
@@ -5260,6 +5268,12 @@ agent = "pi"
         .unwrap();
         let _guard = set_test_config_path(path.clone());
         assert_eq!(trusted_bots(), ["a"]);
+        // The Lab ignores the current config, as do its workers.
+        assert_eq!(trusted_bots_path(None), Some(path.clone()));
+        let default = LabConfig::default_path().ok();
+        assert_eq!(trusted_bots_path(Some(None)), default);
+        let given = Path::new("/lab.toml");
+        assert_eq!(trusted_bots_path(Some(Some(given))), Some(given.into()));
         // Kept while the file can't be read or is gone.
         fs::write(&path, "[agent]\ntrusted_bots = 1\n").unwrap();
         assert_eq!(trusted_bots(), ["a"]);

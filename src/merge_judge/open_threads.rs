@@ -33,6 +33,12 @@ const FILES_PER_QUERY: usize = 20;
 const THREADS_PER_QUERY: usize = 10;
 const COMMENTS_PER_PAGE: usize = 10;
 
+/// Comments per page of a thread that is read on its own, so that a long thread
+/// takes few requests: outsiders' comments don't count toward the size limit,
+/// which would stop the reading. The most GitHub allows, and no more text than
+/// a page of [`THREADS_PER_QUERY`] threads.
+const COMMENTS_PER_FOLLOW_UP_PAGE: usize = 100;
+
 /// A review thread nobody has resolved.
 #[derive(Debug, Clone, Default)]
 pub(super) struct OpenThread {
@@ -163,13 +169,13 @@ fn thread_status_query(after: &str) -> String {
     )
 }
 
-fn thread_comments_query(ids: &[String], after: &str) -> String {
+fn thread_comments_query(ids: &[String], per_page: usize, after: &str) -> String {
     let ids = serde_json::Value::from(ids);
     format!(
         "query PrThreadComments {{ nodes(ids: {ids}) {{ ... on PullRequestReviewThread {{ \
          isOutdated path line startLine originalLine diffSide \
          root: comments(first: 1) {{ nodes {{ diffHunk }} }} \
-         comments(first: {COMMENTS_PER_PAGE}{after}) {{ pageInfo {{ hasNextPage endCursor }} \
+         comments(first: {per_page}{after}) {{ pageInfo {{ hasNextPage endCursor }} \
          nodes {{ {} createdAt body }} }} }} }} }}",
         gql_author_fields!()
     )
@@ -190,9 +196,10 @@ fn parse_thread_comments(json: &str, count: usize) -> Result<Vec<GqlOpenThread>>
 async fn fetch_thread_comments(
     host: &str,
     ids: &[String],
+    per_page: usize,
     after: &str,
 ) -> Result<Vec<GqlOpenThread>> {
-    let query = format!("query={}", thread_comments_query(ids, after));
+    let query = format!("query={}", thread_comments_query(ids, per_page, after));
     let out = crate::graphql::run_graphql_query(host, &["-f", &query])
         .await
         .context("Failed to fetch the comments of unresolved review threads")?
@@ -289,7 +296,7 @@ async fn fetch_open_threads(
     let trusted = TrustedAuthors::load();
     let mut bytes = 0;
     for chunk in ids.chunks(THREADS_PER_QUERY) {
-        let page = fetch_thread_comments(host, chunk, "").await?;
+        let page = fetch_thread_comments(host, chunk, COMMENTS_PER_PAGE, "").await?;
         for (id, mut node) in chunk.iter().zip(page) {
             let mut thread = OpenThread::new(&node)?;
             let bytes_before = bytes;
@@ -301,7 +308,9 @@ async fn fetch_open_threads(
                     return Ok(Err(too_long()));
                 }
                 let Some(after) = next else { break };
-                node = fetch_thread_comments(host, std::slice::from_ref(id), &after)
+                let ids = std::slice::from_ref(id);
+                let per_page = COMMENTS_PER_FOLLOW_UP_PAGE;
+                node = fetch_thread_comments(host, ids, per_page, &after)
                     .await?
                     .remove(0);
             }
@@ -834,6 +843,8 @@ mod tests {
                 assert_eq!(count(&calls, "PrOpenThreads"), 2, "{calls:#?}");
                 assert_eq!(count(&calls, "PrThreadComments"), 2, "{calls:#?}");
                 assert_eq!(count(&calls, r#"ids: ["T1"]"#), 2, "{calls:#?}");
+                assert_eq!(count(&calls, "comments(first: 10)"), 1, "{calls:#?}");
+                assert_eq!(count(&calls, "comments(first: 100, after"), 1, "{calls:#?}");
                 return;
             }
             let open = fetch_open_threads("github.com", "o", "r", "9", 10_000)

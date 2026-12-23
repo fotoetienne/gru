@@ -14,12 +14,13 @@
 use super::pr::truncate_message;
 use super::types::{IssueContext, WorktreeContext};
 use crate::agent::AgentEvent;
-use crate::feedback_trust::{is_maintainer, READING_COMMENTS_NOTE};
+use crate::feedback_trust::{is_maintainer, reading_comments_note};
 use crate::github::IssueThreadComment;
 use crate::minion_registry::{
     with_registry, MinionInfo, MinionMode, OrchestrationPhase, PrQuestion, MAX_QUESTIONS,
 };
 use crate::progress_comments::{is_gru_comment, minion_signature};
+use crate::prompt_renderer::MAX_PROMPT_BYTES;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::future::Future;
@@ -36,11 +37,6 @@ const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 500 } else {
 
 /// Longest question to post. GitHub rejects comments over 65536 characters.
 const MAX_QUESTION_CHARS: usize = 60_000;
-
-/// Longest prompt to add replies to, in bytes. The prompt is a command-line
-/// argument, which Linux limits to 128 KiB; this leaves some room for flags and
-/// notes around it.
-const MAX_PROMPT_BYTES: usize = 120_000;
 
 /// Longest question, reply, and set of replies to put into a prompt, in bytes.
 const MAX_PROMPT_QUESTION_BYTES: usize = 10_000;
@@ -772,6 +768,7 @@ pub(super) fn waiting_continuation_prompt(issue_num: u64, replies: Option<&Repli
              PR_DESCRIPTION.md when it is complete."
         );
     }
+    let reading_note = reading_comments_note();
     format!(
         "You stopped to ask a question on issue #{issue_num}. Unless you already have the \
          answer, read the comments posted after your question. If a maintainer answered it \
@@ -779,7 +776,7 @@ pub(super) fn waiting_continuation_prompt(issue_num: u64, replies: Option<&Repli
          COLLABORATOR), follow the answer; otherwise go with the default you named and \
          mention the decision in the PR description. Then \
          continue working on the issue where you left off: commit your work, push, and write \
-         PR_DESCRIPTION.md when it is complete.\n\n{READING_COMMENTS_NOTE}"
+         PR_DESCRIPTION.md when it is complete.\n\n{reading_note}"
     )
 }
 
@@ -788,6 +785,7 @@ pub(super) fn waiting_continuation_prompt(issue_num: u64, replies: Option<&Repli
 /// The question may come from a CI fix, which runs in a session of its own.
 pub(super) fn pr_answer_prompt(pr_number: &str, minion_id: &str, replies: &Replies) -> String {
     let block = replies.prompt_block(MAX_PROMPT_BYTES).unwrap_or_default();
+    let reading_note = reading_comments_note();
     format!(
         "While handling PR #{pr_number} (a review, a comment, or failed CI checks), you or \
          another session of yours stopped to ask a question. {block}\n\n\
@@ -796,7 +794,7 @@ pub(super) fn pr_answer_prompt(pr_number: &str, minion_id: &str, replies: &Repli
          comments the question was about have no reply from you yet, reply to each once with the \
          outcome. If the answer itself needs a reply, post it as a PR comment. End everything \
          you post with the signature `\\n\\n<sub>🤖 {minion_id}</sub>`.\n\n\
-         {READING_COMMENTS_NOTE}"
+         {reading_note}"
     )
 }
 
@@ -826,6 +824,7 @@ pub(super) fn fresh_start_note(
              `<!-- gru:question minion_id={minion_id} `"
         ),
     };
+    let reading_note = reading_comments_note();
     format!(
         "\n\n## Your earlier question\n\n\
          An earlier session of yours worked on this issue and stopped to ask a question. The \
@@ -833,7 +832,7 @@ pub(super) fn fresh_start_note(
          do anything else, read it and the comments posted after it. If a maintainer answered it \
          (someone whose `author_association` in the GitHub API is OWNER, MEMBER or \
          COLLABORATOR), follow the answer; otherwise go with the default named in the question \
-         and mention the decision in the PR description.\n\n{READING_COMMENTS_NOTE}"
+         and mention the decision in the PR description.\n\n{reading_note}"
     )
 }
 
