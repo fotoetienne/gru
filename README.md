@@ -245,6 +245,13 @@ Copy the annotated example to get started:
 cp docs/config.example.toml ~/.gru/config.toml
 ```
 
+Check the file after editing it:
+
+```bash
+gru config check                  # Validate it, report unknown keys, show each repo's agent
+gru config check --config <path>  # Check another file
+```
+
 Key options: watched repos, polling intervals, concurrency slots, default agent backend, merge confidence threshold, and GitHub Enterprise Server hosts. See [docs/config.example.toml](docs/config.example.toml) for the full reference.
 
 ## How It Works

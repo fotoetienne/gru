@@ -2,6 +2,7 @@ pub(crate) mod attach;
 pub(crate) mod chat;
 pub(crate) mod child_process;
 pub(crate) mod clean;
+pub(crate) mod config_check;
 pub(crate) mod fix;
 pub(crate) mod init;
 pub(crate) mod lab;

@@ -70,6 +70,75 @@ pub(crate) struct LabConfig {
     /// `gru lab` polling; it only overrides settings for that repo.
     #[serde(default)]
     pub(crate) repos: HashMap<String, RepoConfig>,
+
+    /// Paths of the keys in the file that Gru doesn't know and ignored. Set by
+    /// [`Self::load`] only.
+    #[serde(skip)]
+    pub(crate) unknown_keys: Vec<String>,
+}
+
+/// Deserializes a config and lists the full paths of the keys Gru doesn't know,
+/// such as `daemon.max_slotz`. They aren't an error, because older versions
+/// ignored them too, except in tables with `deny_unknown_fields`
+/// (`[repos.*]` and `[agent.profiles.*]`), where deserializing fails.
+pub(crate) fn deserialize_with_unknown_keys<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(LabConfig, Vec<String>), D::Error> {
+    let mut unknown = Vec::new();
+    let config = serde_ignored::deserialize(deserializer, |path| {
+        let mut keys = Vec::new();
+        collect_keys(&path, &mut keys);
+        unknown.push(format_key_path(&keys));
+    })?;
+    Ok((config, unknown))
+}
+
+fn collect_keys(path: &serde_ignored::Path, keys: &mut Vec<String>) {
+    use serde_ignored::Path;
+    match path {
+        Path::Root => {}
+        Path::Seq { parent, index } => {
+            collect_keys(parent, keys);
+            keys.push(index.to_string());
+        }
+        Path::Map { parent, key } => {
+            collect_keys(parent, keys);
+            keys.push(key.clone());
+        }
+        Path::Some { parent }
+        | Path::NewtypeStruct { parent }
+        | Path::NewtypeVariant { parent } => collect_keys(parent, keys),
+    }
+}
+
+/// Joins keys as in TOML, quoting those that need it:
+/// `repos."owner/repo".agent`. Credentials in a key are hidden (see [`redact`]).
+pub(crate) fn format_key_path<S: AsRef<str>>(keys: &[S]) -> String {
+    let keys: Vec<String> = keys
+        .iter()
+        .map(|key| {
+            toml_edit::Key::new(key.as_ref())
+                .display_repr()
+                .into_owned()
+        })
+        .collect();
+    redact(&keys.join("."))
+}
+
+/// Hides credentials in URLs and hostnames (`https://user:token@host`).
+pub(crate) fn redact(text: &str) -> String {
+    // After `://`, everything up to the `@` is a credential. Without a scheme,
+    // the text may start with a quote that isn't part of it, but an apostrophe
+    // further on is.
+    static USER_INFO: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(://)[^\s/]+@|[^\s/'"`]+(?:'+[^\s/'"`]+)*@"#).unwrap()
+    });
+    USER_INFO
+        .replace_all(text, |found: &regex::Captures| match &found[0] {
+            kept @ ("git@" | "://git@") => kept.to_string(),
+            _ => format!("{}***@", found.get(1).map_or("", |m| m.as_str())),
+        })
+        .into_owned()
 }
 
 /// Per-repository overrides (`[repos."<spec>"]`).
@@ -1004,11 +1073,14 @@ fn unknown_host_key_warnings(contents: &str) -> Vec<String> {
     warnings
 }
 
+/// Used up once the unknown host keys were logged, or are reported by the Lab
+/// along with all others.
+static UNKNOWN_HOST_KEYS: std::sync::Once = std::sync::Once::new();
+
 /// Logs [`unknown_host_key_warnings`], once per process: a command loads the
 /// config many times.
 fn warn_unknown_host_keys(contents: &str) {
-    static WARN: std::sync::Once = std::sync::Once::new();
-    WARN.call_once(|| {
+    UNKNOWN_HOST_KEYS.call_once(|| {
         for warning in unknown_host_key_warnings(contents) {
             log::warn!("⚠️  {warning}");
         }
@@ -1068,7 +1140,7 @@ pub(crate) fn try_load_host_config() -> Option<LabConfig> {
 
 /// The config path every loader should read: the test override (test
 /// builds only), then `GRU_CONFIG_PATH`, then `~/.gru/config.toml`.
-fn current_config_path() -> Option<PathBuf> {
+pub(crate) fn current_config_path() -> Option<PathBuf> {
     #[cfg(test)]
     {
         let override_path = TEST_CONFIG_PATH_OVERRIDE.with(|cell| cell.borrow().clone());
@@ -1910,15 +1982,32 @@ impl LabConfig {
     }
 
     /// Load configuration from file (validates daemon config — use for `gru lab`).
+    /// The caller reports [`Self::unknown_keys`].
     pub(crate) fn load(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
 
-        let config: LabConfig = toml::from_str(&contents)
+        let (mut config, unknown_keys) = toml::Deserializer::parse(&contents)
+            .and_then(deserialize_with_unknown_keys)
+            .map_err(|mut e| {
+                e.set_input(Some(&contents));
+                e
+            })
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        config.unknown_keys = unknown_keys;
 
-        config.validate()?;
-        warn_unknown_host_keys(&contents);
+        // A misspelled key may be the reason, and the caller can't report the
+        // unknown keys of a config it doesn't get.
+        config.validate().map_err(|e| {
+            if config.unknown_keys.is_empty() {
+                return e;
+            }
+            anyhow::anyhow!(
+                "{e:#} (the config file has keys Gru doesn't know, maybe misspelled: {})",
+                config.unknown_keys.join(", ")
+            )
+        })?;
+        UNKNOWN_HOST_KEYS.call_once(|| {});
 
         Ok(config)
     }
@@ -2077,7 +2166,12 @@ impl LabConfig {
                 "No repositories configured. Add repos to config.toml or use --repos flag"
             );
         }
+        self.validate_settings()
+    }
 
+    /// Everything [`Self::validate`] checks, except that `daemon.repos` isn't
+    /// empty: only `gru lab` needs that.
+    pub(crate) fn validate_settings(&self) -> Result<()> {
         if self.daemon.max_slots == 0 {
             anyhow::bail!("max_slots must be at least 1");
         }
@@ -2872,6 +2966,37 @@ impl LabConfig {
             }
         }
         out
+    }
+
+    /// What to tell the user about each of [`Self::repo_override_host_mismatches`].
+    pub(crate) fn repo_override_warnings(&self) -> Vec<String> {
+        self.repo_override_host_mismatches()
+            .into_iter()
+            .map(|(spec, entry)| {
+                format!(
+                    "[repos.\"{spec}\"] names the same owner/repo as daemon.repos entry '{entry}' \
+                     but on a different host, so it won't apply to that repo. Use the same host \
+                     form as the daemon.repos entry (e.g. [repos.\"{entry}\"])."
+                )
+            })
+            .collect()
+    }
+
+    /// The repos in `daemon.repos`, then those only in `[repos.*]`, each once:
+    /// the spec as written, and `(host, owner, repo)`.
+    pub(crate) fn configured_repos(&self) -> Vec<(&str, (String, String, String))> {
+        let registry = HostRegistry::from_config(self);
+        let mut seen = std::collections::HashSet::new();
+        self.daemon
+            .repos
+            .iter()
+            .chain(sorted_repo_keys(self))
+            .filter_map(|spec| {
+                let (host, owner, repo) = parse_repo_entry_with_hosts(spec, &self.github_hosts)?;
+                seen.insert(canonical_repo_key(&registry, &host, &owner, &repo))
+                    .then_some((spec.as_str(), (host, owner, repo)))
+            })
+            .collect()
     }
 
     /// Get poll interval as Duration
@@ -4613,17 +4738,12 @@ repos = ["corp:team/app"]
             })
             .collect::<Vec<_>>()
             .join("\n");
-        // Use serde_ignored to detect fields in the example that don't exist
-        // in LabConfig (e.g., renamed or stale fields). Plain toml::from_str
-        // silently ignores unknown fields since the structs don't use
-        // #[serde(deny_unknown_fields)].
-        let mut ignored = Vec::new();
+        // Detects fields in the example that don't exist in LabConfig (e.g.,
+        // renamed or stale fields), which plain toml::from_str ignores.
         let deserializer = toml::Deserializer::parse(&uncommented)
             .expect("docs/config.example.toml should be valid TOML");
-        let _config: LabConfig = serde_ignored::deserialize(deserializer, |path| {
-            ignored.push(path.to_string());
-        })
-        .expect("docs/config.example.toml should parse against LabConfig");
+        let (_config, ignored) = deserialize_with_unknown_keys(deserializer)
+            .expect("docs/config.example.toml should parse against LabConfig");
         assert!(
             ignored.is_empty(),
             "docs/config.example.toml contains fields not recognized by LabConfig: {:?}",
@@ -6017,6 +6137,83 @@ backend = "claude"
         let toml = toml::to_string(&config).unwrap();
         assert!(toml.contains("questions"), "{toml}");
         assert_eq!(unknown_host_key_warnings(&toml), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_load_lists_unknown_keys() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(
+            b"typo = 1\n[daemon]\nrepos = [\"a/b\"]\nmax_slotz = 9\n[daemon.logs]\nx = 1\n\
+              [github_hosts.\"my host\"]\nhost = \"ghe.corp.com\"\nweb_urll = \"x\"\n",
+        )
+        .unwrap();
+        let mut keys = LabConfig::load(file.path()).unwrap().unknown_keys;
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "daemon.logs.x",
+                "daemon.max_slotz",
+                "github_hosts.\"my host\".web_urll",
+                "typo"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_redact_hides_credentials_only() {
+        for (text, expected) in [
+            ("'https://u:se'cret@h.com/o/r'.", "'https://***@h.com/o/r'."),
+            ("repo 'u:se'cret@h.com/o/r'", "repo '***@h.com/o/r'"),
+            (
+                "[repos.\"tok@h.com/o/r\"]: x",
+                "[repos.\"***@h.com/o/r\"]: x",
+            ),
+            ("'git@github.com:o/r'", "'git@github.com:o/r'"),
+            ("ssh://git@h.com/o/r", "ssh://git@h.com/o/r"),
+            ("[repos.\"o/r\"]: no 'x'", "[repos.\"o/r\"]: no 'x'"),
+        ] {
+            assert_eq!(redact(text), expected);
+        }
+    }
+
+    #[test]
+    fn test_load_names_unknown_keys_in_validation_errors() {
+        let load_err = |toml: &str| {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(toml.as_bytes()).unwrap();
+            format!("{:#}", LabConfig::load(file.path()).unwrap_err())
+        };
+        let err = load_err("[daemon]\nrepoz = [\"a/b\"]\n");
+        assert!(err.contains("No repositories configured"), "{err}");
+        assert!(err.contains("daemon.repoz"), "{err}");
+
+        let err = load_err("[daemon]\nrepos = []\n");
+        assert!(!err.contains("doesn't know"), "{err}");
+    }
+
+    #[test]
+    fn test_load_parse_errors_show_the_line() {
+        for toml in ["[daemon\n", "[daemon]\nmax_slots = \"two\"\n"] {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(toml.as_bytes()).unwrap();
+            let expected = toml::from_str::<LabConfig>(toml).unwrap_err().to_string();
+            assert!(expected.contains(" | "), "{expected}");
+            let err = format!("{:#}", LabConfig::load(file.path()).unwrap_err());
+            assert!(err.contains(&expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_configured_repos_lists_each_repo_once() {
+        let config: LabConfig = toml::from_str(
+            "[github_hosts.corp]\nhost = \"ghe.corp.com\"\n\
+             [daemon]\nrepos = [\"a/b\", \"corp:x/y\"]\n\
+             [repos.\"A/B\"]\n[repos.\"ghe.corp.com/x/y\"]\n[repos.\"c/d\"]\n",
+        )
+        .unwrap();
+        let specs: Vec<&str> = config.configured_repos().iter().map(|r| r.0).collect();
+        assert_eq!(specs, ["a/b", "corp:x/y", "c/d"]);
     }
 
     #[test]

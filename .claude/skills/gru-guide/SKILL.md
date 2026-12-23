@@ -70,6 +70,7 @@ Key commands to know:
 |---------|-------------|
 | `gru init owner/repo` | Initialize Gru for a repo (creates bare mirror and labels, adds it to `daemon.repos`) |
 | `gru lab` | Run the Lab: polls for `gru:todo` issues and spawns a Minion for each |
+| `gru config check` | Validate `~/.gru/config.toml`, report unknown keys, show the agent for each repo |
 | `gru status` | List all active Minions |
 | `gru logs <minion-id>` | Stream a Minion's events |
 | `gru attach <minion-id>` | Take over a Minion's session interactively |

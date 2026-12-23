@@ -316,15 +316,11 @@ pub(crate) async fn handle_lab(
     for line in monitored_repo_lines(&config) {
         tprintln!("{}", line);
     }
-    for (spec, entry) in config.repo_override_host_mismatches() {
-        log::warn!(
-            "⚠️  [repos.\"{}\"] names the same owner/repo as daemon.repos entry '{}' but on a \
-             different host, so it won't apply to that repo. Use the same host form as the \
-             daemon.repos entry (e.g. [repos.\"{}\"]).",
-            spec,
-            entry,
-            entry
-        );
+    for warning in config.repo_override_warnings() {
+        log::warn!("⚠️  {warning}");
+    }
+    for key in &config.unknown_keys {
+        log::warn!("⚠️  Ignoring unknown key in the config file: {key}");
     }
 
     // Print version notification if already available — never waits.
