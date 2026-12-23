@@ -17,6 +17,13 @@ pub(crate) fn handle_config_check(path: Option<PathBuf>, quiet: bool) -> Result<
     let path = path
         .or_else(current_config_path)
         .context("Failed to determine home directory")?;
+    // clap rejects an empty `--config`.
+    if path.as_os_str().is_empty() {
+        anyhow::bail!(
+            "{} is set but empty. Unset it to check ~/.gru/config.toml, or use --config",
+            crate::labels::GRU_CONFIG_PATH_ENV
+        );
+    }
     let shown = path.display();
     if !path
         .try_exists()

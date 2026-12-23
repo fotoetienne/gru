@@ -89,6 +89,16 @@ fn missing_file() {
 }
 
 #[test]
+fn empty_config_path_variable() {
+    let (code, _, stderr) = run(check(&fixture("")).env("GRU_CONFIG_PATH", ""));
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("GRU_CONFIG_PATH is set but empty"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn config_flag_and_env_choose_the_file() {
     let fixture = fixture("[daemon]\nmax_slots = 0\n");
     let good = fixture.root.path().join("good.toml");

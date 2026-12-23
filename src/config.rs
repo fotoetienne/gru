@@ -1992,7 +1992,17 @@ impl LabConfig {
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
         config.unknown_keys = unknown_keys;
 
-        config.validate()?;
+        // A misspelled key may be the reason, and the caller can't report the
+        // unknown keys of a config it doesn't get.
+        config.validate().map_err(|e| {
+            if config.unknown_keys.is_empty() {
+                return e;
+            }
+            anyhow::anyhow!(
+                "{e:#} (the config file has keys Gru doesn't know, maybe misspelled: {})",
+                config.unknown_keys.join(", ")
+            )
+        })?;
         UNKNOWN_HOST_KEYS.call_once(|| {});
 
         Ok(config)
@@ -6144,6 +6154,21 @@ backend = "claude"
                 "typo"
             ]
         );
+    }
+
+    #[test]
+    fn test_load_names_unknown_keys_in_validation_errors() {
+        let load_err = |toml: &str| {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(toml.as_bytes()).unwrap();
+            format!("{:#}", LabConfig::load(file.path()).unwrap_err())
+        };
+        let err = load_err("[daemon]\nrepoz = [\"a/b\"]\n");
+        assert!(err.contains("No repositories configured"), "{err}");
+        assert!(err.contains("daemon.repoz"), "{err}");
+
+        let err = load_err("[daemon]\nrepos = []\n");
+        assert!(!err.contains("doesn't know"), "{err}");
     }
 
     #[test]
