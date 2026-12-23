@@ -211,7 +211,7 @@ claude --print \
 - Idle limit: 5 minutes with no output and no process activity (`STREAM_TIMEOUT_SECS = 300`)
 - Idle limit while waiting on the model or a subagent: 10 minutes (`MODEL_IDLE_TIMEOUT_SECS = 600`)
 - Inactivity warning: 5 minutes (`INACTIVITY_WARNING_SECS = 300`)
-- A build waiting for a job slot (`build_jobs.rs`) counts as activity
+- A build without a job slot (`build_jobs.rs`) needs no exception: it can always run one job, which counts as activity
 - Hard cap: 20 minutes without an event, even if processes are busy (`INACTIVITY_STUCK_SECS = 1200`)
 - Optional timeout flag: `gru do 42 --timeout 10m` (exits if task exceeds duration)
 

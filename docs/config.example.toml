@@ -109,13 +109,18 @@
 # job per Minion. If a Minion runs several builds at once, each further one adds a
 # job on top. A plain `make` and Cargo before 1.70 aren't limited.
 #
+# Gru reads the value when it starts an agent. If Minions run with different values,
+# for example because `gru lab --config` uses another file, the highest one applies
+# to them together.
+#
 # This also applies to `gru attach`, but not to `gru chat` and `gru pm`, which
 # aren't Minions.
 #
 # If a Cargo.lock has a crate that runs `make` (such as openssl-src or cmake), or
 # is missing, and GNU Make is older than 4.4, as on macOS, the jobs can't be shared.
 # Each build is then limited to half of build_jobs through CARGO_BUILD_JOBS, unless
-# Cargo's config sets `build.jobs`. Gru checks this when it starts the agent. If such a crate is added later, `make` fails
+# Cargo's config sets `build.jobs`; there is no limit for all of them together then.
+# Gru checks this when it starts the agent. If such a crate is added later, `make` fails
 # with "invalid --jobserver-fds string"; `env -u CARGO_MAKEFLAGS cargo ...` helps.
 #
 # Tests aren't limited together. Each test run gets half of build_jobs as its

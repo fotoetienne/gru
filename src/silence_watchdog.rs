@@ -331,13 +331,6 @@ impl SilenceWatchdog {
         self.sample = Some(sample);
     }
 
-    /// Records that a build of the agent is waiting for a job slot, because other
-    /// Minions are using them all (see `build_jobs`). It may be idle until it gets
-    /// one, so this counts as activity. The hard cap still applies.
-    pub(crate) fn on_waiting_build(&mut self, now: Instant) {
-        self.last_tree_activity = Some(now);
-    }
-
     /// Returns an error if the agent is stuck, and warns once per silence that
     /// lasts past the warning threshold.
     pub(crate) fn check(&mut self, now: Instant) -> Result<(), AgentRunnerError> {
@@ -646,19 +639,6 @@ mod tests {
         assert!(dog.last_tree_activity.is_none());
         assert!(dog.check(later + secs(STREAM_TIMEOUT_SECS - 1)).is_ok());
         assert!(dog.check(later + secs(STREAM_TIMEOUT_SECS)).is_err());
-    }
-
-    #[test]
-    fn test_waiting_build_is_not_idle_until_hard_cap() {
-        let (mut dog, start) = watchdog(&[tool_use("a")]);
-        for at in (30..INACTIVITY_STUCK_SECS).step_by(30) {
-            dog.on_waiting_build(start + secs(at));
-            assert!(dog.check(start + secs(at)).is_ok(), "{at}");
-        }
-        assert!(matches!(
-            dog.check(start + secs(INACTIVITY_STUCK_SECS)),
-            Err(AgentRunnerError::InactivityStuck { .. })
-        ));
     }
 
     #[test]

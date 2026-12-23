@@ -326,7 +326,8 @@ where
 {
     backend.preflight(&cmd)?;
     make_non_interactive(&mut cmd);
-    let build_jobs = crate::build_jobs::limit(&mut cmd).await;
+    // Lends slots to the agent's builds until this function returns.
+    let _build_jobs = crate::build_jobs::limit(&mut cmd).await;
     // Ensure stdout is piped so we can read the agent's event stream.
     // This is defensive — backends should already set this in build_command(),
     // but forcing it here prevents silent failures from misconfigured commands.
@@ -472,9 +473,6 @@ where
                         watchdog.on_output(Instant::now());
                     } else {
                         watchdog.sample_activity(child.id()).await;
-                        if build_jobs.as_ref().is_some_and(|pool| pool.is_waiting()) {
-                            watchdog.on_waiting_build(Instant::now());
-                        }
                     }
                     watchdog.check(Instant::now())?;
                     continue;
@@ -1435,7 +1433,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_agent_gets_job_pool_and_isnt_stuck_while_waiting_for_it() {
+    fn test_build_without_a_slot_is_only_stuck_if_idle() {
         use fs2::FileExt;
         let tmp = tempfile::tempdir().unwrap();
         let _workspace = crate::workspace::set_test_workspace(tmp.path().join("gru")).unwrap();
@@ -1480,15 +1478,22 @@ mod tests {
                 ))
             })
         };
-        // Has the pipe open, like a build, but is idle for longer than allowed.
+        // Has the pipe open, like a build, and gets no slot. Its one job keeps it
+        // busy for longer than an agent may be idle.
         let waiting = r#"printf %s "$CARGO_MAKEFLAGS" > "$OUT"
-            exec 3<>"${CARGO_MAKEFLAGS##*fifo:}" && exec sleep 4"#;
-        assert!(run(waiting).unwrap().status.success());
+            exec 3<>"${CARGO_MAKEFLAGS##*fifo:}"
+            (sleep 4; kill $$) & while :; do :; done"#;
+        assert_eq!(
+            run(waiting).unwrap().status.code(),
+            None,
+            "ended by its own kill"
+        );
         let flags = std::fs::read_to_string(&out).unwrap();
         assert!(flags.starts_with("-j --jobserver-auth=fifo:/"), "{flags}");
 
-        // The same silence without a build is still a stuck agent.
-        let err = run("exec sleep 4").unwrap_err();
+        // Tests that hang have the pipe open too, but are idle.
+        let hung = r#"exec 3<>"${CARGO_MAKEFLAGS##*fifo:}" && exec sleep 4"#;
+        let err = run(hung).unwrap_err();
         assert!(is_stuck_or_timeout_error(&err));
     }
 

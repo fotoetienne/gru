@@ -11,13 +11,17 @@
 //! a killed build takes its bytes with it, and nobody could tell how many are
 //! missing. With a pipe per run, they come back as soon as no process of that run
 //! has the pipe open. If another build of the run still has it open, they come back
-//! once no job has ended for a few minutes (`LOST_AFTER`).
+//! once the run's builds have neither taken nor given back any for a few minutes
+//! (`LOST_AFTER`).
 //!
 //! Every build may run one job without asking the jobserver, so one that gets no
-//! slot is slow but doesn't hang, even if Gru is gone. That job needs a slot too:
-//! while a run with a build has none for it, the brokers of the others lend no more
-//! slots and take back what they can. So the number of jobs settles at the limit,
-//! or at one per run if more runs than that are building.
+//! slot is slow but doesn't hang, even if Gru is gone. The silence watchdog needs no
+//! exception for it: that job keeps it busy, and a build that is idle waits for
+//! something else.
+//!
+//! That job needs a slot too: while a run with a build has none for it, the brokers
+//! of the others lend no more slots and take back what they can. So the number of
+//! jobs settles at the limit, or at one per run if more runs than that are building.
 //!
 //! This is per run, not per build: a broker can tell that its pipe is in use, but
 //! not by how many builds. Each further build that one run has going at the same
@@ -159,11 +163,7 @@ struct Project {
 
 impl Project {
     fn read(checkout: &Path, cargo_home: Option<&Path>) -> Self {
-        let mut project = Self {
-            uses_make: checkout.join("Cargo.toml").exists()
-                && !checkout.join("Cargo.lock").exists(),
-            ..Self::default()
-        };
+        let mut project = Self::default();
         // Cargo also reads the config of each parent directory.
         for dir in checkout.ancestors().skip(1) {
             project.read_cargo_config(&dir.join(".cargo"));
@@ -171,17 +171,25 @@ impl Project {
         if let Some(dir) = cargo_home {
             project.read_cargo_config(dir);
         }
-        project.read_dir(checkout, 3);
+        project.read_dir(checkout, 3, false);
         project
     }
 
-    fn read_dir(&mut self, dir: &Path, depth: u32) {
+    /// `locked`: whether a parent directory in the checkout has a `Cargo.lock`.
+    fn read_dir(&mut self, dir: &Path, depth: u32, mut locked: bool) {
         if let Ok(lock) = std::fs::read_to_string(dir.join("Cargo.lock")) {
+            locked = true;
             self.uses_make |= lock.lines().any(|line| {
                 line.strip_prefix("name = \"")
                     .and_then(|rest| rest.strip_suffix('"'))
                     .is_some_and(|name| MAKE_CRATES.contains(&name))
             });
+        } else if dir.join("Cargo.toml").exists() {
+            // With a lock file above, this is most likely a member of that
+            // workspace, unless it is a workspace itself.
+            let own_workspace =
+                || read_toml(&dir.join("Cargo.toml")).is_some_and(|m| m.contains_key("workspace"));
+            self.uses_make |= !locked || own_workspace();
         }
         self.read_cargo_config(&dir.join(".cargo"));
         self.read_nextest_config(&dir.join(".config/nextest.toml"));
@@ -195,7 +203,7 @@ impl Project {
                 && name != "node_modules"
                 && !name.to_string_lossy().starts_with('.')
             {
-                self.read_dir(&entry.path(), depth - 1);
+                self.read_dir(&entry.path(), depth - 1, locked);
             }
         }
     }
@@ -271,9 +279,6 @@ impl JobPool {
     fn pipe(&self) -> &Path {
         Path::new("")
     }
-    pub(crate) fn is_waiting(&self) -> bool {
-        false
-    }
 }
 
 #[cfg(unix)]
@@ -285,9 +290,8 @@ mod pool {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc};
-    use std::time::Duration;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant, SystemTime};
 
     /// How often the broker looks at its pipe.
     const TICK: Duration = Duration::from_millis(100);
@@ -300,10 +304,10 @@ mod pool {
     /// Fewer can pass, such as a system that is out of file descriptors.
     const MAX_FAILURES: u32 = 600;
 
-    /// If builds have slots, and none of their jobs has ended for this long, the
-    /// slots were lost with a killed build. If they weren't, there are more jobs
-    /// than there should be for a while.
-    pub(super) const LOST_AFTER: Duration = Duration::from_secs(180);
+    /// If builds have slots, but took none and gave none back for this long, the
+    /// slots were lost with a killed build. If they weren't, because all jobs take
+    /// that long, there are more jobs than there should be until they end.
+    const LOST_AFTER: Duration = Duration::from_secs(180);
 
     const DIR_PREFIX: &str = "gru-build-jobs-";
 
@@ -314,7 +318,6 @@ mod pool {
         dir: tempfile::TempDir,
         /// Lock on `dir`, which tells other processes that it is in use.
         _dir_lock: File,
-        waiting: Arc<AtomicBool>,
         /// Dropped to stop the broker.
         stop: Option<mpsc::Sender<()>>,
         broker: Option<std::thread::JoinHandle<()>>,
@@ -336,10 +339,8 @@ mod pool {
             let pipe = pipe_in(dir.path());
             create_pipe(&pipe)?;
 
-            let waiting = Arc::new(AtomicBool::new(false));
             let mut broker = Broker::new(pipe, Slots::new(slots_dir, jobs))?;
             let (stop, stopped) = mpsc::channel::<()>();
-            let shared = waiting.clone();
             let thread = std::thread::Builder::new()
                 .name("build-jobs".into())
                 .spawn(move || {
@@ -357,14 +358,11 @@ mod pool {
                                 }
                             }
                         }
-                        shared.store(broker.waiting, Ordering::Relaxed);
                     }
-                    shared.store(false, Ordering::Relaxed);
                 })?;
             Ok(Self {
                 dir,
                 _dir_lock: dir_lock,
-                waiting,
                 stop: Some(stop),
                 broker: Some(thread),
             })
@@ -372,11 +370,6 @@ mod pool {
 
         pub(super) fn pipe(&self) -> PathBuf {
             pipe_in(self.dir.path())
-        }
-
-        /// Whether a build of this run has no slot because all are taken.
-        pub(crate) fn is_waiting(&self) -> bool {
-            self.waiting.load(Ordering::Relaxed)
         }
     }
 
@@ -492,7 +485,14 @@ mod pool {
         /// Ticks to wait before the next offer.
         pause: u32,
         backoff: u32,
-        pub(super) waiting: bool,
+        /// When the builds last took a slot or gave one back, as far as Gru saw.
+        last_used: Instant,
+        /// When something was last put into the pipe. Taking doesn't change it.
+        last_write: SystemTime,
+        /// Whether the last tick offered slots.
+        offered: bool,
+        /// [`LOST_AFTER`], except in tests.
+        pub(super) lost_after: Duration,
     }
 
     fn open_reader(path: &Path) -> io::Result<File> {
@@ -525,7 +525,10 @@ mod pool {
                 offer: 1,
                 pause: 0,
                 backoff: 1,
-                waiting: false,
+                last_used: Instant::now(),
+                last_write: SystemTime::UNIX_EPOCH,
+                offered: false,
+                lost_after: LOST_AFTER,
             })
         }
 
@@ -534,6 +537,12 @@ mod pool {
             // it. Another Minion may need it.
             let unused = self.drain()?;
             self.lent.truncate(self.lent.len().saturating_sub(unused));
+            let taken = std::mem::take(&mut self.offered) && unused == 0;
+            if self.written()? || taken || self.lent.is_empty() {
+                self.last_used = Instant::now();
+            } else if self.last_used.elapsed() >= self.lost_after {
+                self.lent.clear();
+            }
 
             if !self.in_use()? {
                 // Bytes that a killed build had are gone, so nothing is lent.
@@ -543,19 +552,16 @@ mod pool {
                 self.offer = 1;
                 self.pause = 0;
                 self.backoff = 1;
-                self.waiting = false;
                 return Ok(());
             }
             if self.own_job.is_none() {
                 self.own_job = self.slots.take();
                 if self.own_job.is_none() {
                     self.asking = self.asking.take().or_else(|| self.slots.ask());
-                    self.waiting = true;
                     return Ok(());
                 }
                 self.asking = None;
             }
-            self.waiting = false;
 
             if unused > 0 {
                 // Cargo keeps the pipe open while it runs tests, so nobody may
@@ -565,9 +571,6 @@ mod pool {
                 self.backoff = (self.backoff * 2).min(MAX_PAUSE);
             } else if !self.lent.is_empty() {
                 self.backoff = 1;
-                if self.last_return()? >= LOST_AFTER {
-                    self.lent.clear();
-                }
             }
             if self.slots.wanted() {
                 return self.take_back();
@@ -591,14 +594,17 @@ mod pool {
                 self.pause = 1;
             } else {
                 self.offer = (offered * 2).min(self.slots.count);
+                self.offered = true;
+                // Only what the builds write says something about them.
+                self.written()?;
             }
             Ok(())
         }
 
-        /// How long ago a byte was put into the pipe, by a build or by Gru.
-        fn last_return(&self) -> io::Result<Duration> {
-            let modified = self.writer.metadata()?.modified()?;
-            Ok(modified.elapsed().unwrap_or_default())
+        /// Whether something was put into the pipe since the last call.
+        fn written(&mut self) -> io::Result<bool> {
+            let at = self.writer.metadata()?.modified()?;
+            Ok(std::mem::replace(&mut self.last_write, at) != at)
         }
 
         /// Waits a moment for a job to end, to get its slot before the build uses
@@ -720,6 +726,16 @@ mod tests {
         );
         write("Cargo.lock", "cmake-parser");
         write("target/package/x/Cargo.lock", "cmake");
+        assert!(!Project::read(tmp.path(), None).uses_make);
+        // Without its own lock file, it is a member, or has none yet.
+        let native = tmp.path().join("crates/native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(native.join("Cargo.toml"), "[package]\n").unwrap();
+        assert!(!Project::read(tmp.path(), None).uses_make);
+        assert!(Project::read(&tmp.path().join("crates"), None).uses_make);
+        std::fs::write(native.join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert!(Project::read(tmp.path(), None).uses_make);
+        write("crates/native/Cargo.lock", "serde");
         assert!(!Project::read(tmp.path(), None).uses_make);
         write("crates/native/Cargo.lock", "openssl-src");
         assert!(Project::read(tmp.path(), None).uses_make);
@@ -881,7 +897,6 @@ mod tests {
                 broker.tick().unwrap();
             }
             assert_eq!(f.free(), 3);
-            assert!(!broker.waiting);
         }
 
         #[test]
@@ -895,8 +910,7 @@ mod tests {
             // One slot is for the job a build runs without asking.
             assert_eq!(fill(&mut a, &mut build_a), 3);
             assert_eq!(fill(&mut b, &mut build_b), 0);
-            assert!(b.waiting);
-            assert!(!a.waiting, "it can run its own job");
+            assert!(b.own_job.is_none());
 
             // The next job that ends makes room for b's own, although there are
             // more to do in a.
@@ -909,7 +923,6 @@ mod tests {
             // What a doesn't need any more goes to b.
             build_a.write_all(b"++").unwrap();
             a.tick().unwrap();
-            assert!(!a.waiting);
             assert_eq!(fill(&mut b, &mut build_b), 2);
         }
 
@@ -942,10 +955,13 @@ mod tests {
             let build_c = build(&pipe_c);
             assert_eq!(fill(&mut a, &mut build_a), 0);
             c.tick().unwrap();
-            assert!(c.waiting);
+            assert!(c.own_job.is_none());
+            assert_eq!(fill(&mut a, &mut build_a), 0);
+            build_a.write_all(b"+").unwrap();
             drop(build_c);
             c.tick().unwrap();
-            assert!(!c.waiting);
+            // So a may use the slot of the job that ended again.
+            assert_eq!(fill(&mut a, &mut build_a), 1);
         }
 
         #[test]
@@ -966,16 +982,38 @@ mod tests {
         fn test_slots_of_killed_build_come_back_during_another_one() {
             let f = Fixture::new(4);
             let (mut broker, pipe) = f.broker("a");
+            broker.lost_after = std::time::Duration::from_millis(200);
             let mut killed = build(&pipe);
-            assert_eq!(fill(&mut broker, &mut killed), 3);
-            let mut next = build(&pipe);
+            broker.tick().unwrap();
+            assert_eq!(take_jobs(&mut killed), 1);
+            // Runs tests: has the pipe open, but wants no slots. What Gru offers
+            // in vain mustn't look as if slots were in use.
+            let _running_tests = build(&pipe);
             drop(killed);
-            assert_eq!(fill(&mut broker, &mut next), 0);
+            let start = std::time::Instant::now();
+            while !broker.lent.is_empty() || f.free() < 3 {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                broker.tick().unwrap();
+            }
+            assert!(start.elapsed() >= broker.lost_after);
+        }
 
-            let old = std::time::SystemTime::now() - LOST_AFTER;
-            let times = std::fs::FileTimes::new().set_modified(old);
-            next.set_times(times).unwrap();
-            assert_eq!(fill(&mut broker, &mut next), 3);
+        #[test]
+        fn test_slots_in_use_are_not_taken_for_lost() {
+            let f = Fixture::new(4);
+            let (mut broker, pipe) = f.broker("a");
+            let mut build = build(&pipe);
+            assert_eq!(fill(&mut broker, &mut build), 3);
+            broker.lost_after = std::time::Duration::from_millis(100);
+            for _ in 0..30 {
+                // A job ends, and the next one starts.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                build.write_all(b"+").unwrap();
+                assert_eq!(take_jobs(&mut build), 1);
+                broker.tick().unwrap();
+                assert_eq!(broker.lent.len(), 3);
+            }
         }
 
         #[test]
@@ -1003,7 +1041,6 @@ mod tests {
                 broker.tick().unwrap();
                 offered += broker.lent.len();
                 assert!(broker.lent.len() <= 1);
-                assert!(!broker.waiting);
             }
             assert!((1..=15).contains(&offered), "{offered}");
         }
@@ -1035,7 +1072,6 @@ mod tests {
                 .unwrap();
             build.read_exact(&mut [0]).unwrap();
             assert_eq!(f.free(), 0);
-            assert!(!pool.is_waiting());
             drop(pool);
             assert_eq!(f.free(), 2);
             assert!(!pipe.exists());
@@ -1069,8 +1105,7 @@ mod tests {
                 std::fs::create_dir(&path).unwrap();
                 std::fs::write(path.join("jobs"), "").unwrap();
                 let file = File::open(&path).unwrap();
-                let times = std::fs::FileTimes::new().set_modified(modified);
-                file.set_times(times).unwrap();
+                crate::lab_log::set_mtime(&file, modified).unwrap();
                 (path, file)
             };
             let (abandoned, _) = dir("gru-build-jobs-a", old);
