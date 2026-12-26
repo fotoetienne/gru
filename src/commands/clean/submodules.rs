@@ -230,7 +230,8 @@ async fn has_unpushed_commits(repo: &Path) -> Result<bool> {
     command.args(["--not", "--remotes"]);
     let commits = output(command).await?;
     // In a shallow clone, the checked-out commit may be on no branch git knows.
-    // Those whose parents are missing were fetched, though.
+    // Those whose parents are missing were fetched, though. With a depth above 1,
+    // that isn't the checked-out one, which then can't be told from a local one.
     let fetched = match std::fs::read(repo.join("shallow")) {
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         content => content.context("can't read its list of shallow commits")?,

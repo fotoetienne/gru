@@ -900,6 +900,24 @@ async fn pr_is_open(host: &str, repo: &str, pr: &str) -> bool {
         })
 }
 
+/// Describes the work in a cleanable checkout, to tell the user what will happen.
+async fn checkout_status(checkout: &Path) -> String {
+    let Ok(files) = check_worktree_files(checkout).await else {
+        return "unknown (unable to check)".to_string();
+    };
+    if files.has_modified && !files.only_ephemeral {
+        return format!("dirty ({} - requires --force)", files.summary());
+    }
+    if let Err(reason) = submodules::check(checkout).await {
+        return format!("{reason:#} (requires --force)");
+    }
+    if files.has_modified {
+        "dirty (ephemeral files only - will auto-force)".to_string()
+    } else {
+        "clean".to_string()
+    }
+}
+
 /// Display the scan results: skipped worktrees, cleanable worktrees, and orphaned entries.
 ///
 /// Returns `false` if there is nothing to clean (early exit).
@@ -987,22 +1005,7 @@ async fn display_scan_results(ws: &workspace::Workspace, scan: &ScanResult) -> b
             println!("    Branch: {}", branch_label(wt));
             println!("    Repo: {}", wt.repo);
 
-            // Check worktree dirty status to inform user what will happen
-            match check_worktree_files(&wt.path).await {
-                Ok(file_status) => {
-                    if !file_status.has_modified {
-                        println!("    Status: clean");
-                    } else if file_status.only_ephemeral {
-                        println!("    Status: dirty (ephemeral files only - will auto-force)");
-                    } else {
-                        let summary = count_dirty_files(&file_status.porcelain);
-                        println!("    Status: dirty ({} - requires --force)", summary);
-                    }
-                }
-                Err(_) => {
-                    println!("    Status: unknown (unable to check)");
-                }
-            }
+            println!("    Status: {}", checkout_status(&wt.path).await);
             println!();
         }
     }
@@ -2359,8 +2362,8 @@ async fn remove_worktree(
         };
 
     // The wait for the barrier has no limit. git looks for changes itself right
-    // before it deletes, but not in a worktree with submodules, as it is forced.
-    if has_submodules {
+    // before it deletes, but not if it is forced.
+    if !force && (has_submodules || discards_ephemeral) {
         (has_submodules, discards_ephemeral) = match check_work().await {
             Ok(found) => found,
             Err(kept) => {
@@ -4285,31 +4288,82 @@ mod tests {
         }
     }
 
+    /// Like [`remove_merged`], but runs `change` while the removal waits for the
+    /// clean barrier.
+    async fn remove_merged_during(
+        ws: &workspace::Workspace,
+        wt: &worktree_scanner::Worktree,
+        change: impl FnOnce(),
+    ) -> Removal {
+        let state = tempfile::tempdir().unwrap();
+        let barrier = crate::minion_lock::CleanBarrier::enter_startup_in_dir(state.path());
+        let barrier = barrier.unwrap();
+        let change = async {
+            // By then, the removal likely waits. If not, the first check finds this.
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            change();
+            drop(barrier);
+        };
+        tokio::join!(remove_merged(ws, wt, state.path()), change).0
+    }
+
     /// git finds changes itself right before it deletes, but not if forced.
     #[tokio::test]
     async fn test_submodules_are_checked_again_after_the_barrier() {
         let root = tempfile::tempdir().unwrap();
         let (ws, wt, _) = setup_minion_worktree(root.path());
         let lib = add_submodule(root.path(), &wt.path);
-        let state = tempfile::tempdir().unwrap();
-        let barrier = crate::minion_lock::CleanBarrier::enter_startup_in_dir(state.path());
-        let barrier = barrier.unwrap();
-        let removal = remove_merged(&ws, &wt, state.path());
-        let change = async {
-            // By then, the removal likely waits. If not, the first check finds this.
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let removal = remove_merged_during(&ws, &wt, || {
             commit_file(&lib, "late.rs");
             run_git(&lib, &["checkout", "-q", "-b", "late"]);
             run_git(&lib, &["checkout", "-q", "main"]);
             run_git(&lib, &["reset", "-q", "--hard", "HEAD~1"]);
-            drop(barrier);
-        };
-        let (removal, ()) = tokio::join!(removal, change);
-        let Removal::Unpushed(reason) = removal else {
+        });
+        let Removal::Unpushed(reason) = removal.await else {
             panic!("should be kept");
         };
         assert!(reason.contains("submodule lib has commits"), "{reason}");
         assert!(lib.join("main.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn test_ephemeral_files_are_checked_again_after_the_barrier() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, _) = setup_minion_worktree(root.path());
+        std::fs::write(wt.path.join("run.log"), "").unwrap();
+        let file = wt.path.join("main.rs");
+        let removal = remove_merged_during(&ws, &wt, || std::fs::write(&file, "late").unwrap());
+        assert!(matches!(removal.await, Removal::Dirty(Some(_))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "late");
+    }
+
+    #[tokio::test]
+    async fn test_checkout_status_names_what_keeps_the_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let (_ws, wt, _) = setup_minion_worktree(root.path());
+        let lib = add_submodule(root.path(), &wt.path);
+        assert_eq!(checkout_status(&wt.path).await, "clean");
+        let log = wt.path.join("run.log");
+        std::fs::write(&log, "").unwrap();
+        let ephemeral = "dirty (ephemeral files only - will auto-force)";
+        assert_eq!(checkout_status(&wt.path).await, ephemeral);
+
+        // Whether there are ephemeral files or not.
+        run_git(&lib, &["checkout", "-q", "-b", "side"]);
+        commit_file(&lib, "side.rs");
+        run_git(&lib, &["checkout", "-q", "main"]);
+        let unpushed = "submodule lib has commits that aren't on any remote-tracking branch \
+                        (requires --force)";
+        assert_eq!(checkout_status(&wt.path).await, unpushed);
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(checkout_status(&wt.path).await, unpushed);
+
+        std::fs::write(wt.path.join("main.rs"), "changed").unwrap();
+        let dirty = "dirty (1 modified - requires --force)";
+        assert_eq!(checkout_status(&wt.path).await, dirty);
+        std::fs::remove_file(wt.path.join(".git")).unwrap();
+        let unknown = "unknown (unable to check)";
+        assert_eq!(checkout_status(&wt.path).await, unknown);
     }
 
     fn branch_tip(bare: &Path, branch: &str) -> String {
