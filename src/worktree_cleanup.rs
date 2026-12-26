@@ -787,6 +787,55 @@ mod tests {
         assert!(!dir.exists() && !f.has_branch("M001") && !f.registered("M001").await);
     }
 
+    /// Issue #1093.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_scan_removes_worktrees_with_submodules() {
+        let test = "worktree_cleanup::tests::test_scan_removes_worktrees_with_submodules";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let f = Fixture::new();
+        f.merged(120);
+        let library = f.home.join("remote/o/library.git");
+        fs::create_dir_all(&library).unwrap();
+        git(&library, &["init", "-q", "-b", "main"]);
+        commit(&library, "lib.rs");
+        let dir = f.minion("M001").await;
+        let checkout = dir.join("checkout");
+        let mut add = vec!["-c", "protocol.file.allow=always", "submodule", "add"];
+        add.extend(["-q", library.to_str().unwrap(), "library"]);
+        git(&checkout, &add);
+        git(&checkout, &["commit", "-q", "-m", "library"]);
+        f.set_head(&git(&checkout, &["rev-parse", "HEAD"]));
+
+        let submodule = checkout.join("library");
+        let kept = || async {
+            let state = f.scan().await;
+            assert!(submodule.join("lib.rs").exists());
+            assert!(f.has_branch("M001") && f.registered("M001").await);
+            state.kept.into_values().next().unwrap_or_default()
+        };
+        fs::write(submodule.join("new.rs"), "").unwrap();
+        assert_eq!(kept().await, "uncommitted changes (1 modified)");
+        fs::remove_file(submodule.join("new.rs")).unwrap();
+        fs::write(submodule.join("lib.rs"), "changed").unwrap();
+        assert_eq!(kept().await, "uncommitted changes (1 modified)");
+        git(&submodule, &["checkout", "-q", "lib.rs"]);
+
+        // On a branch that isn't checked out.
+        git(&submodule, &["checkout", "-q", "-b", "fix"]);
+        commit(&submodule, "fix.rs");
+        git(&submodule, &["checkout", "-q", "main"]);
+        let unpushed = "submodule library has commits that aren't pushed";
+        assert_eq!(kept().await, unpushed);
+        git(&submodule, &["push", "-q", "origin", "fix"]);
+
+        let state = f.scan().await;
+        assert!(state.kept.is_empty(), "{:?}", state.kept);
+        assert!(!dir.exists() && !f.has_branch("M001") && !f.registered("M001").await);
+        assert_eq!(f.archived("M001"), "M001");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_scan_waits_for_a_hanging_remote_once() {
         let test = "worktree_cleanup::tests::test_scan_waits_for_a_hanging_remote_once";

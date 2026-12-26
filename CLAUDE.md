@@ -97,7 +97,7 @@ git commit --no-verify
   - `prompt.rs` - Ad-hoc prompt execution (literal or from prompt files)
   - `prompts.rs` - Lists available prompt files
   - `status.rs` - Lists active Minions from registry
-  - `clean.rs` - Removes merged/closed worktrees
+  - `clean.rs` - Removes merged/closed worktrees (`clean/submodules.rs` checks that nothing in their submodules is lost; also used by the Lab's cleanup)
   - `path.rs` - Resolves Minion worktree paths
   - `attach.rs` - Attach terminal to a running Minion
   - `resume.rs` - Resume a stopped Minion
@@ -330,6 +330,12 @@ When making changes, keep docs in sync:
 - Remove worktrees from outside (not from within themselves)
 - Use `gh pr merge --auto` to avoid checkout conflicts on merge
 - Post-merge cleanup: remove worktree + delete branch from bare repo
+- Git removes a worktree with submodules only with `--force`, and then checks nothing, although their repositories (`modules` in the worktree's git directory, or a `.git` directory in the checkout) go with it. So `remove_worktree` in `clean.rs` runs `submodules::check` first and then forces the removal, for the Lab and for `gru clean` without `--force`:
+  - Uncommitted changes keep the worktree, and so do commits that no remote-tracking ref has: on local branches, a detached `HEAD` or the stash, in nested submodules, and in repositories left by submodules that the checked-out commit dropped
+  - So does a nested repository that `.gitmodules` doesn't list, and anything that can't be checked. The reason names the submodule, and `gru clean --force` removes the worktree anyway
+  - Remote-tracking refs are enough here, also for the Lab: a submodule has no merged PR to go by. Commits that only a tag has don't count, because a fetched tag can't be told from a local one
+  - The commits at which a shallow clone ends (`shallow` in its repository) count as pushed, because `git submodule update --depth 1` puts the checked-out commit on no ref
+  - If the checkout is already gone, git's record of the worktree is dropped with the submodules' repositories, unchecked
 
 ### Error Handling
 - Retry with exponential backoff for transient failures

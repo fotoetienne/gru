@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
 
+mod submodules;
+
 /// Check if a file path represents an ephemeral file that's safe to discard
 /// Ephemeral files include logs, build artifacts, IDE configs, etc.
 fn is_ephemeral_file(path: &Path) -> bool {
@@ -2044,7 +2046,8 @@ enum Removal {
     Dirty(Option<DirtySummary>),
     /// Kept because a Minion may be using it.
     InUse(String),
-    /// Kept because its branch has unpushed commits, or may have.
+    /// Kept because commits on its branch, or commits or files in its submodules,
+    /// exist nowhere else, or may not.
     Unpushed(String),
     /// Kept for another reason.
     Kept(String),
@@ -2308,6 +2311,19 @@ async fn remove_worktree(
         }
     }
 
+    // Before the last look at the files, which then shows a commit made in a
+    // submodule after this check as a change.
+    let mut has_submodules = false;
+    if !force && !gone {
+        match submodules::check(&wt.path).await {
+            Ok(found) => has_submodules = found,
+            Err(e) => {
+                claims.release(&newly_claimed);
+                return Ok(Removal::Unpushed(format!("{e:#}")));
+            }
+        }
+    }
+
     // The lock and PR-head waits above can take a while; re-read the checkout
     // status so auto-force never applies to edits made since the first check.
     // This must precede the final owner re-check, which is the last await
@@ -2404,8 +2420,10 @@ async fn remove_worktree(
     let entry_id = own_id.clone().filter(|id| !unattended && !is_elsewhere(id));
 
     // Decide whether to use --force flag
-    // If user specified --force, use it; otherwise auto-force if only ephemeral files
-    let force_needed = force || (has_modified && only_ephemeral);
+    // If user specified --force, use it; otherwise auto-force if only ephemeral files,
+    // or if git would refuse because of submodules, which were checked above
+    let ephemeral_changes = has_modified && only_ephemeral;
+    let force_needed = force || ephemeral_changes || has_submodules;
 
     // Build command arguments - need to store string values to avoid lifetime issues
     let mut cmd = Command::new("git");
@@ -2522,7 +2540,7 @@ async fn remove_worktree(
 
         let mode = if force {
             " (forced)"
-        } else if force_needed {
+        } else if ephemeral_changes {
             " (auto-forced for ephemeral files)"
         } else {
             ""
@@ -3694,12 +3712,14 @@ mod tests {
     }
 
     /// Lock acquirer backed by a temp state dir instead of ~/.gru/state.
-    fn locker(state: &Path) -> impl Fn(&str) -> Option<crate::minion_lock::MinionLock> + '_ {
+    pub(super) fn locker(
+        state: &Path,
+    ) -> impl Fn(&str) -> Option<crate::minion_lock::MinionLock> + '_ {
         move |id| crate::minion_lock::MinionLock::try_acquire_in_dir(state, id).ok()
     }
 
     /// Create a git repo at `dir` with one committed file.
-    fn init_repo_with_commit(dir: &Path) {
+    pub(super) fn init_repo_with_commit(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
@@ -3820,7 +3840,7 @@ mod tests {
     /// Workspace with a bare repo and one minion worktree at
     /// `work/owner/repo/minion/issue-1-M001/checkout`. Returns the workspace,
     /// the scan entry, and the minion dir.
-    fn setup_minion_worktree(
+    pub(super) fn setup_minion_worktree(
         root: &Path,
     ) -> (workspace::Workspace, worktree_scanner::Worktree, PathBuf) {
         let ws = workspace::Workspace::new_with_root(root.to_path_buf()).unwrap();
