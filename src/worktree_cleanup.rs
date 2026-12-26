@@ -787,6 +787,52 @@ mod tests {
         assert!(!dir.exists() && !f.has_branch("M001") && !f.registered("M001").await);
     }
 
+    /// Issue #1093.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_scan_removes_worktrees_with_submodules() {
+        let test = "worktree_cleanup::tests::test_scan_removes_worktrees_with_submodules";
+        if crate::github::fake_gh::run_in_child(test, &[]).is_some() {
+            return;
+        }
+        let f = Fixture::new();
+        f.merged(120);
+        let source = f.home.join("remote/o/lib.git");
+        fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "-q", "-b", "main"]);
+        commit(&source, "lib.rs");
+        let dir = f.minion("M001").await;
+        let checkout = dir.join("checkout");
+        let lib = checkout.join("libs/lib");
+        let add = ["submodule", "--quiet", "add", source.to_str().unwrap()];
+        let allow = ["-c", "protocol.file.allow=always"];
+        git(&checkout, &[&allow[..], &add, &["libs/lib"]].concat());
+        f.set_head(&commit(&checkout, "uses_lib.rs"));
+        let kept = || async {
+            let state = f.scan().await;
+            assert!(lib.join("lib.rs").exists() && f.has_branch("M001"));
+            assert!(f.registered("M001").await && f.archived("M001").is_empty());
+            state.kept.into_values().next().unwrap_or_default()
+        };
+
+        fs::write(lib.join("new.rs"), "").unwrap();
+        assert_eq!(kept().await, "uncommitted changes (1 modified)");
+        fs::remove_file(lib.join("new.rs")).unwrap();
+
+        // On a branch that isn't checked out.
+        git(&lib, &["checkout", "-q", "-b", "side"]);
+        commit(&lib, "side.rs");
+        git(&lib, &["checkout", "-q", "main"]);
+        let reason = "submodule libs/lib has commits that aren't on any remote-tracking branch";
+        assert_eq!(kept().await, reason);
+
+        git(&lib, &["push", "-q", "origin", "side"]);
+        let state = f.scan().await;
+        assert!(state.kept.is_empty(), "{:?}", state.kept);
+        assert!(!dir.exists() && !f.has_branch("M001") && !f.registered("M001").await);
+        assert!(!f.bare.join("worktrees/checkout").exists());
+        assert_eq!(f.archived("M001"), "M001");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_scan_waits_for_a_hanging_remote_once() {
         let test = "worktree_cleanup::tests::test_scan_waits_for_a_hanging_remote_once";

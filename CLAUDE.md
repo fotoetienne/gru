@@ -97,7 +97,7 @@ git commit --no-verify
   - `prompt.rs` - Ad-hoc prompt execution (literal or from prompt files)
   - `prompts.rs` - Lists available prompt files
   - `status.rs` - Lists active Minions from registry
-  - `clean.rs` - Removes merged/closed worktrees
+  - `clean.rs` - Removes merged/closed worktrees (`clean/submodules.rs` checks that nothing in their submodules would be lost)
   - `path.rs` - Resolves Minion worktree paths
   - `attach.rs` - Attach terminal to a running Minion
   - `resume.rs` - Resume a stopped Minion
@@ -330,6 +330,16 @@ When making changes, keep docs in sync:
 - Remove worktrees from outside (not from within themselves)
 - Use `gh pr merge --auto` to avoid checkout conflicts on merge
 - Post-merge cleanup: remove worktree + delete branch from bare repo
+- git removes a worktree with submodules only with `--force`, and then checks nothing itself. So the Lab, and `gru clean` without `--force`, first run `check` in `src/commands/clean/submodules.rs`, and again once they hold the clean barrier. The worktree stays if one of the submodules has
+  - commits on no remote-tracking branch (local branches, detached `HEAD`, stash)
+  - uncommitted changes. Each one's status is read by itself, as that of the worktree can leave them out
+  - files that `git status` doesn't check for changes (`git update-index --assume-unchanged` or `--skip-worktree`), whether they changed or not
+  - a rebase, merge or the like in progress, which may have set work aside that neither the status nor a ref shows
+  - worktrees of its own (`git worktree add` in the submodule)
+- It also stays if a nested repository was committed without an entry in `.gitmodules` (that may be the only place its files exist), if the directory of a submodule has files but no `.git` (it isn't initialized, or was dropped), whatever they are, or if any of this can't be checked. `gru clean --force` removes it in all these cases
+- "Submodules" includes nested ones, those whose repository is inside the checkout, and those that the checked-out commit doesn't have any more, as long as their repository is in `modules` in the git directory. If another repository has taken the place of a dropped one, that is checked too
+- Limits of the check for commits: the Lab trusts remote-tracking branches here, although it doesn't for the worktree's own branch, because submodules have no PR to go by. Tags are ignored, so a commit that only a local tag has is lost, and a submodule pinned to a commit that is on no remote branch (only on a tag, for example) keeps the worktree. In shallow clones, the commits in git's `shallow` file count as pushed, because they were fetched. With a depth of 1 (`shallow = true`) that includes the pinned one, but with a higher depth only its oldest fetched ancestor, so a submodule pinned behind its branch then keeps the worktree. Shallow submodules are clones of a single branch, in which `git push` creates no remote-tracking branch for others, so pushed work keeps the worktree until `git fetch origin <branch>:refs/remotes/origin/<branch>`. Commits that only the reflog has are lost, as in the worktree itself. If the checkout is already gone, `modules` isn't checked
+- Other limits: a record of a submodule's worktree that was deleted by hand keeps the worktree until `git worktree prune` in the submodule. If a commit moved a submodule and git left the old checkout behind, changes in that one are found only if git doesn't ignore its path
 
 ### Error Handling
 - Retry with exponential backoff for transient failures

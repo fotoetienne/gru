@@ -1287,6 +1287,25 @@ impl MinionInfo {
             .find(|(pid, start_time)| is_process_alive_with_start_time(*pid, *start_time))
     }
 
+    /// Records a worker this process just started. Returns `false`, and changes
+    /// nothing, if the entry already has another live process: the worker may
+    /// have recorded its agent's PID while we waited for the registry lock, and
+    /// nothing would restore that PID until the agent ends.
+    pub(crate) fn record_started_worker(&mut self, pid: u32, start_time: Option<i64>) -> bool {
+        let overtaken = self.pid.is_some_and(|recorded| {
+            recorded != pid
+                && recorded != std::process::id()
+                && is_process_alive_with_start_time(recorded, self.pid_start_time)
+        });
+        if overtaken {
+            return false;
+        }
+        self.pid = Some(pid);
+        self.pid_start_time = start_time;
+        self.mode = MinionMode::Autonomous;
+        true
+    }
+
     /// Like [`Self::is_running`], but on macOS/Linux also requires a recorded
     /// `pid_start_time`, so a legacy PID that may have been reused doesn't
     /// count. `gru do`'s existing-minion check and Lab's PID stamping both use
@@ -2624,6 +2643,39 @@ mod tests {
         // i32::MAX is the largest PID that can be safely cast; it should not be rejected
         // by the guard. It almost certainly doesn't exist, so the result is false.
         assert!(!is_process_alive(i32::MAX as u32));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_started_worker_does_not_replace_its_agent() {
+        let mut agent = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let agent_pid = agent.id();
+        let worker_pid = 4_194_304;
+        let mut info = test_support::minion_info();
+
+        // The worker recorded its agent first.
+        info.pid = Some(agent_pid);
+        info.pid_start_time = get_process_start_time(agent_pid);
+        let recorded = info.record_started_worker(worker_pid, Some(1));
+        let kept = info.pid;
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        assert!(!recorded);
+        assert_eq!(kept, Some(agent_pid));
+
+        // A process that has ended, this one, or none doesn't count.
+        for previous in [Some(agent_pid), Some(std::process::id()), None] {
+            info.pid = previous;
+            info.pid_start_time = previous.and_then(get_process_start_time);
+            info.mode = MinionMode::Stopped;
+            assert!(info.record_started_worker(worker_pid, Some(1)));
+            assert_eq!(info.pid, Some(worker_pid));
+            assert_eq!(info.pid_start_time, Some(1));
+            assert_eq!(info.mode, MinionMode::Autonomous);
+        }
     }
 
     #[test]
