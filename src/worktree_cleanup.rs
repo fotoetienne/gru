@@ -822,7 +822,7 @@ mod tests {
         git(&lib, &["checkout", "-q", "-b", "side"]);
         commit(&lib, "side.rs");
         git(&lib, &["checkout", "-q", "main"]);
-        let reason = "submodule libs/lib has commits that aren't on any remote branch";
+        let reason = "submodule libs/lib has commits that aren't on any remote-tracking branch";
         assert_eq!(kept().await, reason);
 
         git(&lib, &["push", "-q", "origin", "side"]);

@@ -72,7 +72,7 @@ impl Submodule {
             }
         }
         let unpushed = has_unpushed_commits(&self.git_dir).await?;
-        Ok(unpushed.then(|| "commits that aren't on any remote branch".to_string()))
+        Ok(unpushed.then(|| "commits that aren't on any remote-tracking branch".to_string()))
     }
 }
 
@@ -220,7 +220,8 @@ fn read_dir(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
 
 /// Whether the repository has commits that aren't known to be on a remote: on a
 /// branch, a detached `HEAD` or in the stash. There is no PR to go by, so the
-/// remote-tracking branches decide, also for the Lab.
+/// remote-tracking branches decide, also for the Lab. In a clone of a single
+/// branch, such as a shallow one, git doesn't create them for others it pushes.
 ///
 /// Tags don't count either way. Fetched ones needn't be on any branch, and can't
 /// be told from local ones.
@@ -383,7 +384,8 @@ mod tests {
         for (sub, name) in [("libs/lib", "libs/lib"), ("libs/lib/deep", "libs/lib/deep")] {
             let sub = f.wt.join(sub);
             commit_aside(&sub, "side");
-            let reason = format!("submodule {name} has commits that aren't on any remote branch");
+            let reason =
+                format!("submodule {name} has commits that aren't on any remote-tracking branch");
             assert_eq!(f.kept().await, reason);
             git(&sub, &["push", "-q", "origin", "side"]);
             assert!(f.may_go().await);
