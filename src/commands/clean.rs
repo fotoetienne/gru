@@ -2324,8 +2324,24 @@ async fn remove_worktree(
         }
     }
 
-    // The lock and PR-head waits above can take a while; re-read the checkout
-    // status so auto-force never applies to edits made since the first check.
+    // Acquire the exclusive clean barrier right before the final checks of files
+    // and owners and the destructive removal, so network calls like
+    // `tip_covered_by_merged_pr` above never hold the global barrier
+    // (issue #1032). Held through the deletion, until this returns.
+    let _clean_barrier =
+        match crate::minion_lock::CleanBarrier::enter_clean_in_dir_async(state_dir).await {
+            Ok(guard) => guard,
+            Err(e) => {
+                claims.release(&newly_claimed);
+                return Ok(Removal::Failed(format!(
+                    "Failed to acquire clean barrier: {e:#}"
+                )));
+            }
+        };
+
+    // The waits above, for locks and PR heads, can take a while; re-read the
+    // checkout status so auto-force never applies to edits made since the first
+    // check.
     // This must precede the final owner re-check, which is the last await
     // before removal.
     let (has_modified, only_ephemeral) = match check_files().await {
@@ -2343,21 +2359,6 @@ async fn remove_worktree(
             )));
         }
     };
-
-    // Acquire the exclusive clean barrier right before the final owner
-    // re-check and destructive removal, so network calls like
-    // `tip_covered_by_merged_pr` above never hold the global barrier
-    // (issue #1032). Held through the deletion, until this returns.
-    let _clean_barrier =
-        match crate::minion_lock::CleanBarrier::enter_clean_in_dir_async(state_dir).await {
-            Ok(guard) => guard,
-            Err(e) => {
-                claims.release(&newly_claimed);
-                return Ok(Removal::Failed(format!(
-                    "Failed to acquire clean barrier: {e:#}"
-                )));
-            }
-        };
 
     // A rebase may have started, or a commit been made, during the checks above,
     // or the ref that keeps a detached HEAD's commits may have moved.

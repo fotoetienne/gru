@@ -301,7 +301,7 @@ The checks are those of `gru clean` without `--force`, a little stricter. The wo
 - another branch than the PR's is checked out
 - a rebase, merge, cherry-pick, revert or bisect is in progress
 - the Minion's directory has files that Gru didn't create
-- a submodule has uncommitted changes or commits that aren't pushed, or a nested repository isn't listed in `.gitmodules`
+- a submodule has uncommitted changes, an unfinished rebase or the like, or commits that aren't on any remote branch, or a nested repository isn't listed in `.gitmodules`
 - the Lab can't check one of these, for example because the remote can't be reached
 
 The Lab then logs the reason once, tries again less and less often, down to every 30 minutes, and meanwhile deletes only the build output (see below).

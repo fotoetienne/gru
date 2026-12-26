@@ -1525,7 +1525,19 @@ pub(crate) fn abandoned_operation_hint(op: &str) -> &'static str {
 /// Returns the git operation in progress in the worktree (rebase, merge,
 /// cherry-pick, revert, bisect), if any.
 pub(crate) async fn operation_in_progress(worktree_path: &Path) -> Result<Option<&'static str>> {
-    for (path, op) in [
+    let out = run_git_in(worktree_path, &["rev-parse", "--absolute-git-dir"]).await?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git rev-parse --absolute-git-dir failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    operation_in_git_dir(Path::new(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// Like [`operation_in_progress`], for the git directory of a worktree.
+pub(crate) fn operation_in_git_dir(git_dir: &Path) -> Result<Option<&'static str>> {
+    for (file, op) in [
         ("rebase-merge", "rebase"),
         ("rebase-apply", "rebase"),
         ("MERGE_HEAD", "merge"),
@@ -1535,16 +1547,7 @@ pub(crate) async fn operation_in_progress(worktree_path: &Path) -> Result<Option
         ("sequencer", UNFINISHED_SERIES),
         ("BISECT_LOG", "bisect"),
     ] {
-        let out = run_git_in(worktree_path, &["rev-parse", "--git-path", path]).await?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "git rev-parse --git-path {} failed: {}",
-                path,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let path = worktree_path.join(&rel);
+        let path = git_dir.join(file);
         if path
             .try_exists()
             .with_context(|| format!("Failed to look for {}", path.display()))?

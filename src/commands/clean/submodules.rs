@@ -6,6 +6,7 @@
 //! checked-out commit no longer has, or in the checkout itself.
 
 use super::{bare_git, check_worktree_files, has_git_entry};
+use crate::git::{abandoned_operation_hint, operation_in_git_dir};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
@@ -14,10 +15,13 @@ use std::path::{Path, PathBuf};
 /// Whether `checkout` has submodules, so that git has to be forced to remove it.
 /// Fails with the reason if something in them would be lost, or may be.
 ///
-/// Uncommitted changes, and commits that no remote-tracking ref has, count as
-/// lost. The remote may have dropped such a commit since, but the submodule has
-/// no merged PR to go by. A commit that only a tag has doesn't count: a fetched
-/// tag needn't be on any remote branch, and it looks the same as a local one.
+/// Uncommitted changes, unfinished rebases and the like, and commits that no
+/// remote-tracking ref has count as lost. The remote may have dropped a commit
+/// that such a ref has, but the submodule has no merged PR to go by.
+///
+/// Commits that only a tag has don't count: a fetched tag needn't be on any remote
+/// branch, and it looks the same as a local one. But if such a commit is checked
+/// out, the worktree stays, as nothing here proves that it came from the remote.
 pub(super) async fn check(checkout: &Path) -> Result<bool> {
     let own_git_dir = git_dir(checkout).await?;
     let is_populated = |link: &String| has_git_entry(&checkout.join(link));
@@ -70,11 +74,15 @@ pub(super) async fn check(checkout: &Path) -> Result<bool> {
 
     for (repo, name) in &repos {
         let name = name.display();
-        let unpushed = has_unpushed_commits(repo)
-            .await
-            .with_context(|| format!("could not check submodule {name}"))?;
-        if unpushed {
-            anyhow::bail!("submodule {name} has commits that aren't pushed");
+        let context = || format!("could not check submodule {name}");
+        // `git reset --hard` during a rebase leaves no change, while what is still
+        // to be picked is only in the rebase's own files.
+        if let Some(op) = operation_in_git_dir(repo).with_context(context)? {
+            let hint = abandoned_operation_hint(op);
+            anyhow::bail!("in submodule {name}, a {op} is in progress{hint}");
+        }
+        if has_unpushed_commits(repo).await.with_context(context)? {
+            anyhow::bail!("submodule {name} has commits that aren't on any remote branch");
         }
     }
     Ok(true)
@@ -283,6 +291,10 @@ mod tests {
         /// Removes the worktree as `gru clean` does without `--force`, for a PR
         /// that merged with the current commit.
         async fn clean(&self) -> Removal {
+            self.clean_with(false).await
+        }
+
+        async fn clean_with(&self, force: bool) -> Removal {
             let tip = git(&self.wt.path, &["rev-parse", "HEAD"]);
             let heads = move |_: &worktree_scanner::Worktree| {
                 let heads = vec![tip.clone()];
@@ -292,7 +304,7 @@ mod tests {
             let acquire = locker(self.ws.state());
             let mut claims = Claims::new(Vec::new(), HashSet::new(), &acquire);
             let options = RemoveOptions {
-                force: false,
+                force,
                 pr_question_ended: false,
                 unattended: false,
                 registry_dir: None,
@@ -311,42 +323,31 @@ mod tests {
     }
 
     const REMOVABLE: &str = "removable, submodules: true";
-    const UNPUSHED: &str = "submodule vendor/x has commits that aren't pushed";
+    const UNPUSHED: &str = "submodule vendor/x has commits that aren't on any remote branch";
 
     #[tokio::test]
     async fn test_clean_removes_worktree_with_submodules() {
-        for (file, note) in [
-            (None, ""),
-            (Some("debug.log"), " (auto-forced for ephemeral files)"),
-        ] {
-            let f = Fixture::new();
-            if let Some(file) = file {
-                std::fs::write(f.wt.path.join(file), "").unwrap();
-            }
-            // Even with files that don't matter, commits do.
-            git(&f.inner(), &["checkout", "-q", "-b", "fix"]);
-            commit(&f.inner(), "fix.rs");
-            git(&f.inner(), &["checkout", "-q", "main"]);
-            match f.clean().await {
-                Removal::Unpushed(reason) => {
-                    assert_eq!(
-                        reason,
-                        "submodule vendor/x/in has commits that aren't pushed"
-                    )
-                }
-                _ => panic!("not kept"),
-            }
-            assert!(f.inner().join("main.rs").exists());
-            git(&f.inner(), &["push", "-q", "origin", "fix"]);
-            match f.clean().await {
-                Removal::Removed {
-                    mode, branch_kept, ..
-                } => assert_eq!((mode, branch_kept), (note, false)),
-                Removal::Failed(e) | Removal::Kept(e) | Removal::Unpushed(e) => panic!("{e}"),
-                _ => panic!("not removed"),
-            }
-            assert!(!f.minion_dir.exists());
+        let f = Fixture::new();
+        git(&f.inner(), &["checkout", "-q", "-b", "fix"]);
+        commit(&f.inner(), "fix.rs");
+        git(&f.inner(), &["checkout", "-q", "main"]);
+        // A file that doesn't matter forces the removal, but not past the check.
+        let log = f.wt.path.join("debug.log");
+        std::fs::write(&log, "").unwrap();
+        let reason = "submodule vendor/x/in has commits that aren't on any remote branch";
+        assert!(matches!(f.clean().await, Removal::Unpushed(r) if r == reason));
+        assert!(f.inner().join("main.rs").exists());
+        std::fs::remove_file(log).unwrap();
+
+        git(&f.inner(), &["push", "-q", "origin", "fix"]);
+        match f.clean().await {
+            Removal::Removed {
+                mode, branch_kept, ..
+            } => assert_eq!((mode, branch_kept), ("", false)),
+            Removal::Failed(e) | Removal::Kept(e) | Removal::Unpushed(e) => panic!("{e}"),
+            _ => panic!("not removed"),
         }
+        assert!(!f.minion_dir.exists());
     }
 
     #[tokio::test]
@@ -378,9 +379,46 @@ mod tests {
 
         // As if it was fetched with a tag, whose branch the remote doesn't have.
         git(&outer, &["tag", "v1", &detached]);
-        git(&outer, &["checkout", "-q", "main"]);
         git(&outer, &["update-ref", "-d", "refs/remotes/origin/other"]);
+        assert_eq!(f.reason().await, UNPUSHED, "looks like a local commit");
+        git(&outer, &["checkout", "-q", "main"]);
         assert_eq!(f.reason().await, REMOVABLE);
+
+        commit(&outer, "unpushed.rs");
+        assert_eq!(f.reason().await, UNPUSHED);
+        git(&f.wt.path, &["add", "vendor/x"]);
+        git(&f.wt.path, &["commit", "-q", "-m", "newer x"]);
+        assert!(matches!(f.clean().await, Removal::Unpushed(r) if r == UNPUSHED));
+        let removal = f.clean_with(true).await;
+        assert!(matches!(removal, Removal::Removed { mode, .. } if mode == " (forced)"));
+        assert!(!f.minion_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn test_rebase_in_submodule_keeps_worktree() {
+        let f = Fixture::new();
+        let outer = f.outer();
+        commit(&f.root.path().join("outer"), "same.rs");
+        git(&outer, &["fetch", "-q"]);
+        git(&outer, &["checkout", "-q", "--detach"]);
+        std::fs::write(outer.join("same.rs"), "mine").unwrap();
+        git(&outer, &["add", "same.rs"]);
+        git(&outer, &["commit", "-q", "-m", "mine"]);
+        // Stops on a conflict. After the reset, only the rebase has the commit.
+        let mut rebase = bare_git(&outer, &["-c", "user.name=t", "-c", "user.email=t@t"]);
+        let rebase = rebase.args(["rebase", "origin/main"]).output().await;
+        assert!(!rebase.unwrap().status.success(), "rebase should stop");
+        git(&outer, &["reset", "-q", "--hard"]);
+        git(&f.wt.path, &["add", "vendor/x"]);
+        git(&f.wt.path, &["commit", "-q", "-m", "newer x"]);
+        let status = check_worktree_files(&f.wt.path).await.unwrap();
+        assert!(!status.has_modified);
+        let reason = "in submodule vendor/x, a rebase is in progress";
+        assert_eq!(f.reason().await, reason);
+        assert!(matches!(f.clean().await, Removal::Unpushed(r) if r == reason));
+
+        git(&outer, &["rebase", "--abort"]);
+        assert_eq!(f.reason().await, UNPUSHED);
     }
 
     #[tokio::test]
@@ -439,14 +477,20 @@ mod tests {
             ];
             git(repo, &to);
         };
-        let reason = "submodule libs/x has commits that aren't pushed";
+        let reason = "submodule libs/x has commits that aren't on any remote branch";
         assert_eq!(f.reason().await, reason);
         assert!(matches!(f.clean().await, Removal::Unpushed(r) if r == reason));
         push(&repo);
-        let reason = "submodule libs/x/in has commits that aren't pushed";
+        let reason = "submodule libs/x/in has commits that aren't on any remote branch";
         assert_eq!(f.reason().await, reason);
         push(&repo.join("modules/in"));
         assert_eq!(f.reason().await, REMOVABLE);
+
+        // An unfinished rebase in a repository without a work tree.
+        std::fs::create_dir(repo.join("rebase-merge")).unwrap();
+        let reason = "in submodule libs/x, a rebase is in progress";
+        assert_eq!(f.reason().await, reason);
+        std::fs::remove_dir(repo.join("rebase-merge")).unwrap();
 
         // Can't be checked.
         let head = std::fs::read(repo.join("HEAD")).unwrap();
@@ -493,7 +537,7 @@ mod tests {
         std::fs::write(checkout.join(".gitmodules"), entry).unwrap();
         assert_eq!(
             reason().await,
-            "submodule app has commits that aren't pushed"
+            "submodule app has commits that aren't on any remote branch"
         );
         git(&app, &["remote", "add", "origin", url]);
         git(&app, &["push", "-q", "origin", "main"]);

@@ -331,10 +331,10 @@ When making changes, keep docs in sync:
 - Use `gh pr merge --auto` to avoid checkout conflicts on merge
 - Post-merge cleanup: remove worktree + delete branch from bare repo
 - Git removes a worktree with submodules only with `--force`, and then checks nothing, although their repositories (`modules` in the worktree's git directory, or a `.git` directory in the checkout) go with it. So `remove_worktree` in `clean.rs` runs `submodules::check` first and then forces the removal, for the Lab and for `gru clean` without `--force`:
-  - Uncommitted changes keep the worktree, and so do commits that no remote-tracking ref has: on local branches, a detached `HEAD` or the stash, in nested submodules, and in repositories left by submodules that the checked-out commit dropped
+  - Uncommitted changes and unfinished rebases or the like keep the worktree, and so do commits that no remote-tracking ref has: on local branches, a detached `HEAD` or the stash, in nested submodules, and in repositories left by submodules that the checked-out commit dropped
   - So does a nested repository that `.gitmodules` doesn't list, and anything that can't be checked. The reason names the submodule, and `gru clean --force` removes the worktree anyway
-  - Remote-tracking refs are enough here, also for the Lab: a submodule has no merged PR to go by. Commits that only a tag has don't count, because a fetched tag can't be told from a local one
-  - The commits at which a shallow clone ends (`shallow` in its repository) count as pushed, because `git submodule update --depth 1` puts the checked-out commit on no ref
+  - Remote-tracking refs are enough here, also for the Lab: a submodule has no merged PR to go by. Commits that only a tag or the reflog has don't count
+  - A submodule pinned to a commit that is on no remote branch, only on a tag for example, keeps the worktree while that commit is checked out: nothing local proves that it came from the remote (a fetched tag looks like a local one, and `FETCH_HEAD` may name a commit that was never pushed). The exception is a commit at which a shallow clone ends (`shallow` in its repository), as after `git submodule update --depth 1`
   - If the checkout is already gone, git's record of the worktree is dropped with the submodules' repositories, unchecked
 
 ### Error Handling

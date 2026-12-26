@@ -826,7 +826,7 @@ mod tests {
         git(&submodule, &["checkout", "-q", "-b", "fix"]);
         commit(&submodule, "fix.rs");
         git(&submodule, &["checkout", "-q", "main"]);
-        let unpushed = "submodule library has commits that aren't pushed";
+        let unpushed = "submodule library has commits that aren't on any remote branch";
         assert_eq!(kept().await, unpushed);
         git(&submodule, &["push", "-q", "origin", "fix"]);
 
