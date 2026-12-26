@@ -4337,6 +4337,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "late");
     }
 
+    /// The first check finds only an ephemeral file.
+    #[tokio::test]
+    async fn test_submodule_initialized_during_the_wait_is_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, wt, _) = setup_minion_worktree(root.path());
+        let lib = add_submodule(root.path(), &wt.path);
+        run_git(&wt.path, &["submodule", "--quiet", "deinit", "lib"]);
+        let modules = wt.bare_repo_path.join("worktrees/checkout/modules");
+        std::fs::remove_dir_all(&modules).unwrap();
+        std::fs::write(wt.path.join("run.log"), "").unwrap();
+        assert!(!submodules::check(&wt.path).await.unwrap());
+        let removal = remove_merged_during(&ws, &wt, || {
+            let allow = "protocol.file.allow=always";
+            let update = ["-c", allow, "submodule", "--quiet", "update", "--init"];
+            run_git(&wt.path, &update);
+            run_git(&lib, &["checkout", "-q", "-b", "side"]);
+            commit_file(&lib, "side.rs");
+            run_git(&lib, &["checkout", "-q", "--detach", "HEAD~1"]);
+        });
+        let Removal::Unpushed(reason) = removal.await else {
+            panic!("should be kept");
+        };
+        assert!(reason.contains("submodule lib has commits"), "{reason}");
+        assert!(modules.join("lib").exists());
+    }
+
     #[tokio::test]
     async fn test_checkout_status_names_what_keeps_the_worktree() {
         let root = tempfile::tempdir().unwrap();

@@ -4,7 +4,7 @@
 //! nothing itself. The submodules' repositories are deleted too: they are in
 //! `modules` in the worktree's git directory, or in the checkout.
 
-use super::{bare_git, check_worktree_files, has_git_entry, untracked_content_reason};
+use super::{bare_git, check_worktree_files, has_git_entry};
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -12,6 +12,9 @@ use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
+
+/// Why a submodule can't be checked. git doesn't show these files.
+const FILES_WITHOUT_GIT: &str = "it has files but no .git";
 
 /// Checks the submodules of the worktree at `checkout`, also nested ones and
 /// those that the checked-out commit doesn't have any more. Returns whether it
@@ -70,6 +73,12 @@ impl Submodule {
                 let summary = status.summary();
                 return Ok(Some(format!("uncommitted changes ({summary})")));
             }
+            if let Some(file) = unwatched_file(checkout).await? {
+                let file = file.display();
+                return Ok(Some(format!(
+                    "a file that git was told not to check for changes ({file})"
+                )));
+            }
         }
         let unpushed = has_unpushed_commits(&self.git_dir).await?;
         Ok(unpushed.then(|| "commits that aren't on any remote-tracking branch".to_string()))
@@ -89,9 +98,21 @@ async fn submodules_of(
         .with_context(|| format!("could not look for submodules in {}", modules.display()))?;
     for (git_dir, name) in stored {
         let name = parent.join(name);
-        let checkout = work_tree(&git_dir)
+        let left = work_tree(&git_dir)
             .await
             .with_context(|| format!("could not check submodule {}", name.display()))?;
+        let checkout = match left {
+            Some((owner, path)) if owner != git_dir => {
+                // Another repository has taken its place, maybe that of a submodule.
+                found.push(Submodule {
+                    name: name.clone(),
+                    git_dir: owner,
+                    checkout: Some(path),
+                });
+                None
+            }
+            left => left.map(|(_, path)| path),
+        };
         found.push(Submodule {
             name,
             git_dir,
@@ -110,11 +131,11 @@ async fn submodules_of(
         let (dir, name) = (checkout.join(&path), parent.join(&path));
         if has_git_entry(&dir) {
             initialized.push((path, dir, name));
-        } else if dir.exists() {
-            // `git status` doesn't show files in there.
-            if let Some(reason) = untracked_content_reason(&dir, &dir) {
-                bail!("submodule {}: {reason}", name.display());
-            }
+        } else if is_populated(&dir)? {
+            bail!(
+                "could not check submodule {}: {FILES_WITHOUT_GIT}",
+                name.display()
+            );
         }
     }
     if initialized.is_empty() {
@@ -168,42 +189,74 @@ async fn listed_submodules(checkout: &Path) -> Result<HashSet<PathBuf>> {
         .collect())
 }
 
-/// The checkout of a submodule's repository, if it is still there. It may be
-/// although the commit around it doesn't have the submodule any more.
-async fn work_tree(repo: &Path) -> Result<Option<PathBuf>> {
+/// A file whose changes `git status` doesn't show, because its index entry is
+/// marked `--assume-unchanged` or `--skip-worktree`. A sparse checkout marks files
+/// too, but those aren't there.
+async fn unwatched_file(checkout: &Path) -> Result<Option<PathBuf>> {
+    let index = output(git(checkout, &["ls-files", "-v", "-z"])).await?;
+    // "<tag> <path>", with the tag in lowercase for `--assume-unchanged`
+    let marked = index
+        .split(|b| *b == 0)
+        .filter(|entry| matches!(entry.first(), Some(b'S' | b'a'..=b'z')))
+        .filter_map(|entry| entry.get(2..))
+        .map(to_path);
+    let is_there = |path: &PathBuf| {
+        let meta = checkout.join(path).symlink_metadata();
+        // Submodules are checked themselves.
+        meta.is_ok_and(|meta| !meta.is_dir())
+    };
+    Ok(marked.into_iter().find(is_there))
+}
+
+/// The checkout of a submodule's repository, if it is still there, with the git
+/// directory that it belongs to now. It may be there although the commit around it
+/// doesn't have the submodule any more.
+async fn work_tree(repo: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
     let value = config(repo_git(repo, &["config", "--null", "core.worktree"])).await?;
     let Some(path) = value.strip_suffix(b"\0") else {
         return Ok(None);
     };
     let path = repo.join(to_path(path));
-    if !has_git_entry(&path) {
-        return Ok(None);
+    if has_git_entry(&path) {
+        // Fails if git would use the repository around it.
+        return Ok(Some((git_dir(&path).await?, path)));
     }
-    // Fails if git would use the repository around it.
-    git_dir(&path).await?;
-    Ok(Some(path))
+    // Files that the repository around it has now are like any others in it.
+    if is_populated(&path)? && output(bare_git(&path, &["ls-files"])).await?.is_empty() {
+        bail!(FILES_WITHOUT_GIT);
+    }
+    Ok(None)
+}
+
+/// Whether there is a directory at `path` that isn't empty.
+fn is_populated(path: &Path) -> std::io::Result<bool> {
+    let is_dir = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    Ok(is_dir && !read_dir(path)?.is_empty())
 }
 
 /// The repositories in the `modules` directory of a git directory, with the names
-/// of their submodules. A name may have slashes.
+/// of their submodules.
+///
+/// A name may have slashes, and parts such as "objects" or "HEAD". The directories
+/// that this makes hold nothing but others, so one with a file is a repository,
+/// even if it is broken.
 fn repositories(modules: &Path) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
     let mut found = Vec::new();
     let mut dirs = vec![(modules.to_path_buf(), PathBuf::new())];
-    while let Some((dir, parent)) = dirs.pop() {
+    while let Some((dir, name)) = dirs.pop() {
+        let mut inner = Vec::new();
+        let mut has_file = false;
         for entry in read_dir(&dir)? {
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let (path, name) = (entry.path(), parent.join(entry.file_name()));
-            let is_dir = |name: &str| path.join(name).is_dir();
-            // Also a broken one, so that it isn't overlooked. A submodule's name
-            // may end in "/HEAD" or "/objects", though.
-            let has_head = path.join("HEAD").symlink_metadata();
-            if has_head.is_ok_and(|m| !m.is_dir()) || (is_dir("objects") && is_dir("refs")) {
-                found.push((path, name));
+            if entry.file_type()?.is_dir() {
+                inner.push((entry.path(), name.join(entry.file_name())));
             } else {
-                dirs.push((path, name));
+                has_file = true;
             }
+        }
+        if has_file && dir != modules {
+            found.push((dir, name));
+        } else {
+            dirs.extend(inner);
         }
     }
     Ok(found)
@@ -466,7 +519,8 @@ mod tests {
         let link = fs::read(lib.join(".git")).unwrap();
         fs::remove_file(lib.join(".git")).unwrap();
         assert!(is_clean().await);
-        assert!(f.kept().await.contains("libs/lib holds files"));
+        let reason = "could not check submodule libs/lib: it has files but no .git";
+        assert_eq!(f.kept().await, reason);
         fs::create_dir(lib.join(".git")).unwrap();
         assert!(f
             .kept()
@@ -505,8 +559,13 @@ mod tests {
         fs::remove_dir_all(f.wt.join("scaffold")).unwrap();
         fs::create_dir(f.wt.join("scaffold")).unwrap();
         assert!(f.may_go().await);
-        fs::write(f.wt.join("scaffold/new.rs"), "").unwrap();
-        assert!(f.kept().await.starts_with("submodule scaffold: "));
+        // Not even files that Gru deletes elsewhere may go: git doesn't show them.
+        for file in ["new.rs", "prompt.txt", "run.log"] {
+            fs::write(f.wt.join("scaffold").join(file), "").unwrap();
+            let reason = "could not check submodule scaffold: it has files but no .git";
+            assert_eq!(f.kept().await, reason);
+            fs::remove_file(f.wt.join("scaffold").join(file)).unwrap();
+        }
     }
 
     /// The commit that a shallow clone has checked out may be on no branch.
@@ -602,6 +661,79 @@ mod tests {
         assert!(f.may_go().await);
     }
 
+    /// The submodule's repository still names the path, but it isn't there any more.
+    #[tokio::test]
+    async fn test_path_of_a_dropped_submodule() {
+        let f = Fixture::new();
+        let lib = f.wt.join("libs/lib");
+        git(&f.wt, &["rm", "-q", "--cached", "libs/lib"]);
+        git(&f.wt, &["rm", "-q", "-f", ".gitmodules"]);
+        fs::write(f.wt.join(".gitignore"), "libs/").unwrap();
+        git(&f.wt, &["add", ".gitignore"]);
+        git(&f.wt, &["commit", "-q", "-m", "drop"]);
+
+        // Its files are left without its `.git`.
+        fs::remove_file(lib.join(".git")).unwrap();
+        fs::write(lib.join("base"), "changed").unwrap();
+        assert!(!check_worktree_files(&f.wt).await.unwrap().has_modified);
+        let reason = "could not check submodule libs/lib: it has files but no .git";
+        assert_eq!(f.kept().await, reason);
+        // They became files of the worktree.
+        fs::remove_dir_all(lib.join("deep")).unwrap();
+        git(&f.wt, &["add", "-f", "libs/lib"]);
+        git(&f.wt, &["commit", "-q", "-m", "vendor"]);
+        assert!(f.may_go().await);
+        // Or one file.
+        git(&f.wt, &["rm", "-q", "-r", "libs/lib"]);
+        git(&f.wt, &["commit", "-q", "-m", "remove"]);
+        fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        fs::write(&lib, "a file").unwrap();
+        assert!(f.may_go().await);
+        fs::remove_file(&lib).unwrap();
+
+        // Another repository.
+        git(&f.wt, &["clone", "-q", &url(&f.path("deep")), "libs/lib"]);
+        assert!(f.may_go().await);
+        commit(&lib, "unpushed");
+        assert!(!check_worktree_files(&f.wt).await.unwrap().has_modified);
+        assert!(f.kept().await.contains("submodule libs/lib has commits"));
+        git(&lib, &["push", "-q", "origin", "HEAD:refs/heads/side"]);
+        assert!(f.may_go().await);
+        fs::write(lib.join("base"), "changed").unwrap();
+        assert!(f.kept().await.contains("libs/lib has uncommitted changes"));
+        git(&lib, &["checkout", "-q", "base"]);
+
+        // The dropped submodule's repository is checked nevertheless.
+        let aside = ["--git-dir=.", "--work-tree=.", "update-ref", "refs/heads/x"];
+        let tree = ["--git-dir=.", "--work-tree=.", "commit-tree", "-m", "x"];
+        let new = git(&f.lib_repo(), &[&tree[..], &["HEAD^{tree}"]].concat());
+        git(&f.lib_repo(), &[&aside[..], &[&new]].concat());
+        assert!(f.kept().await.contains("submodule libs/lib has commits"));
+    }
+
+    /// git was told not to look for changes in some files.
+    #[tokio::test]
+    async fn test_unwatched_files() {
+        let f = Fixture::new();
+        let lib = f.wt.join("libs/lib");
+        for flag in ["assume-unchanged", "skip-worktree"] {
+            git(&lib, &["update-index", &format!("--{flag}"), "base"]);
+            fs::write(lib.join("base"), "changed").unwrap();
+            assert!(!check_worktree_files(&lib).await.unwrap().has_modified);
+            let reason = "submodule libs/lib has a file that git was told not to check for \
+                          changes (base)";
+            assert_eq!(f.kept().await, reason);
+            git(&lib, &["update-index", &format!("--no-{flag}"), "base"]);
+            git(&lib, &["checkout", "-q", "base"]);
+            assert!(f.may_go().await);
+        }
+        // Files left out of a sparse checkout.
+        let sparse = ["sparse-checkout", "set", "--no-cone", "/.gitmodules"];
+        git(&lib, &sparse);
+        assert!(!lib.join("base").exists());
+        assert!(f.may_go().await);
+    }
+
     /// The repository is in the checkout, and so are those of its submodules.
     #[tokio::test]
     async fn test_submodule_dropped_by_a_repository_in_the_checkout() {
@@ -623,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn test_odd_paths() {
         let f = Fixture::new();
-        for path in ["vendor/objects", "vendor/head", "build/a b"] {
+        for path in ["vendor/objects", "vendor/refs", "vendor/head", "build/a b"] {
             add_submodule(&f.wt, &f.path("deep"), path);
         }
         assert!(f.may_go().await);
