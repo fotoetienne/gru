@@ -176,14 +176,13 @@ async fn spawn_worker(
         let _ = child.wait_with_output();
     });
 
-    // Record worker PID in registry
+    // Record worker PID in registry, unless it already recorded its agent's
     let mid = minion_id.to_string();
     if let Err(e) = with_registry(move |reg| {
         reg.update(&mid, |info| {
-            info.pid = Some(pid);
-            info.pid_start_time = start_time;
-            info.mode = MinionMode::Autonomous;
-            info.last_activity = Utc::now();
+            if info.record_started_worker(pid, start_time) {
+                info.last_activity = Utc::now();
+            }
         })
     })
     .await

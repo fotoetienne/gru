@@ -2556,14 +2556,14 @@ async fn try_resume_candidate(
         Ok(child) => {
             // Write the `gru resume` PID to registry immediately to prevent
             // duplicate spawns. The inner agent subprocess will later
-            // overwrite this with the agent PID via pid_callback.
+            // overwrite this with the agent PID via pid_callback, or has
+            // already done so.
             if let Some(pid) = child.id() {
                 let mid = candidate.minion_id.clone();
+                let start_time = crate::minion_registry::get_process_start_time(pid);
                 if let Err(e) = with_registry(move |registry| {
                     registry.update(&mid, |info| {
-                        info.pid = Some(pid);
-                        info.pid_start_time = crate::minion_registry::get_process_start_time(pid);
-                        info.mode = MinionMode::Autonomous;
+                        info.record_started_worker(pid, start_time);
                     })
                 })
                 .await
