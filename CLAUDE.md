@@ -97,7 +97,7 @@ git commit --no-verify
   - `prompt.rs` - Ad-hoc prompt execution (literal or from prompt files)
   - `prompts.rs` - Lists available prompt files
   - `status.rs` - Lists active Minions from registry
-  - `clean.rs` - Removes merged/closed worktrees
+  - `clean.rs` - Removes merged/closed worktrees (`clean/submodules.rs` checks that nothing in their submodules would be lost)
   - `path.rs` - Resolves Minion worktree paths
   - `attach.rs` - Attach terminal to a running Minion
   - `resume.rs` - Resume a stopped Minion
@@ -330,6 +330,12 @@ When making changes, keep docs in sync:
 - Remove worktrees from outside (not from within themselves)
 - Use `gh pr merge --auto` to avoid checkout conflicts on merge
 - Post-merge cleanup: remove worktree + delete branch from bare repo
+- git removes a worktree with submodules only with `--force`, and then checks nothing itself. So `check` in `src/commands/clean/submodules.rs` does it first, for the Lab and for `gru clean` without `--force`. The worktree stays, with a reason that names the submodule, if
+  - a submodule has commits on no remote-tracking branch (local branches, detached `HEAD`, stash). This covers nested submodules, repositories left in `modules` of a submodule that the checked-out commit doesn't have, and those inside the checkout. Commits listed in a shallow clone's `shallow` file were fetched, so they count as pushed. Tags are ignored: a commit that only a local tag keeps is lost
+  - a submodule has uncommitted changes. Each one's status is read by itself, as the worktree's can leave them out
+  - a nested repository was committed without an entry in `.gitmodules`: it may be the only place its files exist
+  - any of this can't be checked
+- For submodules the Lab trusts remote-tracking branches too, although it doesn't for the worktree's own branch: they have no PR to go by. Of a checkout that is already gone, the repositories in `modules` aren't checked
 
 ### Error Handling
 - Retry with exponential backoff for transient failures
