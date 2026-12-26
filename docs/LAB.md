@@ -300,7 +300,7 @@ The checks are those of `gru clean` without `--force`, a little stricter. The wo
 - its branch has commits that aren't in the merged PR, even if they are on another branch
 - another branch than the PR's is checked out
 - a rebase, merge, cherry-pick, revert or bisect is in progress
-- a submodule has commits that aren't on any remote branch, or uncommitted changes
+- a submodule has uncommitted changes, commits that aren't on any remote branch, an unfinished rebase or merge, or worktrees of its own
 - a nested repository was committed without an entry in `.gitmodules`, so its files may exist nowhere else
 - the Minion's directory has files that Gru didn't create
 - the Lab can't check one of these, for example because the remote can't be reached

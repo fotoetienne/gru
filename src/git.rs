@@ -1522,19 +1522,22 @@ pub(crate) fn abandoned_operation_hint(op: &str) -> &'static str {
     }
 }
 
+/// What git has in its directory while an operation is in progress.
+pub(crate) const OPERATION_FILES: [(&str, &str); 7] = [
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    // Between two commits of a series, neither of the heads above exists.
+    ("sequencer", UNFINISHED_SERIES),
+    ("BISECT_LOG", "bisect"),
+];
+
 /// Returns the git operation in progress in the worktree (rebase, merge,
 /// cherry-pick, revert, bisect), if any.
 pub(crate) async fn operation_in_progress(worktree_path: &Path) -> Result<Option<&'static str>> {
-    for (path, op) in [
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-        ("MERGE_HEAD", "merge"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-        // Between two commits of a series, neither of the heads above exists.
-        ("sequencer", UNFINISHED_SERIES),
-        ("BISECT_LOG", "bisect"),
-    ] {
+    for (path, op) in OPERATION_FILES {
         let out = run_git_in(worktree_path, &["rev-parse", "--git-path", path]).await?;
         if !out.status.success() {
             anyhow::bail!(
